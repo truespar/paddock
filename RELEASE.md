@@ -1,21 +1,31 @@
-# Paddock 0.1.22
+# Paddock 0.1.23
 
-Two new models for agents. Thinking Machines' Inkling 2 Mini is a 26B mixture-of-experts that reads pictures and lets you choose how long it thinks, and Ricursive's Ripple 65B Preview is a dense coding model that speeds itself up with its own draft model. This release also fixes a race in the 8-bit activation path on Blackwell GPUs.
+Qwen 4, Kolibri 1.1 and faces. Alibaba's first Qwen 4 model reads pictures and thinks as long as you ask, Aleph Alpha's Kolibri 1.1 arrives from its own GGUF, and a new Faces lane finds and recognises faces in pictures, cameras and RTSP streams, and reads passports and ID cards.
 
 Builds for Windows x64, Linux x64 and the DGX Spark, on NVIDIA GPUs with driver 580 or newer. The macOS pre-release is built from the same commit.
 
 ## New
 
-- **Inkling 2 Mini** from Thinking Machines, 26.4B with 5.4B active, served from the official NVFP4 and MXFP8 release. It's built for agents, tool use and coding, calls several tools at once, and reads pictures and screenshots at their own resolution, one token for every 40 x 40 pixel cell. Pick its thinking effort from minimal to max, or cap its thinking with `thinking.budget_tokens` on Messages or `reasoning.max_tokens` on chat completions and Responses, so Claude Code's extended thinking works with it. Its own draft model speeds up single chats, and a conversation's earlier turns come from the prompt cache. On the DGX Spark a single reply runs at about 39 tokens/s, a 3.2K-token prompt gets its first token in about 1 s, and the full 256K window is the default.
-- **Ripple 65B Preview** from Ricursive, a dense 65B coding model for terminal work and long multi-step tasks, served from Ricursive's NVFP4 release with its DFlash2 draft model on by default. On the DGX Spark one reply runs at about 24 tokens/s, against about 4 without the draft model, and four at once at about 51 tokens/s in total. It needs about 65 GB, so a DGX Spark or a 96 GB RTX PRO Blackwell card.
+- **Qwen 4 35B-A3B** from Alibaba, a sparse mixture of experts that runs under 4B of itself per token. It reads pictures and screenshots, takes a thinking effort per request (off, low, high or xhigh), calls several tools at once and drafts with its own built-in MTP layer, with a 262K window by default and 1M native. It comes as unsloth's Q8_0 GGUF on any supported NVIDIA card, or Qwen's official FP8 checkpoint on Ada or newer. Its KV cache can also be stored in NVFP4 (`kv_cache_dtype = "nvfp4"`), which holds about 30% more tokens in a quarter less memory than FP8. A picture conversation reuses the prompt cache like a text one: the same picture with a new question gets its first token in 0.15 s instead of 0.92 s.
+- **Kolibri 1.1** from Aleph Alpha, 75B with 3.4B active, German and English, from Aleph Alpha's own GGUFs: Q4_K_M by default and Q8_0 for full quality. Its sparse attention, where each query reads its first and last keys plus the 2048 best of the rest, runs natively. On the DGX Spark the Q8_0 decodes at about 56 tokens/s.
+- **Faces**: detection, recognition and add-ons behind InsightFace Server's `/v1` API, so its SDK and clients point at Paddock unchanged. Galleries of people with search on the GPU, a camera over a WebSocket, and up to four RTSP camera monitors decoded on the GPU's own video decoder, with faces tracked frame to frame. Add-ons for liveness, quality, age group and gender, glasses and masks, head pose and gaze, landmarks, face mesh and face parsing load only when you turn them on. Eight recognizers to choose from, AdaFace IR-101 by default. It's UniFace's commercially usable model set, run on our own kernels.
+- **Passport and ID card reading**: the Faces lane reads the machine-readable zone of a passport or ID card from a picture or the camera (`POST /v1/mrz`, or `mrz=true` on the camera socket), and checks every check digit. Nothing of the zone is logged or stored.
+- A Faces page in the Studio: people and their pictures, the camera with live matches against a gallery, the add-ons, and a Document tab that reads a passport's or ID card's zone and takes the picture the moment every check digit holds.
+
+## Improved
+
+- Q8_0 mixture-of-experts models such as Qwen 3.6 35B-A3B read long prompts faster: at 4K tokens the expert layers take about 30-45% less time, with bit-identical output.
+- Every vendor in the catalog now has its logo in the Studio and the Mac app.
 
 ## Fixed
 
-- On Blackwell GPUs, the 8-bit activation path could read part of its input before the step before it had finished writing it, once a pass reached 96 or more rows on a wide layer, so some rows were computed from stale data. It turned up while bringing up Ripple's draft model, and it's fixed for every model that uses that path.
+- Ripple 65B Preview could keep thinking without ever answering at greedy settings. The reasoning loop guard now catches it.
 
 ## Known issues
 
-- Ripple 65B Preview, Inkling 2 Mini, Flint, Unlimited-OCR 2, Nemotron 3.5 Transcribe, Super VL, Parse, Embed, Rerank and ASR Streaming, and Gemma 4 12B, run on NVIDIA GPUs only for now. Flint needs Ada or newer. Ripple, Inkling, Transcribe and Super VL need an RTX 50-series or RTX PRO Blackwell card or the DGX Spark, and don't run on the B200 yet.
+- Qwen 4, Kolibri 1.1, Faces, Ripple 65B Preview, Inkling 2 Mini, Flint, Unlimited-OCR 2, Nemotron 3.5 Transcribe, Super VL, Parse, Embed, Rerank and ASR Streaming, and Gemma 4 12B, run on NVIDIA GPUs only for now. Qwen 4's official FP8 build and Flint need Ada or newer. Ripple, Inkling, Transcribe and Super VL need an RTX 50-series or RTX PRO Blackwell card or the DGX Spark, and don't run on the B200 yet.
+- Qwen 4 reads its 22 GB n-gram embedding from the file on every token, so keep its weights on fast local storage, not a network mount. Video input isn't served yet.
+- Each Faces recognizer makes its own kind of embedding, so a gallery enrolled under one recognizer has to be enrolled again after switching to another; until then it answers `collection_model_mismatch`.
 - Inkling 2 Mini still reasons at its lowest thinking effort, and in long reasoning it can get stuck re-checking its own work, so set output and turn limits. Prompts with pictures don't use its prompt cache yet.
 - Ripple 65B Preview is text only.
 - On the Mac, Whisper still fails clips shorter than about 3 s. The fix in 0.1.21 hasn't reached Metal yet.
