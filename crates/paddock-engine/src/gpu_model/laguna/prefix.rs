@@ -129,15 +129,19 @@ impl GpuLaguna {
         // KV tier (1b.3, dev flag): full-attention pool planes; the SWA
         // checkpoint blobs ride as aux components. Loud decline on any
         // failure - serving continues untiered.
-        let tier = match tier_ram_bytes() {
+        // (Kolibri 1.1's restored blocks would need their summaries rebuilt:
+        // no tier there yet)
+        let tier = match tier_ram_bytes().filter(|_| self.hp.sparse.is_none()) {
             Some(ram) => {
                 let bs = self.batch.as_ref().expect("checked");
                 let kv_dim = self.hp.n_kv_heads * self.hp.head_dim;
                 let stride = (16 * kv_dim * self.kv_dtype.bytes()) as u64;
                 let mut planes = Vec::new();
-                for (lw, kvl) in self.layers.iter().zip(bs.kv.iter()) {
-                    if lw.is_swa {
-                        continue; // rings are per-slot state, not pool blocks
+                for (i, (lw, kvl)) in self.layers.iter().zip(bs.kv.iter()).enumerate() {
+                    if lw.is_swa || lw.kv_src != i {
+                        // rings are per-slot state, not pool blocks; a shared-KV
+                        // layer's blocks are its source's
+                        continue;
                     }
                     for plane in [&kvl.k, &kvl.v] {
                         let (pp, _g) = plane.device_ptr(&self.exec.stream);

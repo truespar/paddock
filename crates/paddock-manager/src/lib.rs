@@ -41,6 +41,7 @@ mod provider_error;
 pub mod push;
 pub mod readiness;
 pub mod registry;
+mod relay_faces;
 pub mod routes;
 pub mod static_assets;
 pub mod store;

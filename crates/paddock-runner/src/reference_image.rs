@@ -50,13 +50,22 @@ pub(crate) fn decode_image_url_reference_limited(
     url: &str,
     max_pixels: u64,
 ) -> Result<(Vec<u8>, usize, usize), String> {
+    let bytes = data_url_bytes(url)?;
+    decode_bytes_reference_limited(&bytes, max_pixels)
+}
+
+/// [`decode_image_url_reference_limited`] for a picture's raw bytes (a
+/// multipart upload).
+pub(crate) fn decode_bytes_reference_limited(
+    bytes: &[u8],
+    max_pixels: u64,
+) -> Result<(Vec<u8>, usize, usize), String> {
     let max_pixels = max_pixels.min(REFERENCE_MAX_PIXELS);
     if max_pixels == 0 {
         return Err("the decoded image budget is exhausted".into());
     }
-    let bytes = data_url_bytes(url)?;
-    if paddock_jpeg::sniff(&bytes) {
-        match paddock_jpeg::decode_rgb(&bytes, max_pixels) {
+    if paddock_jpeg::sniff(bytes) {
+        match paddock_jpeg::decode_rgb(bytes, max_pixels) {
             Ok(im) => {
                 let rgb = image::RgbImage::from_raw(im.width as u32, im.height as u32, im.rgb)
                     .ok_or_else(|| "image decode: decoded plane is the wrong size".to_string())?;
@@ -79,14 +88,14 @@ pub(crate) fn decode_image_url_reference_limited(
             Err(e) => return Err(format!("image decode: {e}")),
         }
     }
-    let rgb = if paddock_heif::sniff(&bytes).is_some() {
-        let im = paddock_heif::decode_limited(&bytes, max_pixels as u32)
+    let rgb = if paddock_heif::sniff(bytes).is_some() {
+        let im = paddock_heif::decode_limited(bytes, max_pixels as u32)
             .map_err(|e| format!("image decode: {e}"))?;
         // The HEIF decoder already applied the container's orientation.
         image::RgbImage::from_raw(im.width, im.height, im.rgb)
             .ok_or("image decode: decoded plane is the wrong size")?
     } else {
-        let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
             .with_guessed_format()
             .map_err(|e| format!("image decode: {e}"))?;
         let mut limits = image::Limits::default();

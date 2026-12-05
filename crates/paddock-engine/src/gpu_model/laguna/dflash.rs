@@ -923,7 +923,8 @@ impl GpuLaguna {
     /// rows' features. The rule must stay bit-identical to service.rs's
     /// walk - the watermark tracks each slot's true committed point, and a
     /// divergence would leave the drafter cold (warm wants end == pos
-    /// exactly). Precondition: the verify walk just ran (aux bands +
+    /// exactly), down to its cut where a reasoning row's stop mask stops
+    /// holding. Precondition: the verify walk just ran (aux bands +
     /// sc.d_pos/d_slots still hold this round's rows).
     pub(crate) fn dflash_spec_commit(
         &mut self,
@@ -932,6 +933,7 @@ impl GpuLaguna {
     ) -> Result<(), GpuModelError> {
         let total: usize = reqs.iter().map(|q| q.2.len()).sum();
         debug_assert_eq!(total, picks.len());
+        self.stop.read(&self.exec)?;
         let mut positions = Vec::with_capacity(total);
         let mut slots = Vec::with_capacity(total);
         let mut spans = Vec::with_capacity(reqs.len());
@@ -941,6 +943,7 @@ impl GpuLaguna {
             while a + 1 < chunk.len() && chunk[a + 1] == picks[base + a] {
                 a += 1;
             }
+            let a = a.min(self.stop.cut(base, &picks[base..base + chunk.len()]));
             spans.push((base, a + 1));
             for j in 0..chunk.len() {
                 positions.push((*start + j) as u32);

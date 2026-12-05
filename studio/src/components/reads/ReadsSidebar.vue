@@ -17,7 +17,7 @@ import MenuTrigger from '@/components/ui/MenuTrigger.vue'
 import Tooltip from '@/components/ui/Tooltip.vue'
 
 const props = withDefaults(defineProps<{
-  noun?: 'read' | 'table' | 'picture'
+  noun?: 'read' | 'table' | 'picture' | 'gallery'
   reads: ReadSummary[]
   activeId: string | null
   loaded: boolean
@@ -93,20 +93,32 @@ function when(ts: number): string {
     sameYear ? { month: 'short', day: 'numeric' } : { month: 'short', day: 'numeric', year: 'numeric' },
   )
 }
-// a picture's count is its prompts that found something, not runs
-const unit = computed(() => (props.noun === 'picture' ? 'prompt' : 'run'))
-const icon = computed(() => (props.noun === 'table' ? 'table' : props.noun === 'picture' ? 'masks' : 'list-checks'))
+const plural = computed(() => (props.noun === 'gallery' ? 'galleries' : `${props.noun}s`))
+// a picture's count is its prompts that found something, a gallery's its
+// people, not runs
+const unit = computed(() => (props.noun === 'picture' ? 'prompt' : props.noun === 'gallery' ? 'person' : 'run'))
+const icon = computed(() =>
+  props.noun === 'table' ? 'table' : props.noun === 'picture' ? 'masks' : props.noun === 'gallery' ? 'users' : 'list-checks',
+)
 function detail(r: ReadSummary): string {
-  const runs = `${r.runs} ${unit.value}${r.runs === 1 ? '' : 's'}`
-  return `${r.title} · ${runs} · ${r.model || 'no model'} · ${new Date(r.updatedAt).toLocaleString()}`
+  const n = r.runs === 1 ? unit.value : unit.value === 'person' ? 'people' : `${unit.value}s`
+  const parts = [r.title, `${r.runs} ${n}`]
+  // a gallery belongs to the endpoint it lives on, not to a model choice
+  if (props.noun !== 'gallery') parts.push(r.model || 'no model')
+  parts.push(new Date(r.updatedAt).toLocaleString())
+  return parts.join(' · ')
 }
+// what a delete takes with it
+const contents = computed(() =>
+  props.noun === 'picture' ? 'masks and snapshots' : props.noun === 'gallery' ? 'people and their face pictures' : 'runs',
+)
 </script>
 
 <template>
   <aside class="rsb">
     <div class="rsb__top">
-      <Tooltip :label="`Hide ${noun}s`">
-        <button class="pk-icon-btn rsb__fold" type="button" :aria-label="`Hide ${noun}s`" @click="emit('fold')">
+      <Tooltip :label="`Hide ${plural}`">
+        <button class="pk-icon-btn rsb__fold" type="button" :aria-label="`Hide ${plural}`" @click="emit('fold')">
           <Icon name="chevron-left" :size="16" />
         </button>
       </Tooltip>
@@ -118,13 +130,13 @@ function detail(r: ReadSummary): string {
 
     <div class="rsb__search">
       <Icon name="search" :size="14" class="rsb__search-icon" />
-      <input v-model="query" class="pk-input rsb__search-input" :placeholder="`Search ${noun}s`" />
+      <input v-model="query" class="pk-input rsb__search-input" :placeholder="`Search ${plural}`" />
     </div>
 
     <p v-if="error" class="rsb__empty" role="alert">{{ error }}</p>
     <div class="rsb__list">
       <div v-if="loaded && shown.length === 0" class="rsb__empty">
-        {{ query.trim() ? 'No matches' : `No ${noun}s yet` }}
+        {{ query.trim() ? 'No matches' : `No ${plural} yet` }}
       </div>
       <div
         v-for="r in shown"
@@ -189,7 +201,7 @@ function detail(r: ReadSummary): string {
   >
     <p class="rsb__confirm">
       <strong>{{ pendingDelete?.title }}</strong> and its
-      {{ noun === 'picture' ? 'masks and snapshots' : 'runs' }} will be permanently removed. This
+      {{ contents }} will be permanently removed. This
       can't be undone.
     </p>
     <template #footer>

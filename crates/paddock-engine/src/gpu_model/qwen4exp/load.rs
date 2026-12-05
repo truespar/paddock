@@ -481,6 +481,66 @@ pub fn load_layer(
 /// this family, so it is a proven seat rather than an untested shortcut.
 /// Re-measure acceptance on this lane; if it lands materially under the GGUF
 /// head's, the native-format kernel is what buys it back.
+/// One FP8 expert's `weight_scale_inv` as f32 (NVIDIA's export ships BF16
+/// scales, Qwen's own FP8 release F32).
+fn f8bs_scale(st: &ShardedSafetensors, sn: &str) -> Result<Vec<f32>, GpuModelError> {
+    let bad = |what: &str| GpuModelError::Unsupported(format!("{sn}: {what}"));
+    let (stt, sb) = st.bytes(sn).ok_or_else(|| bad("missing"))?;
+    Ok(match stt.dtype {
+        StDtype::Bf16 => crate::gpu_model::st_load::bf16_to_f32(sb),
+        StDtype::F32 => sb
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|b| f32::from_le_bytes(*b))
+            .collect(),
+        other => return Err(bad(&format!("{other:?}, want Bf16 or F32"))),
+    })
+}
+
+/// One routed-expert plane set of a 128x128 block-scaled FP8 checkpoint, as
+/// it ships: every expert's `[rows, in]` e4m3 bytes and its `[rows/128,
+/// in/128]` scales, concatenated in expert order (the `F8gPlane` layout).
+fn f8bs_experts_raw(
+    st: &ShardedSafetensors,
+    pfx: &str,
+    role: &str,
+    n_expert: usize,
+    rows: usize,
+    in_dim: usize,
+) -> Result<(Vec<u8>, Vec<f32>), GpuModelError> {
+    let sc_n = rows.div_ceil(128) * in_dim.div_ceil(128);
+    let mut data = Vec::with_capacity(n_expert * rows * in_dim);
+    let mut scale = Vec::with_capacity(n_expert * sc_n);
+    for e in 0..n_expert {
+        let wn = format!("{pfx}.mlp.experts.{e}.{role}.weight");
+        let bad = |what: &str| GpuModelError::Unsupported(format!("{wn}: {what}"));
+        let (wt, wb) = st.bytes(&wn).ok_or_else(|| bad("missing"))?;
+        if wt.dtype != StDtype::F8E4m3 || wt.shape != [rows, in_dim] {
+            return Err(bad(&format!(
+                "want F8E4m3 [{rows}, {in_dim}], got {:?} {:?}",
+                wt.dtype, wt.shape
+            )));
+        }
+        let sc = f8bs_scale(st, &format!("{wn}_scale_inv"))?;
+        if sc.len() != sc_n {
+            return Err(bad(&format!(
+                "scale_inv has {} entries, want {sc_n}",
+                sc.len()
+            )));
+        }
+        data.extend_from_slice(wb);
+        scale.extend(sc);
+    }
+    Ok((data, scale))
+}
+
+/// Dev switch `PADDOCK_Q4X_F8_AS_Q8=1`: transcode a 128x128 FP8 checkpoint's
+/// experts to the Q8_0 seat instead of serving them as they ship (A/B).
+fn f8g_pinned_off() -> bool {
+    paddock_models::dev_var_os!("PADDOCK_Q4X_F8_AS_Q8").is_some()
+}
+
 fn f8bs_experts_to_q8(
     st: &ShardedSafetensors,
     pfx: &str,
@@ -509,11 +569,7 @@ fn f8bs_experts_to_q8(
                 wt.dtype, wt.shape
             )));
         }
-        let (stt, sb) = st.bytes(&sn).ok_or_else(|| bad("missing scale_inv"))?;
-        if stt.dtype != StDtype::Bf16 {
-            return Err(bad(&format!("scale_inv is {:?}, want Bf16", stt.dtype)));
-        }
-        let sc = crate::gpu_model::st_load::bf16_to_f32(sb);
+        let sc = f8bs_scale(st, &sn)?;
         if sc.len() != rows.div_ceil(BS) * sc_cols {
             return Err(bad(&format!(
                 "scale_inv has {} entries, want {}",
@@ -589,6 +645,12 @@ pub fn load_mtp_st(
         // One statistic over the whole 4-stream row (hc_width), ungrouped -
         // the same reading the GGUF head takes
         hnorm: f32_dt_1p(
+            exec,
+            st,
+            "mtp.pre_fc_norm_hidden.weight",
+            vec![c.hc_width()],
+        )?,
+        hnorm_raw: f32_dt(
             exec,
             st,
             "mtp.pre_fc_norm_hidden.weight",
@@ -754,7 +816,19 @@ pub fn load_layer_named(
     let e0_dtype = st
         .bytes(&format!("{p}.mlp.experts.0.gate_proj.weight"))
         .map(|(t, _)| t.dtype);
-    let seats = if e0_dtype == Some(StDtype::F8E4m3) {
+    let seats = if e0_dtype == Some(StDtype::F8E4m3) && exec.has_f8g_moe() && !f8g_pinned_off() {
+        // 128x128 block-scaled FP8 served as it ships (slots 1056-1058)
+        let f8 = |role: &str, rows: usize, in_dim: usize| -> Result<_, GpuModelError> {
+            let (data, scale) = f8bs_experts_raw(st, p, role, c.n_expert, rows, in_dim)?;
+            exec.upload_f8g_plane(&data, &scale, c.n_expert, rows, in_dim)
+                .map_err(GpuModelError::from)
+        };
+        super::ExpertSeats::F8g {
+            gate: f8("gate_proj", c.moe_ff, h)?,
+            up: f8("up_proj", c.moe_ff, h)?,
+            down: f8("down_proj", h, c.moe_ff)?,
+        }
+    } else if e0_dtype == Some(StDtype::F8E4m3) {
         // 128x128 block-scaled FP8 -> the Q8_0 expert seat (see
         // `f8bs_experts_to_q8` for the transcode and why it is one)
         let q8 = |role: &str, rows: usize, in_dim: usize| {

@@ -171,6 +171,16 @@ function active(name: string): boolean {
           <Icon name="masks" :size="20" />
         </button>
       </Tooltip>
+      <!-- a faces bundle runs on this box's GPU too: same rule -->
+      <Tooltip v-if="canRunHere" label="Faces" side="right">
+        <button
+          class="activity-bar__btn"
+          :class="{ 'activity-bar__btn--active': active('faces') }"
+          @click="go('faces')"
+        >
+          <Icon name="faces" :size="20" />
+        </button>
+      </Tooltip>
       <Tooltip label="Prompts" side="right">
         <button
           class="activity-bar__btn"

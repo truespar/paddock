@@ -327,6 +327,16 @@ pub fn router(state: Arc<AppState>) -> Router {
         // open like /healthz - so no other relay line covers it.
         .route("/api/runners/{port}/openapi.json", get(relay_openapi))
         .route("/api/runners/{port}/v1/realtime", get(relay_realtime))
+        // the faces lane: its camera socket, then its REST surface (one
+        // allowlisted relay - see relay_faces)
+        .route(
+            "/api/runners/{port}/faces/detect/stream",
+            get(crate::relay_faces::relay_faces_stream),
+        )
+        .route(
+            "/api/runners/{port}/faces/{*path}",
+            axum::routing::any(crate::relay_faces::relay_faces),
+        )
         .route(
             "/api/runners/{port}/mcp-approvals/{id}",
             post(relay_approval),
@@ -1513,7 +1523,13 @@ async fn vram_admission(
             // (serving.rs::apply_kv_dtype), which DOUBLES the KV pool - so
             // admitting on the fp8 rate grants a budget the runner then
             // exceeds, which is exactly what this guard exists to prevent.
-            kv_dtype: if req.fp8_kv.unwrap_or_else(|| {
+            // a row whose default is NVFP4 (Qwen4's trained class) prices
+            // that, unless the form asked for an fp8 / f16 cache explicitly
+            kv_dtype: if req.fp8_kv.is_none()
+                && row.and_then(|m| m.kv_default.as_deref()) == Some("nvfp4")
+            {
+                KvDtype::Nvfp4
+            } else if req.fp8_kv.unwrap_or_else(|| {
                 row.and_then(|m| m.kv_default.as_deref())
                     .is_some_and(|k| matches!(k, "fp8_e4m3" | "fp8"))
             }) && state
@@ -2149,7 +2165,7 @@ async fn relay_raw(
     relay_method(state, port, reqwest::Method::POST, path, content_type, body).await
 }
 
-async fn relay_method(
+pub(crate) async fn relay_method(
     state: Arc<AppState>,
     port: u16,
     method: reqwest::Method,
@@ -3420,7 +3436,7 @@ async fn relay_realtime(
     ws.on_upgrade(move |socket| realtime_ws(socket, url, key))
 }
 
-async fn realtime_ws(mut client: WebSocket, url: String, key: Option<String>) {
+pub(crate) async fn realtime_ws(mut client: WebSocket, url: String, key: Option<String>) {
     use futures::{SinkExt, StreamExt};
     use tokio_tungstenite::tungstenite::Message as Up;
 

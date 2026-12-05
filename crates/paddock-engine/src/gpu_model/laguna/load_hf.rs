@@ -199,6 +199,7 @@ impl GpuLaguna {
                 n_heads: kolibri::HEADS,
                 valres: None,
                 ffn_act: None,
+                kv_src: i,
             });
         }
         let output_norm = f32_dt("model.norm.weight", vec![n_embd])?;
@@ -249,6 +250,7 @@ impl GpuLaguna {
                 embed_scale: 1.0,
                 ffn_clamp: None,
                 pf_w4a4: false,
+                sparse: None,
             },
             tok_embd,
             layers,
@@ -267,6 +269,7 @@ impl GpuLaguna {
             dflash2: None,
             chunked: Vec::new(),
             w16r: None,
+            stop: Default::default(),
         })
     }
 }

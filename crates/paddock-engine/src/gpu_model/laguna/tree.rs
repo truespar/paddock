@@ -198,7 +198,7 @@ impl GpuLaguna {
         let (mut toks, mut pos, mut tpos, mut tmask, mut slots) =
             (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut runs = Vec::with_capacity(reqs.len());
-        let mut row_plans = Vec::new();
+        let (mut row_plans, mut mask_rows) = (Vec::new(), Vec::new());
         let mut plan_base = 0usize;
         for (slot, start, chunk) in reqs {
             let depth = chunk.len().saturating_sub(1);
@@ -225,6 +225,7 @@ impl GpuLaguna {
                 if let Some(p) = plans {
                     row_plans.push(p[plan_base + tree.depth[j] as usize]);
                 }
+                mask_rows.push(plan_base + tree.depth[j] as usize);
             }
             plan_base += chunk.len();
             trees.push(tree);
@@ -248,11 +249,26 @@ impl GpuLaguna {
             }
         }
         self.tree_verify_rows((&toks, &pos, &slots), (&tpos, &tmask), &runs)?;
+        // a node rides its depth's stop mask as it rides its plan
+        self.mask_stops(&mask_rows)?;
         let picks = self.spec_picks(packed.as_ref(), total)?;
+        self.stop.read(&self.exec)?;
         let mut outs = Vec::with_capacity(reqs.len());
         let mut paths = Vec::with_capacity(reqs.len());
-        for (t, &(base, _)) in trees.iter().zip(&runs) {
-            let path = t.accept(|n| picks[base + n]);
+        let mut chunk_base = 0usize;
+        for ((t, &(base, _)), (_, _, chunk)) in trees.iter().zip(&runs).zip(reqs) {
+            let mut path = t.accept(|n| picks[base + n]);
+            // the path in the service's chain rows (the anchor, then its
+            // nodes): their flags, and the cut where a reasoning row's mask
+            // stops holding - the service's walk cuts the same run there
+            let rows: Vec<usize> = std::iter::once(0)
+                .chain(path.iter().copied())
+                .map(|n| base + n)
+                .collect();
+            let chain: Vec<u32> = rows.iter().map(|&r| picks[r]).collect();
+            self.stop.fold(chunk_base, &rows, chunk.len());
+            path.truncate(self.stop.cut(chunk_base, &chain));
+            chunk_base += chunk.len();
             let last = path.last().copied().unwrap_or(0);
             outs.push(TreeOut {
                 path: path.iter().map(|&n| t.tokens[n]).collect(),

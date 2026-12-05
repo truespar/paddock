@@ -30,6 +30,7 @@ fn test_router(port: u16) -> Router {
                     speech: None,
                     segmenter: None,
                     masker: None,
+                    faces: None,
                     started_at_unix: 0,
                     instance_id: "itest-instance".into(),
                     capabilities: vec!["stats".into()],

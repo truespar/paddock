@@ -80,6 +80,9 @@ const CAP_META = [
   // mask out - the Masks page's model. It reads pictures but answers with
   // masks, never text, so it gets its own chip too.
   { key: 'masks', icon: 'masks', label: 'Masks' },
+  // Pictures and camera frames in, faces and who they are out (InsightFace
+  // Server's API) - no text surface, its own chip.
+  { key: 'faces', icon: 'faces', label: 'Faces' },
   // A prompt in, a picture out. Not a chat model and not a vision one - it
   // never reads an image - so it wears its own chip, and its row files under
   // its own section below.
@@ -166,6 +169,8 @@ function sectionOf(m: CatalogModel): string {
   if (m.capability.includes('segmentation')) return 'Maps from imagery'
   // A picture and a prompt in, masks out - no text surface either.
   if (m.capability.includes('masks')) return 'Masks'
+  // Pictures and camera frames in, faces out - no text surface either.
+  if (m.capability.includes('faces')) return 'Faces'
   // Text in, a picture out - no text surface either.
   if (m.capability.includes('image-generation')) return 'Image generation'
   return 'Chat'
@@ -281,6 +286,16 @@ function fitOf(m: CatalogModel): FitLine {
 function configure(m: CatalogModel): void {
   void router.push({ name: 'server-new-config', params: { model: m.id } })
 }
+
+// A context that is a bare length reads as one ("256K ctx", and "262K ctx
+// native; ..." where the row says more); any other is a model's own words
+// for what it takes ("One picture up to 24 MP", "30 s per window") and is
+// shown as written.
+function contextLabel(c: string): string {
+  const t = c.trim()
+  if (/^\d+(\.\d+)?\s*[KM]$/.test(t)) return `${t} ctx`
+  return t.replace(/^(\d+(?:\.\d+)?\s*[KM]) native\b/, '$1 ctx native')
+}
 </script>
 
 <template>
@@ -349,8 +364,7 @@ function configure(m: CatalogModel): void {
                 <Tooltip :label="r.m.specs?.context_max ?? ''">
                   <span class="c-name__meta">
                     {{ r.m.specs?.params }}<template v-if="r.m.specs?.context">
-                      · {{ r.m.specs.context
-                      }}{{ r.m.capability.some(c => c === 'tabular' || c === 'diarization') ? '' : ' ctx' }}</template>
+                      · {{ contextLabel(r.m.specs.context) }}</template>
                   </span>
                 </Tooltip>
                 <span v-if="!r.m.installed" class="c-name__get">
@@ -562,7 +576,14 @@ function configure(m: CatalogModel): void {
 .np__row:hover td {
   background: color-mix(in srgb, var(--pk-bg-surface) 92%, var(--pk-text-primary));
 }
+/* The name holds its line; what sits under it wraps, so one model's long
+   specs line (a faces bundle, SAM 3's inputs) cannot take the table's width
+   from "why pick it". */
 .c-name {
+  width: 30%;
+  min-width: 180px;
+}
+.c-name__id {
   white-space: nowrap;
 }
 .c-name__id {

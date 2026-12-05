@@ -18,6 +18,7 @@ import EmbeddingsPanel from '@/components/embeddings/EmbeddingsPanel.vue'
 import ReadsPanel from '@/components/reads/ReadsPanel.vue'
 import TablesPanel from '@/components/tables/TablesPanel.vue'
 import MasksPanel from '@/components/masks/MasksPanel.vue'
+import FacesPanel from '@/components/faces/FacesPanel.vue'
 import CloudPanel from '@/components/cloud/CloudPanel.vue'
 import ConnectorsPanel from '@/components/connectors/ConnectorsPanel.vue'
 import SettingsPanel from '@/components/settings/SettingsPanel.vue'
@@ -135,6 +136,18 @@ const router = createRouter({
         // and masks out, so a page beside Tables, never a chat lane.
         // ?port= picks the endpoint (the model page's "open in Studio").
         { path: 'masks/:id?', name: 'masks', component: MasksPanel },
+        // Faces: pictures and the camera in, faces and who they are out
+        // (InsightFace Server's /v1 surface on a faces bundle), galleries to
+        // enroll people into, RTSP monitors, the add-ons. A page beside
+        // Masks, never a chat lane. ?port= picks the endpoint.
+        // /studio/faces/<view>/<gallery> names the view and the open gallery
+        // on screen, as masks/<id> names the picture; people/<gallery>/<person>
+        // one person's pictures
+        {
+          path: 'faces/:view(live|picture|people|cameras|document|addons)?/:gallery?/:person?',
+          name: 'faces',
+          component: FacesPanel,
+        },
         // Pictures are made in a CONVERSATION: an image model holds a lane in
         // the chat like a speech model does, the prompt is the turn and the
         // picture the reply, with its seed and settings on the record. The

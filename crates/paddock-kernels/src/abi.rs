@@ -10192,7 +10192,959 @@ pub struct KernelTableV1 {
     /// run's old state row (state + slot 3 C) before the run. Launched before
     /// the conv overwrites the state.
     pub inkling2_conv_capture: Option<Inkling2ConvCaptureFn>,
+    /// Slot 1015: Kolibri 1.1's NVFP4 rounding in place, `(x, n_groups,
+    /// stream)`: every group of 16 consecutive f32 values takes scale =
+    /// e4m3(max(amax / 6, 2^-9)) and value = scale * e2m1(x / scale), both
+    /// rounded to nearest even and saturated (IEEE divisions).
+    pub kolibri11_round_nvfp4: Option<Kolibri11RoundNvfp4Fn>,
+    /// Slot 1016: Kolibri 1.1's routing queries, `(q, qr, q_stride, rows,
+    /// stream)`: each row's first 12 query heads of q (f32 [rows][q_stride]),
+    /// NVFP4-rounded, as f16 [rows][12][128].
+    pub kolibri11_q_route: Option<Kolibri11QRouteFn>,
+    /// Slot 1017: block summaries, `(kpool, summ, pos, slots, bt, bps, kv_dim,
+    /// rows, stream)`: for each row completing a block ((pos + 1) % 16 == 0),
+    /// the mean of the block's 16 stored keys of KV head 0 (f16 pool),
+    /// NVFP4-rounded, into summ[pool block][128] f16.
+    pub kolibri11_block_summary: Option<Kolibri11BlockSummaryFn>,
+    /// Slot 1018: the indexer's scores, `(qr, keys, mode, pos, slots, bt,
+    /// bps, kv_dim, pool, pool_stride, w, out, out_stride, rows, max_c,
+    /// stream)`: per row, w * sum over 12 heads of relu(q . k) for each
+    /// candidate into out[row][c] f32 (-inf where not live). Mode 0 the
+    /// positions [8, p - 128], 1 the row's pool blocks ([rows][1 + n]: count,
+    /// ascending logical blocks), 2 its complete blocks (keys = summaries).
+    pub kolibri11_index_scores: Option<Kolibri11IndexScoresFn>,
+    /// Slot 1019: the top-k select, `(scores, stride, mode, pos, pool,
+    /// pool_stride, k, out, out_stride, rows, stream)`: per row the top k
+    /// candidates (ties to the earlier), out [rows][1 + k] u32 = the pick
+    /// count, then the picks' positions (logical blocks in mode 2) ascending.
+    pub kolibri11_topk: Option<Kolibri11TopkFn>,
+    /// Slot 1020: the sparse attention, `(q, kpool, vpool, pos, slots, bt,
+    /// bps, kv_dim, sel, sel_stride, nh, n_kv, scale, out, part_o, part_ml,
+    /// n_splits, rows, stream)`: per row over its sinks, its last 128 keys
+    /// and its picks (slot 1019's list), 12 query heads a KV head; one split
+    /// writes out [rows][nh][128] f32, more write the decode combine's
+    /// partials.
+    pub kolibri11_sparse_attn: Option<Kolibri11SparseAttnFn>,
+    /// Slot 1021: slot 1018's mode 0 for rows of one slot, 8 rows sharing
+    /// each key tile, `(qr, kpool, pos, slots, bt, bps, kv_dim, w, out,
+    /// out_stride, rows, max_c, stream)` - the same scores.
+    pub kolibri11_index_scores_rows: Option<Kolibri11IndexScoresRowsFn>,
+    /// Slot 1022: the union of each group of 4 rows' attended keys (one
+    /// slot), `(pos, slots, bt, bps, sel, sel_stride, rows, urow, umask,
+    /// ucount, stream)`: ascending cache rows + a row mask each, the count.
+    pub kolibri11_union: Option<Kolibri11UnionFn>,
+    /// Slot 1023: the groups' attention over their unions, `(q, kpool,
+    /// vpool, kv_dim, urow, umask, ucount, nh, n_kv, scale, rows, out,
+    /// stream)` - slot 1020's result a row, out [rows][nh][128] f32.
+    pub kolibri11_union_attn: Option<Kolibri11UnionAttnFn>,
+    /// Slot 1024: the faces lane's letterbox resize, OpenCV INTER_LINEAR
+    /// for u8, `(src, sw, sh, spitch, src_bgr, dst, dw, dh, cw, ch, dst_bgr,
+    /// n, stream)` - the top-left dw x dh of a zeroed cw x ch canvas.
+    pub face_resize: Option<FaceResizeFn>,
+    /// Slot 1025: aligned face crops, OpenCV 5 warpAffine INTER_LINEAR
+    /// (BORDER_CONSTANT 0), `(src, sw, sh, spitch, src_bgr, m, img_of, n,
+    /// dst, ow, oh, dst_bgr, stream)`, m f64 [n][6] forward matrices.
+    pub face_warp: Option<FaceWarpFn>,
+    /// Slot 1026: five-landmark similarity fits to a template, `(lm,
+    /// lm_stride, tpl, m, n, stream)` - m f64 [n][6].
+    pub face_similarity: Option<FaceSimilarityFn>,
+    /// Slot 1027: the implicit-GEMM NHWC f16 conv with its fused epilogue,
+    /// `(args, stream)`.
+    pub face_conv: Option<FaceConvFn>,
+    /// Slot 1028: depthwise k x k conv (f32 weights, BN folded), `(args,
+    /// stream)`.
+    pub face_dwconv: Option<FaceConvFn>,
+    /// Slot 1029: a 3-channel stem off u8 pixels with the model's
+    /// normalization, `(args, stem, stream)`.
+    pub face_stem: Option<FaceStemFn>,
+    /// Slot 1030: RetinaFace anchor decode into per-image candidates,
+    /// `(head, priors, cw, ch, factor, conf, cand, cap, count, n, stream)`.
+    pub face_retina_decode: Option<FaceRetinaDecodeFn>,
+    /// Slot 1031: the candidates' score sort + greedy NMS, `(cand, cap,
+    /// count, keys, kcap, pre_k, post_k, iou, faces, nfaces, dead, n,
+    /// stream)` - faces [n][post_k][15].
+    pub face_nms: Option<FaceNmsFn>,
+    /// Slot 1032: rows to unit length in place, `(x, rows, dim, stream)`.
+    pub face_l2norm: Option<FaceL2normFn>,
+    /// Slot 1033: the quality statistics of each face's box crop, `(src, sw,
+    /// sh, spitch, src_bgr, box, box_stride, out, n, stream)` - i64 [n][4]
+    /// pixels, sum gray, sum Laplacian, sum Laplacian^2.
+    pub face_quality: Option<FaceQualityFn>,
+    /// Slot 1034: a decoded NV12 surface to interleaved RGB / BGR u8,
+    /// `(luma, chroma, pitch, w, h, color, dst, dst_pitch, dst_bgr, stream)`:
+    /// bilinear chroma at the H.264 default siting, the stream's matrix and
+    /// range as [`PdVideoColor`].
+    pub video_nv12_rgb: Option<VideoNv12RgbFn>,
+    /// Slot 1035: squeeze-and-excitation's gate with the residual,
+    /// `(x, g, res, out, n, hw, c, f32io, stream)`: out = x * sigmoid(g) +
+    /// res over NHWC planes, g f32 [n][c].
+    pub face_se_gate: Option<FaceSeGateFn>,
+    /// Slot 1036: k x k max pooling over dense NHWC planes,
+    /// `(in, out, n, ih, iw, c, k, stride, pad, f32io, stream)`.
+    pub face_maxpool: Option<FaceMaxpoolFn>,
+    /// Slot 1037: slot 1024 with the picture placed at (ox, oy) of the
+    /// canvas, `(src, sw, sh, spitch, src_bgr, dst, dw, dh, cw, ch, ox, oy,
+    /// dst_bgr, n, stream)` - a centered letterbox.
+    pub face_resize_at: Option<FaceResizeAtFn>,
+    /// Slot 1038: slot 1027 as a grouped conv in one launch, `(args, groups,
+    /// stream)` - `args.cin` / `args.cout` one group's, weights
+    /// [groups * cout][kh][kw][cin], outputs and per-channel vectors
+    /// groups * cout wide, no split output.
+    pub face_conv_groups: Option<FaceConvGroupsFn>,
+    /// Slot 1039: out = x * g over dense NHWC planes [n][hw][c], the gate
+    /// f32 [n][c] as given, `(x, g, out, n, hw, c, f32io, stream)` -
+    /// MobileNetV3's squeeze-and-excitation.
+    pub face_scale: Option<FaceScaleFn>,
+    /// Slot 1040: PIPNet's landmark decode, `(maps, n, hw, gw, cstride, lms,
+    /// nb, rev, max_len, inv_scale, out, stream)` - maps f32
+    /// [n][hw][cstride] (cls, x, y, neighbour x, neighbour y), rev int32
+    /// [lms][max_len][2], out f32 [n][lms][2] in the crop's unit square.
+    pub face_pipnet: Option<FacePipnetFn>,
+    /// Slot 1041: feature-map resampling at torch's interpolate arithmetic,
+    /// `(x, out, n, ih, iw, oh, ow, c, gate, add, mode, f32io, stream)` -
+    /// mode 0 nearest, 1 bilinear align_corners, 2 bilinear half-pixel; then
+    /// x sigmoid(gate[n][c]) and + add[n][c] when given (f32, nullable).
+    pub face_upsample: Option<FaceUpsampleFn>,
+    /// Slot 1042: logits f32 [n][ih][iw][cstride] resampled (slot 1041's
+    /// modes) and argmaxed into a u8 class mask, `(logits, n, ih, iw,
+    /// cstride, classes, oh, ow, mode, out, stream)`.
+    pub face_seg_argmax: Option<FaceSegArgmaxFn>,
+    /// Slot 1043: slot 1038's conv with its own column stride, `(args,
+    /// groups, stride_x, stream)` - `args.stride` steps the rows; act code 9
+    /// (SiLU) is this slot's and 1044's.
+    pub face_conv_xs: Option<FaceConvXsFn>,
+    /// Slot 1044: slot 1028's depthwise conv with its own column stride,
+    /// kh != kw kernels (weights f32 [c][kh * kw]), an optional same-size
+    /// residual added after the activation (`res_mode` 1) and an f16 class's
+    /// output landed in f32 (`out_f32`), `(args, stride_x, stream)`.
+    pub face_dwconv_xs: Option<FaceDwconvXsFn>,
+    /// Slot 1045: NHWC layout ops (see [`PdFaceLayout`]): max / average
+    /// pooling, integer-factor nearest upsampling into a channel slice, 2 x 2
+    /// depth-to-space, the whole-plane channel mean, `(args, stream)`.
+    pub face_layout: Option<FaceLayoutFn>,
+    /// Slot 1046: CTC log-probabilities over a class subset, `(logits, frames,
+    /// cstride, classes, idx, k, out, stream)` - logits f32
+    /// [frames][cstride], out f32 [frames][k] = logits[idx[j]] minus the
+    /// log-sum-exp over all `classes`.
+    pub ctc_subset: Option<CtcSubsetFn>,
+    /// Slot 1047: `vision_attn_x` on its exact f32 kernel whatever the head
+    /// size (the MMA path rounds q / k / v to f16), same arguments - the f32
+    /// classes of the small towers that hold a reference's f32 numbers.
+    pub vision_attn_x_f32: Option<VisionAttnXFn>,
+    /// Slot 1048: K or V rows into an NVFP4 paged pool (Qwen4's trained KV
+    /// class: per 16 values e2m1 codes + one e4m3 scale, a 256-wide head row
+    /// 144 bytes), `(kv, pool, positions, slots, block_tables,
+    /// blocks_per_slot, n_kv, head_dim, batch, stream)`.
+    pub kv_append_nvf4_paged: Option<KvAppendNvf4PagedFn>,
+    /// Slot 1049: QSA attention over an NVFP4 pool - `q4x_qsa_attn_paged`'s
+    /// arguments with `mma` (1 tensor cores, 0 the f32 SIMT anchor) in place
+    /// of `kv_dtype`; -1 for a shape it does not take.
+    pub q4x_qsa_attn_nvf4_paged: Option<Q4xQsaAttnNvf4PagedFn>,
+    /// Slot 1050: the expert-major twin of the token-batched Q8_0 gate|up
+    /// (`act` 0 SwiGLU, 1 GEGLU) over moe_align_bm's blocks - every pair's
+    /// value bit-identical to `q8_0_moe_gate_up(_geglu)`, each expert read
+    /// once a block, `(gate, gate_scale, up, up_scale, sorted_row,
+    /// sorted_slot, block_expert, xq, xs, out, in_dim, ff, n_active, bm,
+    /// max_blocks, act, stream)`.
+    pub q8_0_moe_gate_up_xm: Option<Q80MoeGateUpXmFn>,
+    /// Slot 1051: its down twin into per-pair partials (fold with
+    /// `moe_slot_combine(_init)`), `(down, down_scale, sorted_row,
+    /// sorted_slot, block_expert, topk_w, fq, fs, part, ff, embd, n_active,
+    /// bm, max_blocks, stream)`; bm <= 16.
+    pub q8_0_moe_down_xm: Option<Q80MoeDownXmFn>,
+    /// Slot 1052: a verify walk's GDN conv + SiLU over its continuing runs
+    /// in one launch, each run's taps reaching back into its slot's window
+    /// and the window shifted in place - bit-identical to
+    /// `causal_conv1d_silu` over [window ; run], `(wins, x, w, out, run_off,
+    /// run_len, run_slot, n_runs, conv_dim, k, stream)`; -1 for k != 4.
+    pub conv_runs_silu: Option<ConvRunsSiluFn>,
+    /// Slot 1053: the sorted Q8_0 routed gate|up at prefill widths on the
+    /// dense mmq tile - moe_align_bm's 128-row blocks gathered from the
+    /// walk's mmq-layout activations (`yq`, `tok_pad` rows), the GLU landing
+    /// quantized into the down's input in the mmq layout (`yo`, `[ff / 128]
+    /// [n_blocks * 128]` records), every value the q8 prefill pair's; `(gate,
+    /// gate_scale, up, up_scale, sorted_row, block_expert, yq, yo, in_dim, ff,
+    /// tok_pad, n_blocks, act, stream)`.
+    pub q8_0_moe_gate_up_pm: Option<Q80MoeGateUpPmFn>,
+    /// Slot 1054: its down over the same blocks into per-pair partials (fold
+    /// with `moe_slot_combine`), `(down, down_scale, sorted_row, sorted_slot,
+    /// block_expert, topk_w, yo, part, ff, embd, n_active, n_blocks, stream)`.
+    pub q8_0_moe_down_pm: Option<Q80MoeDownPmFn>,
+    /// Slot 1055: QSA prefill attention over an e4m3 paged pool - two
+    /// consecutive positions of a slot share one 16-row tile over the union
+    /// of their selections, the normalized output straight into `out`
+    /// `[rows, nh, hd]` (no partials, no combine), `(q, pool_k, pool_v, pos,
+    /// slots, block_tables, blocks_per_slot, sel, cnt, out, rows, nh, nkv,
+    /// hd, k, cr, scale, kv_dtype, stream)`; -1 for a shape it does not take.
+    pub q4x_qsa_attn_pair_paged: Option<Q4xQsaAttnPairPagedFn>,
+    /// Slot 1056: f32 rows `[rows, k]` -> e4m3 records `[k/128][rows][144]`
+    /// (f32 scale = max(amax, 1e-10) / 448, 12 pad bytes, 128 e4m3 of x /
+    /// scale) - the activation side of the 128x128 FP8 experts, `(x, out,
+    /// rows, k, stream)`; -1 when k is not a multiple of 128.
+    pub f8g_quant: Option<F8gQuantFn>,
+    /// Slot 1057: the 128x128 block-scaled FP8 routed gate|up + SwiGLU over
+    /// moe_align_bm's blocks of bm (8 / 16 / 32 / 64) tokens, the SwiGLU
+    /// output quantized per token per 128 ff into the down's records,
+    /// `(gate, gate_scale, up, up_scale, sorted_row, block_expert, yq, yo,
+    /// act, in_dim, ff, tok_rows, bm, n_blocks, stream)`; `act` an f32
+    /// `[n_blocks*bm][ff]` staging plane the bm-8 arm needs. Planes
+    /// `[n_expert][ff][in_dim]` e4m3, scales f32 `[n_expert][ff/128]
+    /// [in_dim/128]`; yq from slot 1056 over `tok_rows` rows, yo
+    /// `[ff/128][n_blocks*bm][144]`. One tile at every bm: a token's values
+    /// do not move with the block size or its neighbours.
+    pub f8g_moe_gate_up: Option<F8gMoeGateUpFn>,
+    /// Slot 1058: its down into per-pair partials (fold with
+    /// `moe_slot_combine`), `(down, down_scale, sorted_row, sorted_slot,
+    /// block_expert, topk_w, yo, part, ff, embd, n_active, bm, n_blocks,
+    /// stream)`; plane `[n_expert][embd][ff]`, scales `[n_expert]
+    /// [ceil(embd/128)][ff/128]`.
+    pub f8g_moe_down: Option<F8gMoeDownFn>,
+    /// Slot 1059: the multi-row twin of `bf16_gemv_f32`, row for row (its
+    /// 128-thread walk, shuffle tree and cross-warp sum) - the speculative
+    /// verify's exact arm, `(w, x, y, in_dim, out_dim, batch, stream)`, any
+    /// batch, y `[batch, out_dim]`; `w` may be a row segment of a plane.
+    pub bf16_gemv_mrow_exact_f32: Option<Bf16GemvMrowExactFn>,
 }
+
+/// See [`KernelTableV1::bf16_gemv_mrow_exact_f32`] (slot 1059).
+pub type Bf16GemvMrowExactFn = unsafe extern "C" fn(
+    w: *const core::ffi::c_void,
+    x: *const core::ffi::c_void,
+    y: *mut core::ffi::c_void,
+    in_dim: u32,
+    out_dim: u32,
+    batch: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::f8g_quant`] (slot 1056).
+pub type F8gQuantFn = unsafe extern "C" fn(
+    x: *const core::ffi::c_void,
+    out: *mut core::ffi::c_void,
+    rows: u32,
+    k: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::f8g_moe_gate_up`] (slot 1057).
+#[allow(clippy::too_many_arguments)]
+pub type F8gMoeGateUpFn = unsafe extern "C" fn(
+    gate: *const core::ffi::c_void,
+    gate_scale: *const core::ffi::c_void,
+    up: *const core::ffi::c_void,
+    up_scale: *const core::ffi::c_void,
+    sorted_row: *const core::ffi::c_void,
+    block_expert: *const core::ffi::c_void,
+    yq: *const core::ffi::c_void,
+    yo: *mut core::ffi::c_void,
+    act: *mut core::ffi::c_void,
+    in_dim: u32,
+    ff: u32,
+    tok_rows: u32,
+    bm: u32,
+    n_blocks: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::f8g_moe_down`] (slot 1058).
+#[allow(clippy::too_many_arguments)]
+pub type F8gMoeDownFn = unsafe extern "C" fn(
+    down: *const core::ffi::c_void,
+    down_scale: *const core::ffi::c_void,
+    sorted_row: *const core::ffi::c_void,
+    sorted_slot: *const core::ffi::c_void,
+    block_expert: *const core::ffi::c_void,
+    topk_w: *const core::ffi::c_void,
+    yo: *const core::ffi::c_void,
+    part: *mut core::ffi::c_void,
+    ff: u32,
+    embd: u32,
+    n_active: u32,
+    bm: u32,
+    n_blocks: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::q4x_qsa_attn_pair_paged`] (slot 1055).
+#[allow(clippy::too_many_arguments)]
+pub type Q4xQsaAttnPairPagedFn = unsafe extern "C" fn(
+    q: *const core::ffi::c_void,
+    pool_k: *const core::ffi::c_void,
+    pool_v: *const core::ffi::c_void,
+    pos: *const core::ffi::c_void,
+    slots: *const core::ffi::c_void,
+    block_tables: *const core::ffi::c_void,
+    blocks_per_slot: u32,
+    sel: *const core::ffi::c_void,
+    cnt: *const core::ffi::c_void,
+    out: *mut core::ffi::c_void,
+    rows: u32,
+    nh: u32,
+    nkv: u32,
+    hd: u32,
+    k: u32,
+    cr: u32,
+    scale: f32,
+    kv_dtype: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::q8_0_moe_gate_up_pm`] (slot 1053).
+#[allow(clippy::too_many_arguments)]
+pub type Q80MoeGateUpPmFn = unsafe extern "C" fn(
+    gate: *const core::ffi::c_void,
+    gate_scale: *const core::ffi::c_void,
+    up: *const core::ffi::c_void,
+    up_scale: *const core::ffi::c_void,
+    sorted_row: *const core::ffi::c_void,
+    block_expert: *const core::ffi::c_void,
+    yq: *const core::ffi::c_void,
+    yo: *mut core::ffi::c_void,
+    in_dim: u32,
+    ff: u32,
+    tok_pad: u32,
+    n_blocks: u32,
+    act: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::q8_0_moe_down_pm`] (slot 1054).
+#[allow(clippy::too_many_arguments)]
+pub type Q80MoeDownPmFn = unsafe extern "C" fn(
+    down: *const core::ffi::c_void,
+    down_scale: *const core::ffi::c_void,
+    sorted_row: *const core::ffi::c_void,
+    sorted_slot: *const core::ffi::c_void,
+    block_expert: *const core::ffi::c_void,
+    topk_w: *const core::ffi::c_void,
+    yo: *const core::ffi::c_void,
+    part: *mut core::ffi::c_void,
+    ff: u32,
+    embd: u32,
+    n_active: u32,
+    n_blocks: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::conv_runs_silu`] (slot 1052).
+#[allow(clippy::too_many_arguments)]
+pub type ConvRunsSiluFn = unsafe extern "C" fn(
+    wins: *mut core::ffi::c_void,
+    x: *const core::ffi::c_void,
+    w: *const core::ffi::c_void,
+    out: *mut core::ffi::c_void,
+    run_off: *const core::ffi::c_void,
+    run_len: *const core::ffi::c_void,
+    run_slot: *const core::ffi::c_void,
+    n_runs: u32,
+    conv_dim: u32,
+    k: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::q8_0_moe_gate_up_xm`] (slot 1050).
+#[allow(clippy::too_many_arguments)]
+pub type Q80MoeGateUpXmFn = unsafe extern "C" fn(
+    gate: *const core::ffi::c_void,
+    gate_scale: *const core::ffi::c_void,
+    up: *const core::ffi::c_void,
+    up_scale: *const core::ffi::c_void,
+    sorted_row: *const core::ffi::c_void,
+    sorted_slot: *const core::ffi::c_void,
+    block_expert: *const core::ffi::c_void,
+    xq: *const core::ffi::c_void,
+    xs: *const core::ffi::c_void,
+    out: *mut core::ffi::c_void,
+    in_dim: u32,
+    ff: u32,
+    n_active: u32,
+    bm: u32,
+    max_blocks: u32,
+    act: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::q8_0_moe_down_xm`] (slot 1051).
+#[allow(clippy::too_many_arguments)]
+pub type Q80MoeDownXmFn = unsafe extern "C" fn(
+    down: *const core::ffi::c_void,
+    down_scale: *const core::ffi::c_void,
+    sorted_row: *const core::ffi::c_void,
+    sorted_slot: *const core::ffi::c_void,
+    block_expert: *const core::ffi::c_void,
+    topk_w: *const core::ffi::c_void,
+    fq: *const core::ffi::c_void,
+    fs: *const core::ffi::c_void,
+    part: *mut core::ffi::c_void,
+    ff: u32,
+    embd: u32,
+    n_active: u32,
+    bm: u32,
+    max_blocks: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::kv_append_nvf4_paged`] (slot 1048).
+#[allow(clippy::too_many_arguments)]
+pub type KvAppendNvf4PagedFn = unsafe extern "C" fn(
+    kv: *const core::ffi::c_void,
+    pool: *mut core::ffi::c_void,
+    positions: *const core::ffi::c_void,
+    slots: *const core::ffi::c_void,
+    block_tables: *const core::ffi::c_void,
+    blocks_per_slot: u32,
+    n_kv: u32,
+    head_dim: u32,
+    batch: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::q4x_qsa_attn_nvf4_paged`] (slot 1049).
+#[allow(clippy::too_many_arguments)]
+pub type Q4xQsaAttnNvf4PagedFn = unsafe extern "C" fn(
+    q: *const core::ffi::c_void,
+    pool_k: *const core::ffi::c_void,
+    pool_v: *const core::ffi::c_void,
+    pos: *const core::ffi::c_void,
+    slots: *const core::ffi::c_void,
+    block_tables: *const core::ffi::c_void,
+    blocks_per_slot: u32,
+    sel: *const core::ffi::c_void,
+    cnt: *const core::ffi::c_void,
+    part_o: *mut core::ffi::c_void,
+    part_ml: *mut core::ffi::c_void,
+    rows: u32,
+    nh: u32,
+    nkv: u32,
+    hd: u32,
+    k: u32,
+    cr: u32,
+    splits: u32,
+    scale: f32,
+    mma: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::face_conv_xs`] (slot 1043).
+pub type FaceConvXsFn = unsafe extern "C" fn(
+    args: *const PdFaceConv,
+    groups: u32,
+    stride_x: u32,
+    stream: *mut core::ffi::c_void,
+) -> i32;
+
+/// See [`KernelTableV1::face_dwconv_xs`] (slot 1044).
+pub type FaceDwconvXsFn = unsafe extern "C" fn(
+    args: *const PdFaceConv,
+    stride_x: u32,
+    stream: *mut core::ffi::c_void,
+) -> i32;
+
+/// See [`KernelTableV1::face_layout`] (slot 1045).
+pub type FaceLayoutFn =
+    unsafe extern "C" fn(args: *const PdFaceLayout, stream: *mut core::ffi::c_void) -> i32;
+
+/// See [`KernelTableV1::ctc_subset`] (slot 1046).
+#[allow(clippy::too_many_arguments)]
+pub type CtcSubsetFn = unsafe extern "C" fn(
+    logits: *const f32,
+    frames: u32,
+    cstride: u32,
+    classes: u32,
+    idx: *const u32,
+    k: u32,
+    out: *mut f32,
+    stream: *mut core::ffi::c_void,
+) -> i32;
+
+/// Slot 1045's arguments, mirrored by `PdFaceLayout` in face/layout.cuh.
+/// `op`: 0 max pool, 1 average pool (over the whole window), 2 nearest
+/// upsample by whole factors, 3 depth-to-space 2 x 2 (out channel `c` of
+/// pixel (2y + dy, 2x + dx) from channel (dy * 2 + dx) * c + c of (y, x)),
+/// 4 each channel's mean over the whole plane (`oh` = `ow` = 1).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct PdFaceLayout {
+    pub input: *const core::ffi::c_void,
+    pub out: *mut core::ffi::c_void,
+    pub n: u32,
+    pub c: u32,
+    pub ih: u32,
+    pub iw: u32,
+    pub in_cstride: u32,
+    pub in_coff: u32,
+    pub oh: u32,
+    pub ow: u32,
+    pub out_cstride: u32,
+    pub out_coff: u32,
+    pub op: u32,
+    pub kh: u32,
+    pub kw: u32,
+    pub sh: u32,
+    pub sw: u32,
+    pub pad_t: u32,
+    pub pad_l: u32,
+    /// pools: a read past the plane is 0 (F.pad before the pool), else skipped
+    pub pad_zero: u32,
+    pub f32io: u32,
+}
+
+/// See [`KernelTableV1::kolibri11_index_scores_rows`] (slot 1021).
+pub type Kolibri11IndexScoresRowsFn = unsafe extern "C" fn(
+    qr: *const core::ffi::c_void,
+    kpool: *const core::ffi::c_void,
+    pos: *const core::ffi::c_void,
+    slots: *const core::ffi::c_void,
+    bt: *const core::ffi::c_void,
+    bps: u32,
+    kv_dim: u32,
+    w: f32,
+    out: *mut core::ffi::c_void,
+    out_stride: u32,
+    rows: u32,
+    max_c: u32,
+    stream: *mut core::ffi::c_void,
+) -> i32;
+
+/// See [`KernelTableV1::kolibri11_union`] (slot 1022).
+pub type Kolibri11UnionFn = unsafe extern "C" fn(
+    pos: *const core::ffi::c_void,
+    slots: *const core::ffi::c_void,
+    bt: *const core::ffi::c_void,
+    bps: u32,
+    sel: *const core::ffi::c_void,
+    sel_stride: u32,
+    rows: u32,
+    urow: *mut core::ffi::c_void,
+    umask: *mut core::ffi::c_void,
+    ucount: *mut core::ffi::c_void,
+    stream: *mut core::ffi::c_void,
+) -> i32;
+
+/// The faces lane's conv arguments (slots 1027-1029), mirrored by
+/// `PdFaceConv` in face/conv.cuh: planes, geometry and the fused epilogue.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct PdFaceConv {
+    pub input: *const core::ffi::c_void,
+    pub w: *const core::ffi::c_void,
+    pub scale: *const f32,
+    pub bias: *const f32,
+    pub alpha: *const f32,
+    pub res: *const core::ffi::c_void,
+    pub out: *mut core::ffi::c_void,
+    pub out_b: *mut core::ffi::c_void,
+    pub out2: *mut core::ffi::c_void,
+    pub out2_scale: *const f32,
+    pub out2_bias: *const f32,
+    pub n: u32,
+    pub ih: u32,
+    pub iw: u32,
+    pub cin: u32,
+    pub in_cstride: u32,
+    pub in_coff: u32,
+    pub oh: u32,
+    pub ow: u32,
+    pub cout: u32,
+    pub kh: u32,
+    pub kw: u32,
+    pub stride: u32,
+    pub pad_t: u32,
+    pub pad_l: u32,
+    pub out_cstride: u32,
+    pub out_coff: u32,
+    pub out_f32: u32,
+    pub outb_cstride: u32,
+    pub outb_coff: u32,
+    pub split: u32,
+    pub out2_cstride: u32,
+    pub act1: u32,
+    pub act2: u32,
+    pub slope: f32,
+    pub res_mode: u32,
+    pub rh: u32,
+    pub rw: u32,
+    pub r_cstride: u32,
+    pub r_stride: u32,
+    /// 0 the f16 class, 1 TF32 (f32 planes), 2 F32 (f32 planes, 3xTF32)
+    pub f32io: u32,
+}
+
+/// The 3-channel stem's input normalization (slot 1029), mirrored by
+/// `PdFaceStem` in face/conv.cuh: model channel c reads pixel channel
+/// perm[c] as (x - mean[c]) * inv_std[c].
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct PdFaceStem {
+    pub mean: [f32; 3],
+    pub inv_std: [f32; 3],
+    pub perm: [u32; 3],
+}
+
+/// See [`KernelTableV1::face_resize`] (slot 1024).
+pub type FaceResizeFn = unsafe extern "C" fn(
+    src: *const core::ffi::c_void,
+    sw: u32,
+    sh: u32,
+    spitch: u32,
+    src_bgr: u32,
+    dst: *mut core::ffi::c_void,
+    dw: u32,
+    dh: u32,
+    cw: u32,
+    ch: u32,
+    dst_bgr: u32,
+    n: u32,
+    stream: *mut core::ffi::c_void,
+) -> i32;
+
+/// See [`KernelTableV1::face_warp`] (slot 1025).
+pub type FaceWarpFn = unsafe extern "C" fn(
+    src: *const core::ffi::c_void,
+    sw: u32,
+    sh: u32,
+    spitch: u32,
+    src_bgr: u32,
+    m: *const core::ffi::c_void,
+    img_of: *const core::ffi::c_void,
+    n: u32,
+    dst: *mut core::ffi::c_void,
+    ow: u32,
+    oh: u32,
+    dst_bgr: u32,
+    stream: *mut core::ffi::c_void,
+) -> i32;
+
+/// See [`KernelTableV1::face_similarity`] (slot 1026).
+pub type FaceSimilarityFn = unsafe extern "C" fn(
+    lm: *const core::ffi::c_void,
+    lm_stride: u32,
+    tpl: *const core::ffi::c_void,
+    m: *mut core::ffi::c_void,
+    n: u32,
+    stream: *mut core::ffi::c_void,
+) -> i32;
+
+/// See [`KernelTableV1::face_conv`] (slot 1027) and `face_dwconv` (1028).
+pub type FaceConvFn =
+    unsafe extern "C" fn(args: *const PdFaceConv, stream: *mut core::ffi::c_void) -> i32;
+
+/// See [`KernelTableV1::face_stem`] (slot 1029).
+pub type FaceStemFn = unsafe extern "C" fn(
+    args: *const PdFaceConv,
+    stem: *const PdFaceStem,
+    stream: *mut core::ffi::c_void,
+) -> i32;
+
+/// See [`KernelTableV1::face_retina_decode`] (slot 1030).
+pub type FaceRetinaDecodeFn = unsafe extern "C" fn(
+    head: *const core::ffi::c_void,
+    priors: u32,
+    cw: u32,
+    ch: u32,
+    factor: *const core::ffi::c_void,
+    conf: f32,
+    cand: *mut core::ffi::c_void,
+    cap: u32,
+    count: *mut core::ffi::c_void,
+    n: u32,
+    stream: *mut core::ffi::c_void,
+) -> i32;
+
+/// See [`KernelTableV1::face_nms`] (slot 1031).
+pub type FaceNmsFn = unsafe extern "C" fn(
+    cand: *const core::ffi::c_void,
+    cap: u32,
+    count: *const core::ffi::c_void,
+    keys: *mut core::ffi::c_void,
+    kcap: u32,
+    pre_k: u32,
+    post_k: u32,
+    iou: f32,
+    faces: *mut core::ffi::c_void,
+    nfaces: *mut core::ffi::c_void,
+    dead: *mut core::ffi::c_void,
+    n: u32,
+    stream: *mut core::ffi::c_void,
+) -> i32;
+
+/// YCbCr to RGB coefficients for slot 1034, mirrored by `PdVideoColor` in
+/// video/nv12.cuh: yl = (Y - y_off) y_scale, cb / cr = (C - 128) c_scale,
+/// R = yl + r_cr cr, G = yl - g_cb cb - g_cr cr, B = yl + b_cb cb.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct PdVideoColor {
+    pub y_off: f32,
+    pub y_scale: f32,
+    pub c_scale: f32,
+    pub r_cr: f32,
+    pub g_cb: f32,
+    pub g_cr: f32,
+    pub b_cb: f32,
+    pub pad: f32,
+}
+
+/// See [`KernelTableV1::face_resize_at`] (slot 1037).
+#[allow(clippy::too_many_arguments)]
+pub type FaceResizeAtFn = unsafe extern "C" fn(
+    src: *const core::ffi::c_void,
+    sw: u32,
+    sh: u32,
+    spitch: u32,
+    src_bgr: u32,
+    dst: *mut core::ffi::c_void,
+    dw: u32,
+    dh: u32,
+    cw: u32,
+    ch: u32,
+    ox: u32,
+    oy: u32,
+    dst_bgr: u32,
+    n: u32,
+    stream: *mut core::ffi::c_void,
+) -> i32;
+
+/// See [`KernelTableV1::face_upsample`] (slot 1041).
+#[allow(clippy::too_many_arguments)]
+pub type FaceUpsampleFn = unsafe extern "C" fn(
+    x: *const core::ffi::c_void,
+    out: *mut core::ffi::c_void,
+    n: u32,
+    ih: u32,
+    iw: u32,
+    oh: u32,
+    ow: u32,
+    c: u32,
+    gate: *const core::ffi::c_void,
+    add: *const core::ffi::c_void,
+    mode: u32,
+    f32io: u32,
+    stream: *mut core::ffi::c_void,
+) -> i32;
+
+/// See [`KernelTableV1::face_seg_argmax`] (slot 1042).
+#[allow(clippy::too_many_arguments)]
+pub type FaceSegArgmaxFn = unsafe extern "C" fn(
+    logits: *const core::ffi::c_void,
+    n: u32,
+    ih: u32,
+    iw: u32,
+    cstride: u32,
+    classes: u32,
+    oh: u32,
+    ow: u32,
+    mode: u32,
+    out: *mut core::ffi::c_void,
+    stream: *mut core::ffi::c_void,
+) -> i32;
+
+/// See [`KernelTableV1::face_pipnet`] (slot 1040).
+#[allow(clippy::too_many_arguments)]
+pub type FacePipnetFn = unsafe extern "C" fn(
+    maps: *const core::ffi::c_void,
+    n: u32,
+    hw: u32,
+    gw: u32,
+    cstride: u32,
+    lms: u32,
+    nb: u32,
+    rev: *const core::ffi::c_void,
+    max_len: u32,
+    inv_scale: f32,
+    out: *mut core::ffi::c_void,
+    stream: *mut core::ffi::c_void,
+) -> i32;
+
+/// See [`KernelTableV1::face_scale`] (slot 1039).
+#[allow(clippy::too_many_arguments)]
+pub type FaceScaleFn = unsafe extern "C" fn(
+    x: *const core::ffi::c_void,
+    g: *const core::ffi::c_void,
+    out: *mut core::ffi::c_void,
+    n: u32,
+    hw: u32,
+    c: u32,
+    f32io: u32,
+    stream: *mut core::ffi::c_void,
+) -> i32;
+
+/// See [`KernelTableV1::face_conv_groups`] (slot 1038).
+pub type FaceConvGroupsFn = unsafe extern "C" fn(
+    args: *const PdFaceConv,
+    groups: u32,
+    stream: *mut core::ffi::c_void,
+) -> i32;
+
+/// See [`KernelTableV1::face_maxpool`] (slot 1036).
+#[allow(clippy::too_many_arguments)]
+pub type FaceMaxpoolFn = unsafe extern "C" fn(
+    input: *const core::ffi::c_void,
+    out: *mut core::ffi::c_void,
+    n: u32,
+    ih: u32,
+    iw: u32,
+    c: u32,
+    k: u32,
+    stride: u32,
+    pad: u32,
+    f32io: u32,
+    stream: *mut core::ffi::c_void,
+) -> i32;
+
+/// See [`KernelTableV1::face_se_gate`] (slot 1035).
+#[allow(clippy::too_many_arguments)]
+pub type FaceSeGateFn = unsafe extern "C" fn(
+    x: *const core::ffi::c_void,
+    g: *const core::ffi::c_void,
+    res: *const core::ffi::c_void,
+    out: *mut core::ffi::c_void,
+    n: u32,
+    hw: u32,
+    c: u32,
+    f32io: u32,
+    stream: *mut core::ffi::c_void,
+) -> i32;
+
+/// See [`KernelTableV1::video_nv12_rgb`] (slot 1034).
+#[allow(clippy::too_many_arguments)]
+pub type VideoNv12RgbFn = unsafe extern "C" fn(
+    luma: *const core::ffi::c_void,
+    chroma: *const core::ffi::c_void,
+    pitch: u32,
+    w: u32,
+    h: u32,
+    color: *const PdVideoColor,
+    dst: *mut core::ffi::c_void,
+    dst_pitch: u32,
+    dst_bgr: u32,
+    stream: *mut core::ffi::c_void,
+) -> i32;
+
+/// See [`KernelTableV1::face_quality`] (slot 1033).
+pub type FaceQualityFn = unsafe extern "C" fn(
+    src: *const core::ffi::c_void,
+    sw: u32,
+    sh: u32,
+    spitch: u32,
+    src_bgr: u32,
+    boxes: *const core::ffi::c_void,
+    box_stride: u32,
+    out: *mut core::ffi::c_void,
+    n: u32,
+    stream: *mut core::ffi::c_void,
+) -> i32;
+
+/// See [`KernelTableV1::face_l2norm`] (slot 1032).
+pub type FaceL2normFn = unsafe extern "C" fn(
+    x: *mut core::ffi::c_void,
+    rows: u32,
+    dim: u32,
+    stream: *mut core::ffi::c_void,
+) -> i32;
+
+/// See [`KernelTableV1::kolibri11_union_attn`] (slot 1023).
+pub type Kolibri11UnionAttnFn = unsafe extern "C" fn(
+    q: *const core::ffi::c_void,
+    kpool: *const core::ffi::c_void,
+    vpool: *const core::ffi::c_void,
+    kv_dim: u32,
+    urow: *const core::ffi::c_void,
+    umask: *const core::ffi::c_void,
+    ucount: *const core::ffi::c_void,
+    nh: u32,
+    n_kv: u32,
+    scale: f32,
+    rows: u32,
+    out: *mut core::ffi::c_void,
+    stream: *mut core::ffi::c_void,
+) -> i32;
+
+/// See [`KernelTableV1::kolibri11_q_route`] (slot 1016).
+pub type Kolibri11QRouteFn = unsafe extern "C" fn(
+    q: *const core::ffi::c_void,
+    qr: *mut core::ffi::c_void,
+    q_stride: u32,
+    rows: u32,
+    stream: *mut core::ffi::c_void,
+) -> i32;
+
+/// See [`KernelTableV1::kolibri11_block_summary`] (slot 1017).
+pub type Kolibri11BlockSummaryFn = unsafe extern "C" fn(
+    kpool: *const core::ffi::c_void,
+    summ: *mut core::ffi::c_void,
+    pos: *const core::ffi::c_void,
+    slots: *const core::ffi::c_void,
+    bt: *const core::ffi::c_void,
+    bps: u32,
+    kv_dim: u32,
+    rows: u32,
+    stream: *mut core::ffi::c_void,
+) -> i32;
+
+/// See [`KernelTableV1::kolibri11_index_scores`] (slot 1018).
+pub type Kolibri11IndexScoresFn = unsafe extern "C" fn(
+    qr: *const core::ffi::c_void,
+    keys: *const core::ffi::c_void,
+    mode: u32,
+    pos: *const core::ffi::c_void,
+    slots: *const core::ffi::c_void,
+    bt: *const core::ffi::c_void,
+    bps: u32,
+    kv_dim: u32,
+    pool: *const core::ffi::c_void,
+    pool_stride: u32,
+    w: f32,
+    out: *mut core::ffi::c_void,
+    out_stride: u32,
+    rows: u32,
+    max_c: u32,
+    stream: *mut core::ffi::c_void,
+) -> i32;
+
+/// See [`KernelTableV1::kolibri11_topk`] (slot 1019).
+pub type Kolibri11TopkFn = unsafe extern "C" fn(
+    scores: *const core::ffi::c_void,
+    stride: u32,
+    mode: u32,
+    pos: *const core::ffi::c_void,
+    pool: *const core::ffi::c_void,
+    pool_stride: u32,
+    k: u32,
+    out: *mut core::ffi::c_void,
+    out_stride: u32,
+    rows: u32,
+    stream: *mut core::ffi::c_void,
+) -> i32;
+
+/// See [`KernelTableV1::kolibri11_sparse_attn`] (slot 1020).
+pub type Kolibri11SparseAttnFn = unsafe extern "C" fn(
+    q: *const core::ffi::c_void,
+    kpool: *const core::ffi::c_void,
+    vpool: *const core::ffi::c_void,
+    pos: *const core::ffi::c_void,
+    slots: *const core::ffi::c_void,
+    bt: *const core::ffi::c_void,
+    bps: u32,
+    kv_dim: u32,
+    sel: *const core::ffi::c_void,
+    sel_stride: u32,
+    nh: u32,
+    n_kv: u32,
+    scale: f32,
+    out: *mut core::ffi::c_void,
+    part_o: *mut core::ffi::c_void,
+    part_ml: *mut core::ffi::c_void,
+    n_splits: u32,
+    rows: u32,
+    stream: *mut core::ffi::c_void,
+) -> i32;
+
+/// See [`KernelTableV1::kolibri11_round_nvfp4`] (slot 1015).
+pub type Kolibri11RoundNvfp4Fn = unsafe extern "C" fn(
+    x: *mut core::ffi::c_void,
+    n_groups: u32,
+    stream: *mut core::ffi::c_void,
+) -> i32;
 
 /// See [`KernelTableV1::inkling2_conv_capture`] (slot 1014).
 pub type Inkling2ConvCaptureFn = unsafe extern "C" fn(
@@ -13827,7 +14779,7 @@ pub type AddRmsnormQ8XnFn = unsafe extern "C" fn(
 /// the copy to the smaller of declared and expected, so an old pack against a
 /// new engine (or the reverse) reads missing entries as None rather than a
 /// shifted slot.
-pub const KERNEL_TABLE_SLOTS: usize = 1000;
+pub const KERNEL_TABLE_SLOTS: usize = 1045;
 
 const _: () = assert!(
     core::mem::size_of::<KernelTableV1>() == 8 + KERNEL_TABLE_SLOTS * 8,

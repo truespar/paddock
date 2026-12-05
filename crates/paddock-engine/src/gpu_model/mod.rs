@@ -9,6 +9,7 @@ pub mod diarization;
 pub mod dinov3;
 pub mod doclayout;
 pub mod embedding_gemma2;
+pub mod face;
 pub mod gemma4;
 pub mod gpt_oss;
 pub mod granite;

@@ -981,3 +981,105 @@ impl Qwen4ExpGpu {
         Ok(())
     }
 }
+
+/// A verify walk's GDN rows through the decode tick's own recurrence entry,
+/// one row per call in run order, so each row's state update and gated norm
+/// land exactly where the tick that decodes that token lands. The runs walk
+/// plus the separate norm agree with it only to the last ulp (12 of 6144
+/// elements at 1.5e-8 on layer 0, exactness probe 2026-09-14), and a near-tie
+/// does not survive that. The conv, the split and the gates before it are
+/// already row-invariant. One launch for every row where the pack carries
+/// slot 599 (the slots kernel's per-token body over the runs); the per-row
+/// calls - 8 launches a row a layer - are the fallback.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn verify_gdn_rows(
+    e: &GpuExecutor,
+    c: &Qwen4ExpConfig,
+    w: &super::super::GdnW,
+    sc: &mut Scratch,
+    state: &mut CudaSlice<f32>,
+    vr: &mut VerifyRows,
+    runs: &[Run],
+) -> Result<(), GpuModelError> {
+    let (hv, kd, vd) = (c.gdn_v_heads, c.gdn_k_dim, c.gdn_v_dim);
+    // One launch for every run's rows where the pack carries slot 599 - the
+    // DecodeBatch arm's slots_gn body token for token over the walk's own
+    // staged planes and run tables. It declines exactly where slots_gn does,
+    // and then the per-row calls below take the tick's fallback too.
+    if e.gated_delta_recurrent_runs_slots(
+        &sc.d_dq,
+        &sc.d_dk,
+        &sc.d_dv,
+        &sc.d_g,
+        &sc.d_beta,
+        state,
+        &mut sc.d_core,
+        &sc.d_run_off,
+        &sc.d_run_len,
+        &sc.d_run_slot,
+        Some((&sc.d_zg, &w.norm.buf, c.eps)),
+        runs.len(),
+        hv,
+        kd,
+    )? {
+        return Ok(());
+    }
+    let (kdim, vdim, zr) = (hv * kd, hv * vd, c.gdn_z_rows());
+    for r in runs {
+        e.upload_u32(&[r.slot as u32], &mut vr.slot)?;
+        for t in 0..r.len {
+            let row = r.off + t;
+            e.copy_region(&sc.d_dq, row * kdim, &mut vr.q, 0, kdim)?;
+            e.copy_region(&sc.d_dk, row * kdim, &mut vr.k, 0, kdim)?;
+            e.copy_region(&sc.d_dv, row * vdim, &mut vr.v, 0, vdim)?;
+            e.copy_region(&sc.d_g, row * hv, &mut vr.g, 0, hv)?;
+            e.copy_region(&sc.d_beta, row * hv, &mut vr.b, 0, hv)?;
+            e.copy_region(&sc.d_zg, row * zr, &mut vr.z, 0, zr)?;
+            // the DecodeBatch arm's calls at n = 1, fallback included
+            let done = e.gated_delta_recurrent_slots_gn(
+                &vr.q,
+                &vr.k,
+                &vr.v,
+                &vr.g,
+                &vr.b,
+                &vr.slot,
+                state,
+                &mut vr.core,
+                &vr.z,
+                &w.norm.buf,
+                None,
+                c.eps,
+                1,
+                hv,
+                kd,
+            )?;
+            if !done {
+                e.gated_delta_recurrent_slots(
+                    &vr.q,
+                    &vr.k,
+                    &vr.v,
+                    &vr.g,
+                    &vr.b,
+                    &vr.slot,
+                    state,
+                    &mut vr.attn,
+                    1,
+                    hv,
+                    kd,
+                )?;
+                e.q4x_gdn_gated_norm(
+                    &vr.attn,
+                    &vr.z,
+                    &w.norm.buf,
+                    &mut vr.core,
+                    None,
+                    hv,
+                    vd,
+                    c.eps,
+                )?;
+            }
+            e.copy_region(&vr.core, 0, &mut sc.d_core, row * vdim, vdim)?;
+        }
+    }
+    Ok(())
+}

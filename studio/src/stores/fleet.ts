@@ -52,6 +52,8 @@ export interface FleetRow {
    *  (SAM 3, /v1/masks) serving ids - pictures in, rasters or masks out */
   segmenter?: string | null
   masker?: string | null
+  /** faces bundle (detection + recognition, InsightFace Server's /v1) */
+  faces?: string | null
   /** The catalog's human name ("Qwen 3.5 9B") + maker - what the UI shows;
    *  the technical id stays in `model` for tooltips. Absent for models this
    *  build's catalog doesn't know. */
@@ -335,6 +337,7 @@ export function servedId(r: {
   speech?: string | null
   segmenter?: string | null
   masker?: string | null
+  faces?: string | null
 }): string | undefined {
   return (
     r.model ??
@@ -348,6 +351,7 @@ export function servedId(r: {
     r.speech ??
     r.segmenter ??
     r.masker ??
+    r.faces ??
     undefined
   )
 }

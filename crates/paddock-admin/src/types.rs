@@ -76,6 +76,12 @@ pub struct Identify {
     /// prompts, never a conversation. Optional on the wire for older runners.
     #[serde(default)]
     pub masker: Option<String>,
+    /// Served faces bundle id (detection, recognition and its add-ons
+    /// behind InsightFace Server's `/v1` surface): pictures and camera
+    /// frames in, faces and identities out - never a text surface. Optional
+    /// on the wire for older runners.
+    #[serde(default)]
+    pub faces: Option<String>,
     /// Unix seconds when the runner started. Reset DETECTION only (the
     /// `process_start_time_seconds` job) - never an identity key: it is
     /// second-resolution, and two generations on one port inside the same

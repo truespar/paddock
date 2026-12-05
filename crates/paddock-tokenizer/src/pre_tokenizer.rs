@@ -107,6 +107,16 @@ const FLINT_MAIN: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p
 const MINICPM5_NUM: &str = r"\p{N}{1,3}";
 const MINICPM5_MAIN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}+| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 
+/// Whether a pre-tokenizer's vocabulary looks a whole pre-token up before
+/// merging (tiktoken's encoding; `ignore_merges` in HF's BPE). It decides
+/// real ids: Qwen4's vocabulary holds 201 entries - common Chinese words
+/// among them (`加拿大`, `新加坡`) - that no merge sequence reaches, which
+/// tiktoken returns as one id and a merge-only BPE as three. Per pre name, as
+/// llama.cpp's vocab loader sets it.
+pub fn ignores_merges(pre: &str) -> bool {
+    matches!(pre, "qwen4")
+}
+
 pub fn build(pre: &str) -> Result<PreTokenizerWrapper, TokenizerError> {
     if pre == "minicpm5" {
         let mut stages = Vec::with_capacity(3);
@@ -177,7 +187,9 @@ pub fn build(pre: &str) -> Result<PreTokenizerWrapper, TokenizerError> {
         // llama.cpp maps all of these onto the same o200k regex (verified in
         // llama-vocab.cpp: gpt-4o, llama4, minimax-m2 share the GPT4O case)
         "gpt-4o" | "llama4" | "minimax-m2" => O200K,
-        "qwen35" => QWEN35,
+        // Qwen4 keeps the Qwen3.5 vocabulary; llama.cpp maps "qwen4" onto
+        // its QWEN35 case (llama-vocab.cpp)
+        "qwen35" | "qwen4" => QWEN35,
         // Kolibri 1's tokenizer.json split regex is qwen2's verbatim
         // (`\p{N}{1}` == `\p{N}`); its converter stamps pre="kolibri1"
         "qwen2" | "kolibri1" => QWEN2,

@@ -72,6 +72,7 @@ async fn identify(State(s): State<Arc<AdminState>>) -> Response {
         speech: s.app.speech.as_ref().map(|m| m.id.clone()),
         segmenter: s.app.segmenter.as_ref().map(|m| m.id.clone()),
         masker: s.app.masker.as_ref().map(|m| m.id.clone()),
+        faces: s.app.faces.as_ref().map(|m| m.id.clone()),
         started_at_unix: s.started_at_unix,
         instance_id: s.app.instance_id.clone(),
         // the load's own record of what it wired - catalog predictions defer

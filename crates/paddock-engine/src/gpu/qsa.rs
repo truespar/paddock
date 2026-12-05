@@ -72,6 +72,14 @@ impl GpuExecutor {
             && self.kernels.q4x_qsa_attn_mma_paged.is_some()
     }
 
+    /// True when the pack carries the NVFP4 KV class: its paged writer and
+    /// QSA attention over it (slots 1048-1049), plus the combine.
+    pub fn has_kv_nvf4(&self) -> bool {
+        self.kernels.kv_append_nvf4_paged.is_some()
+            && self.kernels.q4x_qsa_attn_nvf4_paged.is_some()
+            && self.kernels.q4x_qsa_combine.is_some()
+    }
+
     /// True when the pack carries the QSA indexer ops (slots 661-663).
     pub fn has_qsa_indexer(&self) -> bool {
         self.kernels.q4x_idx_q.is_some()
@@ -629,6 +637,216 @@ impl GpuExecutor {
                 splits as u32,
                 scale,
                 kv_dtype as u32,
+                self.stream_ptr(),
+            )
+        })
+    }
+
+    /// Whether the pack carries the row-pair prefill kernel (slot 1055).
+    pub fn has_qsa_attn_pair(&self) -> bool {
+        self.kernels.q4x_qsa_attn_pair_paged.is_some()
+    }
+
+    /// QSA prefill attention over an e4m3 paged pool (slot 1055): two
+    /// consecutive positions of a slot (even, even + 1) share one 16-row tile
+    /// over the union of their selections; the normalized output lands in
+    /// `out` `[rows, nh, hd]` - no partials, no combine. Pool and selection
+    /// arguments as [`Self::q4x_qsa_attn_paged`]. `Ok(false)` when the pack
+    /// predates the slot or declines the shape (an f16 / NVFP4 pool, a kv
+    /// group above 16, heads other than 128 / 256 wide, k above 512).
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4x_qsa_attn_pair_paged(
+        &self,
+        q: &CudaSlice<f32>,
+        pool_k: &CudaSlice<u8>,
+        pool_v: &CudaSlice<u8>,
+        pos: &CudaSlice<u32>,
+        slots: &CudaSlice<u32>,
+        block_tables: &CudaSlice<u32>,
+        blocks_per_slot: usize,
+        sel: &CudaSlice<u32>,
+        cnt: &CudaSlice<u32>,
+        out: &mut CudaSlice<f32>,
+        rows: usize,
+        nh: usize,
+        nkv: usize,
+        hd: usize,
+        k: usize,
+        cr: usize,
+        scale: f32,
+        kv_dtype: KvDtype,
+    ) -> Result<bool, GpuError> {
+        let Some(f) = self.kernels.q4x_qsa_attn_pair_paged else {
+            return Ok(false);
+        };
+        if out.len() < rows * nh * hd || q.len() < rows * nh * hd {
+            return Err(GpuError::Unsupported(format!(
+                "q4x_qsa_attn_pair_paged: {rows} rows of {nh} x {hd} overrun q ({}) or out ({})",
+                q.len(),
+                out.len()
+            )));
+        }
+        let (qp, _g1) = q.device_ptr(&self.stream);
+        let (kp, _g2) = pool_k.device_ptr(&self.stream);
+        let (vp, _g3) = pool_v.device_ptr(&self.stream);
+        let (pp, _g4) = pos.device_ptr(&self.stream);
+        let (lp, _g5) = slots.device_ptr(&self.stream);
+        let (bp, _g6) = block_tables.device_ptr(&self.stream);
+        let (sp, _g7) = sel.device_ptr(&self.stream);
+        let (np, _g8) = cnt.device_ptr(&self.stream);
+        let (op, _g9) = out.device_ptr_mut(&self.stream);
+        // SAFETY: ABI contract (slot 1055); -1 (a shape it does not take) is
+        // Ok(false)
+        let rc = unsafe {
+            f(
+                qp as *const _,
+                kp as *const _,
+                vp as *const _,
+                pp as *const _,
+                lp as *const _,
+                bp as *const _,
+                blocks_per_slot as u32,
+                sp as *const _,
+                np as *const _,
+                op as *mut _,
+                rows as u32,
+                nh as u32,
+                nkv as u32,
+                hd as u32,
+                k as u32,
+                cr as u32,
+                scale,
+                kv_dtype as u32,
+                self.stream_ptr(),
+            )
+        };
+        if rc == -1 {
+            return Ok(false);
+        }
+        check(rc)?;
+        Ok(true)
+    }
+
+    /// K or V rows [n, nkv * hd] f32 into an NVFP4 paged pool (slot 1048):
+    /// `pool` is [n_blocks, 16, nkv, 144] bytes - per head row 128 bytes of
+    /// e2m1 codes then 16 e4m3 scales, the format Qwen4 was trained against.
+    /// `hd` must be 256.
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_append_nvf4_paged(
+        &self,
+        kv: &CudaSlice<f32>,
+        pool: &mut CudaSlice<u8>,
+        positions: &CudaSlice<u32>,
+        slots: Option<&CudaSlice<u32>>,
+        block_tables: &CudaSlice<u32>,
+        blocks_per_slot: usize,
+        nkv: usize,
+        hd: usize,
+        n: usize,
+    ) -> Result<(), GpuError> {
+        let f = self
+            .kernels
+            .kv_append_nvf4_paged
+            .ok_or(GpuError::MissingOp("kv_append_nvf4_paged"))?;
+        if kv.len() < n * nkv * hd || positions.len() < n {
+            return Err(GpuError::Unsupported(format!(
+                "kv_append_nvf4_paged: {n} rows of {nkv} x {hd} overrun kv ({}) or positions ({})",
+                kv.len(),
+                positions.len()
+            )));
+        }
+        let (kp, _g1) = kv.device_ptr(&self.stream);
+        let (cp, _g2) = pool.device_ptr_mut(&self.stream);
+        let (pp, _g3) = positions.device_ptr(&self.stream);
+        let slot_guard = slots.map(|s| s.device_ptr(&self.stream));
+        let slp = match &slot_guard {
+            Some((p, _)) => *p as *const core::ffi::c_void,
+            None => std::ptr::null(),
+        };
+        let (bp, _g4) = block_tables.device_ptr(&self.stream);
+        // SAFETY: ABI contract (slot 1048); the pool is the caller's, sized
+        // for every block the table names
+        check(unsafe {
+            f(
+                kp as *const _,
+                cp as *mut _,
+                pp as *const _,
+                slp,
+                bp as *const _,
+                blocks_per_slot as u32,
+                nkv as u32,
+                hd as u32,
+                n as u32,
+                self.stream_ptr(),
+            )
+        })
+    }
+
+    /// [`Self::q4x_qsa_attn_paged`] over an NVFP4 pool (slot 1049): the same
+    /// selection and partials contract, the pool's rows widened to f16
+    /// exactly (every NVFP4 value is an f16 value). `route` picks the
+    /// tensor-core kernel or the f32 SIMT anchor.
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4x_qsa_attn_nvf4_paged(
+        &self,
+        route: QsaRoute,
+        q: &CudaSlice<f32>,
+        pool_k: &CudaSlice<u8>,
+        pool_v: &CudaSlice<u8>,
+        pos: &CudaSlice<u32>,
+        slots: &CudaSlice<u32>,
+        block_tables: &CudaSlice<u32>,
+        blocks_per_slot: usize,
+        sel: &CudaSlice<u32>,
+        cnt: &CudaSlice<u32>,
+        part_o: &mut CudaSlice<f32>,
+        part_ml: &mut CudaSlice<f32>,
+        rows: usize,
+        nh: usize,
+        nkv: usize,
+        hd: usize,
+        k: usize,
+        cr: usize,
+        splits: usize,
+        scale: f32,
+    ) -> Result<(), GpuError> {
+        let f = self
+            .kernels
+            .q4x_qsa_attn_nvf4_paged
+            .ok_or(GpuError::MissingOp("q4x_qsa_attn_nvf4_paged"))?;
+        let (qp, _g1) = q.device_ptr(&self.stream);
+        let (kp, _g2) = pool_k.device_ptr(&self.stream);
+        let (vp, _g3) = pool_v.device_ptr(&self.stream);
+        let (pp, _g4) = pos.device_ptr(&self.stream);
+        let (lp, _g5) = slots.device_ptr(&self.stream);
+        let (bp, _g6) = block_tables.device_ptr(&self.stream);
+        let (sp, _g7) = sel.device_ptr(&self.stream);
+        let (np, _g8) = cnt.device_ptr(&self.stream);
+        let (op, _g9) = part_o.device_ptr_mut(&self.stream);
+        let (mp, _g10) = part_ml.device_ptr_mut(&self.stream);
+        // SAFETY: ABI contract (slot 1049); shapes are the caller's
+        check(unsafe {
+            f(
+                qp as *const _,
+                kp as *const _,
+                vp as *const _,
+                pp as *const _,
+                lp as *const _,
+                bp as *const _,
+                blocks_per_slot as u32,
+                sp as *const _,
+                np as *const _,
+                op as *mut _,
+                mp as *mut _,
+                rows as u32,
+                nh as u32,
+                nkv as u32,
+                hd as u32,
+                k as u32,
+                cr as u32,
+                splits as u32,
+                scale,
+                u32::from(route == QsaRoute::Mma),
                 self.stream_ptr(),
             )
         })

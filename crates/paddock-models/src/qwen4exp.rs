@@ -99,6 +99,15 @@ pub struct Qwen4ExpConfig {
     /// generation_config eos set - [248046 <|im_end|>, 248044 <|endoftext|>]
     pub eos_ids: Vec<u32>,
     pub bos_id: u32, // 248044
+    /// `<|image_pad|>` (248056): the id a picture's rows carry in the token
+    /// stream - the PLE n-gram hash reads it there. `None` when the
+    /// checkpoint declares none (Flash-Next's GGUF exports, which are
+    /// text-only).
+    pub image_token_id: Option<u32>,
+    /// Qwen4 (`qwen4_moe`; a GGUF's `qwen4` pre-tokenizer) rather than the
+    /// Qwen3.8-Flash-Next preview: the same graph, with serving elections of
+    /// its own (the MTP head's norm and draft depth).
+    pub qwen4: bool,
 }
 
 impl Qwen4ExpConfig {
@@ -139,9 +148,11 @@ impl Qwen4ExpConfig {
         // one-layer `mtp` block - so the name is the only difference and the
         // fields below are what actually validate the file. Refusing on the
         // string alone would reject a checkpoint we serve correctly.
-        if !matches!(top_type, "qwen4_exp" | "qwen3_8_flash_next") {
+        // Qwen4's release (`qwen4_moe`, Qwen4-35B-A3B) is the same architecture
+        // at other sizes - every dimension below is read, none assumed.
+        if !matches!(top_type, "qwen4_exp" | "qwen3_8_flash_next" | "qwen4_moe") {
             return Err(StError::Header(format!(
-                "qwen4exp: model_type is {top_type:?}, not qwen4_exp / qwen3_8_flash_next"
+                "qwen4exp: model_type is {top_type:?}, not qwen4_exp / qwen3_8_flash_next / qwen4_moe"
             )));
         }
         let tc = v
@@ -300,6 +311,11 @@ impl Qwen4ExpConfig {
             mtp_layers,
             eos_ids,
             bos_id,
+            image_token_id: v
+                .get("image_token_id")
+                .and_then(|x| x.as_u64())
+                .map(|x| x as u32),
+            qwen4: v.get("model_type").and_then(|x| x.as_str()) == Some("qwen4_moe"),
         })
     }
 }
@@ -362,17 +378,30 @@ impl Qwen4ExpConfig {
                 .ok_or_else(|| StError::Header(format!("qwen4exp gguf: no tensor {name}")))
         };
 
-        let n_layer = u("block_count")?;
+        // a file carrying its MTP head (Qwen4's quants) counts it in
+        // block_count: the head is the last block, the decoder the rest
+        let blocks_in_file = u("block_count")?;
+        let nextn = g
+            .arch_field("nextn_predict_layers")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        if nextn >= blocks_in_file {
+            return Err(StError::Header(format!(
+                "qwen4exp gguf: nextn_predict_layers {nextn} of {blocks_in_file} blocks"
+            )));
+        }
+        let n_layer = blocks_in_file - nextn;
         let hidden = u("embedding_length")?;
         // block kinds: the QSA compress ratio is written per layer and is
         // non-zero exactly on the full-attention layers
-        let ratios = arr_u("attention.compress_ratios")?;
-        if ratios.len() != n_layer {
+        let mut ratios = arr_u("attention.compress_ratios")?;
+        if ratios.len() != blocks_in_file {
             return Err(StError::Header(format!(
-                "qwen4exp gguf: attention.compress_ratios has {} entries for {n_layer} layers",
+                "qwen4exp gguf: attention.compress_ratios has {} entries for {blocks_in_file} blocks",
                 ratios.len()
             )));
         }
+        ratios.truncate(n_layer);
         let blocks: Vec<Qwen4ExpBlock> = ratios
             .iter()
             .map(|&r| {
@@ -505,9 +534,15 @@ impl Qwen4ExpConfig {
             // one tensor, not the checkpoint's 128 shards
             ngram_split: 1,
             ple_dtype: Some("gguf".to_owned()),
-            mtp_layers: 0,
+            // the in-file head (if any) loads like a separate head GGUF's
+            mtp_layers: nextn,
             eos_ids,
             bos_id,
+            image_token_id: g
+                .arch_field("ple.image_token_id")
+                .and_then(Value::as_u64)
+                .map(|x| x as u32),
+            qwen4: g.metadata.get("tokenizer.ggml.pre").and_then(Value::as_str) == Some("qwen4"),
         })
     }
 

@@ -8,10 +8,14 @@
 //!   against a batch-1 call on that token alone. Shapes: the planes a
 //!   qwen4_exp decode tick runs (the hc up [320 -> 10240], the shared-expert
 //!   down [640 -> 2560]) and the block path's own (a full 2048-wide row, a
-//!   4096-wide one), plus ragged row counts.
-//! - `pd_q8_0_gemv_sk` (slot 588) at 2..9 tokens - the multi-token sibling,
-//!   one weight read per span - against the same kernel at batch 1 per
-//!   token, at the hc down's [10240 -> 320] and ragged shapes, splits 2 and 3.
+//!   4096-wide one), plus ragged row counts - and the planes of at least 512
+//!   rows the twin serves with staged activations: the lm_head class, the
+//!   Qwen4 verify walk's 256- / 512- / 2048- / 4096-wide planes, and ragged
+//!   130- and 192-chunk rows (two chunks a lane).
+//! - `pd_q8_0_gemv_sk` (slot 588) at 2..16 tokens - the multi-token forms (a
+//!   per-row sibling, and from 5 tokens the staged body over each split's
+//!   span) - against the same kernel at batch 1 per token, at the hc downs'
+//!   [10240 -> 320] and [8192 -> 256] and ragged shapes, splits 2 and 3.
 //!
 //! (A host emulation of the order is not the oracle here: the chunk's 16
 //! products are one expression, and how nvcc contracts it into FMAs is the
@@ -75,12 +79,25 @@ fn q8_0_gemv_repacked_matches_its_row_exact_twin() {
         (1024, 33),
         (2048, 5),
         (4096, 3),
+        // the staged-activation body: the lm_head class, then the verify
+        // walk's planes - 16 / 32 / 128-chunk rows (one chunk a lane), 256 and
+        // ragged 130 / 192-chunk rows (two)
+        (2048, 40_007),
+        (1536, 33_000),
+        (256, 8192),
+        (512, 2048),
+        (2048, 4096),
+        (4096, 2048),
+        (2080, 700),
+        (3072, 1000),
+        // the lm_head class takes the staged body from 4 tokens
+        (1024, 66_000),
     ] {
         let w = plane(&exec, in_dim, out_dim);
         let bias = exec.to_device(&det(out_dim, 13)).expect("bias");
         for with_bias in [false, true] {
             let b = with_bias.then_some(&bias);
-            for batch in [1usize, 2, 3, 4, 5, 8, 9] {
+            for batch in [1usize, 2, 3, 4, 5, 8, 9, 16] {
                 let xs = det(batch * in_dim, 9 + batch as u64);
                 let d_x = exec.to_device(&xs).expect("x");
                 let mut rows = exec.alloc(batch * out_dim).expect("y rows");
@@ -122,11 +139,20 @@ fn q8_0_gemv_sk_tokens_match_batch_one() {
     if !exec.has_q8_0_gemv_sk() {
         return;
     }
-    for (in_dim, out_dim) in [(10240usize, 320usize), (2048, 7), (4096, 33)] {
+    // (10240, 320) keeps the per-row sibling at every width (its spans do not
+    // fit 8 tokens); the others take the staged body from 5 tokens, Qwen4's
+    // hc down (8192, 256) among them
+    for (in_dim, out_dim) in [(10240usize, 320usize), (2048, 7), (4096, 33), (8192, 256)] {
         let w = plane(&exec, in_dim, out_dim);
         let bias = exec.to_device(&det(out_dim, 17)).expect("bias");
         for split in [2usize, 3] {
-            for (batch, with_bias) in [(2usize, false), (3, true), (5, false), (9, true)] {
+            for (batch, with_bias) in [
+                (2usize, false),
+                (3, true),
+                (5, false),
+                (9, true),
+                (16, false),
+            ] {
                 let b = with_bias.then_some(&bias);
                 let xs = det(batch * in_dim, 21 + batch as u64);
                 let d_x = exec.to_device(&xs).expect("x");

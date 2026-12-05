@@ -177,6 +177,11 @@ function openInStudio(): void {
     void router.push({ name: 'masks', query: { port: String(port.value) } })
     return
   }
+  // and a faces bundle: pictures and the camera in, faces out
+  if (row.value?.faces) {
+    void router.push({ name: 'faces', query: { port: String(port.value) } })
+    return
+  }
   // an image model takes turns in the chat surface like any other, so it
   // opens there too - selected, on a fresh draft
   const id = row.value?.model ?? row.value?.embedder ?? row.value?.image

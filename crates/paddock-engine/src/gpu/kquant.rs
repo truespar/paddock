@@ -179,9 +179,63 @@ impl GpuExecutor {
     /// big matmul weight would silently blow the VRAM story).
     pub fn load_quantw(&self, map: &MappedGguf, name: &str) -> Result<QuantW, GpuError> {
         self.rotated_basis_guard(map, name)?;
-        let (info, _) = map.tensor_bytes(name)?;
-        match info.ggml_type {
-            GgmlType::Q8_0 => Ok(QuantW::Q8(self.repack_q8(map, name)?)),
+        let (info, bytes) = map.tensor_bytes(name)?;
+        let dims: Vec<usize> = info.dims.iter().map(|&d| d as usize).collect();
+        self.quantw_from_bytes(bytes, dims, info.ggml_type, name)
+    }
+
+    /// `load_quantw` over output rows `row0 .. row0 + rows` of a 2-D tensor -
+    /// the seam for converters that fuse several projections into one tensor
+    /// along the out dim (llama.cpp's `qwen4exp` export writes
+    /// `attn_qkv_gate`, `ssm_beta_alpha` and `hc_*_down_inject`). Rows are
+    /// whole block streams in every GGUF type, so a row range is a
+    /// well-formed weight of its own.
+    pub fn load_quantw_rows(
+        &self,
+        map: &MappedGguf,
+        name: &str,
+        row0: usize,
+        rows: usize,
+    ) -> Result<QuantW, GpuError> {
+        self.rotated_basis_guard(map, name)?;
+        let (info, bytes) = map.tensor_bytes(name)?;
+        let (in_dim, out_dim) = match info.dims.as_slice() {
+            [k, n] => (*k as usize, *n as usize),
+            d => {
+                return Err(GpuError::Driver(format!(
+                    "{name}: row slice of a {}-D tensor",
+                    d.len()
+                )));
+            }
+        };
+        let row_b = info.ggml_type.byte_size(in_dim as u64).ok_or_else(|| {
+            GpuError::Driver(format!(
+                "{name}: {:?} rows of {in_dim} have no whole-block layout",
+                info.ggml_type
+            ))
+        })? as usize;
+        if rows == 0 || row0 + rows > out_dim || bytes.len() != row_b * out_dim {
+            return Err(GpuError::Driver(format!(
+                "{name}: rows {row0}..{} of {out_dim} ({} bytes, {row_b} a row)",
+                row0 + rows,
+                bytes.len()
+            )));
+        }
+        let slice = &bytes[row0 * row_b..(row0 + rows) * row_b];
+        self.quantw_from_bytes(slice, vec![in_dim, rows], info.ggml_type, name)
+    }
+
+    /// `load_quantw`'s per-type dispatch over raw block bytes laid out as a
+    /// GGUF tensor of `dims` would be.
+    fn quantw_from_bytes(
+        &self,
+        bytes: &[u8],
+        dims: Vec<usize>,
+        ty: GgmlType,
+        name: &str,
+    ) -> Result<QuantW, GpuError> {
+        match ty {
+            GgmlType::Q8_0 => Ok(QuantW::Q8(self.repack_q8_blocks(bytes, dims)?)),
             // Q4_0 (the QAT lineage's native format): kquant-resident at 4.5
             // bpw when the pack serves the dtype and the row length packs
             // into whole 256-weight super-blocks; otherwise the exact Q8_0
@@ -189,10 +243,8 @@ impl GpuExecutor {
             // dequant is bit-identical) - correctness never degrades, only
             // the resident bytes (~2x) on the fallback.
             GgmlType::Q4_0 => {
-                let (info, bytes) = map.tensor_bytes(name)?;
-                let dims: Vec<usize> = info.dims.iter().map(|&d| d as usize).collect();
                 if self.has_kquant() && self.has_kquant_q40() && dims[0].is_multiple_of(256) {
-                    Ok(QuantW::Kq(self.repack_kquant(map, name)?))
+                    Ok(QuantW::Kq(self.repack_kquant_raw(bytes, dims, ty, name)?))
                 } else {
                     let q8 = q40_to_q8_blocks(bytes);
                     Ok(QuantW::Q8(self.repack_q8_blocks(&q8, dims)?))
@@ -214,7 +266,7 @@ impl GpuExecutor {
                     )));
                 }
                 self.note_dense_iq();
-                let kq = self.repack_kquant(map, name)?;
+                let kq = self.repack_kquant_raw(bytes, dims, ty, name)?;
                 if !kq.dims[0].is_multiple_of(256) {
                     self.note_dense_iq_flat();
                 }
@@ -227,7 +279,7 @@ impl GpuExecutor {
                         ty,
                     });
                 }
-                Ok(QuantW::Kq(self.repack_kquant(map, name)?))
+                Ok(QuantW::Kq(self.repack_kquant_raw(bytes, dims, ty, name)?))
             }
             ty => Err(GpuError::NoKernel {
                 name: name.to_owned(),

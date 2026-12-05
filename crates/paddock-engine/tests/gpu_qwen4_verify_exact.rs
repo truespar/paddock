@@ -1,0 +1,505 @@
+//! Qwen4-35B-A3B Q8_0 GGUF: a speculative verify row must carry the decode
+//! tick's logits bit for bit - the lane's contract that a spec stream IS the
+//! greedy stream. One slot walks the plain stream on batch-1 decode ticks; then
+//! `slots` other slots walk the same prompt through draft + verify rounds and
+//! every verify row is compared with the tick's logits at its position (rows
+//! past the first rejected draft are not the plain stream's context and are
+//! skipped). Two widths: 1 slot at depth 3 (2..4-row walks) and 8 slots at
+//! depth 1 (16-row walks - the decode-band arms).
+//!
+//! The picture leg walks a prompt carrying a synthetic picture the same way: a
+//! picture slot's rows sit at multimodal rope positions and its head passes
+//! splice the picture's embeddings; at one slot it also interleaves k=0
+//! anchor ticks with the rounds, as the serve's controller does.
+//!
+//! Switches (all optional): `QWEN4_VERIFY_LONG=0|1` one prompt length,
+//! `QWEN4_VERIFY_WIDTHS=slots:depth,..`, `QWEN4_VERIFY_N=<tokens>` (picture
+//! leg), `QWEN4_VERIFY_PIC_LONG=1` a page-sized picture past QSA's window,
+//! `QWEN4_VERIFY_PIC_ADMIT=1` the service's batched admission.
+//!
+//! Heavy: `QWEN4_GGUF=<first shard of the Q8_0 file>` (its own MTP block);
+//! the picture leg also `QWEN4_MMPROJ=<mmproj GGUF>`. The FP8 checkpoint's
+//! lane (bf16 dense planes, the 128x128 FP8 expert tile, its in-file MTP
+//! head) walks the text gate too: `QWEN4_FP8_DIR=<checkpoint dir>`.
+
+mod common;
+
+use paddock_engine::generator::Generator;
+use paddock_engine::gpu_model::qwen4exp::Qwen4ExpGpu;
+use paddock_models::mapped::MappedGguf;
+use paddock_tokenizer::GgufTokenizer;
+
+const TEXT: &str = "The Roman Empire was the post-Republican state of ancient Rome. It is \
+    generally understood to mean the period and territory ruled by the Romans following \
+    Octavian's assumption of sole rule under the Principate in 27 BC. Explain, step by step, \
+    how its provinces were governed and taxed.";
+
+fn argmax(v: &[f32]) -> u32 {
+    let mut b = 0usize;
+    for (i, x) in v.iter().enumerate() {
+        if *x > v[b] {
+            b = i;
+        }
+    }
+    b as u32
+}
+
+#[test]
+fn gguf_verify_rows_carry_the_decode_logits() {
+    if !common::heavy() {
+        return;
+    }
+    let Some(path) = common::model("QWEN4_GGUF", &[]) else {
+        common::missing("QWEN4_GGUF");
+        return;
+    };
+    let Some(exec) = common::gpu_arc() else {
+        return;
+    };
+    let map = MappedGguf::open(&path).expect("open gguf");
+    let tok = GgufTokenizer::from_gguf(map.gguf()).expect("tokenizer");
+    drop(map);
+    let mut m = Qwen4ExpGpu::load_gguf_with_slots(&exec, &path, 8192, 9).expect("load gguf");
+    // the GGUF's own nextn block, attached off the file as the runner does
+    m.attach_mtp(std::path::Path::new(&path))
+        .expect("attach the file's MTP head");
+    // a short prompt, and a ~2.3K-token one: past 2051 visible tokens the
+    // attention walks QSA's selection (the indexer's scores, the top 512, the
+    // split partials), where this gate's first two findings hid.
+    // `QWEN4_VERIFY_LONG=0|1` runs one of them.
+    let lengths: Vec<bool> = match std::env::var("QWEN4_VERIFY_LONG").as_deref() {
+        Ok("0") => vec![false],
+        Ok("1") => vec![true],
+        _ => vec![false, true],
+    };
+    // `QWEN4_VERIFY_WIDTHS=slots:depth,..` narrows a failure (default 1:3,8:1)
+    let widths: Vec<(usize, usize)> = std::env::var("QWEN4_VERIFY_WIDTHS")
+        .ok()
+        .map(|v| {
+            v.split(',')
+                .filter_map(|w| {
+                    let (a, b) = w.split_once(':')?;
+                    Some((a.parse().ok()?, b.parse().ok()?))
+                })
+                .collect()
+        })
+        .unwrap_or_else(|| vec![(1, 3), (8, 1)]);
+    let mut fails = Vec::new();
+    for long in lengths {
+        let text = if long {
+            TEXT.repeat(40)
+        } else {
+            TEXT.to_string()
+        };
+        let p: Vec<u32> = tok.encode(&text).expect("encode");
+        for (slots, depth, off) in text_gate(&mut m, &p, &widths) {
+            fails.push((p.len(), slots, depth, off));
+        }
+        // every slot back for the next prompt
+        m.release_inactive_slots(&[false; 9]);
+    }
+    assert!(
+        fails.is_empty(),
+        "verify rows parted from the decode tick (prompt, slots, depth, rows): {fails:?}"
+    );
+}
+
+#[test]
+fn fp8_checkpoint_verify_rows_carry_the_decode_logits() {
+    if !common::heavy() {
+        return;
+    }
+    let Some(dir) = std::env::var_os("QWEN4_FP8_DIR").map(std::path::PathBuf::from) else {
+        common::missing("QWEN4_FP8_DIR");
+        return;
+    };
+    let Some(exec) = common::gpu_arc() else {
+        return;
+    };
+    let tok = GgufTokenizer::from_hf_dir(&dir).expect("tokenizer");
+    let mut m = Qwen4ExpGpu::load_with_slots(&exec, &dir, 8192, 9).expect("load checkpoint");
+    m.attach_mtp_in_file().expect("attach the in-file MTP head");
+    let widths: Vec<(usize, usize)> = std::env::var("QWEN4_VERIFY_WIDTHS")
+        .ok()
+        .map(|v| {
+            v.split(',')
+                .filter_map(|w| {
+                    let (a, b) = w.split_once(':')?;
+                    Some((a.parse().ok()?, b.parse().ok()?))
+                })
+                .collect()
+        })
+        .unwrap_or_else(|| vec![(1, 3), (8, 1)]);
+    let mut fails = Vec::new();
+    for long in [false, true] {
+        let text = if long {
+            TEXT.repeat(40)
+        } else {
+            TEXT.to_string()
+        };
+        let p: Vec<u32> = tok.encode(&text).expect("encode");
+        for (slots, depth, off) in text_gate(&mut m, &p, &widths) {
+            fails.push((p.len(), slots, depth, off));
+        }
+        m.release_inactive_slots(&[false; 9]);
+    }
+    assert!(
+        fails.is_empty(),
+        "verify rows parted from the decode tick (prompt, slots, depth, rows): {fails:?}"
+    );
+}
+
+/// One prompt: the plain stream on slot 0, then each (slots, depth) width on
+/// slots 1.. - the widths whose verify rows parted from the tick, with how
+/// many did.
+fn text_gate(
+    m: &mut Qwen4ExpGpu,
+    p: &[u32],
+    widths: &[(usize, usize)],
+) -> Vec<(usize, usize, usize)> {
+    let vocab = m.config().vocab;
+    eprintln!("prompt {} tokens", p.len());
+    let prefill = |m: &mut Qwen4ExpGpu, slot: usize, toks: Vec<u32>| -> Vec<f32> {
+        m.prefill_begin(slot, toks).expect("prefill_begin");
+        loop {
+            let (_, fin) = m.forward_mixed(&[], 4096).expect("mixed tick");
+            if let Some((_, l, _)) = fin.into_iter().find(|f| f.0 == slot) {
+                return l;
+            }
+        }
+    };
+    const N: usize = 96;
+    let l0 = prefill(m, 0, p.to_vec());
+    let mut plain = vec![argmax(&l0)];
+    let mut logits = vec![l0];
+    while plain.len() < N + 8 {
+        let d = m
+            .decode_step_batch(&[(0, *plain.last().expect("one"))])
+            .expect("decode")
+            .remove(0);
+        plain.push(argmax(&d));
+        logits.push(d);
+    }
+    // an independent path to the logits at stream index 1: a cold prefill of
+    // the prompt plus the first generated token (prefill numerics - close to,
+    // not equal to, the tick's): which of tick / verify is off when they part
+    let reference1 = {
+        let mut q = p.to_vec();
+        q.push(plain[0]);
+        let l = prefill(m, 8, q);
+        let keep: Vec<bool> = (0..=8).map(|s| s == 0).collect();
+        m.release_inactive_slots(&keep);
+        l
+    };
+    let maxd = |a: &[f32], b: &[f32]| {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0f32, f32::max)
+    };
+    eprintln!(
+        "  stream index 1: the tick is {:.4} off a cold prefill of the same tokens",
+        maxd(&logits[1], &reference1)
+    );
+    let mut fails = Vec::new();
+    for &(slots, depth) in widths {
+        assert!(
+            slots <= 8,
+            "the model holds 8 spec slots beside the plain one"
+        );
+        let ss: Vec<usize> = (1..=slots).collect();
+        for &s in &ss {
+            let l = prefill(m, s, p.to_vec());
+            assert!(
+                l == logits[0],
+                "slot {s} does not start on the plain prefill's bits"
+            );
+        }
+        let (mut rows, mut exact) = (0usize, 0usize);
+        let mut first_off: Option<(usize, usize, usize, f32)> = None;
+        let mut done = vec![1usize; slots];
+        while done.iter().any(|&d| d < N) {
+            let live: Vec<usize> = (0..slots).filter(|&i| done[i] < N).collect();
+            let pend: Vec<(usize, u32)> =
+                live.iter().map(|&i| (ss[i], plain[done[i] - 1])).collect();
+            let drafts = m
+                .spec_draft_batch(&pend, depth)
+                .expect("draft")
+                .unwrap_or_else(|| vec![Vec::new(); pend.len()]);
+            let reqs: Vec<(usize, usize, Vec<u32>)> = live
+                .iter()
+                .zip(&drafts)
+                .map(|(&i, d)| {
+                    let mut chunk = vec![plain[done[i] - 1]];
+                    chunk.extend(d.iter().copied());
+                    (ss[i], m.slot_position(ss[i]), chunk)
+                })
+                .collect();
+            let lv = m
+                .forward_spec_verify(&reqs)
+                .expect("verify round")
+                .expect("the verify round declined");
+            let mut off = 0usize;
+            let mut commits = Vec::with_capacity(reqs.len());
+            for (j, &i) in live.iter().enumerate() {
+                let chunk = &reqs[j].2;
+                let mut a = 0usize;
+                for r in 0..chunk.len() {
+                    let row = &lv[(off + r) * vocab..(off + r + 1) * vocab];
+                    let want = &logits[done[i] + r];
+                    rows += 1;
+                    if row == &want[..] {
+                        exact += 1;
+                    } else if first_off.is_none() {
+                        first_off = Some((done[i] + r, r, reqs.len(), maxd(row, want)));
+                        if done[i] + r == 1 {
+                            eprintln!(
+                                "  the verify row there is {:.4} off the cold prefill",
+                                maxd(row, &reference1)
+                            );
+                        }
+                    }
+                    if r + 1 < chunk.len() && chunk[r + 1] == plain[done[i] + r] {
+                        a += 1;
+                    } else {
+                        break;
+                    }
+                }
+                off += chunk.len();
+                commits.push((a + 1) as u32);
+                done[i] += a + 1;
+            }
+            m.spec_commit(&commits).expect("commit");
+        }
+        eprintln!(
+            "  {slots} slot(s), depth {depth}: {exact} of {rows} verify rows bit-identical to \
+             the decode tick; first deviating row {first_off:?} (stream index, chunk row, runs, \
+             max |d|)"
+        );
+        if exact != rows {
+            fails.push((slots, depth, rows - exact));
+        }
+        // free the spec slots (slot 0 keeps the plain stream) for the next width
+        let keep: Vec<bool> = (0..=8).map(|s| s == 0).collect();
+        m.release_inactive_slots(&keep);
+    }
+    fails
+}
+
+/// A deterministic synthetic page: gradients, bars and noise - content only
+/// has to be a picture, the gate compares the engine with itself.
+fn synthetic_rgb(w: usize, h: usize) -> Vec<u8> {
+    let mut s: u64 = 0x9e37_79b9_7f4a_7c15;
+    let mut out = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        for x in 0..w {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let n = (s >> 59) as u8;
+            let bar = if (y / 24) % 2 == 0 && x % 97 < 60 {
+                0u8
+            } else {
+                255u8
+            };
+            out.push(bar.wrapping_sub(n));
+            out.push(((x * 255) / w) as u8 ^ n);
+            out.push(((y * 255) / h) as u8);
+        }
+    }
+    out
+}
+
+#[test]
+fn gguf_picture_verify_rows_carry_the_decode_logits() {
+    use paddock_engine::service::MmChunk;
+    if !common::heavy() {
+        return;
+    }
+    let (Some(path), Some(mmproj)) = (
+        common::model("QWEN4_GGUF", &[]),
+        common::model("QWEN4_MMPROJ", &[]),
+    ) else {
+        common::missing("QWEN4_GGUF / QWEN4_MMPROJ");
+        return;
+    };
+    let Some(exec) = common::gpu_arc() else {
+        return;
+    };
+    let map = MappedGguf::open(&path).expect("open gguf");
+    let tok = GgufTokenizer::from_gguf(map.gguf()).expect("tokenizer");
+    drop(map);
+    let mut m = Qwen4ExpGpu::load_gguf_with_slots(&exec, &path, 8192, 5).expect("load gguf");
+    m.attach_vision(&MappedGguf::open(&mmproj).expect("open mmproj"))
+        .expect("attach the tower");
+    m.attach_mtp(std::path::Path::new(&path))
+        .expect("attach the file's MTP head");
+    let vocab = m.config().vocab;
+    // `QWEN4_VERIFY_PIC_LONG=1`: a page-sized picture (~1.8K rows) behind
+    // ~470 tokens of text - the walk crosses 2051 visible tokens, where the
+    // picture's rows feed QSA's indexer at their multimodal positions
+    let long = std::env::var_os("QWEN4_VERIFY_PIC_LONG").is_some();
+    let (w, h) = if long {
+        (1568usize, 1176usize)
+    } else {
+        (448, 336)
+    };
+    let lead = if long {
+        TEXT.repeat(8)
+    } else {
+        "Look at this picture.".to_string()
+    };
+    let chunks = vec![
+        MmChunk::Text(tok.encode(&lead).expect("encode")),
+        MmChunk::Image {
+            rgb: synthetic_rgb(w, h),
+            w,
+            h,
+        },
+        MmChunk::Text(
+            tok.encode(" Describe every part of it in detail.")
+                .expect("encode"),
+        ),
+    ];
+    // `QWEN4_VERIFY_N=<tokens>` walks longer streams
+    let n_tok: usize = std::env::var("QWEN4_VERIFY_N")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(64);
+    // `QWEN4_VERIFY_PIC_ADMIT=1`: admit the way the service does - the
+    // batched multimodal admission, the prompt walked by mixed ticks (the
+    // drafter seeded as the waves go) - instead of the direct prefill
+    let admit = std::env::var_os("QWEN4_VERIFY_PIC_ADMIT").is_some();
+    let prefill_pic = |m: &mut Qwen4ExpGpu, slot: usize| -> (Vec<f32>, usize) {
+        if !admit {
+            return m
+                .prefill_multimodal(slot, &chunks)
+                .expect("prefill picture");
+        }
+        let r = m.prefill_begin_multimodal(vec![(slot, chunks.clone())]);
+        assert!(
+            matches!(r[0].1, paddock_engine::generator::MmAdmit::Queued),
+            "the picture prompt was not admitted"
+        );
+        loop {
+            let (_, fin) = m.forward_mixed(&[], 4096).expect("mixed tick");
+            if let Some((_, l, _)) = fin.into_iter().find(|f| f.0 == slot) {
+                return (l, m.slot_position(slot));
+            }
+        }
+    };
+    let (l0, rows0) = prefill_pic(&mut m, 0);
+    eprintln!("picture prompt {rows0} rows (admitted: {admit})");
+    let mut plain = vec![argmax(&l0)];
+    let mut logits = vec![l0];
+    while plain.len() < n_tok + 8 {
+        let d = m
+            .decode_step_batch(&[(0, *plain.last().expect("one"))])
+            .expect("decode")
+            .remove(0);
+        plain.push(argmax(&d));
+        logits.push(d);
+    }
+    let mut fails = Vec::new();
+    for slots in [1usize, 4] {
+        let ss: Vec<usize> = (1..=slots).collect();
+        for &s in &ss {
+            let (l, r) = prefill_pic(&mut m, s);
+            assert_eq!(r, rows0);
+            assert!(
+                l == logits[0],
+                "slot {s} does not start on the plain prefill's bits"
+            );
+        }
+        let (mut rows, mut exact, mut drafted) = (0usize, 0usize, 0usize);
+        let (mut rows_seen, mut exact_anchor) = (0usize, 0usize);
+        let mut first_off: Option<(usize, usize, f32)> = None;
+        let mut done = vec![1usize; slots];
+        let mut round = 0usize;
+        while done.iter().any(|&d| d < n_tok) {
+            let live: Vec<usize> = (0..slots).filter(|&i| done[i] < n_tok).collect();
+            round += 1;
+            // every 4th round a k=0 anchor, as the serve's controller places
+            // them: the slot decodes one token on the tick instead. One slot
+            // only - a tick at width is the batched class, not batch 1's.
+            if slots == 1 && round.is_multiple_of(4) {
+                let rows: Vec<(usize, u32)> =
+                    live.iter().map(|&i| (ss[i], plain[done[i] - 1])).collect();
+                let out = m.decode_step_batch(&rows).expect("anchor tick");
+                for (j, &i) in live.iter().enumerate() {
+                    rows_seen += 1;
+                    if out[j] == logits[done[i]] {
+                        exact_anchor += 1;
+                    }
+                    done[i] += 1;
+                }
+                continue;
+            }
+            let pend: Vec<(usize, u32)> =
+                live.iter().map(|&i| (ss[i], plain[done[i] - 1])).collect();
+            let drafts = m
+                .spec_draft_batch(&pend, 1)
+                .expect("draft")
+                .unwrap_or_else(|| vec![Vec::new(); pend.len()]);
+            let reqs: Vec<(usize, usize, Vec<u32>)> = live
+                .iter()
+                .zip(&drafts)
+                .map(|(&i, d)| {
+                    let mut chunk = vec![plain[done[i] - 1]];
+                    chunk.extend(d.iter().copied());
+                    (ss[i], m.slot_position(ss[i]), chunk)
+                })
+                .collect();
+            drafted += drafts.iter().map(Vec::len).sum::<usize>();
+            let lv = m
+                .forward_spec_verify(&reqs)
+                .expect("verify round")
+                .expect("the verify round declined");
+            let mut off = 0usize;
+            let mut commits = Vec::with_capacity(reqs.len());
+            for (j, &i) in live.iter().enumerate() {
+                let chunk = &reqs[j].2;
+                let mut a = 0usize;
+                for r in 0..chunk.len() {
+                    let row = &lv[(off + r) * vocab..(off + r + 1) * vocab];
+                    let want = &logits[done[i] + r];
+                    rows += 1;
+                    if row == &want[..] {
+                        exact += 1;
+                    } else if first_off.is_none() {
+                        let d = row
+                            .iter()
+                            .zip(want)
+                            .map(|(x, y)| (x - y).abs())
+                            .fold(0f32, f32::max);
+                        first_off = Some((done[i] + r, r, d));
+                    }
+                    if r + 1 < chunk.len() && chunk[r + 1] == plain[done[i] + r] {
+                        a += 1;
+                    } else {
+                        break;
+                    }
+                }
+                off += chunk.len();
+                commits.push((a + 1) as u32);
+                done[i] += a + 1;
+            }
+            m.spec_commit(&commits).expect("commit");
+        }
+        eprintln!(
+            "picture, {slots} slot(s): {exact} of {rows} verify rows bit-identical to the decode \
+             tick ({drafted} drafts); first deviating row {first_off:?}; k=0 anchor ticks \
+             {exact_anchor} of {rows_seen} on the plain stream's bits"
+        );
+        assert!(drafted > 0, "the head never drafted for a picture slot");
+        if exact != rows || exact_anchor != rows_seen {
+            fails.push((slots, rows - exact + rows_seen - exact_anchor));
+        }
+        let keep: Vec<bool> = (0..=4).map(|s| s == 0).collect();
+        m.release_inactive_slots(&keep);
+    }
+    assert!(
+        fails.is_empty(),
+        "picture verify rows parted from the decode tick: {fails:?}"
+    );
+}

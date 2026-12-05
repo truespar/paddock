@@ -5,7 +5,7 @@
 //! under nsys for a per-kernel split.
 //!
 //! Usage: LAGUNA_GGUF=... (or LAGUNA_DIR=<Kolibri NVFP4 checkpoint dir>)
-//!        PADDOCK_PACK=... [PF_TOKENS=10000] [REPS=3]
+//!        [PADDOCK_PACK=...] [PF_TOKENS=10000] [REPS=3]
 //!        [MAX_CTX=32768] [PF_TEXT=file] laguna_prefill
 //! PF_TEXT tokenizes a real text with the file's tokenizer (its first
 //! PF_TOKENS ids): routing over natural text spreads across the experts the
@@ -30,13 +30,20 @@ fn env(k: &str, d: usize) -> usize {
 }
 
 fn main() {
-    let pack = std::env::var("PADDOCK_PACK").expect("set PADDOCK_PACK");
+    // PADDOCK_PACK, or the kernels a `--features static-pack` build links in
+    let pack = std::env::var("PADDOCK_PACK").ok();
     let (n, reps, max_ctx) = (
         env("PF_TOKENS", 10000),
         env("REPS", 3),
         env("MAX_CTX", 32768),
     );
-    let exec = Arc::new(GpuExecutor::new(0, pack.as_ref()).expect("executor"));
+    let exec = Arc::new(
+        match &pack {
+            Some(p) => GpuExecutor::new(0, p.as_ref()),
+            None => GpuExecutor::with_pack(0, None),
+        }
+        .expect("executor"),
+    );
     let (mut m, tok) = match std::env::var("LAGUNA_DIR") {
         Ok(dir) => (
             GpuLaguna::load_kolibri_nvfp4(exec.clone(), dir.as_ref(), max_ctx).expect("load"),

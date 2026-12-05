@@ -39,6 +39,9 @@ pub(super) struct PfAttend<'a> {
     /// a draft tree's verify rows: every span takes the masked rung (slot
     /// 975) - no other kernel reads the masks, so a refusal is an error
     pub tree: bool,
+    /// the layer stores its own K / V (false: a Kolibri 1.1 layer attending
+    /// over an earlier layer's cache, which appends nothing)
+    pub append: bool,
 }
 
 /// The f16 prefill tile over rows `[off, off + len)`: into `out16` when the
@@ -320,28 +323,30 @@ pub(super) fn attend_pf(
         // aliasing), attend per same-slot run (causal bound =
         // positions[row]). Single-run chunks keep the whole-chunk calls -
         // bit-for-bit the serial path.
-        exec.kv_append_batch_paged(
-            &sc.kn,
-            &mut kvs.k,
-            &sc.d_pos,
-            Some(&sc.d_slots),
-            bt,
-            bps,
-            kv_dim,
-            r,
-            kv_dtype,
-        )?;
-        exec.kv_append_batch_paged(
-            &sc.v,
-            &mut kvs.v,
-            &sc.d_pos,
-            Some(&sc.d_slots),
-            bt,
-            bps,
-            kv_dim,
-            r,
-            kv_dtype,
-        )?;
+        if a.append {
+            exec.kv_append_batch_paged(
+                &sc.kn,
+                &mut kvs.k,
+                &sc.d_pos,
+                Some(&sc.d_slots),
+                bt,
+                bps,
+                kv_dim,
+                r,
+                kv_dtype,
+            )?;
+            exec.kv_append_batch_paged(
+                &sc.v,
+                &mut kvs.v,
+                &sc.d_pos,
+                Some(&sc.d_slots),
+                bt,
+                bps,
+                kv_dim,
+                r,
+                kv_dtype,
+            )?;
+        }
         if runs.len() == 1 {
             if a.wmma_pf {
                 // the row-offset entry at 0 is the whole-chunk call's launch

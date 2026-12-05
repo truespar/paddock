@@ -75,6 +75,12 @@ pub struct ServingModel {
     /// `<system-reminder>` fold - probed once at load,
     /// `chat_template::renders_late_system`.
     pub late_system_native: bool,
+    /// Qwen4's chat protocol: prompts are built by the native encoder
+    /// (`chat_template::qwen4`) instead of a render of the checkpoint's
+    /// compatibility template. Keyed on the tokenizer's identity - the
+    /// GGUF's `qwen4` pre-tokenizer, the HF config's `qwen4_moe` - because
+    /// Qwen3.8's template writes the same effort line.
+    pub qwen4_chat: bool,
     /// The template renders image parts inside tool replies (probed at load,
     /// `chat_template::renders_tool_images`) - with a vision tower, a picture a
     /// tool returned reaches the model; otherwise it becomes a text note.
@@ -197,7 +203,8 @@ impl ServingModel {
     /// text (`<|audio|>` on granite-speech, the image/audio pads) pass
     /// through: a stray one still meets the media-count checks downstream.
     pub fn content_shield(&self) -> Option<paddock_tokenizer::Shield<'_>> {
-        if self.document_parser {
+        // the Qwen4 encoder encodes message data as plain text itself
+        if self.document_parser || self.qwen4_chat {
             return None;
         }
         let pads: Vec<String> = [self.image_pad_id, self.audio_pad_id]
@@ -209,6 +216,33 @@ impl ServingModel {
             .collect();
         let exempt: Vec<&str> = pads.iter().map(String::as_str).collect();
         self.tokenizer.shield(&exempt)
+    }
+
+    /// A chat request's prompt and how it encodes: the Qwen4 encoder's
+    /// segments where the checkpoint speaks that protocol, else the template
+    /// render with its shielded ranges.
+    pub(crate) fn render_chat(
+        &self,
+        shield: Option<&mut paddock_tokenizer::Shield<'_>>,
+        template: &str,
+        messages: &mut [serde_json::Value],
+        tools: Option<&[serde_json::Value]>,
+        kwargs: Option<&serde_json::Value>,
+    ) -> Result<(String, crate::chat::PromptEncoding), String> {
+        if self.qwen4_chat {
+            let c = crate::chat_template::qwen4::controls(kwargs)?;
+            let r = crate::chat_template::qwen4::encode(messages, tools, c)?;
+            return Ok((r.text, crate::chat::PromptEncoding::Segments(r.segments)));
+        }
+        let (prompt, shielded) = crate::chat_template::render_shielded(
+            shield,
+            template,
+            messages,
+            tools,
+            kwargs,
+            &self.template_specials(),
+        )?;
+        Ok((prompt, crate::chat::PromptEncoding::Shielded(shielded)))
     }
 
     /// The request's template kwargs with this checkpoint's own defaults
@@ -274,6 +308,8 @@ impl ServingModel {
             paddock_models::sampling::LIGHTONOCR3
         } else if self.audio_frontend == AudioFrontend::Transcribe {
             paddock_models::sampling::TRANSCRIBE
+        } else if self.qwen4_chat {
+            paddock_models::sampling::QWEN4
         } else {
             &self.arch
         }
@@ -2184,6 +2220,9 @@ pub(crate) fn load_with_residency(
             // None off Metal, so `mtp` never reached attach_dflash and the NVFP4
             // lane served spec = "on" at the no-spec rate)
             mtp,
+            // Qwen4's checkpoint serves pictures through the mmproj companion
+            // (its `model.visual.*` is that file's tensors, bit for bit)
+            mmproj,
             residency,
         );
     }
@@ -2333,6 +2372,13 @@ pub(crate) fn load_with_residency(
     let late_system_native = chat_template
         .as_deref()
         .is_some_and(crate::chat_template::renders_late_system);
+    let qwen4_chat = arch == "qwen4exp"
+        && map
+            .gguf()
+            .metadata
+            .get("tokenizer.ggml.pre")
+            .and_then(paddock_models::gguf::Value::as_str)
+            == Some("qwen4");
     let tool_images = chat_template
         .as_deref()
         .is_some_and(crate::chat_template::renders_tool_images);
@@ -2433,6 +2479,7 @@ pub(crate) fn load_with_residency(
         chat_template,
         task_tags,
         late_system_native,
+        qwen4_chat,
         tool_images,
         reasoning_close_nl,
         dialect,
@@ -2446,6 +2493,7 @@ pub(crate) fn load_with_residency(
             && !granite_audio
             && (arch == "qwen35"
                 || arch == "qwen35moe"
+                || arch == "qwen4exp"
                 || arch == "gemma4"
                 // the gemma4 body again, with its own converted tower
                 || arch == "diffusion-gemma"
@@ -2504,6 +2552,7 @@ fn load_hf_dir(
     max_batch: usize,
     vram_budget: Option<u64>,
     mtp: Option<&Path>,
+    mmproj: Option<&Path>,
     residency: Option<crate::generation_residency::Options>,
 ) -> Result<ServingModel, ServeError> {
     let splash = dir.join("manifest.json").is_file() && dir.join("target").is_dir();
@@ -2672,7 +2721,7 @@ fn load_hf_dir(
         // `qwen3_8_flash_next` is the same architecture under Mia-AiLab's
         // spelling - see Qwen4ExpConfig::read, which validates the fields
         // rather than the name.
-        "qwen4_exp" | "qwen3_8_flash_next" => {
+        "qwen4_exp" | "qwen3_8_flash_next" | "qwen4_moe" => {
             paddock_models::qwen4exp::Qwen4ExpConfig::read(dir)
                 .map_err(|e| ServeError::Open(dir.to_path_buf(), e.to_string()))?;
             "qwen4exp".to_owned()
@@ -2700,6 +2749,7 @@ fn load_hf_dir(
     let late_system_native = chat_template
         .as_deref()
         .is_some_and(crate::chat_template::renders_late_system);
+    let qwen4_chat = model_type == "qwen4_moe";
     let tool_images = chat_template
         .as_deref()
         .is_some_and(crate::chat_template::renders_tool_images);
@@ -2738,9 +2788,18 @@ fn load_hf_dir(
         && device != "metal"
         && paddock_models::inkling2::Inkling2Config::read(dir)
             .is_ok_and(|c| c.value().get("vision_config").is_some());
+    // the GGUF-companion tower on Qwen4's checkpoint lane
+    let qwen4_vision = arch == "qwen4exp" && mmproj.is_some();
+    if mmproj.is_some() && !qwen4_vision {
+        tracing::warn!(
+            arch,
+            "mmproj is set, but this checkpoint lane loads no GGUF tower - serving without it"
+        );
+    }
     let supports_vision = nemotron_parse
         || super_vl
         || inkling_vision
+        || qwen4_vision
         || device == "metal"
             && (splash
                 || bonsai
@@ -2756,7 +2815,7 @@ fn load_hf_dir(
         // time
         tokenizer.token_to_id("<|unused_200054|>")
     } else if supports_vision {
-        tokenizer.token_to_id(if splash || bonsai || small_mlx_vision {
+        tokenizer.token_to_id(if splash || bonsai || small_mlx_vision || qwen4_vision {
             "<|image_pad|>"
         } else if arch == "muse-glimmer" {
             "<|patch|>"
@@ -2780,7 +2839,7 @@ fn load_hf_dir(
         pack.map(Path::to_path_buf),
         max_ctx,
         max_batch,
-        None,
+        mmproj.filter(|_| qwen4_vision).map(Path::to_path_buf),
         mtp.map(Path::to_path_buf),
         None,
         vram_budget,
@@ -2818,6 +2877,7 @@ fn load_hf_dir(
         chat_template,
         task_tags,
         late_system_native,
+        qwen4_chat,
         tool_images,
         reasoning_close_nl,
         dialect,
@@ -3522,21 +3582,22 @@ fn build_generator(
                 // just without speculation - but it is said out loud, because
                 // a drafter that is present and unused looks exactly like one
                 // that is working badly.
-                // Off until the head's drafts are right. It loads and drafts,
-                // but on NVIDIA's NVFP4 checkpoint none of them is accepted
-                // (measured 2026-09-19: 128 drafted, 0 accepted, and the
-                // wasted draft+verify took decode from 18.89 to 7.01 tok/s) -
-                // the proposals come back scattered uniformly over the 248k
-                // vocab, so the head's logits are noise rather than merely
-                // imprecise. The FP8 expert transcode is not the cause (cosine
-                // 0.99998 against the source) and the block's dims match a
-                // decoder attention layer exactly, so something in how the
-                // head is assembled is still wrong. Attaching it by default
-                // would make this lane slower, so it asks to be switched on:
-                // PADDOCK_Q4X_INFILE_MTP=1.
-                if model.has_in_file_mtp()
-                    && std::env::var("PADDOCK_Q4X_INFILE_MTP").is_ok_and(|v| v != "0")
-                {
+                // Qwen4's checkpoints attach it by default: the verify is the
+                // decode tick (the exact band + the bf16 row twins) and on the
+                // FP8 release the head accepts ~80% (c1 35 -> 43 tok/s).
+                // Elsewhere opt-in (PADDOCK_Q4X_INFILE_MTP=1; `=0` turns it off
+                // everywhere): its drafts were noise on NVIDIA's Flash-Next
+                // NVFP4 export (2026-09-19: 128 drafted, 0 accepted) because
+                // the head's FP8 experts rode a Q8_0 seat whose int8 scratch
+                // was a 1-element stub on that lane - sized off the seats now,
+                // not re-measured there.
+                let infile = std::env::var("PADDOCK_Q4X_INFILE_MTP").ok();
+                let want_head = match infile.as_deref() {
+                    Some("0") => false,
+                    Some(_) => true,
+                    None => model.config().qwen4,
+                };
+                if model.has_in_file_mtp() && want_head {
                     match model.attach_mtp_in_file() {
                         Ok(()) => {}
                         Err(e) => eprintln!(
@@ -3544,6 +3605,13 @@ fn build_generator(
                              speculation"
                         ),
                     }
+                }
+                // the picture tower: Qwen4's FP8 release keeps `model.visual.*`
+                // in BF16, bit for bit the mmproj companion's tensors, so the
+                // checkpoint serves pictures through the same companion
+                if let Some(mp) = mmproj {
+                    let mmap = MappedGguf::open(mp).map_err(|e| e.to_string())?;
+                    model.attach_vision(&mmap).map_err(|e| e.to_string())?;
                 }
                 Ok(Box::new(model) as Box<dyn Generator>)
             }
@@ -3580,12 +3648,20 @@ fn build_generator(
                         max_batch.max(1),
                     )
                     .map_err(|e| e.to_string())?;
-                // The MTP head is a separate GGUF for this family (blk.48 +
-                // nextn, unsloth's mtp-*-shared-Q8_0.gguf); attached before
-                // the expert cache so its planes are out of the headroom that
-                // cache sizes from.
+                // The MTP head: a separate GGUF for Flash-Next (blk.48 +
+                // nextn, unsloth's mtp-*-shared-Q8_0.gguf), inside the quant
+                // itself for Qwen4 (its last block) - the same loader reads
+                // either. Attached before the expert cache so its planes are
+                // out of the headroom that cache sizes from.
                 if let Some(mp) = mtp {
                     model.attach_mtp(mp).map_err(|e| e.to_string())?;
+                } else if model.has_in_file_mtp() {
+                    model.attach_mtp(path).map_err(|e| e.to_string())?;
+                }
+                // Qwen4's tower (the Qwen3.5 geometry), ahead of the cache too
+                if let Some(mp) = mmproj {
+                    let mmap = MappedGguf::open(mp).map_err(|e| e.to_string())?;
+                    model.attach_vision(&mmap).map_err(|e| e.to_string())?;
                 }
                 let host = model.expert_host_bytes();
                 if host > 0 {

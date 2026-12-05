@@ -22,6 +22,11 @@ impl GpuLaguna {
                 "profile: a BF16-projection build".into(),
             ));
         }
+        if self.hp.sparse.is_some() {
+            return Err(GpuModelError::Unsupported(
+                "profile: a shared-KV build (Kolibri 1.1)".into(),
+            ));
+        }
         fn q(l: &LagunaLayer) -> &QProj {
             l.proj.quant().expect("guarded above")
         }
@@ -70,8 +75,18 @@ impl GpuLaguna {
                 let sc = &mut bs.sc;
                 exec.rmsnorm_batch(&sc.x, &layer.attn_norm.buf, &mut sc.xn, embd, hp_eps, 1)?;
                 gemv_any(&exec, &q(layer).wq, &sc.xn, &mut sc.q)?;
-                gemv_any(&exec, &q(layer).wk, &sc.xn, &mut sc.k)?;
-                gemv_any(&exec, &q(layer).wv, &sc.xn, &mut sc.v)?;
+                gemv_any(
+                    &exec,
+                    q(layer).wk.as_ref().expect("own K"),
+                    &sc.xn,
+                    &mut sc.k,
+                )?;
+                gemv_any(
+                    &exec,
+                    q(layer).wv.as_ref().expect("own V"),
+                    &sc.xn,
+                    &mut sc.v,
+                )?;
                 if let Some(g) = &q(layer).g_proj {
                     gemv_any(&exec, g, &sc.xn, &mut sc.gate_h)?;
                 }
@@ -256,8 +271,18 @@ impl GpuLaguna {
             for layer in &me.layers {
                 let sc = &mut bs.sc;
                 gemv_any(&exec, &q(layer).wq, &sc.xn, &mut sc.q)?;
-                gemv_any(&exec, &q(layer).wk, &sc.xn, &mut sc.k)?;
-                gemv_any(&exec, &q(layer).wv, &sc.xn, &mut sc.v)?;
+                gemv_any(
+                    &exec,
+                    q(layer).wk.as_ref().expect("own K"),
+                    &sc.xn,
+                    &mut sc.k,
+                )?;
+                gemv_any(
+                    &exec,
+                    q(layer).wv.as_ref().expect("own V"),
+                    &sc.xn,
+                    &mut sc.v,
+                )?;
                 if let Some(g) = &q(layer).g_proj {
                     gemv_any(&exec, g, &sc.xn, &mut sc.gate_h)?;
                 }
@@ -270,7 +295,12 @@ impl GpuLaguna {
                 let sc = &mut bs.sc;
                 if let Some(qkg) = &q(layer).qkg {
                     exec.kquant_gemv(qkg, &sc.xn, &mut sc.q)?;
-                    gemv_any(&exec, &q(layer).wv, &sc.xn, &mut sc.v)?;
+                    gemv_any(
+                        &exec,
+                        q(layer).wv.as_ref().expect("own V"),
+                        &sc.xn,
+                        &mut sc.v,
+                    )?;
                 }
             }
             Ok(())

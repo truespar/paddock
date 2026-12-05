@@ -630,14 +630,8 @@ fn render_prompt(
     // field is the only form here.
     let ocr = model.resolve_ocr(ocr_req, None, &mut msgs, &images)?;
 
-    let (mut prompt, shielded) = chat_template::render_shielded(
-        shield.as_mut(),
-        template,
-        &mut msgs,
-        tools,
-        kwargs.as_ref(),
-        &model.template_specials(),
-    )?;
+    let (mut prompt, encoding) =
+        model.render_chat(shield.as_mut(), template, &mut msgs, tools, kwargs.as_ref())?;
     // thinking-mode detection is dialect-shaped - see Dialect::thinking_open
     // (qwen pre-opens "<think>\n", laguna a bare "<think>", gemma4 pre-closes
     // when off)
@@ -660,7 +654,7 @@ fn render_prompt(
     {
         prompt.push_str(crate::parsers::G_THOUGHT_CLOSED);
     }
-    let mut prompt_ids = crate::chat::encode_chat_prompt(model, &prompt, &shielded)?;
+    let mut prompt_ids = crate::chat::encode_chat_prompt(model, &prompt, &encoding)?;
     // BOS-leading families (gemma4): chat templates emit text only - the
     // leading BOS is the tokenizer's job, same as the raw-completions path
     if let Some(bos) = model.bos

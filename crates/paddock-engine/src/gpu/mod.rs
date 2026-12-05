@@ -50,6 +50,8 @@ mod hadamard;
 mod inkling2;
 mod inkling2_draft;
 mod inkling2_prefix;
+mod kolibri11;
+pub use kolibri11::{UNION_CAP, UNION_ROWS};
 mod inkling2_vision;
 mod spec_ops;
 mod spec_tree;
@@ -70,9 +72,16 @@ mod kquant;
 mod kumo;
 pub use kumo::{KumoEpi, KumoFuse, KumoHeads, KumoIn};
 mod diarization;
+mod face;
+pub mod video;
 pub use clef::{ClefIn, ClefQ8, ClefScoreIn};
 pub use clef_vision::{ClefPlanMem, ClefResamplePlan, clef_resample_taps};
 pub use diarization::{DiarAct, DiarB16Out, DiarEpi, DiarFrontendPlanes, DiarKeys, DiarWeights};
+pub use face::{
+    ConvGeom, FPlane, FPlaneMut, FaceAct, FaceClass, FaceConvOp, FaceIn, FaceRes, Nhwc, PdFaceStem,
+};
+mod ocr;
+pub use ocr::LayoutOp;
 mod types;
 pub use kquant::q40_to_q8_blocks;
 mod mamba;
@@ -91,6 +100,7 @@ pub use nemotron_vl::ResampleAxis;
 pub use phonon::{PhEpi, PhExtra, PhHint, PhPro, PhRope, PhWeight};
 pub use transcribe::TrW8Out;
 mod moe_bs;
+mod moe_f8g;
 mod moe_mxfp4;
 mod moe_q8;
 mod q8_gemm;
@@ -128,6 +138,7 @@ use error::drv;
 pub(crate) use error::from_driver;
 pub(crate) use fp8_tiled::w8_swz_on;
 pub use graph::{CapturedGraph, end_capture_no_flags};
+pub use moe_f8g::F8gPlane;
 pub use types::*;
 
 /// Which lane wins CTA dispatch when the overlap decode lane is forked (`GpuExecutor::new`).

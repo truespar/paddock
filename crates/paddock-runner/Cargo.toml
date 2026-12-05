@@ -61,6 +61,19 @@ minijinja = { workspace = true }
 minijinja-contrib = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
+# the faces lane's model digest (InsightFace Server's model_digest field)
+sha2 = { workspace = true }
+# the faces lane's runner-local gallery (collections, people, face samples)
+rusqlite = { workspace = true }
+# the RTSP camera client: Digest auth (MD5 / SHA-256), rtsps over TLS with the
+# platform's verifier, the monitors' stored camera URLs sealed with
+# AES-256-GCM (the same aws-lc the TLS stack already builds)
+md-5 = "0.11"
+rand = { workspace = true }
+rustls = { version = "0.23.46", default-features = false, features = ["std", "tls12", "aws-lc-rs"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["tls12", "aws-lc-rs"] }
+rustls-platform-verifier = "0.7.1"
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 # whisper's `compression_ratio` segment field is bytes/zlib(bytes) by
 # definition - see transcriptions.rs
 flate2 = { workspace = true }

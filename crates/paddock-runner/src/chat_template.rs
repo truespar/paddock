@@ -6,6 +6,7 @@
 use minijinja::{Environment, Error, ErrorKind, Value};
 
 mod py_json;
+pub(crate) mod qwen4;
 
 /// Render `messages`/`tools` through `template`, ready for tokenization.
 /// `kwargs` (request `chat_template_kwargs`, vLLM-style) overlays the default

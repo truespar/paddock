@@ -746,9 +746,16 @@ __global__ __launch_bounds__(256) void pd_q4x_qsa_attn_kernel(
         __syncthreads();
         for (uint32_t i = tid; i < nt * hd; i += blockDim.x) {
             const uint32_t j = i / hd, d = i % hd;
-            const size_t off = (size_t)ts[j] * kvw + (size_t)kvh * hd + d;
-            ks[j * (hd + 1u) + d] = pd_kv_load(kc[off]);
-            vs[j * hd + d] = pd_kv_load(vc[off]);
+            if constexpr (pd_is_kv4<KV>::v) {
+                // NVFP4 head rows (attn/kv_nvf4.cuh): hd is 256 here
+                const size_t row = ((size_t)ts[j] * nkv + kvh) * PD_KV4_ROW;
+                ks[j * (hd + 1u) + d] = pd_kv4_val((const unsigned char*)kc + row, d);
+                vs[j * hd + d] = pd_kv4_val((const unsigned char*)vc + row, d);
+            } else {
+                const size_t off = (size_t)ts[j] * kvw + (size_t)kvh * hd + d;
+                ks[j * (hd + 1u) + d] = pd_kv_load(kc[off]);
+                vs[j * hd + d] = pd_kv_load(vc[off]);
+            }
         }
         __syncthreads();
         // scores: one thread per (head, token)
@@ -819,7 +826,15 @@ static int pd_q4x_qsa_attn_go(const void* q, const void* kc, const void* vc, con
                         sizeof(uint32_t) * PD_QSA_TT;
     dim3 grid(rows, nkv, splits);
     const auto bt = (const uint32_t*)block_tables;
-    if (kv_dtype == PD_KV_FP8_E4M3) {
+    if (kv_dtype == PD_KV4_TAG) {
+        if (hd != PD_KV4_HD) return -1;
+        cudaFuncSetAttribute(pd_q4x_qsa_attn_kernel<pd_kv4_t, PAGED>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
+        pd_q4x_qsa_attn_kernel<pd_kv4_t, PAGED><<<grid, 256, smem, (cudaStream_t)stream>>>(
+            (const float*)q, (const pd_kv4_t*)kc, (const pd_kv4_t*)vc, (const uint32_t*)pos,
+            (const uint32_t*)slots, (const uint32_t*)sel, (const uint32_t*)cnt,
+            (float*)part_o, (float*)part_ml, nh, nkv, hd, max_ctx, k, cr, scale, bt, bps);
+    } else if (kv_dtype == PD_KV_FP8_E4M3) {
         cudaFuncSetAttribute(pd_q4x_qsa_attn_kernel<__nv_fp8_e4m3, PAGED>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
         pd_q4x_qsa_attn_kernel<__nv_fp8_e4m3, PAGED><<<grid, 256, smem, (cudaStream_t)stream>>>(
@@ -844,6 +859,7 @@ int pd_q4x_qsa_attn(const void* q, const void* kc, const void* vc, const void* p
                     void* part_ml, uint32_t rows, uint32_t nh, uint32_t nkv, uint32_t hd,
                     uint32_t max_ctx, uint32_t k, uint32_t cr, uint32_t splits, float scale,
                     uint32_t kv_dtype, void* stream) {
+    if (kv_dtype > PD_KV_FP8_E4M3) return -1;   // NVFP4 pools take slot 1049
     return pd_q4x_qsa_attn_go<false>(q, kc, vc, pos, slots, nullptr, 0u, sel, cnt, part_o,
                                      part_ml, rows, nh, nkv, hd, max_ctx, k, cr, splits, scale,
                                      kv_dtype, stream);
@@ -859,6 +875,7 @@ int pd_q4x_qsa_attn_paged(const void* q, const void* pool_k, const void* pool_v,
                           void* part_o, void* part_ml, uint32_t rows, uint32_t nh, uint32_t nkv,
                           uint32_t hd, uint32_t k, uint32_t cr, uint32_t splits, float scale,
                           uint32_t kv_dtype, void* stream) {
+    if (kv_dtype > PD_KV_FP8_E4M3) return -1;   // NVFP4 pools take slot 1049
     return pd_q4x_qsa_attn_go<true>(q, pool_k, pool_v, pos, slots, block_tables,
                                     blocks_per_slot, sel, cnt, part_o, part_ml, rows, nh, nkv,
                                     hd, 0u, k, cr, splits, scale, kv_dtype, stream);
@@ -942,7 +959,12 @@ __global__ void __launch_bounds__(PD_QSA_MMA_WARPS * 32u) pd_q4x_qsa_attn_mma_ke
     uint32_t max_ctx, uint32_t k, float scale,
     const uint32_t* __restrict__ block_tables = nullptr, uint32_t bps = 0) {
 #if PD_FA_OK
-    constexpr bool F8 = sizeof(KV) == 1;
+    // the 1-byte classes stage their raw rows and widen them in shared
+    // memory: e4m3 (F8) by element, NVFP4 (NV4, attn/kv_nvf4.cuh) by
+    // 144-byte head row - 8 code lines then 1 scale line
+    constexpr bool NV4 = pd_is_kv4<KV>::v;
+    constexpr bool RAW = sizeof(KV) == 1;
+    constexpr bool F8 = RAW && !NV4;
     constexpr uint32_t NT = PD_QSA_MMA_WARPS * 32u;
     constexpr uint32_t KP = HD + 8u;       // half row stride: ldmatrix rows off the bank period
     constexpr uint32_t PP = PT + 1u;       // f32 score row stride
@@ -950,11 +972,16 @@ __global__ void __launch_bounds__(PD_QSA_MMA_WARPS * 32u) pd_q4x_qsa_attn_mma_ke
     constexpr uint32_t KS = HD / 16u;      // k-steps of one score
     constexpr uint32_t SL = HD / 64u;      // 64-dim output slices
     constexpr uint32_t SPW = (SL + PD_QSA_MMA_WARPS - 1u) / PD_QSA_MMA_WARPS;
-    constexpr uint32_t LINES = F8 ? HD / 16u : HD / 8u;   // 16-byte lines per token row
-    constexpr uint32_t CH = PT * LINES / NT;              // widening chunks per thread
+    // a staged head row: its bytes and 16-byte lines; the widening takes
+    // WL chunks a row (NV4: one per code line, its two scale bytes beside it)
+    constexpr uint32_t RB = NV4 ? PD_KV4_ROW : F8 ? HD : HD * 2u;
+    constexpr uint32_t LINES = RB / 16u;
+    constexpr uint32_t WL = NV4 ? PD_KV4_CODES / 16u : LINES;
+    constexpr uint32_t CH = PT * WL / NT;                 // widening chunks per thread
     static_assert(PT % 16u == 0u && PT <= 32u, "one lane per tile position");
     static_assert(HD % 64u == 0u && HD <= 256u, "64-dim output slices");
-    static_assert(!F8 || (PT * LINES) % NT == 0u, "whole widening chunks per thread");
+    static_assert(!NV4 || HD == PD_KV4_HD, "NVFP4 rows are 256 wide");
+    static_assert(!RAW || (PT * WL) % NT == 0u, "whole widening chunks per thread");
 
     const uint32_t r = blockIdx.x, kvh = blockIdx.y, sp = blockIdx.z, ns = gridDim.z;
     const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
@@ -1024,27 +1051,32 @@ __global__ void __launch_bounds__(PD_QSA_MMA_WARPS * 32u) pd_q4x_qsa_attn_mma_ke
         }
     };
     // issue tile [tb, tb+n) into buffer bf. f16: each 16-byte line straight
-    // to its half row. e4m3: the raw byte row into the region's upper byte
-    // strip, widened in place after the wait. f16 V rows past n are zeroed
-    // here (a stale or never-written half can be Inf/NaN, and 0-weight x NaN
-    // poisons the accumulator); e4m3 zeroes them in the widening.
+    // to its half row. e4m3 / NVFP4: the raw byte row into the region's upper
+    // byte strip, widened in place after the wait. f16 V rows past n are
+    // zeroed here (a stale or never-written half can be Inf/NaN, and 0-weight
+    // x NaN poisons the accumulator); the raw classes zero them in the
+    // widening.
     auto stage = [&](uint32_t bf, uint32_t tb) {
         const uint32_t n = min(PT, t1 - tb);
         for (uint32_t i = tid; i < 2u * n * LINES; i += NT) {
             const uint32_t kvsel = i / (n * LINES), j = i - kvsel * n * LINES;
             const uint32_t pp = j / LINES, l = j - pp * LINES;
-            const KV* src = (kvsel ? vc : kc) + cache_row(tb + pp) * kvw + (size_t)kvh * HD;
+            const char* src =
+                NV4 ? (const char*)(kvsel ? vc : kc) +
+                          (cache_row(tb + pp) * nkv + kvh) * (size_t)PD_KV4_ROW
+                    : (const char*)((kvsel ? vc : kc) + cache_row(tb + pp) * kvw +
+                                    (size_t)kvh * HD);
             __half* region = s_kv + (size_t)(bf * 2u + kvsel) * PT * KP;
-            if (F8) {
-                char* strip = (char*)region + (size_t)PT * KP + (size_t)pp * HD;
-                pd_attn_cpa16(strip + l * 16u, (const char*)src + l * 16u);
+            if (RAW) {
+                char* strip = (char*)region + (size_t)PT * KP + (size_t)pp * RB;
+                pd_attn_cpa16(strip + l * 16u, src + l * 16u);
             } else {
                 pd_attn_cpa16((char*)(region + (size_t)pp * KP) + l * 16u,
                               (const char*)src + l * 16u);
             }
         }
         pd_attn_cpa_commit();
-        if (!F8 && n < PT) {
+        if (!RAW && n < PT) {
             __half* vreg = s_kv + (size_t)(bf * 2u + 1u) * PT * KP;
             for (uint32_t i = tid; i < (PT - n) * (HD / 8u); i += NT) {
                 const uint32_t pp = n + i / (HD / 8u), l = i % (HD / 8u);
@@ -1064,7 +1096,34 @@ __global__ void __launch_bounds__(PD_QSA_MMA_WARPS * 32u) pd_q4x_qsa_attn_mma_ke
         const __half* kbuf = s_kv + (size_t)(bf * 2u) * PT * KP;
         const __half* vbuf = kbuf + (size_t)PT * KP;
 
-        if constexpr (F8) {
+        if constexpr (NV4) {
+            // widen the staged NVFP4 rows in place, K then V: each chunk is
+            // one code line (32 values) and its two scale bytes, read to
+            // registers before the barrier, then 32 exact halves written
+            // over the strip. Rows >= n_t read as zero codes and scales.
+#pragma unroll
+            for (uint32_t kvsel = 0; kvsel < 2u; ++kvsel) {
+                __half* region = s_kv + (size_t)(bf * 2u + kvsel) * PT * KP;
+                const char* strip = (const char*)region + (size_t)PT * KP;
+                uint4 rg[CH];
+                uint32_t sg[CH];
+#pragma unroll
+                for (uint32_t ci = 0; ci < CH; ++ci) {
+                    const uint32_t ch = tid + ci * NT, pp = ch / WL, l = ch - pp * WL;
+                    const char* row = strip + (size_t)pp * RB;
+                    rg[ci] = pp < n_t ? *(const uint4*)(row + l * 16u) : make_uint4(0u, 0u, 0u, 0u);
+                    sg[ci] = pp < n_t ? (uint32_t)*(const unsigned short*)(row + PD_KV4_CODES + 2u * l)
+                                      : 0u;
+                }
+                __syncthreads();
+#pragma unroll
+                for (uint32_t ci = 0; ci < CH; ++ci) {
+                    const uint32_t ch = tid + ci * NT, pp = ch / WL, l = ch - pp * WL;
+                    pd_kv4_widen32(rg[ci], sg[ci], (__half2*)(region + (size_t)pp * KP + l * 32u));
+                }
+            }
+            __syncthreads();
+        } else if constexpr (F8) {
             // widen the staged byte strips in place, K then V (FA-lite's
             // recipe): every chunk read to registers, a barrier, then the
             // half writes that cover the strip. Rows >= n_t are zeroed.
@@ -1230,6 +1289,7 @@ int pd_q4x_qsa_attn_mma(const void* q, const void* kc, const void* vc, const voi
                         uint32_t max_ctx, uint32_t k, uint32_t cr, uint32_t splits,
                         float scale, uint32_t kv_dtype, void* stream) {
     if (rows == 0) return 0;
+    if (kv_dtype > PD_KV_FP8_E4M3) return -1;   // NVFP4 pools take slot 1049
     // 4-token blocks, a kv group in one 16-row tile, 128/256-dim heads
     if (cr != 4u || nkv == 0 || nh % nkv != 0 || nh / nkv > 16u || splits == 0 ||
         (hd != 128u && hd != 256u))
@@ -1262,6 +1322,7 @@ int pd_q4x_qsa_attn_mma_paged(const void* q, const void* pool_k, const void* poo
                               uint32_t nkv, uint32_t hd, uint32_t k, uint32_t cr,
                               uint32_t splits, float scale, uint32_t kv_dtype, void* stream) {
     if (rows == 0) return 0;
+    if (kv_dtype > PD_KV_FP8_E4M3) return -1;   // NVFP4 pools take slot 1049
     if (cr != 4u || nkv == 0 || nh % nkv != 0 || nh / nkv > 16u || splits == 0 ||
         (hd != 128u && hd != 256u))
         return -1;
@@ -1274,4 +1335,28 @@ int pd_q4x_qsa_attn_mma_paged(const void* q, const void* pool_k, const void* poo
         return hd == 256u ? PD_QSAMP(__nv_fp8_e4m3, 256u) : PD_QSAMP(__nv_fp8_e4m3, 128u);
     return hd == 256u ? PD_QSAMP(__half, 256u) : PD_QSAMP(__half, 128u);
 #undef PD_QSAMP
+}
+
+// slot 1049: QSA attention over an NVFP4 pool (attn/kv_nvf4.cuh) - slot
+// 695's arguments without kv_dtype, plus `mma`: 1 the tensor-core kernel
+// (slot 696's), 0 the f32 SIMT parity anchor (slot 695's). -1 for a shape it
+// does not take: 4-token blocks, 256-wide heads, a kv group of at most 16.
+PD_EXPORT
+int pd_q4x_qsa_attn_nvf4_paged(const void* q, const void* pool_k, const void* pool_v,
+                               const void* pos, const void* slots, const void* block_tables,
+                               uint32_t blocks_per_slot, const void* sel, const void* cnt,
+                               void* part_o, void* part_ml, uint32_t rows, uint32_t nh,
+                               uint32_t nkv, uint32_t hd, uint32_t k, uint32_t cr,
+                               uint32_t splits, float scale, uint32_t mma, void* stream) {
+    if (rows == 0) return 0;
+    if (cr != 4u || hd != PD_KV4_HD || nkv == 0 || nh % nkv != 0 || nh / nkv > 16u ||
+        splits == 0)
+        return -1;
+    if (mma)
+        return pd_q4x_qsa_attn_mma_go<pd_kv4_t, PD_KV4_HD, true>(
+            q, pool_k, pool_v, pos, slots, sel, cnt, part_o, part_ml, rows, nh, nkv, 0u, k,
+            splits, scale, (cudaStream_t)stream, block_tables, blocks_per_slot);
+    return pd_q4x_qsa_attn_go<true>(q, pool_k, pool_v, pos, slots, block_tables,
+                                    blocks_per_slot, sel, cnt, part_o, part_ml, rows, nh, nkv,
+                                    hd, 0u, k, cr, splits, scale, PD_KV4_TAG, stream);
 }

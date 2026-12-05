@@ -1094,89 +1094,94 @@ fn prefill_runs_tensor_core_matches_single_runs() {
     let d_r0 = e.to_device_u32(&t_row0).unwrap();
     let d_ts = e.to_device_u32(&t_slot).unwrap();
     let d_bt = e.to_device_u32(&lay.table).unwrap();
-    let (nh, nkv, hd) = GEOMS[0];
-    let kv_dim = nkv * hd;
-    let scale = 1.0 / (hd as f32).sqrt();
-    let d_q = e.to_device(&det(n * nh * hd, 61)).unwrap();
-    let d_sinks = e.to_device(&det(nh, 62)).unwrap();
-    for dtype in DTYPES {
-        let [_, _, pk, pv] = kv_planes(&lay, kv_dim, dtype, 63);
-        let (d_pk, d_pv) = (e.to_device_u8(&pk).unwrap(), e.to_device_u8(&pv).unwrap());
-        let fresh = || e.to_device(&vec![f32::NAN; n * nh * hd]).unwrap();
-        let (mut a_out, mut b_out, mut c_out) = (fresh(), fresh(), fresh());
-        // one launch, every run
-        e.pf_runs_register(Some((&d_offs, runs.len() as u32, maxn as u32)))
-            .unwrap();
-        let walked = e.attn_prefill_f16_paged(
-            &d_q, &d_pk, &d_pv, &d_sinks, &mut a_out, &d_pos, &d_slot, &d_bt, lay.bps, nh, nkv, hd,
-            kv_dim, 0, n, scale, dtype,
-        );
-        e.pf_runs_register(None).unwrap();
-        walked.unwrap();
-        // each run alone, in place at its rows
-        for (i, r) in runs.iter().enumerate() {
-            e.attn_prefill_f16_paged_at(
+    // G = 12 (Flash-Next; the v4 arm), G = 8 (Qwen4; e4m3 takes pf7rp) and
+    // G = 6 (qwen35's shape; pf7rp too): every arm behind the dispatcher
+    // must honour the table - pf7 / pf7rp once launched without it, and
+    // every run attended through the first run's slot
+    for (nh, nkv, hd) in [(24usize, 2usize, 256usize), (16, 2, 256), (24, 4, 256)] {
+        let kv_dim = nkv * hd;
+        let scale = 1.0 / (hd as f32).sqrt();
+        let d_q = e.to_device(&det(n * nh * hd, 61)).unwrap();
+        let d_sinks = e.to_device(&det(nh, 62)).unwrap();
+        for dtype in DTYPES {
+            let [_, _, pk, pv] = kv_planes(&lay, kv_dim, dtype, 63);
+            let (d_pk, d_pv) = (e.to_device_u8(&pk).unwrap(), e.to_device_u8(&pv).unwrap());
+            let fresh = || e.to_device(&vec![f32::NAN; n * nh * hd]).unwrap();
+            let (mut a_out, mut b_out, mut c_out) = (fresh(), fresh(), fresh());
+            // one launch, every run
+            e.pf_runs_register(Some((&d_offs, runs.len() as u32, maxn as u32)))
+                .unwrap();
+            let walked = e.attn_prefill_f16_paged(
+                &d_q, &d_pk, &d_pv, &d_sinks, &mut a_out, &d_pos, &d_slot, &d_bt, lay.bps, nh, nkv,
+                hd, kv_dim, 0, n, scale, dtype,
+            );
+            e.pf_runs_register(None).unwrap();
+            walked.unwrap();
+            // each run alone, in place at its rows
+            for (i, r) in runs.iter().enumerate() {
+                e.attn_prefill_f16_paged_at(
+                    &d_q,
+                    &d_pk,
+                    &d_pv,
+                    &d_sinks,
+                    &mut b_out,
+                    &d_pos,
+                    &d_slot,
+                    offs[i] as usize,
+                    &d_bt,
+                    lay.bps,
+                    nh,
+                    nkv,
+                    hd,
+                    kv_dim,
+                    0,
+                    r.2,
+                    scale,
+                    dtype,
+                )
+                .unwrap();
+            }
+            let (a, b) = (e.to_host(&a_out).unwrap(), e.to_host(&b_out).unwrap());
+            let what = format!("prefill runs G{} hd{hd} {dtype:?}", nh / nkv);
+            assert_same(&b, &a, &what);
+            // the f32 SIMT walk it replaces: the same values to the f16 class
+            e.attn_prefill_batch_paged(
                 &d_q,
                 &d_pk,
                 &d_pv,
                 &d_sinks,
-                &mut b_out,
+                &mut c_out,
                 &d_pos,
                 &d_slot,
-                offs[i] as usize,
                 &d_bt,
                 lay.bps,
+                &d_r0,
+                &d_ts,
+                t_row0.len(),
                 nh,
                 nkv,
                 hd,
                 kv_dim,
                 0,
-                r.2,
+                n,
                 scale,
                 dtype,
             )
             .unwrap();
+            let c = e.to_host(&c_out).unwrap();
+            let big = c.iter().fold(0f32, |m, x| m.max(x.abs()));
+            let dev = a
+                .iter()
+                .zip(&c)
+                .fold(0f32, |m, (x, y)| m.max((x - y).abs()));
+            eprintln!(
+                "{what}: {n} rows in one launch bit-identical to the runs alone; max |d| vs the f32 \
+                 walk {dev:.3e} (max |ref| {big:.3e})"
+            );
+            assert!(
+                dev <= 4e-3 * big.max(1.0),
+                "{what}: {dev} off the f32 walk (max |ref| {big})"
+            );
         }
-        let (a, b) = (e.to_host(&a_out).unwrap(), e.to_host(&b_out).unwrap());
-        let what = format!("prefill runs (v4 G12) {dtype:?}");
-        assert_same(&b, &a, &what);
-        // the f32 SIMT walk it replaces: the same values to the f16 class
-        e.attn_prefill_batch_paged(
-            &d_q,
-            &d_pk,
-            &d_pv,
-            &d_sinks,
-            &mut c_out,
-            &d_pos,
-            &d_slot,
-            &d_bt,
-            lay.bps,
-            &d_r0,
-            &d_ts,
-            t_row0.len(),
-            nh,
-            nkv,
-            hd,
-            kv_dim,
-            0,
-            n,
-            scale,
-            dtype,
-        )
-        .unwrap();
-        let c = e.to_host(&c_out).unwrap();
-        let big = c.iter().fold(0f32, |m, x| m.max(x.abs()));
-        let dev = a
-            .iter()
-            .zip(&c)
-            .fold(0f32, |m, (x, y)| m.max((x - y).abs()));
-        eprintln!(
-            "{what}: {n} rows in one launch bit-identical to the runs alone; max |d| vs the f32 \
-             walk {dev:.3e} (max |ref| {big:.3e})"
-        );
-        assert!(
-            dev <= 4e-3 * big.max(1.0),
-            "{what}: {dev} off the f32 walk (max |ref| {big})"
-        );
     }
 }

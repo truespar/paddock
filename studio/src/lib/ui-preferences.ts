@@ -11,12 +11,12 @@ export const preferenceKeys = [
 const allowed = new Set<string>(preferenceKeys)
 const prefix = 'studio.'
 
-/** The history pages' side-panel fold, one for all three (usePanelFold), kept
+/** The history pages' side-panel fold, one for all of them (usePanelFold), kept
  *  under each page's top-level settings key (they predate the `studio.` view)
  *  and read here with everything else before the app mounts, so a page opens
  *  with its panel as it was left - a page that fetched its own on mount
  *  showed the panel, then folded it, on every visit. */
-export const panelKeys = ['readsPanelOpen', 'tablesPanelOpen', 'masksPanelOpen'] as const
+export const panelKeys = ['readsPanelOpen', 'tablesPanelOpen', 'masksPanelOpen', 'facesPanelOpen'] as const
 export type PanelKey = (typeof panelKeys)[number]
 
 export interface PreferenceAPI {

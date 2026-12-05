@@ -127,6 +127,7 @@ fn is_single_pass(capability: &str) -> bool {
             | "tabular"
             | "segmentation"
             | "masks"
+            | "faces"
             | "image-generation"
     )
 }
@@ -580,6 +581,8 @@ pub async fn handle(
     let asked_kv = match q.kv.as_deref() {
         Some("f32") => KvDtype::F32,
         Some("fp8_e4m3" | "fp8") => KvDtype::Fp8E4m3,
+        // Qwen4's trained class; no fp8 hardware needed (it widens to f16)
+        Some("nvfp4") => KvDtype::Nvfp4,
         _ => KvDtype::F16,
     };
     // Price what the RUNNER will serve, not what was asked. On a card with no
@@ -785,6 +788,8 @@ pub async fn handle(
                 .is_some_and(|k| matches!(k, "fp8_e4m3" | "fp8"))
         {
             KvDtype::Fp8E4m3
+        } else if q.kv.is_none() && m.kv_default.as_deref() == Some("nvfp4") {
+            KvDtype::Nvfp4
         } else {
             env.kv_dtype
         };

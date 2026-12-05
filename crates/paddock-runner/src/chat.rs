@@ -244,11 +244,29 @@ pub(crate) const THINK_EXIT_PHRASE: &str = "\n\nConsidering the limited time by 
 /// parallel pieces with the whole-string ids (`GgufTokenizer::encode_prompt`).
 /// PADDOCK_TOKENIZE_VERIFY=1 re-encodes an unshielded prompt whole and logs
 /// any difference - the live check of the piece path.
+/// How a rendered chat prompt's bytes encode.
+pub(crate) enum PromptEncoding {
+    /// A template render: the shield's ranges encode as text, the rest with
+    /// control tokens matched.
+    Shielded(Vec<std::ops::Range<usize>>),
+    /// A native encoder's segments (`GgufTokenizer::encode_segments`).
+    Segments(Vec<(std::ops::Range<usize>, bool)>),
+}
+
 pub(crate) fn encode_chat_prompt(
     model: &ServingModel,
     prompt: &str,
-    shielded: &[std::ops::Range<usize>],
+    encoding: &PromptEncoding,
 ) -> Result<Vec<u32>, String> {
+    let shielded = match encoding {
+        PromptEncoding::Segments(segments) => {
+            return model
+                .tokenizer
+                .encode_segments(prompt, segments)
+                .map_err(|e| e.to_string());
+        }
+        PromptEncoding::Shielded(ranges) => ranges.as_slice(),
+    };
     let ids = model
         .tokenizer
         .encode_prompt(prompt, shielded)
@@ -1525,13 +1543,12 @@ fn prepare(
         &images,
         true,
     )?;
-    let (mut prompt, shielded) = chat_template::render_shielded(
+    let (mut prompt, encoding) = model.render_chat(
         shield.as_mut(),
         template,
         &mut messages,
         tools,
         kwargs.as_ref(),
-        &model.template_specials(),
     )?;
     if trace {
         tracing::info!(
@@ -1579,7 +1596,7 @@ fn prepare(
     // encode with specials: the rendered prompt contains <|start|> etc. which
     // must map to their single ids
     let t1 = std::time::Instant::now();
-    let mut prompt_ids = encode_chat_prompt(model, &prompt, &shielded)?;
+    let mut prompt_ids = encode_chat_prompt(model, &prompt, &encoding)?;
     if trace {
         eprintln!(
             "req-trace: encode {:.1} ms ({} tokens), send at {}",

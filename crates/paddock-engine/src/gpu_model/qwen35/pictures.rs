@@ -81,95 +81,107 @@ impl GpuQwen35 {
         &mut self,
         want: &[(&[u8], usize, usize)],
     ) -> Result<Vec<Picture>, GpuModelError> {
-        struct Miss<'a> {
-            at: usize,
-            key: PictureKey,
-            canvas: std::borrow::Cow<'a, [u8]>,
-            tw: usize,
-            th: usize,
+        let vm = self.vision.as_ref().ok_or_else(no_tower)?;
+        encode_with_store(vm, &mut self.pictures, want)
+    }
+}
+
+/// Encode `want` (RGB, w, h) on `vm`, serving pictures `store` already holds
+/// and encoding the rest once each - same-size misses share a tower pass
+/// (up to `TOWER_PASS_ROWS` patch rows) - in input order. Every lane that
+/// wears this tower serves its pictures through here.
+pub(crate) fn encode_with_store(
+    vm: &super::vision::VisionModel,
+    store: &mut crate::gpu_model::picture_store::PictureStore<PictureEmbd>,
+    want: &[(&[u8], usize, usize)],
+) -> Result<Vec<Picture>, GpuModelError> {
+    struct Miss<'a> {
+        at: usize,
+        key: PictureKey,
+        canvas: std::borrow::Cow<'a, [u8]>,
+        tw: usize,
+        th: usize,
+    }
+    let mut out: Vec<Option<Picture>> = Vec::with_capacity(want.len());
+    let mut fresh: Vec<Miss> = Vec::new();
+    // (position, position of the same picture's first miss): a picture
+    // repeated inside one call encodes once
+    let mut repeats: Vec<(usize, usize)> = Vec::new();
+    for (at, &(rgb, w, h)) in want.iter().enumerate() {
+        let key = picture_key(rgb, w, h);
+        out.push(store.get(&key));
+        if out[at].is_some() {
+            continue;
         }
-        let mut out: Vec<Option<Picture>> = Vec::with_capacity(want.len());
-        let mut fresh: Vec<Miss> = Vec::new();
-        // (position, position of the same picture's first miss): a picture
-        // repeated inside one call encodes once
-        let mut repeats: Vec<(usize, usize)> = Vec::new();
-        for (at, &(rgb, w, h)) in want.iter().enumerate() {
-            let key = picture_key(rgb, w, h);
-            out.push(self.pictures.get(&key));
-            if out[at].is_some() {
-                continue;
-            }
-            if let Some(first) = fresh.iter().find(|m| m.key == key) {
-                repeats.push((at, first.at));
-                continue;
-            }
-            let vm = self.vision.as_ref().ok_or_else(no_tower)?;
-            let (canvas, tw, th) = vm.resize_rgb(rgb, w, h);
-            fresh.push(Miss {
-                at,
-                key,
-                canvas,
-                tw,
-                th,
-            });
+        if let Some(first) = fresh.iter().find(|m| m.key == key) {
+            repeats.push((at, first.at));
+            continue;
         }
 
-        let mut order: Vec<usize> = (0..fresh.len()).collect();
-        order.sort_by_key(|&i| (fresh[i].tw, fresh[i].th, i));
-        let mut gi = 0;
-        while gi < order.len() {
-            let (tw, th) = (fresh[order[gi]].tw, fresh[order[gi]].th);
-            let (encoded, gj) = {
-                let vm = self.vision.as_ref().ok_or_else(no_tower)?;
-                let (pw, ph) = vm.patch_grid(tw, th);
-                let max_imgs = (super::vision::TOWER_PASS_ROWS / (pw * ph)).max(1);
-                let mut gj = gi;
-                while gj < order.len()
-                    && fresh[order[gj]].tw == tw
-                    && fresh[order[gj]].th == th
-                    && gj - gi < max_imgs
-                {
-                    gj += 1;
-                }
-                let group = &order[gi..gj];
-                let encoded = if vm.device_patchify() {
-                    let batch: Vec<(&[u8], usize, usize)> =
-                        group.iter().map(|&i| (&*fresh[i].canvas, tw, th)).collect();
-                    vm.encode_batch_rgb(&batch)?
-                } else {
-                    let planar: Vec<Vec<f32>> = group
-                        .iter()
-                        .map(|&i| vm.normalize_rgb(&fresh[i].canvas, tw, th))
-                        .collect();
-                    let batch: Vec<(&[f32], usize, usize)> =
-                        planar.iter().map(|img| (img.as_slice(), tw, th)).collect();
-                    vm.encode_batch(&batch)?
-                };
-                (encoded, gj)
-            };
-            for (vo, &mi) in encoded.into_iter().zip(&order[gi..gj]) {
-                let bytes = (vo.embd.len() * std::mem::size_of::<f32>()) as u64;
-                let p = self.pictures.insert(
-                    fresh[mi].key,
-                    PictureEmbd {
-                        embd: vo.embd,
-                        nx: vo.nx,
-                        ny: vo.ny,
-                    },
-                    bytes,
-                );
-                out[fresh[mi].at] = Some(p);
-            }
-            gi = gj;
-        }
-        for (at, first) in repeats {
-            out[at] = out[first].clone();
-        }
-        Ok(out
-            .into_iter()
-            .map(|p| p.expect("every picture encoded or served"))
-            .collect())
+        let (canvas, tw, th) = vm.resize_rgb(rgb, w, h);
+        fresh.push(Miss {
+            at,
+            key,
+            canvas,
+            tw,
+            th,
+        });
     }
+
+    let mut order: Vec<usize> = (0..fresh.len()).collect();
+    order.sort_by_key(|&i| (fresh[i].tw, fresh[i].th, i));
+    let mut gi = 0;
+    while gi < order.len() {
+        let (tw, th) = (fresh[order[gi]].tw, fresh[order[gi]].th);
+        let (encoded, gj) = {
+            let (pw, ph) = vm.patch_grid(tw, th);
+            let max_imgs = (super::vision::TOWER_PASS_ROWS / (pw * ph)).max(1);
+            let mut gj = gi;
+            while gj < order.len()
+                && fresh[order[gj]].tw == tw
+                && fresh[order[gj]].th == th
+                && gj - gi < max_imgs
+            {
+                gj += 1;
+            }
+            let group = &order[gi..gj];
+            let encoded = if vm.device_patchify() {
+                let batch: Vec<(&[u8], usize, usize)> =
+                    group.iter().map(|&i| (&*fresh[i].canvas, tw, th)).collect();
+                vm.encode_batch_rgb(&batch)?
+            } else {
+                let planar: Vec<Vec<f32>> = group
+                    .iter()
+                    .map(|&i| vm.normalize_rgb(&fresh[i].canvas, tw, th))
+                    .collect();
+                let batch: Vec<(&[f32], usize, usize)> =
+                    planar.iter().map(|img| (img.as_slice(), tw, th)).collect();
+                vm.encode_batch(&batch)?
+            };
+            (encoded, gj)
+        };
+        for (vo, &mi) in encoded.into_iter().zip(&order[gi..gj]) {
+            let bytes = (vo.embd.len() * std::mem::size_of::<f32>()) as u64;
+            let p = store.insert(
+                fresh[mi].key,
+                PictureEmbd {
+                    embd: vo.embd,
+                    nx: vo.nx,
+                    ny: vo.ny,
+                },
+                bytes,
+            );
+            out[fresh[mi].at] = Some(p);
+        }
+        gi = gj;
+    }
+    for (at, first) in repeats {
+        out[at] = out[first].clone();
+    }
+    Ok(out
+        .into_iter()
+        .map(|p| p.expect("every picture encoded or served"))
+        .collect())
 }
 
 fn no_tower() -> GpuModelError {

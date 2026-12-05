@@ -376,6 +376,9 @@ pub(crate) fn stop_policy(
     model: &crate::serving::ServingModel,
     thinking_open: bool,
 ) -> Option<paddock_engine::sampler::ReasoningStop> {
+    if model.dialect == Dialect::JsonThinking {
+        return json_thinking_policy(model, thinking_open);
+    }
     if !thinking_open {
         return None;
     }
@@ -392,7 +395,61 @@ pub(crate) fn stop_policy(
         .encode(crate::chat::THINK_EXIT_PHRASE)
         .ok()?;
     exit.push(close);
-    Some(paddock_engine::sampler::ReasoningStop { leave, exit })
+    Some(paddock_engine::sampler::ReasoningStop {
+        leave,
+        exit,
+        open: Vec::new(),
+        lead: Vec::new(),
+    })
+}
+
+/// The JSON-call thinking families (Kolibri, Ripple). Kolibri's `<think>`,
+/// `</think>` and `<tool_call>` are single special tokens and its prompt may
+/// open the block; Ripple spells all three in ordinary pieces (`<th` `ink`,
+/// `</` `think` `>`) and its generation prompt ends at the assistant header,
+/// so the reply opens the block itself - the policy waits for that opener.
+/// A close in pieces leaves the block on its second (`think`) right after
+/// a first: `</` merges with what precedes it (`done.</think>` is `.</`
+/// `think` `>`), so the first piece is every token ending in `</` - read off
+/// the first piece alone, the block stayed open over a reply that closed it
+/// after a full stop, and its stops stayed masked to max_tokens. Its forced
+/// exit spells the close as the model does, newlines included.
+fn json_thinking_policy(
+    model: &crate::serving::ServingModel,
+    thinking_open: bool,
+) -> Option<paddock_engine::sampler::ReasoningStop> {
+    let enc = |s: &str| model.tokenizer.encode(s).ok().filter(|v| !v.is_empty());
+    let one = |s: &str| model.tokenizer.token_to_id(s);
+    let (leave, close, lead) = match one("</think>") {
+        Some(c) => {
+            let mut leave = vec![c];
+            leave.extend(one("<tool_call>"));
+            (leave, vec![c], Vec::new())
+        }
+        None => {
+            let close = enc("</think>\n\n")?;
+            let first = model.tokenizer.decode(&close[..1], false).ok()?;
+            let lead = model.vocab_bytes().ids_ending_with(first.as_bytes());
+            (vec![*close.get(1)?], close, lead)
+        }
+    };
+    let open = if thinking_open {
+        Vec::new()
+    } else {
+        match one("<think>") {
+            Some(o) => vec![o],
+            // the opener's pieces before `>`, which merges with what follows
+            None => enc("<think")?,
+        }
+    };
+    let mut exit = enc(crate::chat::THINK_EXIT_PHRASE)?;
+    exit.extend(close);
+    Some(paddock_engine::sampler::ReasoningStop {
+        leave,
+        exit,
+        open,
+        lead,
+    })
 }
 
 /// The thinking governor for a compaction's summarization pass: that pass

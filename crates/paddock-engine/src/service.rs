@@ -4289,7 +4289,7 @@ fn run_batched(
                             && s.sampler.is_trunc_plannable()))
                         && s.constraint.is_none()
                         && s.logprobs.is_none()
-                        && !s.sampler.in_reasoning() // no stop mask on mixed-spec rows
+                        && !s.sampler.watches_picks() // no stop mask on mixed-spec rows
                 });
             // requests in flight (chunking + decoding) - the pipe_min_live floor
             let live_slots = slots.iter().filter(|s| s.is_some()).count();
@@ -4301,7 +4301,7 @@ fn run_batched(
                     let s = slots[k].as_ref().expect("live decode row");
                     s.constraint.is_none()
                         && s.logprobs.is_none()
-                        && !s.sampler.in_reasoning() // the pipe carries no stop mask
+                        && !s.sampler.watches_picks() // the pipe carries no stop mask
                         && (s.sampler.is_device_plannable()
                             || (trunc_pipe_ok && s.sampler.is_trunc_plannable()))
                 })
@@ -4525,7 +4525,7 @@ fn run_batched(
                         || (generator.supports_device_trunc() && s.sampler.is_trunc_plannable()))
                         && s.constraint.is_none()
                         && s.logprobs.is_none()
-                        && !s.sampler.in_reasoning() // no stop mask on mixed-spec rows
+                        && !s.sampler.watches_picks() // no stop mask on mixed-spec rows
                 })
             {
                 // PER-SLOT warmth (all-or-nothing never engaged under
@@ -5727,7 +5727,7 @@ fn run_batched(
                     // slot's walk cannot be cut (sampler/reasoning.rs)
                     let in_block = live
                         .iter()
-                        .any(|&k| slots[k].as_ref().is_some_and(|s| s.sampler.in_reasoning()));
+                        .any(|&k| slots[k].as_ref().is_some_and(|s| s.sampler.watches_picks()));
                     if async_k.is_some() && generator.supports_spec_strip() && !in_block {
                         let t_strip = std::time::Instant::now();
                         match generator.forward_spec_batch_strip(&reqs, &plans) {
@@ -6417,7 +6417,7 @@ fn run_batched(
                 && slots[..high_water]
                     .iter()
                     .flatten()
-                    .all(|s| s.prefilled && !s.sampler.in_reasoning())
+                    .all(|s| s.prefilled && !s.sampler.watches_picks())
                 && ticks_since_admit >= pipe_min_quiet.saturating_add(pipe_backoff)
                 // host-head TruncCat cannot ride the zero-host pipe;
                 // full-device (mode 5) TruncCat can

@@ -27,6 +27,11 @@
 //!   `indexer.k_proj`; they are joined back (rows q then k, bf16 as shipped).
 //! - The shared-expert scalar gate (`ffn_gate_inp_shexp`) is appended to the
 //!   router as row `n_expert`, as the safetensors loader does.
+//! - The newer export (Qwen4-35B-A3B's GGUFs) fuses projections that read the
+//!   same input along the out dim: `attn_qkv_gate` = [qkv | z],
+//!   `ssm_beta_alpha` = [b | a] (Q8_0, not F32), `hc_*_down_inject` =
+//!   [down | inject]. They are split back by rows at load; the older split
+//!   names still load.
 //!
 //! Unknown shape or type is an error, never a default.
 
@@ -63,29 +68,44 @@ fn want_dims(map: &MappedGguf, name: &str, want: &[usize]) -> Result<(), GpuMode
     Ok(())
 }
 
-/// An F32 tensor's values, checked to hold exactly `want` elements.
+/// An F32 tensor's values, checked to hold exactly `want` elements. F16 /
+/// BF16 widen exactly (Qwen4's export writes `ple_conv1d` as F16).
 fn f32_vec(map: &MappedGguf, name: &str, want: usize) -> Result<Vec<f32>, GpuModelError> {
     let (info, bytes) = map
         .tensor_bytes(name)
         .map_err(|e| unsupported(format!("{name}: {e}")))?;
-    if info.ggml_type != GgmlType::F32 {
+    let width = match info.ggml_type {
+        GgmlType::F32 => 4,
+        GgmlType::F16 | GgmlType::Bf16 => 2,
+        ty => return Err(unsupported(format!("{name}: type {ty:?}, want F32"))),
+    };
+    if bytes.len() != want * width {
         return Err(unsupported(format!(
-            "{name}: type {:?}, want F32",
+            "{name}: {} bytes for {want} {:?}",
+            bytes.len(),
             info.ggml_type
         )));
     }
-    if bytes.len() != want * 4 {
-        return Err(unsupported(format!(
-            "{name}: {} bytes for {want} f32",
-            bytes.len()
-        )));
-    }
-    Ok(bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| f32::from_le_bytes(*c))
-        .collect())
+    Ok(match info.ggml_type {
+        GgmlType::F16 => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| half::f16::from_le_bytes(*c).to_f32())
+            .collect(),
+        GgmlType::Bf16 => bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| half::bf16::from_le_bytes(*c).to_f32())
+            .collect(),
+        _ => bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect(),
+    })
 }
 
 fn f32_dt(
@@ -108,25 +128,83 @@ fn f32_or_q8_dt(
     name: &str,
     dims: Vec<usize>,
 ) -> Result<DeviceTensor, GpuModelError> {
+    let n: usize = dims.iter().product();
+    super::load::dt(exec, f32_or_q8_vec(map, name, n)?, dims).map_err(GpuModelError::from)
+}
+
+/// The values of an F32 or Q8_0 tensor of exactly `want` elements; Q8_0 is
+/// expanded as stored (scale x int8).
+fn f32_or_q8_vec(map: &MappedGguf, name: &str, want: usize) -> Result<Vec<f32>, GpuModelError> {
     let (info, bytes) = map
         .tensor_bytes(name)
         .map_err(|e| unsupported(format!("{name}: {e}")))?;
     if info.ggml_type != GgmlType::Q8_0 {
-        return f32_dt(exec, map, name, dims);
+        return f32_vec(map, name, want);
     }
-    let n: usize = dims.iter().product();
-    if !n.is_multiple_of(32) || bytes.len() != n / 32 * 34 {
+    if !want.is_multiple_of(32) || bytes.len() != want / 32 * 34 {
         return Err(unsupported(format!(
-            "{name}: {} Q8_0 bytes for {n} elements",
+            "{name}: {} Q8_0 bytes for {want} elements",
             bytes.len()
         )));
     }
-    let mut v = Vec::with_capacity(n);
+    let mut v = Vec::with_capacity(want);
     for blk in bytes.as_chunks::<34>().0 {
         let d = half::f16::from_le_bytes([blk[0], blk[1]]).to_f32();
         v.extend(blk[2..].iter().map(|&q| (q as i8) as f32 * d));
     }
-    super::load::dt(exec, v, dims).map_err(GpuModelError::from)
+    Ok(v)
+}
+
+/// Out rows `row0 .. row0 + rows` of a 2-D tensor as an f32 `[rows, k]`
+/// plane. F32 / Q8_0 expand on the host as stored; any other type (the UD
+/// exports' Q5_K MTP block) goes through the pack's dequant and a row copy.
+fn f32_rows(
+    exec: &GpuExecutor,
+    map: &MappedGguf,
+    name: &str,
+    row0: usize,
+    rows: usize,
+    k: usize,
+) -> Result<DeviceTensor, GpuModelError> {
+    let (info, _) = map
+        .tensor_bytes(name)
+        .map_err(|e| unsupported(format!("{name}: {e}")))?;
+    let total = dims_of(map, name)?.get(1).copied().unwrap_or(0);
+    if row0 + rows > total {
+        return Err(unsupported(format!(
+            "{name}: rows {row0}..{} of {total}",
+            row0 + rows
+        )));
+    }
+    if matches!(info.ggml_type, GgmlType::F32 | GgmlType::Q8_0) {
+        let all = f32_or_q8_vec(map, name, total * k)?;
+        return super::load::dt(
+            exec,
+            all[row0 * k..(row0 + rows) * k].to_vec(),
+            vec![rows, k],
+        )
+        .map_err(GpuModelError::from);
+    }
+    let all = exec
+        .upload(map, name)
+        .map_err(|e| unsupported(format!("{name}: {e}")))?;
+    let mut buf = exec
+        .stream
+        .alloc_zeros::<f32>(rows * k)
+        .map_err(|e| unsupported(format!("{name}: {e}")))?;
+    exec.copy_slice(&all.buf, row0 * k, rows * k, &mut buf)
+        .map_err(GpuModelError::from)?;
+    Ok(DeviceTensor {
+        buf,
+        dims: vec![rows, k],
+    })
+}
+
+/// True when the converter fused this tensor with its neighbours (the newer
+/// `qwen4exp` export, Qwen4's GGUFs): `attn_qkv_gate`, `ssm_beta_alpha`,
+/// `hc_*_down_inject` stand where the split tensors stood.
+fn has(map: &MappedGguf, name: &str) -> bool {
+    map.tensor_info(name).is_some()
 }
 
 /// A norm the converter stored as `(1+w)` for a kernel that applies the `+1`
@@ -146,7 +224,8 @@ fn f32_dt_m1(
 }
 
 /// A dense projection `[n (out), k (in)]` on the k-quant / Q8_0 dense
-/// streams. GGUF dims are `[k, n]`.
+/// streams. GGUF dims are `[k, n]`. A BF16 tensor (the UD exports keep
+/// Qwen4's PLE key / value in BF16) stays bf16 on the bf16 lane.
 fn dense(
     exec: &GpuExecutor,
     map: &MappedGguf,
@@ -155,8 +234,32 @@ fn dense(
     k: usize,
 ) -> Result<DensePlane, GpuModelError> {
     want_dims(map, name, &[k, n])?;
+    if map.tensor_info(name).map(|t| t.ggml_type) == Some(GgmlType::Bf16) {
+        return Ok(DensePlane::Bf16(bf16_concat(exec, map, &[(name, n)], k)?));
+    }
     let w = exec
         .load_quantw(map, name)
+        .map_err(|e| unsupported(format!("{name}: {e}")))?;
+    Ok(DensePlane::Kq {
+        w,
+        in_dim: k,
+        out_dim: n,
+    })
+}
+
+/// `dense` over out rows `row0 .. row0 + n` of a fused `[k, total]` tensor.
+fn dense_rows(
+    exec: &GpuExecutor,
+    map: &MappedGguf,
+    name: &str,
+    row0: usize,
+    n: usize,
+    k: usize,
+    total: usize,
+) -> Result<DensePlane, GpuModelError> {
+    want_dims(map, name, &[k, total])?;
+    let w = exec
+        .load_quantw_rows(map, name, row0, n)
         .map_err(|e| unsupported(format!("{name}: {e}")))?;
     Ok(DensePlane::Kq {
         w,
@@ -281,26 +384,40 @@ pub(super) fn hc_weights(
 ) -> Result<HcW, GpuModelError> {
     let hw = c.hc_width();
     let (lr, hc) = (c.hc_lowrank, c.hc_count);
+    let fused = format!("{pfx}_down_inject.weight");
+    let (down, inject) = if inject && has(map, &fused) {
+        // [down (lr rows) | inject (hc rows)] in one tensor; the inject rows
+        // become f32 (the mix kernels' form) off the same bytes
+        (
+            dense_rows(exec, map, &fused, 0, lr, hw, lr + hc)?,
+            Some(f32_rows(exec, map, &fused, lr, hc, hw)?),
+        )
+    } else {
+        (
+            dense(exec, map, &format!("{pfx}_down.weight"), lr, hw)?,
+            if inject {
+                Some(f32_or_q8_dt(
+                    exec,
+                    map,
+                    &format!("{pfx}_inject.weight"),
+                    vec![hc, hw],
+                )?)
+            } else {
+                None
+            },
+        )
+    };
     Ok(HcW {
         // stored (1+w); the group-norm kernel adds the 1
         norm: f32_dt_m1(exec, map, &format!("{pfx}_norm.weight"), vec![hw])?,
-        down: dense(exec, map, &format!("{pfx}_down.weight"), lr, hw)?,
+        down,
         lowrank: lr,
         inject_rows: 0,
         up: dense(exec, map, &format!("{pfx}_up.weight"), hw, lr)?,
         up_hcmix: None,
         down_p42: None,
         up_p42: None,
-        inject: if inject {
-            Some(f32_or_q8_dt(
-                exec,
-                map,
-                &format!("{pfx}_inject.weight"),
-                vec![hc, hw],
-            )?)
-        } else {
-            None
-        },
+        inject,
     })
 }
 
@@ -315,9 +432,20 @@ pub(super) fn load_layer(
     let mixer = match c.blocks[li] {
         Qwen4ExpBlock::Gdn => {
             let hv = c.gdn_v_heads;
-            // a || b as one [2*v_heads, hidden] plane (delta_gate_ab's layout)
-            let mut ab_v = f32_vec(map, &format!("{p}.ssm_alpha.weight"), hv * h)?;
-            ab_v.extend(f32_vec(map, &format!("{p}.ssm_beta.weight"), hv * h)?);
+            // a || b as one [2*v_heads, hidden] plane (delta_gate_ab's layout);
+            // the fused export stores b first, and as Q8_0
+            let ba = format!("{p}.ssm_beta_alpha.weight");
+            let ab_v = if has(map, &ba) {
+                want_dims(map, &ba, &[h, 2 * hv])?;
+                let v = f32_or_q8_vec(map, &ba, 2 * hv * h)?;
+                let mut ab = v[hv * h..].to_vec();
+                ab.extend_from_slice(&v[..hv * h]);
+                ab
+            } else {
+                let mut ab = f32_vec(map, &format!("{p}.ssm_alpha.weight"), hv * h)?;
+                ab.extend(f32_vec(map, &format!("{p}.ssm_beta.weight"), hv * h)?);
+                ab
+            };
             // the converter stores -exp(A_log); the gate kernel wants that,
             // the raw plane is kept for the graph's own use
             let ssm_a = f32_vec(map, &format!("{p}.ssm_a"), hv)?;
@@ -327,21 +455,35 @@ pub(super) fn load_layer(
                 )));
             }
             let a_log: Vec<f32> = ssm_a.iter().map(|&a| (-a).ln()).collect();
+            let qkv_gate = format!("{p}.attn_qkv_gate.weight");
+            let (qkv, z) = if has(map, &qkv_gate) {
+                // [qkv | z] rows in one tensor
+                let (r_qkv, r_z) = (c.gdn_qkv_rows(), c.gdn_z_rows());
+                (
+                    dense_rows(exec, map, &qkv_gate, 0, r_qkv, h, r_qkv + r_z)?,
+                    dense_rows(exec, map, &qkv_gate, r_qkv, r_z, h, r_qkv + r_z)?,
+                )
+            } else {
+                (
+                    dense(
+                        exec,
+                        map,
+                        &format!("{p}.attn_qkv.weight"),
+                        c.gdn_qkv_rows(),
+                        h,
+                    )?,
+                    dense(
+                        exec,
+                        map,
+                        &format!("{p}.attn_gate.weight"),
+                        c.gdn_z_rows(),
+                        h,
+                    )?,
+                )
+            };
             MixerW::Gdn(GdnW {
-                qkv: dense(
-                    exec,
-                    map,
-                    &format!("{p}.attn_qkv.weight"),
-                    c.gdn_qkv_rows(),
-                    h,
-                )?,
-                z: dense(
-                    exec,
-                    map,
-                    &format!("{p}.attn_gate.weight"),
-                    c.gdn_z_rows(),
-                    h,
-                )?,
+                qkv,
+                z,
                 zqkv: None,
                 ab: super::load::dt(exec, ab_v, vec![2 * hv, h])?,
                 ab16: None,
@@ -679,6 +821,8 @@ pub(super) struct MtpWeights {
     /// One rms statistic over the whole 4-stream row - ungrouped, unlike
     /// every hyper-connection norm (ds4 reads it this way)
     pub hnorm: DeviceTensor,
+    /// the same weight as raw `w`, for the grouped (per-stream) reading
+    pub hnorm_raw: DeviceTensor,
     /// `nextn.hc_head_*`: the final mixer's shape, no inject
     pub head_mix: HcW,
 }
@@ -737,42 +881,57 @@ pub(super) fn load_mtp(
     let (info, bytes) = map
         .tensor_bytes(&name)
         .map_err(|e| unsupported(format!("{name}: {e}")))?;
-    let half_bytes = h / 32 * 34;
-    if info.ggml_type != GgmlType::Q8_0
-        || !h.is_multiple_of(32)
-        || bytes.len() != 2 * half_bytes * h
-    {
-        return Err(unsupported(format!(
-            "{name}: {:?} with {} bytes - want Q8_0 [{}, {h}]",
-            info.ggml_type,
-            bytes.len(),
-            2 * h
-        )));
-    }
-    let (mut be, mut bh) = (
-        Vec::with_capacity(half_bytes * h),
-        Vec::with_capacity(half_bytes * h),
-    );
-    for row in bytes.chunks_exact(2 * half_bytes) {
-        be.extend_from_slice(&row[..half_bytes]);
-        bh.extend_from_slice(&row[half_bytes..]);
-    }
-    let plane = |raw: &[u8]| -> Result<DensePlane, GpuModelError> {
-        let w = exec
-            .repack_q8_blocks(raw, vec![h, h])
-            .map_err(GpuModelError::from)?;
-        Ok(DensePlane::Kq {
-            w: QuantW::Q8(w),
-            in_dim: h,
-            out_dim: h,
-        })
+    let kq = |w| DensePlane::Kq {
+        w,
+        in_dim: h,
+        out_dim: h,
+    };
+    let (eh_e, eh_h) = if info.ggml_type == GgmlType::Q8_0 {
+        let half_bytes = h / 32 * 34;
+        if !h.is_multiple_of(32) || bytes.len() != 2 * half_bytes * h {
+            return Err(unsupported(format!(
+                "{name}: {} bytes - want Q8_0 [{}, {h}]",
+                bytes.len(),
+                2 * h
+            )));
+        }
+        let (mut be, mut bh) = (
+            Vec::with_capacity(half_bytes * h),
+            Vec::with_capacity(half_bytes * h),
+        );
+        for row in bytes.chunks_exact(2 * half_bytes) {
+            be.extend_from_slice(&row[..half_bytes]);
+            bh.extend_from_slice(&row[half_bytes..]);
+        }
+        let plane = |raw: &[u8]| -> Result<DensePlane, GpuModelError> {
+            let w = exec
+                .repack_q8_blocks(raw, vec![h, h])
+                .map_err(GpuModelError::from)?;
+            Ok(kq(QuantW::Q8(w)))
+        };
+        (plane(&be)?, plane(&bh)?)
+    } else {
+        // a k-quant head (the UD exports quantize the MTP block like the
+        // trunk): the two halves are superblock-aligned input bands
+        let mut bands = exec
+            .repack_kquant_bands(map, &name, 2)
+            .map_err(|e| unsupported(format!("{name}: {e}")))?;
+        let bh = bands.pop().expect("two bands");
+        let be = bands.pop().expect("two bands");
+        (kq(QuantW::Kq(be)), kq(QuantW::Kq(bh)))
     };
     Ok(MtpWeights {
         layer,
-        eh_e: plane(&be)?,
-        eh_h: plane(&bh)?,
+        eh_e,
+        eh_h,
         enorm: f32_dt(exec, map, &format!("blk.{li}.nextn.enorm.weight"), vec![h])?,
         hnorm: f32_dt(
+            exec,
+            map,
+            &format!("blk.{li}.nextn.hnorm.weight"),
+            vec![c.hc_width()],
+        )?,
+        hnorm_raw: f32_dt_m1(
             exec,
             map,
             &format!("blk.{li}.nextn.hnorm.weight"),

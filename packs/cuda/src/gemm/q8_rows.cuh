@@ -163,6 +163,252 @@ __global__ void pd_q8_0_gemv_rows_warp_kernel(
     }
 }
 
+// Planes of at least PD_Q8_XS_MIN_OUT rows, 1..256 chunks a row - the
+// lm_head class [2048 -> 248320], the q / GDN / hyper-connection / shared-
+// expert planes of a verify walk. The row-per-block and warp-per-row bodies
+// above re-read every token's activation row once per OUTPUT row from L2
+// (248K x NB x 8 KB for the lm_head; ~4x the batch-1 time at 16 tokens).
+// Here a block stages its NB tokens' activations in shared memory once and
+// its 8 warps walk `rpw` row pairs each, the next pair's weights loaded into
+// registers while this one computes.
+//
+// The float sequence is the batch-1 launcher's: rows of at most 64 chunks run
+// the warp-per-row body there, longer ones the 128-thread block body, and
+// both reduce the same way - group g is lanes 32g..32g+31 (the block body's
+// warp g), lane c of it accumulates chunk 32g + c and, past 128 chunks, chunk
+// 32g + c + 128 (`acc += sc * s`, from 0.0f), the group's 32 partials go
+// through the shuffle-down tree (16, 8, 4, 2, 1), and the groups fold
+// ascending from 0.0f. What changed is only how that runs:
+// - the 4 x NB trees of a row go through one butterfly transpose-reduce:
+//   each stage a lane keeps half its partials and adds its xor partner's
+//   copy of them, so after five stages it holds whole trees. Every add is a
+//   pair the shuffle-down tree adds (lanes L and L ^ 16, then L ^ 8, ...;
+//   which of the pair is "first" does not matter - an IEEE add commutes),
+//   so each tree is the shuffle tree's value bit for bit, in ~4 x 31 SEL /
+//   SHFL / FADD instead of 4 x NB x 10;
+// - the int8 -> f32 conversion of a lane's 16 weights is done once a row, not
+//   once a token (exact either way), which needs the registers 256 threads
+//   leave - at 512 the 128-register cap spilled and the compiler re-converted
+//   every weight for every token;
+// - two rows a warp share every activation load;
+// - the activation quads are rotated in shared memory (pd_x16_quad) so the
+//   float4 reads are conflict-free;
+// - the token group is grid x, the fastest-launched index: the blocks that
+//   read the same rows for different tokens run side by side, so every pass
+//   past the first finds the rows in L2 (16 tokens: lm_head 5000 -> 3260 us,
+//   q 198 -> 152; row groups first, the second pass came from DRAM).
+// GB10, 16 tokens, cold L2: q [2048 -> 8192] 279 -> 159 us, z [-> 4096]
+// 206 -> 119, hc up [256 -> 8192] 80 -> 51, lm_head 6009 -> 4961 us, ssm out
+// [4096 -> 2048] 177 -> 147 (byte floors 131 / 65 / 16 / 3959 / 65). Every
+// token lands on the batch-1 bits (gate: tests/gpu_q8_gemv_order.rs).
+//
+// The K-split twin (pd_q8_0_gemv_sk below) is this body over one split's span
+// of K: grid y is the split, each block's rows produce that span's partial,
+// and the row's last block folds the partials in ascending split order -
+// pd_q8_0_gemv_sk_kernel's arithmetic, whose 128 threads walk the span the
+// way the block body walks a row. `split` 1 is the plain twin.
+#define PD_Q8_XS_THREADS 256u
+template <uint32_t NB, uint32_t R, uint32_t CPL, bool SK>
+__global__ void __launch_bounds__(PD_Q8_XS_THREADS, 1) pd_q8_0_gemv_rows_xs_kernel(
+    const int8_t* __restrict__ data, const __half* __restrict__ scale,
+    const float* __restrict__ bias, const float* __restrict__ x, float* __restrict__ y,
+    float* __restrict__ partials, unsigned int* __restrict__ counters, uint32_t in_dim,
+    uint32_t out_dim, uint32_t split, uint32_t batch, uint32_t rpw) {
+    static_assert(NB == 4u || NB == 8u, "4 x NB trees: 16 or 32");
+    constexpr uint32_t NV = 4u * NB;   // a row's trees, [g * NB + t]
+    constexpr uint32_t LS = 32u / NV;  // lanes holding one finished tree
+    extern __shared__ __align__(16) float pd_q8xs_sm[];   // [NB][span], quads rotated
+    constexpr uint32_t W = PD_Q8_XS_THREADS / 32u;
+    const uint32_t lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
+    const uint32_t sp = SK ? blockIdx.z : 0u, t0 = blockIdx.x * NB;
+    const uint32_t nt = batch - t0 < NB ? batch - t0 : NB;
+    // this split's span of K, as pd_q8_0_gemv_sk_kernel cuts it (32-aligned);
+    // the whole row without SK
+    const uint32_t cs = SK ? (((in_dim >> 5) + split - 1u) / split) * 32u : in_dim;
+    const uint32_t k0 = sp * cs;
+    const uint32_t k1 = SK ? min(k0 + cs, in_dim) : in_dim;
+    const uint32_t nchunks = (k1 - k0) >> 4;
+    // R rows' weights in registers: lane c of group g holds the span's chunk
+    // 32g + c (and 32g + c + 128 at CPL 2)
+    auto load = [&](uint32_t o, int4 (&w)[R][4][CPL], float (&sc)[R][4][CPL]) {
+        #pragma unroll
+        for (uint32_t r = 0; r < R; ++r) {
+            const int8_t* row = data + (size_t)(o + r) * in_dim + k0;
+            const __half* srow = scale + (size_t)(o + r) * (in_dim >> 5) + (k0 >> 5);
+            #pragma unroll
+            for (uint32_t g = 0; g < 4u; ++g) {
+                #pragma unroll
+                for (uint32_t k = 0; k < CPL; ++k) {
+                    const uint32_t c = g * 32u + lane + 128u * k;
+                    if (c < nchunks && o + r < out_dim) {
+                        w[r][g][k] = *reinterpret_cast<const int4*>(row + c * 16u);
+                        sc[r][g][k] = __half2float(srow[(c * 16u) >> 5]);
+                    }
+                }
+            }
+        }
+    };
+    uint32_t o = blockIdx.y * (W * rpw * R) + warp * R;
+    int4 wn[R][4][CPL];
+    float sn[R][4][CPL];
+    load(o, wn, sn);   // weights, not chain data: ahead of the PDL wait
+    PD_PDL_ARM();   // the activations are chain data
+    if (SK) {
+        const uint32_t n4 = (k1 - k0) >> 2;
+        for (uint32_t i = threadIdx.x; i < nt * n4; i += PD_Q8_XS_THREADS) {
+            const uint32_t t = i / n4, f = t * cs + (i - t * n4) * 4u;
+            *reinterpret_cast<float4*>(pd_q8xs_sm + (f & ~15u) + pd_x16_quad(f >> 4, (f >> 2) & 3u)) =
+                *reinterpret_cast<const float4*>(x + (size_t)(t0 + t) * in_dim + k0 + (f - t * cs));
+        }
+    } else {   // the tokens' rows are contiguous: one linear sweep
+        for (uint32_t i = threadIdx.x * 4u; i < nt * in_dim; i += PD_Q8_XS_THREADS * 4u)
+            *reinterpret_cast<float4*>(pd_q8xs_sm + (i & ~15u) + pd_x16_quad(i >> 4, (i >> 2) & 3u)) =
+                *reinterpret_cast<const float4*>(x + (size_t)t0 * in_dim + i);
+    }
+    __syncthreads();
+    for (uint32_t rr = 0; rr < rpw; ++rr) {
+        if (o >= out_dim) break;   // warp-uniform
+        int4 wc[R][4][CPL];
+        float scr[R][4][CPL];
+        #pragma unroll
+        for (uint32_t r = 0; r < R; ++r) {
+            #pragma unroll
+            for (uint32_t g = 0; g < 4u; ++g) {
+                #pragma unroll
+                for (uint32_t k = 0; k < CPL; ++k) {
+                    wc[r][g][k] = wn[r][g][k];
+                    scr[r][g][k] = sn[r][g][k];
+                }
+            }
+        }
+        const uint32_t on = o + W * R;
+        if (rr + 1u < rpw) load(on, wn, sn);   // the next pair in flight
+        float a[R][NV];
+        #pragma unroll
+        for (uint32_t r = 0; r < R; ++r) {
+            #pragma unroll
+            for (uint32_t j = 0; j < NV; ++j) a[r][j] = 0.0f;
+        }
+        #pragma unroll
+        for (uint32_t g = 0; g < 4u; ++g) {
+            #pragma unroll
+            for (uint32_t k = 0; k < CPL; ++k) {
+                const uint32_t c = g * 32u + lane + 128u * k;
+                if (c < nchunks) {
+                    const uint32_t base = c * 16u;
+                    float wf[R][16];
+                    #pragma unroll
+                    for (uint32_t r = 0; r < R; ++r) {
+                        const int8_t* wb = reinterpret_cast<const int8_t*>(&wc[r][g][k]);
+                        #pragma unroll
+                        for (uint32_t i = 0; i < 16u; ++i) wf[r][i] = (float)wb[i];
+                    }
+                    #pragma unroll
+                    for (uint32_t t = 0; t < NB; ++t) {
+                        if (t < nt) {
+                            const uint32_t f = t * cs + base;   // this chunk's first float
+                            const float* xr = pd_q8xs_sm + f;
+                            const uint32_t ch = f >> 4;
+                            float4 x0 = *reinterpret_cast<const float4*>(xr + pd_x16_quad(ch, 0u));
+                            float4 x1 = *reinterpret_cast<const float4*>(xr + pd_x16_quad(ch, 1u));
+                            float4 x2 = *reinterpret_cast<const float4*>(xr + pd_x16_quad(ch, 2u));
+                            float4 x3 = *reinterpret_cast<const float4*>(xr + pd_x16_quad(ch, 3u));
+                            #pragma unroll
+                            for (uint32_t r = 0; r < R; ++r) {
+                                const float* wb = wf[r];
+                                float s = wb[0] * x0.x + wb[1] * x0.y + wb[2] * x0.z + wb[3] * x0.w
+                                        + wb[4] * x1.x + wb[5] * x1.y + wb[6] * x1.z + wb[7] * x1.w
+                                        + wb[8] * x2.x + wb[9] * x2.y + wb[10] * x2.z + wb[11] * x2.w
+                                        + wb[12] * x3.x + wb[13] * x3.y + wb[14] * x3.z + wb[15] * x3.w;
+                                a[r][g * NB + t] += scr[r][g][k] * s;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // the butterfly: entering stage st a lane holds NV >> st partials and
+        // keeps the half whose index bit matches its lane bit `off`; once one
+        // is left, the stages are plain pair sums both lanes of a pair hold
+        #pragma unroll
+        for (uint32_t r = 0; r < R; ++r) {
+            #pragma unroll
+            for (uint32_t st = 0; st < 5u; ++st) {
+                const uint32_t off = 16u >> st;
+                const uint32_t nv = NV >> st;
+                if (nv >= 2u) {
+                    const bool hi = (lane & off) != 0u;
+                    #pragma unroll
+                    for (uint32_t i = 0; i < nv / 2u; ++i) {
+                        const float lo_v = a[r][i], hi_v = a[r][i + nv / 2u];
+                        const float keep = hi ? hi_v : lo_v, send = hi ? lo_v : hi_v;
+                        a[r][i] = keep + __shfl_xor_sync(0xffffffffu, send, off);
+                    }
+                } else {
+                    a[r][0] = a[r][0] + __shfl_xor_sync(0xffffffffu, a[r][0], off);
+                }
+            }
+        }
+        // lanes LS * j hold tree j = g * NB + t: token t's groups sit NB * LS
+        // lanes apart, folded ascending from 0.0f as the batch-1 bodies do
+        #pragma unroll
+        for (uint32_t r = 0; r < R; ++r) {
+            const float tv = a[r][0];
+            const float g1 = __shfl_down_sync(0xffffffffu, tv, NB * LS);
+            const float g2 = __shfl_down_sync(0xffffffffu, tv, 2u * NB * LS);
+            const float g3 = __shfl_down_sync(0xffffffffu, tv, 3u * NB * LS);
+            float v = 0.0f;
+            v += tv;
+            v += g1;
+            v += g2;
+            v += g3;
+            const uint32_t t = lane / LS;
+            if (lane % LS == 0u && t < nt && o + r < out_dim) {
+                const size_t oi = (size_t)(t0 + t) * out_dim + o + r;
+                if (!SK) {
+                    if (bias) v += bias[o + r];
+                    y[oi] = v;
+                } else {
+                    partials[oi * split + sp] = v;
+                    __threadfence();
+                    const unsigned int prev = atomicAdd(&counters[oi], 1u);
+                    if (prev == split - 1u) {
+                        __threadfence();   // acquire (PD_LAST_BLOCK_FOLD)
+                        float sum = 0.0f;
+                        for (uint32_t q = 0; q < split; ++q) sum += __ldcg(&partials[oi * split + q]);
+                        if (bias) sum += bias[o + r];
+                        y[oi] = sum;
+                        counters[oi] = 0u;   // graph-replay safe: back to the initial state
+                    }
+                }
+            }
+        }
+        o = on;
+    }
+}
+// planes at least this wide take the staged-activation body: below it the
+// grid would not fill the die and the per-row bodies' re-reads stay cheap
+#define PD_Q8_XS_MIN_OUT 512u
+
+// one launch of the staged body (smem opt-in once per instance, to the
+// 96 KB every arm stays under)
+template <uint32_t NB, uint32_t R, uint32_t CPL, bool SK>
+static void pd_q8_rows_xs_go(dim3 grid, uint32_t smem, cudaStream_t st, const void* data,
+                             const void* scale, const void* bias, const void* x, void* y,
+                             void* partials, void* counters, uint32_t in_dim, uint32_t out_dim,
+                             uint32_t split, uint32_t batch, uint32_t rpw) {
+    static bool attr = false;
+    if (!attr) {
+        cudaFuncSetAttribute((const void*)pd_q8_0_gemv_rows_xs_kernel<NB, R, CPL, SK>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize, 98304);
+        attr = true;
+    }
+    pd_pdl_go(pd_q8_0_gemv_rows_xs_kernel<NB, R, CPL, SK>, grid, PD_Q8_XS_THREADS, smem, st,
+              (const int8_t*)data, (const __half*)scale, (const float*)bias, (const float*)x,
+              (float*)y, (float*)partials, (unsigned int*)counters, in_dim, out_dim, split,
+              batch, rpw);
+}
+
 PD_EXPORT
 int pd_q8_0_gemv_repacked_rows(const void* data, const void* scale, const void* bias,
                                const void* x, void* y, uint32_t in_dim, uint32_t out_dim,
@@ -176,6 +422,48 @@ int pd_q8_0_gemv_repacked_rows(const void* data, const void* scale, const void* 
     const uint32_t ny = (batch + nb - 1u) / nb;
     static const bool no_warp = pd_env("PADDOCK_Q8_NO_WARPROW") != nullptr;
     cudaStream_t st = (cudaStream_t)stream;
+    // planes of 1..256 chunks a row: the staged-activation body - the warp
+    // and block bodies' one float sequence (see its note), so it stands in
+    // for whichever the batch-1 launcher elected. From 5 tokens (4 on the
+    // lm_head class): at 2-4 the per-row bodies below are as fast (GB10,
+    // cold L2, 4 tokens: q [2048 -> 8192] 128 vs 149 us, z 83 vs 86, but the
+    // lm_head 2761 vs 2479), at 16 this body is ~1.2-2x faster everywhere.
+    const uint32_t nch = in_dim >> 4;
+    if ((batch >= 5u || (batch == 4u && out_dim >= 65536u)) && out_dim >= PD_Q8_XS_MIN_OUT &&
+        nch >= 1u && nch <= 256u &&
+        (in_dim & 15u) == 0u) {
+        static int sms = 0;   // the device the pack serves (single-device, as elsewhere)
+        if (sms == 0) {
+            int dev = 0;
+            cudaGetDevice(&dev);
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+            if (sms <= 0) sms = 48;
+        }
+        constexpr uint32_t W = PD_Q8_XS_THREADS / 32u;
+        // two passes over the weights per ~2 blocks an SM, at most 32 row
+        // groups a warp; 8 tokens a pass while 8 rows of activations fit in
+        // 64 KB (2048 wide), 4 past that
+        const uint32_t cpl = nch > 128u ? 2u : 1u;
+        const uint32_t r = cpl == 2u ? 1u : 2u;
+        const uint32_t nbx = (batch <= 4u || cpl == 2u) ? 4u : 8u;
+        const uint32_t nyx = (batch + nbx - 1u) / nbx;
+        uint32_t rpw = out_dim / (W * r * 2u * (uint32_t)sms);
+        rpw = rpw < 1u ? 1u : rpw > 32u ? 32u : rpw;
+        const uint32_t gx = (out_dim + W * r * rpw - 1u) / (W * r * rpw);
+        const uint32_t smem = nbx * in_dim * (uint32_t)sizeof(float);
+#define PD_Q8_ROWS_XS(NB, R, CPL)                                                           \
+        pd_q8_rows_xs_go<NB, R, CPL, false>(dim3(nyx, gx, 1u), smem, st, data, scale, bias, x, y, \
+                                     nullptr, nullptr, in_dim, out_dim, 1u, batch, rpw);
+        if (cpl == 2u) {
+            PD_Q8_ROWS_XS(4u, 1u, 2u)
+        } else if (nbx == 4u) {
+            PD_Q8_ROWS_XS(4u, 2u, 1u)
+        } else {
+            PD_Q8_ROWS_XS(8u, 2u, 1u)
+        }
+#undef PD_Q8_ROWS_XS
+        return pd_launch_status();
+    }
     if (!no_warp && (in_dim >> 4) <= 64u) {
 #define PD_Q8_ROWS_W(NB)                                                                    \
         pd_pdl_go(pd_q8_0_gemv_rows_warp_kernel<NB>, dim3((out_dim + 3u) / 4u, ny), threads, \
@@ -375,6 +663,32 @@ int pd_q8_0_gemv_sk(const void* data, const void* scale, const void* bias,
             (cudaStream_t)stream, (const int8_t*)data, (const __half*)scale,
             (const float*)bias, (const float*)x, (float*)y, (float*)partials,
             (unsigned int*)counters, in_dim, out_dim, split);
+        return pd_launch_status();
+    }
+    // five or more tokens, spans of up to 4096 values: the staged body over
+    // each split's span (see its note) - the per-row sibling below re-reads
+    // every token's span from L2 once per output row, ~130 MB a call for the
+    // 2 MB hc down plane at 16 tokens. GB10, cold L2, 16 tokens: [8192 ->
+    // 256] split 3 90 -> 58 us, [2048 -> 512] split 2 67 -> 35. Few rows, so
+    // a block walks several a warp to amortize its staged span.
+    // (8 tokens a pass only: at 4 the [10240 -> 320] plane's 3424-value spans
+    // ran 57 -> 67 us at 5 tokens)
+    if (batch >= 5u && 8u * cblocks * 32u * (uint32_t)sizeof(float) <= 98304u) {
+        const uint32_t cs = cblocks * 32u;
+        const uint32_t cpl = (cs >> 4) > 128u ? 2u : 1u;
+        const uint32_t nbx = 8u;
+        const uint32_t rpw = cpl == 2u ? 4u : 2u;
+        const uint32_t rows = (PD_Q8_XS_THREADS / 32u) * rpw;   // R = 1
+        const dim3 grid((batch + nbx - 1u) / nbx, (out_dim + rows - 1u) / rows, split);
+        const uint32_t smem = nbx * cs * (uint32_t)sizeof(float);
+        cudaStream_t st = (cudaStream_t)stream;
+        if (cpl == 2u) {
+            pd_q8_rows_xs_go<8u, 1u, 2u, true>(grid, smem, st, data, scale, bias, x, y, partials,
+                                               counters, in_dim, out_dim, split, batch, rpw);
+        } else {
+            pd_q8_rows_xs_go<8u, 1u, 1u, true>(grid, smem, st, data, scale, bias, x, y, partials,
+                                               counters, in_dim, out_dim, split, batch, rpw);
+        }
         return pd_launch_status();
     }
     // two or more tokens: the multi-token sibling, one weight read per span

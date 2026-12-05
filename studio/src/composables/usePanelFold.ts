@@ -1,5 +1,5 @@
-// The history pages' side panel (Reads, Tables, Masks): ONE fold for all
-// three, so moving between them never opens a panel the last page had folded,
+// The history pages' side panel (Reads, Tables, Masks, Faces): ONE fold for all
+// of them, so moving between them never opens a panel the last page had folded,
 // and known at once on every mount from the preferences the Studio loads
 // before it starts - never fetched per page, which showed the panel and then
 // folded it on each visit. The first fold any of them recorded wins (this

@@ -822,6 +822,164 @@ revision = "2026-10-07"
     size = 8513
 
 
+# Aleph Alpha's Kolibri 1.1: Kolibri 1 with sparse attention in its
+# full-attention layers, K / V shared between them and two dense lead layers.
+# Aleph Alpha publishes its own GGUFs (no community conversion needed, unlike
+# Kolibri 1); the CUDA lane is the laguna body's Kolibri flavor with the
+# selection kernels (pack slots 1015-1023). No llama.cpp release reads 1.1 yet
+# and Aleph Alpha's vLLM plugin serves it on compute capability 9.0 / 10.x
+# only, so the gate is the same-weights reference model.
+[[model]]
+id = "kolibri-1.1"
+# f16 on CUDA: the sparse layers store K / V NVFP4-rounded (the checkpoint's
+# trained class), exact in f16 and not in e4m3; the engine keeps f16 whatever
+# is asked
+kv_default = "f16"
+vendor = "Aleph Alpha"
+display = "Kolibri 1.1"
+family = "kolibri1"
+capability = ["chat", "reasoning", "tools"]
+license = "apache-2.0"
+revision = "2026-11-29"
+
+  [model.specs]
+  published_at = "2026-11-20"
+  published_source = "https://huggingface.co/Aleph-Alpha/Kolibri-1.1"
+  params = "75B total / 3.4B active"
+  context = "262K native; 262K default on CUDA"
+  homepage = "https://huggingface.co/Aleph-Alpha/Kolibri-1.1"
+  about = "Aleph Alpha's German-English mixture-of-experts reasoning model. Kolibri 1 with sparse attention: its global layers attend to each query's 2048 best keys (picked by a lightning indexer) plus its first 8 and last 128, several of them share one layer's keys and values, and the first two layers are dense. CUDA serves Aleph Alpha's own Q4_K_M or Q8_0 GGUF with f16 KV."
+  strengths = ["German and English", "Reasoning and tool calling", "Sparse long-context attention: decode keeps its speed as the context grows", "Small KV cache: 4 of its 10 global layers store keys and values"]
+  tradeoffs = ["45.5 GB download (Q8_0: 80 GB); plan for at least 64 GB of GPU or unified memory (Q8_0: 96 GB)", "Text only; no speculative decoder", "CUDA only for now"]
+
+  # Aleph Alpha's Q4_K_M (imatrix), the default on every CUDA card. On GB10
+  # (2026-11-29): decode 80 / 74 tok/s at 1.6K / 23.5K tokens, prompt
+  # processing 3.4K / 2.9K tok/s at 6K / 24K.
+  [[model.artifact]]
+  id = "q4"
+  kind = "weights"
+  format = "gguf"
+  label = "Compact"
+  quant = "Q4_K_M"
+  default = true
+  # The engine's own ledger at 262K x 4 on GB10 (2026-11-29): 49,216,668,798
+  # bytes held before the KV grant, less the 48.28 GB of weights below = 0.94
+  # GB of serving scratch (the selection's planes included); plus the 4 prefix
+  # checkpoints (0.17 GB at f16), the 178 MB by which the 40 sliding rings (66
+  # blocks a slot) exceed the window the shape prices them at, and the block
+  # summaries of the 3 KV sources an indexer reads (256 B a pool block, 0.10
+  # GB at that pool).
+  workspace = 1387115646
+
+  [model.artifact.source]
+  repo = "Aleph-Alpha/Kolibri-1.1-GGUF"
+  revision = "90116812a1669494a894b729e677ed75d6068320"
+  base_model = "Aleph-Alpha/Kolibri-1.1"
+  license = "apache-2.0"
+  license_url = "https://huggingface.co/Aleph-Alpha/Kolibri-1.1-GGUF/blob/90116812a1669494a894b729e677ed75d6068320/LICENSE"
+
+  [model.artifact.runtime]
+  backends = ["cuda"]
+  companions = []
+  default_max_ctx = 262144
+  default_max_batch = 4
+  default_spec = "off"
+
+  # weight_bytes is the device-resident count (the fused [q | k] and shared
+  # gate|up planes ride beside their splits), not the file size. KV: the 40
+  # sliding layers keep per-slot rings; of the 10 global layers only the 4
+  # that own their K / V (attention.kv_source_map) hold the paged pool.
+  [model.artifact.shape]
+  weight_bytes = 48275918848
+  kind = "generative"
+  vocab = 128000
+  max_ctx = 262144
+  nextn_bytes = 0
+  source = "measured"
+  kv_layers = [
+    { k_dim = 512, v_dim = 512, window = 513, count = 40 },
+    { k_dim = 512, v_dim = 512, count = 4 },
+  ]
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Aleph-Alpha/90116812a1669494a894b729e677ed75d6068320/Kolibri-1.1-GGUF/Kolibri-1.1-Q4_K_M.gguf"
+    dest = "Kolibri-1.1-GGUF/Kolibri-1.1-Q4_K_M.gguf"
+    sha256 = "ee511452dceb9171e9b2b7c2e585327dbf097b5852fdd2ffbdc4ee1223d1ab10"
+    size = 45508762048
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Aleph-Alpha/90116812a1669494a894b729e677ed75d6068320/Kolibri-1.1-GGUF/README.md"
+    dest = "Kolibri-1.1-GGUF/README.md"
+    sha256 = "69add319db3d08919fcb14ce83e682f321ef8f1348cd84277154f81c647c8ee8"
+    size = 124036
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Aleph-Alpha/90116812a1669494a894b729e677ed75d6068320/Kolibri-1.1-GGUF/LICENSE"
+    dest = "Kolibri-1.1-GGUF/LICENSE"
+    sha256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    size = 11358
+
+  # Aleph Alpha's Q8_0: every plane 8-bit, the closest to the BF16 evals. Not
+  # the default: on GB10 (2026-11-29) it decodes at ~0.7x the Q4_K_M (56.5 /
+  # 52.2 tok/s at 1.6K / 23.5K, the bytes ratio) and prompts at 2.9K / 2.5K
+  # tok/s at 2K / 13K, the experts on the int8-MMA sorted pair.
+  [[model.artifact]]
+  id = "q8"
+  kind = "weights"
+  format = "gguf"
+  label = "Full quality"
+  quant = "Q8_0"
+  default = false
+  # The engine's own ledger at 262K x 4 on GB10 (2026-11-29): 80,904,947,834
+  # bytes held before the KV grant, less the 79.95 GB of weights below = 0.96
+  # GB of serving scratch; plus the 4 prefix checkpoints (0.17 GB), the 178 MB
+  # of sliding-ring excess over the priced window and the block summaries
+  # (0.10 GB), as on the q4.
+  workspace = 1403893882
+
+  [model.artifact.source]
+  repo = "Aleph-Alpha/Kolibri-1.1-GGUF"
+  revision = "90116812a1669494a894b729e677ed75d6068320"
+  base_model = "Aleph-Alpha/Kolibri-1.1"
+  license = "apache-2.0"
+  license_url = "https://huggingface.co/Aleph-Alpha/Kolibri-1.1-GGUF/blob/90116812a1669494a894b729e677ed75d6068320/LICENSE"
+
+  [model.artifact.runtime]
+  backends = ["cuda"]
+  companions = []
+  default_max_ctx = 262144
+  default_max_batch = 4
+  default_spec = "off"
+
+  [model.artifact.shape]
+  weight_bytes = 79947419648
+  kind = "generative"
+  vocab = 128000
+  max_ctx = 262144
+  nextn_bytes = 0
+  source = "measured"
+  kv_layers = [
+    { k_dim = 512, v_dim = 512, window = 513, count = 40 },
+    { k_dim = 512, v_dim = 512, count = 4 },
+  ]
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Aleph-Alpha/90116812a1669494a894b729e677ed75d6068320/Kolibri-1.1-GGUF/Kolibri-1.1-Q8_0.gguf"
+    dest = "Kolibri-1.1-GGUF/Kolibri-1.1-Q8_0.gguf"
+    sha256 = "2125b48a86fddb2963aece33355bf30e5a7086d8b9273ed5c92573b28e4472ad"
+    size = 79952302528
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Aleph-Alpha/90116812a1669494a894b729e677ed75d6068320/Kolibri-1.1-GGUF/README.md"
+    dest = "Kolibri-1.1-GGUF/README.md"
+    sha256 = "69add319db3d08919fcb14ce83e682f321ef8f1348cd84277154f81c647c8ee8"
+    size = 124036
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Aleph-Alpha/90116812a1669494a894b729e677ed75d6068320/Kolibri-1.1-GGUF/LICENSE"
+    dest = "Kolibri-1.1-GGUF/LICENSE"
+    sha256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    size = 11358
 # NVIDIA's streaming speech recognizer, served from its own GGUF (Q8_0
 # projections as NVIDIA converted them; the file carries the vocabulary, the
 # prompt dictionary, the filterbank and the relative-position table). CUDA
@@ -4709,6 +4867,460 @@ revision = "2026-09-08"
 # with sha256 re-verified at upload; OpenMDW-1.1 requires the
 # agreement copy + origin notices in any distribution, so the repo's
 # LICENSE.md and README.md sit alongside the GGUF in the same R2 folder.
+
+[[model]]
+id = "qwen4-35b-a3b"
+# KV8 by default (the qwen4exp family default on CUDA)
+kv_default = "fp8_e4m3"
+# one MTP layer ships in both the GGUF and the FP8 checkpoint (mtp.*)
+mtp_in_file = true
+vendor = "Alibaba"
+display = "Qwen 4 35B A3B"
+family = "qwen4"
+capability = ["chat", "vision", "tools", "reasoning", "speculative"]
+license = "apache-2.0"
+revision = "2026-12-05"
+
+  [model.specs]
+  params = "35B · 3.8B active (+20.5B n-gram)"
+  context = "1M"
+  published_at = "2026-12-04"
+  published_source = "https://huggingface.co/Qwen/Qwen4-35B-A3B/commit/849378c8db0d4537b7c6731738147378729d8920"
+  homepage = "https://huggingface.co/Qwen/Qwen4-35B-A3B"
+  about = "Alibaba's first Qwen 4 model - a sparse mixture of experts that runs under 4B of itself per token, reads pictures, and thinks as long as you ask it to."
+  strengths = [
+    "Fast - 8 of 256 experts run per token, plus its own draft layer for extra decode speed",
+    "Reads pictures and screenshots · 1M context",
+    "Thinking effort per request (reasoning_effort: off, low, high, xhigh)",
+    "Agent work: tool calls, several at once",
+  ]
+  tradeoffs = [
+    "The 20.5B n-gram embedding (22 GB) is read from the file per token - keep the weights on fast local storage, not a network mount",
+    "60 GB download at full quality",
+    "Pictures only - the vendor's video input is not served yet",
+  ]
+
+  # unsloth's Q8_0 (Qwen ships no GGUF): two files, the second the n-gram
+  # table, which the engine reads from the mapped file rather than holding
+  # it on the device.
+  [[model.artifact]]
+  id = "q8"
+  kind = "weights"
+  format = "gguf"
+  label = "Full quality"
+  quant = "Q8_0"
+  default = true
+  # 256K for four sessions, the agent envelope: retrieval checked on the
+  # registry pull at 112K / 216K / 256K prompt tokens (needles at 20-85%
+  # depth, all found; 256K TTFT 106 s), ~56 GB of the box free once warm
+  runtime = { default_max_ctx = 262144, default_max_batch = 4 }
+
+  [model.artifact.source]
+  repo = "unsloth/Qwen4-35B-A3B-GGUF"
+  revision = "85a51187d937d87d799be9a10fa30732ee31432c"
+  base_model = "Qwen/Qwen4-35B-A3B"
+  license = "apache-2.0"
+  license_url = "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/85a51187d937d87d799be9a10fa30732ee31432c/LICENSE"
+
+  # weight_bytes: the engine's own count serving this file at 2048 x 1 on
+  # GB10 (device-resident; the n-gram table stays in the mapped file), the
+  # MTP layer included. KV: the 10 sparse-attention layers in the paged
+  # pool; the 30 Gated DeltaNet layers hold f32 recurrent state.
+  [model.artifact.shape]
+  weight_bytes = 37392130304
+  kind = "generative"
+  vocab = 248320
+  max_ctx = 1048576
+  nextn_bytes = 915168256
+  source = "measured"
+  kv_layers = [
+    { k_dim = 512, v_dim = 512, count = 10 },
+  ]
+
+    [model.artifact.shape.recurrent]
+    layers = 30
+    state_elems = 524288
+    conv_elems = 24576
+    conv_dim = 8192
+    elem_bytes = 4
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/unsloth/85a51187d937d87d799be9a10fa30732ee31432c/Qwen4-35B-A3B-GGUF/Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf"
+    dest = "Qwen4-35B-A3B-GGUF/Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf"
+    sha256 = "f39d36937454185d1b29cd90efba3a00ab83ff99e21dccd63df153948a8909f8"
+    size = 38232743776
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/unsloth/85a51187d937d87d799be9a10fa30732ee31432c/Qwen4-35B-A3B-GGUF/Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf"
+    dest = "Qwen4-35B-A3B-GGUF/Q8_0/Qwen4-35B-A3B-Q8_0-00002-of-00002.gguf"
+    sha256 = "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
+    size = 21760487616
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/unsloth/85a51187d937d87d799be9a10fa30732ee31432c/Qwen4-35B-A3B-GGUF/LICENSE"
+    dest = "Qwen4-35B-A3B-GGUF/LICENSE"
+    sha256 = "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
+    size = 11544
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/unsloth/85a51187d937d87d799be9a10fa30732ee31432c/Qwen4-35B-A3B-GGUF/README.md"
+    dest = "Qwen4-35B-A3B-GGUF/README.md"
+    sha256 = "5ef6b5573cbb545ac90f877ba31b7057e0f46b97324ee1c2352c3d7147578699"
+    size = 16223
+
+  # Qwen's own FP8 checkpoint: BF16 everywhere but the routed and MTP
+  # experts (e4m3, 128 x 128 block scales), served as it ships - W8A8 on
+  # FP8 tensor cores. Pictures ride the same BF16 tower as the GGUF.
+  [[model.artifact]]
+  id = "fp8"
+  kind = "weights"
+  format = "safetensors"
+  label = "FP8 (official)"
+  quant = "FP8-E4M3-B128"
+  # e4m3 x e4m3 mma.sync and the e4m3 converts are sm_89+
+  min_cc = [8, 9]
+
+  [model.artifact.runtime]
+  backends = ["cuda"]
+  checkpoint_dir = true
+  # same envelope and check as the Q8_0 (112K / 256K found; 256K TTFT 122 s)
+  default_max_ctx = 262144
+  default_max_batch = 4
+
+  [model.artifact.source]
+  repo = "Qwen/Qwen4-35B-A3B-FP8"
+  revision = "4d35041fcd017a5608bd83bb65388757919d029c"
+  base_model = "Qwen/Qwen4-35B-A3B"
+  license = "apache-2.0"
+  license_url = "https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/resolve/4d35041fcd017a5608bd83bb65388757919d029c/LICENSE"
+
+  # weight_bytes measured the same way as the Q8_0 above (the n-gram table
+  # again stays in the mapped files); nextn_bytes is the checkpoint's mtp.*
+  # tensors.
+  [model.artifact.shape]
+  weight_bytes = 43324580096
+  kind = "generative"
+  vocab = 248320
+  max_ctx = 1048576
+  nextn_bytes = 912139776
+  source = "measured"
+  kv_layers = [
+    { k_dim = 512, v_dim = 512, count = 10 },
+  ]
+
+    [model.artifact.shape.recurrent]
+    layers = 30
+    state_elems = 524288
+    conv_elems = 24576
+    conv_dim = 8192
+    elem_bytes = 4
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/model-00001-of-00033.safetensors"
+    dest = "Qwen4-35B-A3B-FP8/model-00001-of-00033.safetensors"
+    sha256 = "590b39795890b183ec2611a98426cb940769ab4ed0ec99d37c1483dc93250554"
+    size = 1920045114
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/model-00002-of-00033.safetensors"
+    dest = "Qwen4-35B-A3B-FP8/model-00002-of-00033.safetensors"
+    sha256 = "1b259768572b67f4d552398fd02d9392c6b97541473bcac720cdfd80357d8a0d"
+    size = 1920044992
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/model-00003-of-00033.safetensors"
+    dest = "Qwen4-35B-A3B-FP8/model-00003-of-00033.safetensors"
+    sha256 = "7232efe5ad1b509f5395b4161fb53de238432e35c72b0e97ff441ccac0840053"
+    size = 1920044992
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/model-00004-of-00033.safetensors"
+    dest = "Qwen4-35B-A3B-FP8/model-00004-of-00033.safetensors"
+    sha256 = "4edb8b804706f1c2c079846688cdeb317cbd71517e5f66626a48f4e31899f3ca"
+    size = 1920044992
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/model-00005-of-00033.safetensors"
+    dest = "Qwen4-35B-A3B-FP8/model-00005-of-00033.safetensors"
+    sha256 = "2f7cf2fbc45bb3a070e7a1fe06d351485a2ce24078a211986a6af3b68989aa1b"
+    size = 1920044992
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/model-00006-of-00033.safetensors"
+    dest = "Qwen4-35B-A3B-FP8/model-00006-of-00033.safetensors"
+    sha256 = "65b02d642526b9c88498b226e6fe268ad28013e8885ed325847d1e49e758376d"
+    size = 1920044992
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/model-00007-of-00033.safetensors"
+    dest = "Qwen4-35B-A3B-FP8/model-00007-of-00033.safetensors"
+    sha256 = "14c77631d60cf2bbcf18de77ed508943194b52a5653a3f1777d02fce7002f95f"
+    size = 1920044992
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/model-00008-of-00033.safetensors"
+    dest = "Qwen4-35B-A3B-FP8/model-00008-of-00033.safetensors"
+    sha256 = "0c1f67f91b7427f3302d025fb83e82e06664c39dec09d894b2ac0014b78611a3"
+    size = 1920044992
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/model-00009-of-00033.safetensors"
+    dest = "Qwen4-35B-A3B-FP8/model-00009-of-00033.safetensors"
+    sha256 = "f4e6292823969e6255073f9d4512ee1b9730ccf5514c1bbafc4beab2f39dbba6"
+    size = 1920045000
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/model-00010-of-00033.safetensors"
+    dest = "Qwen4-35B-A3B-FP8/model-00010-of-00033.safetensors"
+    sha256 = "25bca5d4e2298594af8968bea60b4ca6031c2d7f97aafb47b41636114c349d8d"
+    size = 1920045000
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/model-00011-of-00033.safetensors"
+    dest = "Qwen4-35B-A3B-FP8/model-00011-of-00033.safetensors"
+    sha256 = "dcf8a4a0de7b8ec037346419730efa457c6c9af816e0e1b7793c3e2f3612e3f8"
+    size = 1841239424
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/model-00012-of-00033.safetensors"
+    dest = "Qwen4-35B-A3B-FP8/model-00012-of-00033.safetensors"
+    sha256 = "0fe1c383327a46b88fb6d5b575b625a9bf25de4186c2944186655846d6c4eef0"
+    size = 1880020064
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/model-00013-of-00033.safetensors"
+    dest = "Qwen4-35B-A3B-FP8/model-00013-of-00033.safetensors"
+    sha256 = "1ccd75d58b0acbbcd293bf880ff22cd9410a2af8ae8cd0c3d7e506f57b085d8c"
+    size = 1611445048
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/model-00014-of-00033.safetensors"
+    dest = "Qwen4-35B-A3B-FP8/model-00014-of-00033.safetensors"
+    sha256 = "7fedd361d91743099116970af1618aed011337eab391bc9ea4910cb3a485fee5"
+    size = 1611445048
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/model-00015-of-00033.safetensors"
+    dest = "Qwen4-35B-A3B-FP8/model-00015-of-00033.safetensors"
+    sha256 = "1f701e139138ea97f8d78224f15a4238906cc8bdff7a636cf98e41159eabe6cb"
+    size = 1611445048
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/model-00016-of-00033.safetensors"
+    dest = "Qwen4-35B-A3B-FP8/model-00016-of-00033.safetensors"
+    sha256 = "994f5895c63e83e04094fe0d1de00d1952c5d9fcf1ed6a0aa8e2456e54868027"
+    size = 1611446584
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/model-00017-of-00033.safetensors"
+    dest = "Qwen4-35B-A3B-FP8/model-00017-of-00033.safetensors"
+    sha256 = "e18e5f4039ec4a64fa876679544cddde10a9391a229a42c3f49b73f7e825d5cf"
+    size = 1611513792
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/model-00018-of-00033.safetensors"
+    dest = "Qwen4-35B-A3B-FP8/model-00018-of-00033.safetensors"
+    sha256 = "c8064280afc7f6f5db62a0b440fab295143bbb733206c70c0fdcc9ba03f34d25"
+    size = 1611448120
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/model-00019-of-00033.safetensors"
+    dest = "Qwen4-35B-A3B-FP8/model-00019-of-00033.safetensors"
+    sha256 = "2638b74dec33c509cc40747582221690321afc7a137ad73e23e6b603033745da"
+    size = 1628225560
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/model-00020-of-00033.safetensors"
+    dest = "Qwen4-35B-A3B-FP8/model-00020-of-00033.safetensors"
+    sha256 = "a7a852d73d7f667ec5dc8134e905aefc481bcaf37c59be99cc637cd76f5a1274"
+    size = 1613611120
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/model-00021-of-00033.safetensors"
+    dest = "Qwen4-35B-A3B-FP8/model-00021-of-00033.safetensors"
+    sha256 = "b274bbd769a5336ae1d0349429d559f5d3856359be3bded0ae24b6801f055fb2"
+    size = 1615642608
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/model-00022-of-00033.safetensors"
+    dest = "Qwen4-35B-A3B-FP8/model-00022-of-00033.safetensors"
+    sha256 = "4688193b50b7c161d9eec8c54517f7daa780efce5e55b6d91b2943bc430de7f4"
+    size = 1611448120
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/model-00023-of-00033.safetensors"
+    dest = "Qwen4-35B-A3B-FP8/model-00023-of-00033.safetensors"
+    sha256 = "c0b41f8fdcea2908d02fb919d16251b13c7a8cb8e9ed0b474a5ec5dcf855f596"
+    size = 1611464648
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/model-00024-of-00033.safetensors"
+    dest = "Qwen4-35B-A3B-FP8/model-00024-of-00033.safetensors"
+    sha256 = "0f751896eeb14d9a1d2b1d5e06d5bcff6286ac2dd9c42c6f19a53184c0d1b1ab"
+    size = 1611448120
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/model-00025-of-00033.safetensors"
+    dest = "Qwen4-35B-A3B-FP8/model-00025-of-00033.safetensors"
+    sha256 = "1fcc83952a05816836530bce4eb7157a4205b88bb6f98a115b2b92c5ace8c9b9"
+    size = 1612496832
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/model-00026-of-00033.safetensors"
+    dest = "Qwen4-35B-A3B-FP8/model-00026-of-00033.safetensors"
+    sha256 = "eea002917b42fc5943672758014f188b0367834ae89e05c25703580045292891"
+    size = 1611448120
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/model-00027-of-00033.safetensors"
+    dest = "Qwen4-35B-A3B-FP8/model-00027-of-00033.safetensors"
+    sha256 = "99c8abd88da7007b948b3f247c7376b1fb57caf6cb2c6a47ccb68589f5820180"
+    size = 1682752024
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/model-00028-of-00033.safetensors"
+    dest = "Qwen4-35B-A3B-FP8/model-00028-of-00033.safetensors"
+    sha256 = "90df3470c7652c5e9afd5a9b31df9dc249fd0d5e08314d50fde5f8bda69f81f5"
+    size = 1613545432
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/model-00029-of-00033.safetensors"
+    dest = "Qwen4-35B-A3B-FP8/model-00029-of-00033.safetensors"
+    sha256 = "fb4b395a1b844972323c5d23963643b5a014373f0ed5ebe0f958e6bfdd0900f5"
+    size = 1611513808
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/model-00030-of-00033.safetensors"
+    dest = "Qwen4-35B-A3B-FP8/model-00030-of-00033.safetensors"
+    sha256 = "056888b2ef57e7e69a7ca0af343189f766272c7984835fb486ba40edae4ffe92"
+    size = 1611464648
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/model-00031-of-00033.safetensors"
+    dest = "Qwen4-35B-A3B-FP8/model-00031-of-00033.safetensors"
+    sha256 = "6385e3652e9c88b27815a6691cbae6fec1050d811df4241acfd972b3f8a62b13"
+    size = 2380878184
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/model-00032-of-00033.safetensors"
+    dest = "Qwen4-35B-A3B-FP8/model-00032-of-00033.safetensors"
+    sha256 = "7ad456cde15e2595153a58985c5fc7adc7173f0d848b1b80d83d8cb65d4c82b7"
+    size = 3983573400
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/model-00033-of-00033.safetensors"
+    dest = "Qwen4-35B-A3B-FP8/model-00033-of-00033.safetensors"
+    sha256 = "bce1b59b7063c104c42f02f646120f041233cf26f05ecaf59ad9e7207a96cc4c"
+    size = 1775814456
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/LICENSE"
+    dest = "Qwen4-35B-A3B-FP8/LICENSE"
+    sha256 = "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
+    size = 11544
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/README-tokenizer.md"
+    dest = "Qwen4-35B-A3B-FP8/README-tokenizer.md"
+    sha256 = "2470b1f6cfb53ba6315270c97cf290e8cd5458a491cc5cd5a47c64709428df75"
+    size = 7431
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/README.md"
+    dest = "Qwen4-35B-A3B-FP8/README.md"
+    sha256 = "7a4ed5c8ad13e436a5810869f8c093cbbc9df206b36ad4336f00bd07c1121b45"
+    size = 16354
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/config.json"
+    dest = "Qwen4-35B-A3B-FP8/config.json"
+    sha256 = "fd8c8182b75563f52bec557fabaa54b451dbb2a34ae80e2d641cf1c3ea51e70f"
+    size = 62190
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/generation_config.json"
+    dest = "Qwen4-35B-A3B-FP8/generation_config.json"
+    sha256 = "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"
+    size = 201
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/model.safetensors.index.json"
+    dest = "Qwen4-35B-A3B-FP8/model.safetensors.index.json"
+    sha256 = "2b2c439ee21216b63d9fb49fe214c37f527077f4b40454a34c6e87ced12c0d28"
+    size = 7340981
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/preprocessor_config.json"
+    dest = "Qwen4-35B-A3B-FP8/preprocessor_config.json"
+    sha256 = "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b"
+    size = 476
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/processor_config.json"
+    dest = "Qwen4-35B-A3B-FP8/processor_config.json"
+    sha256 = "7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af"
+    size = 132
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/tiktoken.model"
+    dest = "Qwen4-35B-A3B-FP8/tiktoken.model"
+    sha256 = "8dde380a6405e935f5de16a99eb61c824f3f814dd1ed298784c72babb7a03cdd"
+    size = 4579414
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/tokenizer_config.json"
+    dest = "Qwen4-35B-A3B-FP8/tokenizer_config.json"
+    sha256 = "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+    size = 7334
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/video_preprocessor_config.json"
+    dest = "Qwen4-35B-A3B-FP8/video_preprocessor_config.json"
+    sha256 = "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a"
+    size = 471
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/tokenizer-compat/chat_template.jinja"
+    dest = "Qwen4-35B-A3B-FP8/tokenizer-compat/chat_template.jinja"
+    sha256 = "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
+    size = 11897
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/tokenizer-compat/merges.txt"
+    dest = "Qwen4-35B-A3B-FP8/tokenizer-compat/merges.txt"
+    sha256 = "c816d8f77053cf52c4e3f7eca130460b3f6cc72c1eac31bb0251db38a86a75dd"
+    size = 3600846
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/tokenizer-compat/tokenizer.json"
+    dest = "Qwen4-35B-A3B-FP8/tokenizer-compat/tokenizer.json"
+    sha256 = "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+    size = 13305274
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/tokenizer-compat/tokenizer_config.json"
+    dest = "Qwen4-35B-A3B-FP8/tokenizer-compat/tokenizer_config.json"
+    sha256 = "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9"
+    size = 8645
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Qwen/4d35041fcd017a5608bd83bb65388757919d029c/Qwen4-35B-A3B-FP8/tokenizer-compat/vocab.json"
+    dest = "Qwen4-35B-A3B-FP8/tokenizer-compat/vocab.json"
+    sha256 = "af00aa80af1c7596b813f6f4123ffc70791aeafcf903f66dc5506cf8d93b7b42"
+    size = 6970804
+
+  [[model.artifact]]
+  id = "vision"
+  kind = "vision"
+  format = "gguf"
+  label = "Vision (image input)"
+  default = true
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/unsloth/85a51187d937d87d799be9a10fa30732ee31432c/Qwen4-35B-A3B-GGUF/mmproj-BF16.gguf"
+    dest = "Qwen4-35B-A3B-GGUF/mmproj-BF16.gguf"
+    sha256 = "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"
+    size = 902822144
 
 [[model]]
 id = "laguna-xs-2.1"
@@ -12092,6 +12704,921 @@ revision = "2026-10-07"
     dest = "sam3/README.md"
     sha256 = "1ac8a322aa4a797db79cbc334acee7c0cae8635032b71c7d5b23ae63a05f4bd5"
     size = 26038
+
+# Faces: detection, recognition and add-ons behind InsightFace Server's /v1
+# API (+ a camera WebSocket and RTSP monitors). UniFace's commercially usable
+# set - InsightFace's own weights are non-commercial - as our safetensors
+# cuts, one bundle: faces.json names every component. Every add-on ships in
+# the default download (user, 2026-11-30); each loads only when enabled. So do
+# the seven recognizers beside the default AdaFace IR-101 (2026-12-01), one
+# serving at a time. weight_bytes = device bytes of the heaviest choice
+# (LVFace-L, every add-on on); workspace = the measured activation peak over
+# load (a 64-face burst, all add-ons; LVFace-L's peak sits inside it). The
+# 2026-12-01 files (the manifest, the README, the recognizers) sit under a
+# dated prefix: R2 keys are immutable.
+[[model]]
+id = "uniface-faces"
+vendor = "UniFace"
+display = "Faces (UniFace set)"
+family = "faces"
+capability = ["faces"]
+license = "per-component"
+revision = "2026-12-01b"
+
+  [model.specs]
+  params = "34 nets, 0.5-1.2 GB on the GPU"
+  context = "Pictures up to 10 MB, camera frames over a WebSocket, RTSP cameras"
+  homepage = "https://github.com/yakhyo/uniface"
+  about = "Finds faces, turns each into an identity embedding and matches it against your own galleries - InsightFace Server's API, its SDK works unchanged. Watches cameras live (browser streams and RTSP) with tracking. Eight recognizers to choose from (AdaFace, LVFace, HyperFace). Optional add-ons: liveness, learned quality, age group and gender, eyes / glasses / mask, head pose, gaze, dense landmarks, a 3D face mesh - and passport / ID-card MRZ reading (photo or live camera, check digits and fields)."
+  strengths = [
+    "InsightFace Server's REST API and SDK, without InsightFace's non-commercial weights",
+    "Live camera streams and RTSP monitors with tracking and identity events",
+    "Every add-on and recognizer checked against its reference implementation",
+  ]
+  tradeoffs = [
+    "CUDA only for now",
+    "Weights are permissively licensed, but several training sets carry research-only terms",
+    "Race is never inferred (FairFace's race head is not served)",
+    "A gallery belongs to the recognizer it was made with - switching means enrolling again",
+  ]
+
+  [[model.artifact]]
+  id = "bundle"
+  kind = "weights"
+  format = "safetensors"
+  label = "Safetensors (UniFace set, our cuts)"
+  quant = "F32"
+  default = true
+  workspace = 2789212160
+
+  [model.artifact.source]
+  repo = "yakhyo/uniface"
+  base_model = "yakhyo/uniface"
+  license_url = "https://models.truespar.io/models/2026-12-01b/UniFace-Faces/README.md"
+  revision = "v4.3.0"
+  license = "per-component"
+
+  [model.artifact.runtime]
+  backends = ["cuda"]
+  checkpoint_dir = true
+  # one bundle: the detector, the recognizers and every add-on ride in it
+  companions = []
+
+  [model.artifact.shape]
+  weight_bytes = 1162295080
+  kind = "encoder"
+  vocab = 0
+  max_ctx = 32
+  nextn_bytes = 0
+  source = "measured"
+  kv_layers = []
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01b/UniFace-Faces/faces.json"
+    dest = "UniFace-Faces/faces.json"
+    sha256 = "50dd4801a842f698c12e00fa3d72569544471f037282272abdf86ce04162e779"
+    size = 8734
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01b/UniFace-Faces/README.md"
+    dest = "UniFace-Faces/README.md"
+    sha256 = "b1894f75f9701bcd18883a4b522bfea2926e5f9486328bfe81f34076c8a5c40c"
+    size = 3781
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01b/UniFace-Faces/ppocrv6-medium-det/LICENSE"
+    dest = "UniFace-Faces/ppocrv6-medium-det/LICENSE"
+    sha256 = "3840c5c0c61c294264d2dd77b8777be6ddd90121ef4e0e64abcd22edea581d6e"
+    size = 11376
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01b/UniFace-Faces/ppocrv6-medium-det/README.md"
+    dest = "UniFace-Faces/ppocrv6-medium-det/README.md"
+    sha256 = "cdba9f31531fe1a4ff1323a21d7cf671a7a042b23a788ffeb081d1845acccdb6"
+    size = 23399
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01b/UniFace-Faces/ppocrv6-medium-det/config.json"
+    dest = "UniFace-Faces/ppocrv6-medium-det/config.json"
+    sha256 = "3ea7e760f64255c152ba139e2f5f798303f7189b87c923cf498e2b2e830cadd3"
+    size = 2134
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01b/UniFace-Faces/ppocrv6-medium-det/model.safetensors"
+    dest = "UniFace-Faces/ppocrv6-medium-det/model.safetensors"
+    sha256 = "bd393266c02e1a680b1b34c301d5d0d81e6290440b7f8ab0f5d5032276b17eb1"
+    size = 88020412
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01b/UniFace-Faces/ppocrv6-medium-det/preprocessor_config.json"
+    dest = "UniFace-Faces/ppocrv6-medium-det/preprocessor_config.json"
+    sha256 = "74421569a28a78d417db320f9bc039ce0997a1defe2b35f259dfc74299c9f1ed"
+    size = 838
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01b/UniFace-Faces/ppocrv6-medium-det/provenance.json"
+    dest = "UniFace-Faces/ppocrv6-medium-det/provenance.json"
+    sha256 = "5cf3d2523e86096cc5dd47bd0a81fbbaa274b2c64735c271fe746fdf218536f9"
+    size = 446
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01b/UniFace-Faces/ppocrv6-medium-rec/LICENSE"
+    dest = "UniFace-Faces/ppocrv6-medium-rec/LICENSE"
+    sha256 = "3840c5c0c61c294264d2dd77b8777be6ddd90121ef4e0e64abcd22edea581d6e"
+    size = 11376
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01b/UniFace-Faces/ppocrv6-medium-rec/README.md"
+    dest = "UniFace-Faces/ppocrv6-medium-rec/README.md"
+    sha256 = "22d8205ebe83ec6423b658ce26d7780a551a68d6646b8ff30f55d2acb18a876b"
+    size = 23787
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01b/UniFace-Faces/ppocrv6-medium-rec/characters.txt"
+    dest = "UniFace-Faces/ppocrv6-medium-rec/characters.txt"
+    sha256 = "b5f2bfe2bdd9448429e3e82b51c789775d9b42f2403d082b00662eb77e401c5d"
+    size = 74947
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01b/UniFace-Faces/ppocrv6-medium-rec/config.json"
+    dest = "UniFace-Faces/ppocrv6-medium-rec/config.json"
+    sha256 = "aa5f351b4a7df95cc4953f013d53a6d44205f1bb0aee0ec7eb243d1d8fae1c27"
+    size = 1131
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01b/UniFace-Faces/ppocrv6-medium-rec/model.safetensors"
+    dest = "UniFace-Faces/ppocrv6-medium-rec/model.safetensors"
+    sha256 = "5f43c16f2a684b1d2284662178bdb604febd3d6bfdb5ca73828d08d0f7c0c3e9"
+    size = 76741720
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01b/UniFace-Faces/ppocrv6-medium-rec/preprocessor_config.json"
+    dest = "UniFace-Faces/ppocrv6-medium-rec/preprocessor_config.json"
+    sha256 = "2b24fa36f548893f26a931cf44f1a1a6b2b14ed7e2f8f8e28e6848801a8278db"
+    size = 206177
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01b/UniFace-Faces/ppocrv6-medium-rec/provenance.json"
+    dest = "UniFace-Faces/ppocrv6-medium-rec/provenance.json"
+    sha256 = "31f985a1fdd37bd874b3244d6814037364019649435063ef0df7981228ceb3bd"
+    size = 446
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/adaface-ir101-webface12m/LICENSE"
+    dest = "UniFace-Faces/adaface-ir101-webface12m/LICENSE"
+    sha256 = "95b6e493eb9dba27f2150304e790ae254bab18d1611f4d6e2ade28fa3a271583"
+    size = 1067
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/adaface-ir101-webface12m/README.md"
+    dest = "UniFace-Faces/adaface-ir101-webface12m/README.md"
+    sha256 = "8968dda62e80dc9036ec32cb34f9be166e3e183323188535f2d3e0fdfc83cfcb"
+    size = 2780
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/adaface-ir101-webface12m/model.safetensors"
+    dest = "UniFace-Faces/adaface-ir101-webface12m/model.safetensors"
+    sha256 = "2ea535a43877bd3de8091903935c783ce335be66a9f8917fae9a7a18ae4bbf56"
+    size = 260980552
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/adaface-ir101-webface12m/provenance.json"
+    dest = "UniFace-Faces/adaface-ir101-webface12m/provenance.json"
+    sha256 = "6b244f5cc4a3f9f832d09a449da44fde1dbc56f57e6666bde9aa1f56fab0a551"
+    size = 631
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01/UniFace-Faces/adaface-ir18-webface4m/LICENSE"
+    dest = "UniFace-Faces/adaface-ir18-webface4m/LICENSE"
+    sha256 = "95b6e493eb9dba27f2150304e790ae254bab18d1611f4d6e2ade28fa3a271583"
+    size = 1067
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01/UniFace-Faces/adaface-ir18-webface4m/README.md"
+    dest = "UniFace-Faces/adaface-ir18-webface4m/README.md"
+    sha256 = "ae07a3d00414da7cfa9d3226e207dcd4dff86b1482bc6de3bf6940907a0a1606"
+    size = 2772
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01/UniFace-Faces/adaface-ir18-webface4m/config.json"
+    dest = "UniFace-Faces/adaface-ir18-webface4m/config.json"
+    sha256 = "07f06ab0ddf4e3cfa731cbbc8aeb53a8be2c41025b903511d392a38905efc737"
+    size = 477
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01/UniFace-Faces/adaface-ir18-webface4m/model.safetensors"
+    dest = "UniFace-Faces/adaface-ir18-webface4m/model.safetensors"
+    sha256 = "3a416518b11ece107b43385fc3678aad1d4f2405fde9f58f0be7f530230e368b"
+    size = 96158576
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01/UniFace-Faces/adaface-ir18-webface4m/provenance.json"
+    dest = "UniFace-Faces/adaface-ir18-webface4m/provenance.json"
+    sha256 = "77203249be4465dc95df94888bd8f00d7121dd19f3383c6313a868d81df3c1f1"
+    size = 597
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01/UniFace-Faces/adaface-ir18-webface4m/wrapper.py"
+    dest = "UniFace-Faces/adaface-ir18-webface4m/wrapper.py"
+    sha256 = "8676246c47090203367d757bd610ced89e002a59eaef29cd4be39e19b7d5181e"
+    size = 766
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01/UniFace-Faces/adaface-ir50-webface4m/LICENSE"
+    dest = "UniFace-Faces/adaface-ir50-webface4m/LICENSE"
+    sha256 = "95b6e493eb9dba27f2150304e790ae254bab18d1611f4d6e2ade28fa3a271583"
+    size = 1067
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01/UniFace-Faces/adaface-ir50-webface4m/README.md"
+    dest = "UniFace-Faces/adaface-ir50-webface4m/README.md"
+    sha256 = "8233094a8c4af81879a5ef3976254c93ac27bc94163b6b874fd1bd51fe58e9f6"
+    size = 2772
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01/UniFace-Faces/adaface-ir50-webface4m/config.json"
+    dest = "UniFace-Faces/adaface-ir50-webface4m/config.json"
+    sha256 = "841539dd26373b631b2ab6907c9d7ba6885bf0ddce8dd74b32fd551e8b8307db"
+    size = 477
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01/UniFace-Faces/adaface-ir50-webface4m/model.safetensors"
+    dest = "UniFace-Faces/adaface-ir50-webface4m/model.safetensors"
+    sha256 = "da82e6e1dbe98ce23afb78283b858ad65e32484a2bac82e9adae298d04ff845d"
+    size = 174544600
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01/UniFace-Faces/adaface-ir50-webface4m/provenance.json"
+    dest = "UniFace-Faces/adaface-ir50-webface4m/provenance.json"
+    sha256 = "a169a4462dfe6d9decef2eb7332704c19fd646bad74229a8e46726ac06151de2"
+    size = 597
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01/UniFace-Faces/adaface-ir50-webface4m/wrapper.py"
+    dest = "UniFace-Faces/adaface-ir50-webface4m/wrapper.py"
+    sha256 = "8676246c47090203367d757bd610ced89e002a59eaef29cd4be39e19b7d5181e"
+    size = 766
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/ediffiqa-l/LICENSE"
+    dest = "UniFace-Faces/ediffiqa-l/LICENSE"
+    sha256 = "ec99f973766217e017f390cc940a34415a0ad03d78ff1552eb8b4921c21090b6"
+    size = 18935
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/ediffiqa-l/README.md"
+    dest = "UniFace-Faces/ediffiqa-l/README.md"
+    sha256 = "b93e6b81f0c69461197dd30d77a566fce9890f57de87f2789e63641033d3303c"
+    size = 1403
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/ediffiqa-l/model.safetensors"
+    dest = "UniFace-Faces/ediffiqa-l/model.safetensors"
+    sha256 = "3f0c104f869d9400360169778614e20afc56b0c418f54f866d26c53d0d2d2dab"
+    size = 263087940
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/ediffiqa-l/provenance.json"
+    dest = "UniFace-Faces/ediffiqa-l/provenance.json"
+    sha256 = "e52b051989483ea0e137bad9719d45ae26043c339bb019606666cd0bb4ab5fd0"
+    size = 8305
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/ediffiqa-m/LICENSE"
+    dest = "UniFace-Faces/ediffiqa-m/LICENSE"
+    sha256 = "ec99f973766217e017f390cc940a34415a0ad03d78ff1552eb8b4921c21090b6"
+    size = 18935
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/ediffiqa-m/README.md"
+    dest = "UniFace-Faces/ediffiqa-m/README.md"
+    sha256 = "b6c93faa304ab7097cd2aaaf379b3f3bff1772b719fa9179781ad57e9d000406"
+    size = 1404
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/ediffiqa-m/model.safetensors"
+    dest = "UniFace-Faces/ediffiqa-m/model.safetensors"
+    sha256 = "69a3d06d67e247bade8f96d51e71ee1ae2ef7e83a3bfabbef29ca929863703bf"
+    size = 176661940
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/ediffiqa-m/provenance.json"
+    dest = "UniFace-Faces/ediffiqa-m/provenance.json"
+    sha256 = "be0d627494a3550e94f42c84590faf23c85aaacb48cf9d8f66d53a8bc319d4dd"
+    size = 4498
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/ediffiqa-s/LICENSE"
+    dest = "UniFace-Faces/ediffiqa-s/LICENSE"
+    sha256 = "ec99f973766217e017f390cc940a34415a0ad03d78ff1552eb8b4921c21090b6"
+    size = 18935
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/ediffiqa-s/README.md"
+    dest = "UniFace-Faces/ediffiqa-s/README.md"
+    sha256 = "ec48cfea6cb6d89220d0a3e42b08f71d6d74dd7e2478d2d9752c354e0f214fc1"
+    size = 1403
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/ediffiqa-s/model.safetensors"
+    dest = "UniFace-Faces/ediffiqa-s/model.safetensors"
+    sha256 = "ed375aabab677c0169d293f7ffc7c3f1c84898fbf660804d5ff9f27fb520337f"
+    size = 98282668
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/ediffiqa-s/provenance.json"
+    dest = "UniFace-Faces/ediffiqa-s/provenance.json"
+    sha256 = "5c16df77f00bf0f7fe0c7f9912e58bf04a9abafd53775229272d271a3b8bbdba"
+    size = 2086
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/ediffiqa-t/LICENSE"
+    dest = "UniFace-Faces/ediffiqa-t/LICENSE"
+    sha256 = "9e5f1b3c610b9c2da5c313bf81d577a7d1acec686bdb0384edefa6df0f90cd94"
+    size = 18656
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/ediffiqa-t/model.safetensors"
+    dest = "UniFace-Faces/ediffiqa-t/model.safetensors"
+    sha256 = "b0a0a03f4e62edbced79691afc9476a8dd7b250e4b73b245abef8ff1d64a08b2"
+    size = 7019508
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/ediffiqa-t/provenance.json"
+    dest = "UniFace-Faces/ediffiqa-t/provenance.json"
+    sha256 = "b1df4b9b184d21869647ccd32cb0850eace86cfc04aef820abcb84127ca3a2ad"
+    size = 3907
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/face-landmarker-478/LICENSE"
+    dest = "UniFace-Faces/face-landmarker-478/LICENSE"
+    sha256 = "5be6cf80c710a3ec4fc2c269119b00ba714c58acb3cb1e0225a86e3d0c37084b"
+    size = 11353
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/face-landmarker-478/README.md"
+    dest = "UniFace-Faces/face-landmarker-478/README.md"
+    sha256 = "52307ecbcc74e864d1958699cbbe5429c04c4529addeb2b54a6c8dbd37a84392"
+    size = 929
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/face-landmarker-478/model.safetensors"
+    dest = "UniFace-Faces/face-landmarker-478/model.safetensors"
+    sha256 = "ed635daf05fc647dfc85f7346b6308ea5f2458d5203e8ce1a80ea704b60cfadf"
+    size = 4828616
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/face-landmarker-478/provenance.json"
+    dest = "UniFace-Faces/face-landmarker-478/provenance.json"
+    sha256 = "300bfa138a178d403f9d86293af403eed220feb53d27bef4ffedf5053acb3199"
+    size = 525
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/faceattribnet/LICENSE"
+    dest = "UniFace-Faces/faceattribnet/LICENSE"
+    sha256 = "1935f1927570e99e49d0f2f48b3d1e918c1a78d65d4d6f00e89c7c0bf9d4ddaf"
+    size = 1501
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/faceattribnet/README.md"
+    dest = "UniFace-Faces/faceattribnet/README.md"
+    sha256 = "86f3c6a0b5cf43b52d7897a4cca4fdaa140da043a595a75d41c5388b3e23ecaf"
+    size = 745
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/faceattribnet/model.safetensors"
+    dest = "UniFace-Faces/faceattribnet/model.safetensors"
+    sha256 = "15e0d429b617294815e605cad0e51b0bb663859a33b621e6d9e5d8c261247ad2"
+    size = 43391064
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/faceattribnet/provenance.json"
+    dest = "UniFace-Faces/faceattribnet/provenance.json"
+    sha256 = "6f4bbcd3cdedca3bc1c1b852914ac2d28ecdda773fc1bfc911725dfb125d357d"
+    size = 2633
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/facemesh-468/LICENSE"
+    dest = "UniFace-Faces/facemesh-468/LICENSE"
+    sha256 = "5be6cf80c710a3ec4fc2c269119b00ba714c58acb3cb1e0225a86e3d0c37084b"
+    size = 11353
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/facemesh-468/README.md"
+    dest = "UniFace-Faces/facemesh-468/README.md"
+    sha256 = "34b23038a831aaf1a39e0cec7b0b255e4dfe5c7c5c1d12164b45c8670592920d"
+    size = 918
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/facemesh-468/model.safetensors"
+    dest = "UniFace-Faces/facemesh-468/model.safetensors"
+    sha256 = "6e3de9e4763f46ab06a7a89950c7eb96c92dbc1cba8f588c50f6da1c2cd7d328"
+    size = 2428868
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/facemesh-468/provenance.json"
+    dest = "UniFace-Faces/facemesh-468/provenance.json"
+    sha256 = "e916b7b90e4e52784e54b6b24091e38a276bf42812a81014270a88801c056308"
+    size = 513
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/fairface-res34/LICENSE"
+    dest = "UniFace-Faces/fairface-res34/LICENSE"
+    sha256 = "467581cd8aa5941ec0d9c7dc47fd4908dbe17f5b72fe9e6eb21215b8132f703e"
+    size = 18960
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/fairface-res34/README.md"
+    dest = "UniFace-Faces/fairface-res34/README.md"
+    sha256 = "209e89e52c94c2200ca5c13ad9230b486f6c2e1081f9e2982f29ba84aff84681"
+    size = 1956
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/fairface-res34/model.safetensors"
+    dest = "UniFace-Faces/fairface-res34/model.safetensors"
+    sha256 = "f322343adf628cd413b3a9139a0785d9ec9c54a863e613a03be7b5da1cf6877e"
+    size = 85259920
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/fairface-res34/provenance.json"
+    dest = "UniFace-Faces/fairface-res34/provenance.json"
+    sha256 = "268edb8f0850ffb6b0c70fdfb2fdc98975f21089a6d232b9d6a5cefe7967d983"
+    size = 1962
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/gaze-mobilenetv2/LICENSE"
+    dest = "UniFace-Faces/gaze-mobilenetv2/LICENSE"
+    sha256 = "a4f7998feb5c90555daae4329db61caf7049e6b2706991dc1d9eb2a0923847ae"
+    size = 1080
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/gaze-mobilenetv2/README.md"
+    dest = "UniFace-Faces/gaze-mobilenetv2/README.md"
+    sha256 = "c70b5889ad709ba505c222791d8fd91db4eda59e22a3bed0ffebde9aedb2ad07"
+    size = 719
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/gaze-mobilenetv2/model.safetensors"
+    dest = "UniFace-Faces/gaze-mobilenetv2/model.safetensors"
+    sha256 = "65e48e32aef08e3f952fee8882196319c0f9500a338e159a7e275cff5fe96862"
+    size = 9979096
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/gaze-mobilenetv2/provenance.json"
+    dest = "UniFace-Faces/gaze-mobilenetv2/provenance.json"
+    sha256 = "cdc1634dec4f05af1296b2305afb65fa5d094741852a28ea5b7a31b76545564a"
+    size = 2856
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/gaze-mobileone-s0/LICENSE"
+    dest = "UniFace-Faces/gaze-mobileone-s0/LICENSE"
+    sha256 = "a4f7998feb5c90555daae4329db61caf7049e6b2706991dc1d9eb2a0923847ae"
+    size = 1080
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/gaze-mobileone-s0/README.md"
+    dest = "UniFace-Faces/gaze-mobileone-s0/README.md"
+    sha256 = "73ebb649448a5d89a03a1a84cca95d527c18568e8816cc8545414927b712b73f"
+    size = 747
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/gaze-mobileone-s0/model.safetensors"
+    dest = "UniFace-Faces/gaze-mobileone-s0/model.safetensors"
+    sha256 = "b6e4ec2efd52678f7c3a54a8af5bcd17dd43e3dccdf3e3507bb37c337c66af61"
+    size = 4960592
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/gaze-mobileone-s0/provenance.json"
+    dest = "UniFace-Faces/gaze-mobileone-s0/provenance.json"
+    sha256 = "e5609d2c1abf62bcf560c856182c52e833fba243faab8d91f4112d5b68b81670"
+    size = 486
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/gaze-resnet18/LICENSE"
+    dest = "UniFace-Faces/gaze-resnet18/LICENSE"
+    sha256 = "a4f7998feb5c90555daae4329db61caf7049e6b2706991dc1d9eb2a0923847ae"
+    size = 1080
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/gaze-resnet18/README.md"
+    dest = "UniFace-Faces/gaze-resnet18/README.md"
+    sha256 = "23df189beb260af83de4499f64fe5e31a636fcab361fc0c6d58edf997269f683"
+    size = 710
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/gaze-resnet18/model.safetensors"
+    dest = "UniFace-Faces/gaze-resnet18/model.safetensors"
+    sha256 = "a4a1dcafeeb4d967db5c214b046f3a3a935685a402342dacf822d28f168fa256"
+    size = 45123032
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/gaze-resnet18/provenance.json"
+    dest = "UniFace-Faces/gaze-resnet18/provenance.json"
+    sha256 = "af9bdbab2def09c64f8dc25b8e3baac580d10f003a0a00645db6e6a4e2a9440f"
+    size = 1279
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/gaze-resnet34/LICENSE"
+    dest = "UniFace-Faces/gaze-resnet34/LICENSE"
+    sha256 = "a4f7998feb5c90555daae4329db61caf7049e6b2706991dc1d9eb2a0923847ae"
+    size = 1080
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/gaze-resnet34/README.md"
+    dest = "UniFace-Faces/gaze-resnet34/README.md"
+    sha256 = "ba6515ab94b55bea5830b467e17688d72e712fecfc7240f8972480164cb5d268"
+    size = 710
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/gaze-resnet34/model.safetensors"
+    dest = "UniFace-Faces/gaze-resnet34/model.safetensors"
+    sha256 = "8d09b096c9bad90e49dae727de4b5194933507bb8ae621d33f5d5ca5ece4bfb6"
+    size = 85592568
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/gaze-resnet34/provenance.json"
+    dest = "UniFace-Faces/gaze-resnet34/provenance.json"
+    sha256 = "e2105497d42a12f493ecd27926771b383f011cf9eb0ce1873afe0fb5aad7d5e6"
+    size = 1903
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/gaze-resnet50/LICENSE"
+    dest = "UniFace-Faces/gaze-resnet50/LICENSE"
+    sha256 = "a4f7998feb5c90555daae4329db61caf7049e6b2706991dc1d9eb2a0923847ae"
+    size = 1080
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/gaze-resnet50/README.md"
+    dest = "UniFace-Faces/gaze-resnet50/README.md"
+    sha256 = "db1d033fdfb25a811236e73f3a04651bc49ecaf234259df244864f83c418d389"
+    size = 710
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/gaze-resnet50/model.safetensors"
+    dest = "UniFace-Faces/gaze-resnet50/model.safetensors"
+    sha256 = "69f09b51c3e16ce8b4244c9b31973172dd49474101515f0ae2798ca56ac12981"
+    size = 95744112
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/gaze-resnet50/provenance.json"
+    dest = "UniFace-Faces/gaze-resnet50/provenance.json"
+    sha256 = "69ec1455608a0ff13f4c237ae6068df8e280baf7319bfe7ae83fb423c68afa00"
+    size = 2575
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/headpose-mobilenetv2/LICENSE"
+    dest = "UniFace-Faces/headpose-mobilenetv2/LICENSE"
+    sha256 = "a4f7998feb5c90555daae4329db61caf7049e6b2706991dc1d9eb2a0923847ae"
+    size = 1080
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/headpose-mobilenetv2/README.md"
+    dest = "UniFace-Faces/headpose-mobilenetv2/README.md"
+    sha256 = "7744bf02a0ea322caccddd77015bfb6c2f1c2efa89f2db02ddce5559a902965e"
+    size = 856
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/headpose-mobilenetv2/model.safetensors"
+    dest = "UniFace-Faces/headpose-mobilenetv2/model.safetensors"
+    sha256 = "e678bc69b6f4cb9ccc22f254258be12589b262c77f7cd9171d42bc3b4b76cac4"
+    size = 9087232
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/headpose-mobilenetv2/provenance.json"
+    dest = "UniFace-Faces/headpose-mobilenetv2/provenance.json"
+    sha256 = "91fd50639cc97d370d4470fe010d1d82ebac8aad924ab62f7f5bb69400e3c38d"
+    size = 2861
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/headpose-mobilenetv3-large/LICENSE"
+    dest = "UniFace-Faces/headpose-mobilenetv3-large/LICENSE"
+    sha256 = "a4f7998feb5c90555daae4329db61caf7049e6b2706991dc1d9eb2a0923847ae"
+    size = 1080
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/headpose-mobilenetv3-large/README.md"
+    dest = "UniFace-Faces/headpose-mobilenetv3-large/README.md"
+    sha256 = "c37ed608283f310997bc4df24ca252d4fee6e8742241e59f1c62f6329828c89b"
+    size = 874
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/headpose-mobilenetv3-large/model.safetensors"
+    dest = "UniFace-Faces/headpose-mobilenetv3-large/model.safetensors"
+    sha256 = "8d4e745c01d298c8ae52c7d1f9443b57f96692ab831cf9835b3fba6f876ad9ae"
+    size = 16962144
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/headpose-mobilenetv3-large/provenance.json"
+    dest = "UniFace-Faces/headpose-mobilenetv3-large/provenance.json"
+    sha256 = "52874da358fc86fe934a1c2f44057395891c978d72d730e9386e06d79ecb06e1"
+    size = 2669
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/headpose-mobilenetv3-small/LICENSE"
+    dest = "UniFace-Faces/headpose-mobilenetv3-small/LICENSE"
+    sha256 = "a4f7998feb5c90555daae4329db61caf7049e6b2706991dc1d9eb2a0923847ae"
+    size = 1080
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/headpose-mobilenetv3-small/README.md"
+    dest = "UniFace-Faces/headpose-mobilenetv3-small/README.md"
+    sha256 = "ae866e33e598a6fc9b8376c333b28c40f36c15973bd514ac800ce5438f2a3f2b"
+    size = 874
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/headpose-mobilenetv3-small/model.safetensors"
+    dest = "UniFace-Faces/headpose-mobilenetv3-small/model.safetensors"
+    sha256 = "cd2d1526b24f3074b2cde55cde920f308787e55485348e1d35fc5a90ec11a62f"
+    size = 6164392
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/headpose-mobilenetv3-small/provenance.json"
+    dest = "UniFace-Faces/headpose-mobilenetv3-small/provenance.json"
+    sha256 = "e64d6beb494422270d7ddbc3efbc7666a8e6978c1ec0e92944aa1a803e11a85d"
+    size = 2093
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/headpose-resnet18/LICENSE"
+    dest = "UniFace-Faces/headpose-resnet18/LICENSE"
+    sha256 = "a4f7998feb5c90555daae4329db61caf7049e6b2706991dc1d9eb2a0923847ae"
+    size = 1080
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/headpose-resnet18/README.md"
+    dest = "UniFace-Faces/headpose-resnet18/README.md"
+    sha256 = "e8a801b16925256b1f03b2f14a7782cd57160435853091e0a1f882fb457257ea"
+    size = 847
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/headpose-resnet18/model.safetensors"
+    dest = "UniFace-Faces/headpose-resnet18/model.safetensors"
+    sha256 = "004b883ff6c46b19bc9d256bf45cb4d2cc63e030c7eb74d9b5b99742ef02b5ce"
+    size = 44765808
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/headpose-resnet18/provenance.json"
+    dest = "UniFace-Faces/headpose-resnet18/provenance.json"
+    sha256 = "0a0ce1f390a4ae1283f2130ba4475aad5c4875eb455b64fc80afb709683ae735"
+    size = 1284
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/headpose-resnet34/LICENSE"
+    dest = "UniFace-Faces/headpose-resnet34/LICENSE"
+    sha256 = "a4f7998feb5c90555daae4329db61caf7049e6b2706991dc1d9eb2a0923847ae"
+    size = 1080
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/headpose-resnet34/README.md"
+    dest = "UniFace-Faces/headpose-resnet34/README.md"
+    sha256 = "d2b72a88a91257773153f6e651696ae3c615b2ad8c4c2d5075dbba4dec41457e"
+    size = 847
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/headpose-resnet34/model.safetensors"
+    dest = "UniFace-Faces/headpose-resnet34/model.safetensors"
+    sha256 = "1fe4d3d3c1959483347de3935855cc3250e5a2d9025e4a8eb65957a58f04eff0"
+    size = 85235320
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/headpose-resnet34/provenance.json"
+    dest = "UniFace-Faces/headpose-resnet34/provenance.json"
+    sha256 = "b572f8373071adbcad4aacdeda7774ed4955b64e79d3800297c991aee135af0e"
+    size = 1908
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/headpose-resnet50/LICENSE"
+    dest = "UniFace-Faces/headpose-resnet50/LICENSE"
+    sha256 = "a4f7998feb5c90555daae4329db61caf7049e6b2706991dc1d9eb2a0923847ae"
+    size = 1080
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/headpose-resnet50/README.md"
+    dest = "UniFace-Faces/headpose-resnet50/README.md"
+    sha256 = "ecb8ebcef26434369541b06d3c041c6dc972809a6e3ea17c2953b272ea12e220"
+    size = 847
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/headpose-resnet50/model.safetensors"
+    dest = "UniFace-Faces/headpose-resnet50/model.safetensors"
+    sha256 = "e589958583418fefef14d3ce7d05268169d7f527ab66360b9690ca972e52b6f6"
+    size = 94317712
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/headpose-resnet50/provenance.json"
+    dest = "UniFace-Faces/headpose-resnet50/provenance.json"
+    sha256 = "e3465ed23900501ba6102a0086bd7f4cea4ab4a25de5ffb33874b74fd44410af"
+    size = 2580
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01/UniFace-Faces/hyperface-50k-stylegan/LICENSE"
+    dest = "UniFace-Faces/hyperface-50k-stylegan/LICENSE"
+    sha256 = "0a2f430f22615cb61cc533c1ca7d9f5bd59df93dba7a141bb428a413451403a5"
+    size = 1105
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01/UniFace-Faces/hyperface-50k-stylegan/README.md"
+    dest = "UniFace-Faces/hyperface-50k-stylegan/README.md"
+    sha256 = "ea7c674431f7f85703535132b9dd1f6e4d2a2658a61086b80db47f34d0ec4ce8"
+    size = 6886
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01/UniFace-Faces/hyperface-50k-stylegan/model.safetensors"
+    dest = "UniFace-Faces/hyperface-50k-stylegan/model.safetensors"
+    sha256 = "4d83159b082ec866d0c3460ad049e25c0268ee0e69b1a45000e209c4f12e9684"
+    size = 174534336
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01/UniFace-Faces/hyperface-50k-stylegan/provenance.json"
+    dest = "UniFace-Faces/hyperface-50k-stylegan/provenance.json"
+    sha256 = "a4e25b728c5a94e25432a599b76e7c941c4afc03b99827f353d2acf1fdd33451"
+    size = 4643
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01/UniFace-Faces/lvface-b-glint360k/LICENSE"
+    dest = "UniFace-Faces/lvface-b-glint360k/LICENSE"
+    sha256 = "cf2f3c9a3a5bb0f0b76f5e7af18ce97bbff64601cc9041c9951587ff644d10b0"
+    size = 1092
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01/UniFace-Faces/lvface-b-glint360k/model.safetensors"
+    dest = "UniFace-Faces/lvface-b-glint360k/model.safetensors"
+    sha256 = "cf607c9164f1262a7eedbd06550e225a5d8b94a8367ce8b72e998adea6ba99c6"
+    size = 455366048
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01/UniFace-Faces/lvface-b-glint360k/provenance.json"
+    dest = "UniFace-Faces/lvface-b-glint360k/provenance.json"
+    sha256 = "1c39acf4c0060b45c6fb23fdc8c6b22383cfdc3e4239925f82708ee5b29bd01c"
+    size = 629
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01/UniFace-Faces/lvface-l-glint360k/LICENSE"
+    dest = "UniFace-Faces/lvface-l-glint360k/LICENSE"
+    sha256 = "cf2f3c9a3a5bb0f0b76f5e7af18ce97bbff64601cc9041c9951587ff644d10b0"
+    size = 1092
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01/UniFace-Faces/lvface-l-glint360k/model.safetensors"
+    dest = "UniFace-Faces/lvface-l-glint360k/model.safetensors"
+    sha256 = "bb9ba48c9fc20a8f9f98209fe7bce3e4a12be58f9b5cbeedbb9f4b337de179de"
+    size = 1022770720
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01/UniFace-Faces/lvface-l-glint360k/provenance.json"
+    dest = "UniFace-Faces/lvface-l-glint360k/provenance.json"
+    sha256 = "017fbca3f399209f3493a017c19ba168bbdbc48144dba5f299963c7891ec2f38"
+    size = 629
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01/UniFace-Faces/lvface-s-glint360k/LICENSE"
+    dest = "UniFace-Faces/lvface-s-glint360k/LICENSE"
+    sha256 = "cf2f3c9a3a5bb0f0b76f5e7af18ce97bbff64601cc9041c9951587ff644d10b0"
+    size = 1092
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01/UniFace-Faces/lvface-s-glint360k/model.safetensors"
+    dest = "UniFace-Faces/lvface-s-glint360k/model.safetensors"
+    sha256 = "b9ede19d77878b7a5e23a7282e012dd7ed7521c5694df11f45cd6059c61ae1c8"
+    size = 304112856
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01/UniFace-Faces/lvface-s-glint360k/provenance.json"
+    dest = "UniFace-Faces/lvface-s-glint360k/provenance.json"
+    sha256 = "34ae394fb5b5cebf1603e455e86bf1c158106a88398fcec2e418e9badfbd106e"
+    size = 629
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01/UniFace-Faces/lvface-t-glint360k/LICENSE"
+    dest = "UniFace-Faces/lvface-t-glint360k/LICENSE"
+    sha256 = "cf2f3c9a3a5bb0f0b76f5e7af18ce97bbff64601cc9041c9951587ff644d10b0"
+    size = 1092
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01/UniFace-Faces/lvface-t-glint360k/model.safetensors"
+    dest = "UniFace-Faces/lvface-t-glint360k/model.safetensors"
+    sha256 = "b914c6200403f1eeefaa930c51a2c50f83bffde9f817d10bffc7515d0207c704"
+    size = 76569616
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/2026-12-01/UniFace-Faces/lvface-t-glint360k/provenance.json"
+    dest = "UniFace-Faces/lvface-t-glint360k/provenance.json"
+    sha256 = "a0801cd31b9c508beaaccfeb69f6c1aeadf74b082de4306a0d6466311c1baacb"
+    size = 629
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/minifasnet-v1se/LICENSE"
+    dest = "UniFace-Faces/minifasnet-v1se/LICENSE"
+    sha256 = "daf94bf1dc9cc5700fe5af2c7c0cbd1836e70d509ed78fd0bebef7432edee6fb"
+    size = 11340
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/minifasnet-v1se/model.safetensors"
+    dest = "UniFace-Faces/minifasnet-v1se/model.safetensors"
+    sha256 = "6a1ff2900d837b6e0892fcc228cea1383bc33f39e9e3daaa0312979b5982edea"
+    size = 1808176
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/minifasnet-v1se/provenance.json"
+    dest = "UniFace-Faces/minifasnet-v1se/provenance.json"
+    sha256 = "2dd53682f6ade17de9cf800ffa3a25de4eb790eeca53611ffd2c2bc8d3ca2072"
+    size = 3725
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/minifasnet-v2/LICENSE"
+    dest = "UniFace-Faces/minifasnet-v2/LICENSE"
+    sha256 = "daf94bf1dc9cc5700fe5af2c7c0cbd1836e70d509ed78fd0bebef7432edee6fb"
+    size = 11340
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/minifasnet-v2/model.safetensors"
+    dest = "UniFace-Faces/minifasnet-v2/model.safetensors"
+    sha256 = "ae6c53e1dc774552cf7fc4f36e2ade38c48f0bc0a2c42ca993d237ccb2c86ba9"
+    size = 1806568
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/minifasnet-v2/provenance.json"
+    dest = "UniFace-Faces/minifasnet-v2/provenance.json"
+    sha256 = "e772a3dd050c9615639c78ef14f0912e3aa4aa6b9b7a9b97a1850278c620b34a"
+    size = 3345
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/pipnet-r18-300w-celeba-68/LICENSE"
+    dest = "UniFace-Faces/pipnet-r18-300w-celeba-68/LICENSE"
+    sha256 = "37e54324cba599bf7e537234caed318e15ee54abe75cff62416ccb05012ac9e6"
+    size = 1080
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/pipnet-r18-300w-celeba-68/README.md"
+    dest = "UniFace-Faces/pipnet-r18-300w-celeba-68/README.md"
+    sha256 = "a67388c7a95e392e8dfb4813444896b8847575329d9ca6a7636378dc0c893716"
+    size = 1133
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/pipnet-r18-300w-celeba-68/model.safetensors"
+    dest = "UniFace-Faces/pipnet-r18-300w-celeba-68/model.safetensors"
+    sha256 = "1dce0d03c2c1bc817e8ff497bc0ffaae20924b326b4366f47f9dbeec9820621c"
+    size = 47963528
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/pipnet-r18-300w-celeba-68/pipnet.safetensors"
+    dest = "UniFace-Faces/pipnet-r18-300w-celeba-68/pipnet.safetensors"
+    sha256 = "32576824fa8af6aa7ec5888b2d433b292ae769921303197adb95969095e99c71"
+    size = 24640
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/pipnet-r18-300w-celeba-68/provenance.json"
+    dest = "UniFace-Faces/pipnet-r18-300w-celeba-68/provenance.json"
+    sha256 = "2d48fad27c11377131c0a20aea87e6bcbd98315f53ad72952bf507fbac5c2c83"
+    size = 1655
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/pipnet-r18-wflw-98/LICENSE"
+    dest = "UniFace-Faces/pipnet-r18-wflw-98/LICENSE"
+    sha256 = "37e54324cba599bf7e537234caed318e15ee54abe75cff62416ccb05012ac9e6"
+    size = 1080
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/pipnet-r18-wflw-98/README.md"
+    dest = "UniFace-Faces/pipnet-r18-wflw-98/README.md"
+    sha256 = "16e99ca0d9eb29afadd14368edc6aa4398be392719bca62a59a9cc1f8f2e25a7"
+    size = 1093
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/pipnet-r18-wflw-98/model.safetensors"
+    dest = "UniFace-Faces/pipnet-r18-wflw-98/model.safetensors"
+    sha256 = "2a9db66ed3c454762b2e8f87e8d71d2df141d3a0f1fbb0f63a000e12c043f7dc"
+    size = 49379408
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/pipnet-r18-wflw-98/pipnet.safetensors"
+    dest = "UniFace-Faces/pipnet-r18-wflw-98/pipnet.safetensors"
+    sha256 = "bb663d629343be553d83401f3fbc5967c62890c556f6ec72944348698a8a18db"
+    size = 27600
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/pipnet-r18-wflw-98/provenance.json"
+    dest = "UniFace-Faces/pipnet-r18-wflw-98/provenance.json"
+    sha256 = "3f85a8b446ab2e4f6ba9795749a4f0ac7dff574d97b3b85108107a1274aefeb0"
+    size = 1628
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/retinaface-mnet-v2/LICENSE"
+    dest = "UniFace-Faces/retinaface-mnet-v2/LICENSE"
+    sha256 = "a4f7998feb5c90555daae4329db61caf7049e6b2706991dc1d9eb2a0923847ae"
+    size = 1080
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/retinaface-mnet-v2/model.safetensors"
+    dest = "UniFace-Faces/retinaface-mnet-v2/model.safetensors"
+    sha256 = "c62175d5127297d767981e43d91ec3609b39fd7928417fcc674a5e4cd32be2d5"
+    size = 12696848
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/UniFace-Faces/retinaface-mnet-v2/provenance.json"
+    dest = "UniFace-Faces/retinaface-mnet-v2/provenance.json"
+    sha256 = "3299924ba2b7a72e2dd6b8c52c28d7310ce08005003c72900207e9a8316e9fc8"
+    size = 3859
+
 
 # -- geospatial (dense prediction) ---------------------------------------------
 # TIC Forestry v1 (The Intelligence Company): a DINOv3 ViT-L/16 backbone

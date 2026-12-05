@@ -231,7 +231,9 @@ impl Dialect {
             // render pre-opened it (crate::muse::PREOPEN, the g4_preopen
             // pattern), in which case the turn starts inside the reasoning body
             Dialect::MuseChannel => prompt.ends_with(crate::muse::PREOPEN),
-            _ => prompt.ends_with("<think>\n"),
+            // Qwen3.x pre-opens `<think>\n`, Qwen4 a bare `<think>` (its
+            // thinking-off prompt pre-closes `<think></think>`)
+            _ => prompt.ends_with("<think>\n") || prompt.ends_with("<think>"),
         }
     }
 
@@ -372,6 +374,13 @@ impl Dialect {
             // handler preserves exactly these four (plus the think pair,
             // which never sits inside a call here).
             Dialect::MiniCpmXml => &[MINICPM_FUNC, "</function>", "<param", "</param>"],
+            // Qwen4's `<tool_call>` / `</tool_call>` are CONTROL tokens (Qwen3.x
+            // ships them as plain added tokens, where naming them changes
+            // nothing). Refused, the grammar could only close a call by
+            // spelling `</tool_call>` out of text fragments the model never
+            // writes (`tool` at logprob -20, measured) - and after that
+            // off-distribution close it ran on past the turn's end.
+            Dialect::QwenXml => &["<tool_call>", "</tool_call>"],
             // gemma4's call markers and its string delimiter are specials
             Dialect::GemmaChannel => &[
                 crate::gemma_tools::CALL,
@@ -1204,6 +1213,11 @@ mod tests {
         assert!(
             !Dialect::for_arch("qwen4exp")
                 .thinking_open("<|im_start|>assistant\n<think>\n\n</think>\n\n")
+        );
+        // Qwen4: a bare opener, and a tight pre-closed block when off
+        assert!(Dialect::for_arch("qwen4exp").thinking_open("<|im_start|>assistant\n<think>"));
+        assert!(
+            !Dialect::for_arch("qwen4exp").thinking_open("<|im_start|>assistant\n<think></think>")
         );
     }
 

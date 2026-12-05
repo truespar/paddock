@@ -372,6 +372,26 @@ impl GgufTokenizer {
         })
     }
 
+    /// Encode `text` as plain text: a special-token string inside it encodes
+    /// as the characters it is, never as the control token (tiktoken's
+    /// `allow_special = false`, the shield's encoding of a whole string).
+    /// Refuses on a tokenizer that cannot shield (module docs) rather than
+    /// hand back ids that may hold control tokens.
+    pub fn encode_plain(&self, text: &str) -> Result<Vec<u32>, TokenizerError> {
+        let Some(ix) = self.prompt_index() else {
+            // no added tokens at all: nothing in `text` can match one
+            return self.encode(text);
+        };
+        if !ix.shield_ok {
+            return Err(lib(
+                "this tokenizer cannot encode special-token strings as plain text",
+            ));
+        }
+        let mut out = Vec::new();
+        self.encode_shielded(ix, text, &mut out)?;
+        Ok(out)
+    }
+
     /// Encode a rendered chat prompt: `shielded` are the byte ranges
     /// [`Shield::unmask`] reported (encoded as text), everything else exactly
     /// as [`Self::encode`] encodes it.
@@ -397,7 +417,68 @@ impl GgufTokenizer {
         if pieces.len() == 1 && !pieces[0].shielded {
             return self.encode(text);
         }
+        self.encode_pieces(Some(ix), text, &pieces, tuning)
+    }
 
+    /// Encode a prompt as its protocol's own segments: each `(range,
+    /// special)` on its own - control-token strings matched where `special`
+    /// (the protocol's scaffolding), encoded as plain text where not (message
+    /// data) - and the ids concatenated. For a protocol whose reference
+    /// encoder tokenizes segment by segment (Qwen4's): a segment edge is a
+    /// BPE edge there, and encoding the joined string would merge across it
+    /// (`.` + `\n\n` into `.\n\n`). Bytes no segment covers - markers the
+    /// caller appended after rendering - encode as scaffolding.
+    pub fn encode_segments(
+        &self,
+        text: &str,
+        segments: &[(Range<usize>, bool)],
+    ) -> Result<Vec<u32>, TokenizerError> {
+        let ix = self.prompt_index();
+        if ix.is_some_and(|ix| !ix.shield_ok) {
+            return Err(lib(
+                "this tokenizer cannot encode special-token strings as plain text",
+            ));
+        }
+        let scaffold = |span: Range<usize>| Piece {
+            lead_end: span.start,
+            span,
+            lead: None,
+            shielded: false,
+        };
+        let mut pieces = Vec::with_capacity(segments.len() + 1);
+        let mut at = 0;
+        for (span, special) in segments {
+            if span.start < at || span.end > text.len() || !text.is_char_boundary(span.start) {
+                return Err(lib(format!(
+                    "prompt segment {span:?} out of order or off a character boundary"
+                )));
+            }
+            if span.start > at {
+                pieces.push(scaffold(at..span.start));
+            }
+            if !span.is_empty() {
+                pieces.push(Piece {
+                    shielded: !special,
+                    ..scaffold(span.clone())
+                });
+            }
+            at = span.end;
+        }
+        if at < text.len() {
+            pieces.push(scaffold(at..text.len()));
+        }
+        self.encode_pieces(ix, text, &pieces, Tuning::default())
+    }
+
+    /// The pieces' ids, concatenated: cached pieces looked up, the rest
+    /// encoded (in parallel when there is enough of them) and cached.
+    fn encode_pieces(
+        &self,
+        ix: Option<&Index>,
+        text: &str,
+        pieces: &[Piece],
+        tuning: Tuning,
+    ) -> Result<Vec<u32>, TokenizerError> {
         // cached pieces first; the rest are encoded below
         let mut out: Vec<Option<Arc<[u32]>>> = vec![None; pieces.len()];
         let mut keys: Vec<Option<[u8; 32]>> = vec![None; pieces.len()];
@@ -435,7 +516,12 @@ impl GgufTokenizer {
             }
             let mut ids: Vec<u32> = p.lead.into_iter().collect();
             let body = &text[p.lead_end.max(p.span.start)..p.span.end];
-            self.encode_shielded(ix, body, &mut ids)?;
+            match ix {
+                Some(ix) => self.encode_shielded(ix, body, &mut ids)?,
+                // no added tokens: nothing in `body` can match one
+                None => ids
+                    .extend_from_slice(self.inner.encode_fast(body, false).map_err(lib)?.get_ids()),
+            }
             Ok(ids)
         };
         let new_bytes: usize = todo.iter().map(|&i| pieces[i].span.len()).sum();

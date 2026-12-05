@@ -20,6 +20,8 @@
 //! live sequence needs them. An idle slot's pages go back to the pool
 //! (`release`) - the radix keeps what it filed.
 
+use std::sync::Arc;
+
 use cudarc::driver::CudaSlice;
 
 use crate::gpu::GpuExecutor;
@@ -27,6 +29,7 @@ use crate::gpu_model::gpt_oss::GpuModelError;
 use crate::kv_plan;
 use crate::kv_pool::{BLOCK_TOKENS, BlockId, BlockTable, KvPool};
 use crate::paged_radix::PagedRadix;
+use paddock_models::qwen4exp::{Qwen4ExpBlock, Qwen4ExpConfig};
 
 /// Graph pools and the allocations the plan does not see, beside the pool.
 /// qwen35's measured residual (768 MiB, its `graph pools + headroom`); the
@@ -311,4 +314,77 @@ pub(super) fn identity_table(
 ) -> Result<CudaSlice<u32>, GpuModelError> {
     let ids: Vec<u32> = (0..(slots * bps).max(1) as u32).collect();
     Ok(e.to_device_u32(&ids)?)
+}
+
+/// Every attention layer's pool planes on `pool_blocks` block ids: K and V
+/// `[blocks, 16, kv_dim]` (zeroed, so the spare block and every unwritten row
+/// are finite) and, with the indexer, the compressed keys `[blocks, 4, 128]`.
+#[allow(clippy::type_complexity)]
+pub(super) fn alloc_pool_planes(
+    e: &Arc<GpuExecutor>,
+    c: &Qwen4ExpConfig,
+    pool_blocks: usize,
+    kv_row_bytes: usize,
+    qsa: bool,
+) -> Result<
+    (
+        Vec<Option<CudaSlice<u8>>>,
+        Vec<Option<CudaSlice<u8>>>,
+        Vec<Option<CudaSlice<half::bf16>>>,
+    ),
+    GpuModelError,
+> {
+    let kv_bytes = pool_blocks * BLOCK_TOKENS * kv_row_bytes;
+    let idx_len = pool_blocks * IDX_ROWS_PER_PAGE * c.idx_head_dim;
+    let (mut kk, mut kv, mut ix) = (Vec::new(), Vec::new(), Vec::new());
+    for li in 0..c.n_layer {
+        match c.blocks[li] {
+            Qwen4ExpBlock::Gdn => {
+                kk.push(None);
+                kv.push(None);
+                ix.push(None);
+            }
+            Qwen4ExpBlock::Attention => {
+                kk.push(Some(e.alloc_u8(kv_bytes)?));
+                kv.push(Some(e.alloc_u8(kv_bytes)?));
+                ix.push(if qsa {
+                    Some(e.stream_alloc_bf16(idx_len)?)
+                } else {
+                    None
+                });
+            }
+        }
+    }
+    Ok((kk, kv, ix))
+}
+
+/// A checkpoint page's record over the pool planes, in layer order: each
+/// attention layer's K page, V page and index rows (the planes one block id
+/// addresses - every byte of a page a checkpoint draws).
+pub(super) fn checkpoint_layout(
+    e: &Arc<GpuExecutor>,
+    kv_k: &[Option<CudaSlice<u8>>],
+    kv_v: &[Option<CudaSlice<u8>>],
+    idx_cache: &[Option<CudaSlice<half::bf16>>],
+    kv_row_bytes: usize,
+    idx_row_bytes: usize,
+) -> crate::ckpt_pages::PageLayout {
+    use cudarc::driver::DevicePtr;
+    let page = (BLOCK_TOKENS * kv_row_bytes) as u64;
+    let idx_page = (IDX_ROWS_PER_PAGE * idx_row_bytes) as u64;
+    let mut planes = Vec::new();
+    for li in 0..kv_k.len() {
+        let (Some(k), Some(v)) = (kv_k[li].as_ref(), kv_v[li].as_ref()) else {
+            continue;
+        };
+        let (kp, _g1) = k.device_ptr(&e.stream);
+        let (vp, _g2) = v.device_ptr(&e.stream);
+        planes.push((kp, page));
+        planes.push((vp, page));
+        if let Some(x) = idx_cache[li].as_ref() {
+            let (xp, _g3) = x.device_ptr(&e.stream);
+            planes.push((xp, idx_page));
+        }
+    }
+    crate::ckpt_pages::PageLayout::new(planes)
 }

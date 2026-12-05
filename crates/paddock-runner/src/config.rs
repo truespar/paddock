@@ -240,7 +240,8 @@ pub struct Config {
     pub seed: Option<u64>,
     /// KV cache element type: "auto" (per-family default: gemma4 fp8-e4m3
     /// when pooled, others f16), "f16", or "fp8_e4m3" (`--kv-cache-dtype`).
-    /// Native Bonsai Metal also accepts its fixed "f32" checkpoint precision.
+    /// Native Bonsai Metal also accepts its fixed "f32" checkpoint precision,
+    /// and Qwen4 "nvfp4" - the KV format it was trained against.
     pub kv_cache_dtype: String,
     /// Serve the model under this id instead of the file-derived one
     /// (`--served-model-name`, the vLLM flag).

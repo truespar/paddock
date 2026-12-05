@@ -22,7 +22,9 @@
 #include "src/sandwich_norm.cuh"  // sandwich post-norm + next norm (slot 777; elementwise + abi helpers)
 #include "src/attn/rows.cuh"        // split-K decode attention over runs of one slot's rows (spec verify + block drafter); needs decode's cpa/ldm/mma helpers + f32_qkv's pd_launch_status
 #include "src/qwen4exp.cuh"   // qwen4_exp (Qwen3.8-Flash-Next) new math: grouped (1+w) norm, hyper-connection mix/combine, PLE gate, dilated conv, GDN sigmoid gated-norm + repeat-interleave split; plain CUDA, needs f32_qkv's pd_launch_status
+#include "src/attn/kv_nvf4.cuh"     // the NVFP4 KV class (Qwen4's trained K/V format): head-row layout, exact rounding, the paged writer (1048), the widening the QSA readers use; needs f32_qkv's pd_launch_status
 #include "src/attn/qsa.cuh"        // QSA (Flash-Next sparse attention) part 1: indexer query norm, compressed-key pool/store + raw-key ring; plain CUDA, needs f32_qkv's pd_launch_status
+#include "src/attn/qsa_pair.cuh"   // QSA prefill attention over the selection on row pairs, raw e4m3 tiles (slot 1055); needs decode's cpa/ldm/mma helpers + qsa.cuh
 #include "src/gemm/bf16_dense.cuh"
 #include "src/gemm/dense_w16.cuh"   // batch-invariant bf16/e4m3 x 16-bit dense GEMM over rows (the W16 decode class's dense half)
 #include "src/gemm/exp_lt.cuh"
@@ -81,6 +83,10 @@
 #include "src/moe/nvf4_w16r.cuh"   // the same pair over row-major planes, SwiGLU gate|up (needs nvf4_w16's tile + mma helpers)
 #include "src/gemm/nvf4_pf.cuh"    // W4A16 prefill tile: NVFP4 row planes x bf16 rows, dense + MoE (needs decode.cuh's PD_MOE_PAD; helpers its own)
 #include "src/moe/q8.cuh"
+#include "src/moe/q8_pf.cuh"   // the sorted Q8_0 pair's prefill bodies (async-staged gate|up, resident-activation down) and its exported launchers that route wide walks to them; needs moe/q8
+#include "src/moe/q8_xm.cuh"   // expert-major twins of the token-batched Q8_0 routed pair (1050-1051): per-pair math verbatim, each expert read once a block (the row-exact verify); needs moe/q8 + decode's PD_MOE_PAD
+#include "src/moe/q8_pm.cuh"   // the sorted Q8_0 pair at prefill widths on the dense mmq_pipe tile (1053-1054): 128-row expert blocks gathered from the mmq-layout activations, the pipe's 32x64 warp tiles; needs gemm/mmq + moe/q8 + decode's PD_MOE_PAD
+#include "src/moe/f8g.cuh"   // routed experts of a 128x128 block-scaled FP8 checkpoint, W8A8 with per-token 128-wide groups (1056-1058): one e4m3 mma.sync tile at every width (decode / verify / prefill bit-identical per token); needs gemm/mmq (pd_cpa16p) + decode's PD_MOE_PAD
 #include "src/norm/add_rmsnorm.cuh"     // fused residual add + RMSNorm rows (pd_add_rmsnorm_batch; moved from moe/q8.cuh)
 #include "src/norm/add_norm16.cuh"      // prefill residual tails + next norm with bf16 rows (slot 924; elementwise + abi helpers)
 #include "src/moe/q8_relu2.cuh"
@@ -116,6 +122,17 @@
 #include "src/attn/inkling2_attn.cuh"  // Inkling 2 Mini relative-bias attention with per-token sinks over a contiguous history (986), the serving lane's paged / ring K-V store + split attention with its fold (989-990), prompt rows on the tensor cores (993; needs inkling2_experts' e4m3 decode)
 #include "src/inkling2_draft.cuh"  // Inkling 2 Mini's DSpark draft: tap mix + norm, q / k norm + RoPE, block attention over the draft stores, the recurrent head's gate and pick, strided row copies (994-999), the short convs' rollback across spec rounds (1000-1001; needs inkling2.cuh and attn/inkling2_attn.cuh)
 #include "src/inkling2_vision.cuh"  // Inkling 2 Mini's picture tower: the processor's patches, the embedding (position field + class row + ln_pre), the q / k / v split with the axial rope (slots 1011-1013; needs inkling2.cuh's block sum, the rest of a block rides the half tower interface)
+#include "src/attn/kolibri11.cuh"  // Kolibri 1.1 sparse attention: the NVFP4 rounding of its sparse layers' K / V, routing queries and block keys (1015), routing queries, block summaries, the indexer's scores, the top-k select, the gather attention (1016-1020), the prompt passes' row-tiled scores and 4-row key unions (1021-1023)
+#include "src/face/pixels.cuh"  // faces lane geometry: OpenCV-exact letterbox resize (top-left or placed: 1037) and 5-point warp, the Umeyama similarity (slots 1024-1026, 1037; needs f32_qkv's pd_launch_status)
+#include "src/face/conv.cuh"    // faces lane convs: NHWC f16 implicit-GEMM conv with fused BN / act / residual / next-BN epilogues, grouped on the grid z (1038), depthwise, u8 stems (slots 1027-1029, 1038)
+#include "src/face/heads.cuh"   // faces lane heads: RetinaFace anchor decode, score sort + greedy NMS, unit vectors (slots 1030-1032)
+#include "src/face/quality.cuh" // faces lane quality statistics: OpenCV gray + 3x3 Laplacian sums over each box crop, exact int64 (slot 1033)
+#include "src/face/se.cuh"      // faces lane squeeze-and-excitation gates: sigmoid + residual (MiniFASNet-V1SE), plain scale (MobileNetV3) (slots 1035, 1039)
+#include "src/face/pool.cuh"    // faces lane k x k max pooling (torchvision ResNet's stem pool: FairFace) (slot 1036)
+#include "src/face/pipnet.cuh"  // faces lane PIPNet landmark decode: score-map argmax, offsets, meanface-neighbour merge (slot 1040)
+#include "src/face/seg.cuh"     // faces lane segmentation: torch-exact feature-map resampling with a folded channel affine, logits -> class mask (slots 1041, 1042)
+#include "src/face/layout.cuh"  // MRZ read (PP-OCRv6): pooling / nearest-into-slice / depth-to-space, CTC subset log-probs (slots 1045, 1046)
+#include "src/video/nv12.cuh"   // decoded video: NVDEC NV12 surfaces to RGB / BGR u8, bilinear chroma, the stream's matrix + range, f32-emulation exact (slot 1034)
 #include "src/diar_bf16.cuh"  // the diarization encoder's projections in the BF16 class (Transcribe's speaker branch): the bf16 twin of the f16 blocked tile with slot 722's epilogues (needs f16_dense's ring helpers, kumo's GELU)
 #include "src/clef.cuh"         // Clef's joint schema head: LayerNorm, span/lexical means, varlen F32 attention, option routing, scorer (needs f32_qkv's pd_launch_status)
 #include "src/asr/nemotron_asr.cuh"  // Nemotron 3.5 ASR: cache-aware FastConformer subsampler, rel-position chunked attention, causal dwconv, RNN-T greedy walk (needs diarization.cuh's stored-weight GEMM + f32_qkv's pd_launch_status)

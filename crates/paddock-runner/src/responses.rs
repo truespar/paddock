@@ -598,13 +598,12 @@ fn prepare(
     // before render (see ServingModel::resolve_ocr).
     let ocr = model.resolve_ocr(req.ocr.as_ref(), kwargs.as_ref(), &mut messages, &images)?;
 
-    let (prompt, shielded) = chat_template::render_shielded(
+    let (prompt, encoding) = model.render_chat(
         shield.as_mut(),
         template,
         &mut messages,
         tools.as_deref(),
         kwargs.as_ref(),
-        &model.template_specials(),
     )?;
     // thinking-mode detection is dialect-shaped - see Dialect::thinking_open.
     // (This also fixes a latent gemma4 bug: the old bare `ends_with("<think>\n")`
@@ -614,7 +613,7 @@ fn prepare(
     let think_budget = budget_req
         .map(|n| crate::chat::think_budget(model, n, thinking_open, "reasoning.max_tokens"))
         .transpose()?;
-    let mut prompt_ids = crate::chat::encode_chat_prompt(model, &prompt, &shielded)?;
+    let mut prompt_ids = crate::chat::encode_chat_prompt(model, &prompt, &encoding)?;
     // BOS-leading families (gemma4): chat templates emit text only - the
     // leading BOS is the tokenizer's job, same as the raw-completions path
     if let Some(bos) = model.bos

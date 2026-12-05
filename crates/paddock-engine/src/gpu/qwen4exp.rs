@@ -667,6 +667,51 @@ impl GpuExecutor {
         })
     }
 
+    /// [`Self::matvec_f32_rows`] with every row on the bits a one-row call
+    /// gives it: `pd_matvec_f32_batch` runs its block-reduce kernel below 16
+    /// rows - row-invariant, and the kernel a decode tick's single row takes -
+    /// and a warp-per-row tile from 16, which sums K in another order. A
+    /// row-exact walk (the speculative verify) runs its rows in chunks of 15.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matvec_f32_rows_exact(
+        &self,
+        w: &CudaSlice<f32>,
+        first_row: usize,
+        in_dim: usize,
+        out_dim: usize,
+        x: &CudaSlice<f32>,
+        y: &mut CudaSlice<f32>,
+        batch: usize,
+    ) -> Result<(), GpuError> {
+        const CHUNK: usize = 15;
+        let f = self
+            .kernels
+            .matvec_f32_batch
+            .ok_or(GpuError::MissingOp("matvec_f32_batch"))?;
+        let (wp, _g1) = w.device_ptr(&self.stream);
+        let (xp, _g2) = x.device_ptr(&self.stream);
+        let (yp, _g3) = y.device_ptr_mut(&self.stream);
+        let mut r0 = 0;
+        while r0 < batch {
+            let rows = (batch - r0).min(CHUNK);
+            // SAFETY: ABI contract; x [batch, in_dim] and y [batch, out_dim]
+            // row-major, so a row range is a pointer offset on each
+            check(unsafe {
+                f(
+                    (wp + (first_row * in_dim * 4) as u64) as *const _,
+                    (xp + (r0 * in_dim * 4) as u64) as *const _,
+                    (yp + (r0 * out_dim * 4) as u64) as *mut _,
+                    in_dim as u32,
+                    out_dim as u32,
+                    rows as u32,
+                    self.stream_ptr(),
+                )
+            })?;
+            r0 += rows;
+        }
+        Ok(())
+    }
+
     pub fn bf16_gemv2_swiglu(
         &self,
         wg: &CudaSlice<u8>,

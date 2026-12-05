@@ -94,6 +94,54 @@ impl GpuExecutor {
         })
     }
 
+    /// The multi-row twin of [`Self::bf16_gemv_rows`] (slot 1059): `batch`
+    /// rows of `x` against rows `first_row..first_row + out_dim` of the
+    /// plane, each row bit-identical to a one-row `bf16_gemv` /
+    /// `bf16_gemv_rows` call on it - the speculative verify's exact arm. y is
+    /// `[batch, out_dim]`. `Ok(false)` when the pack predates the slot.
+    pub fn bf16_gemv_rows_exact(
+        &self,
+        w: &QuantTensor,
+        first_row: usize,
+        out_dim: usize,
+        x: &CudaSlice<f32>,
+        y: &mut CudaSlice<f32>,
+        batch: usize,
+    ) -> Result<bool, GpuError> {
+        let Some(f) = self.kernels.bf16_gemv_mrow_exact_f32 else {
+            return Ok(false);
+        };
+        let w = self.bf16_plane(w, "bf16_gemv_rows_exact")?;
+        let in_dim = w.dims[0];
+        if first_row + out_dim > w.dims[1] || x.len() < batch * in_dim || y.len() < batch * out_dim
+        {
+            return Err(GpuError::Unsupported(format!(
+                "bf16_gemv_rows_exact: rows {first_row}..{} of {} / x {} / y {} for {batch} rows",
+                first_row + out_dim,
+                w.dims[1],
+                x.len(),
+                y.len()
+            )));
+        }
+        let (wp, _g1) = w.bytes.device_ptr(&self.stream);
+        let (xp, _g2) = x.device_ptr(&self.stream);
+        let (yp, _g3) = y.device_ptr_mut(&self.stream);
+        // SAFETY: ABI contract (slot 1059); sizes checked above, the segment
+        // is a contiguous byte range of the plane
+        check(unsafe {
+            f(
+                (wp + (first_row * in_dim * 2) as u64) as *const _,
+                xp as *const _,
+                yp as *mut _,
+                in_dim as u32,
+                out_dim as u32,
+                batch as u32,
+                self.stream_ptr(),
+            )
+        })?;
+        Ok(true)
+    }
+
     /// `bf16_gemv` over a row SEGMENT of a fused plane: rows
     /// `[first_row, first_row + out_dim)` of `w` (house dims `[in, out]`).
     /// The nemotron attn twins live as one load-time-concatenated `[q;k;v]`

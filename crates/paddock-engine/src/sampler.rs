@@ -19,6 +19,8 @@ use rand_chacha::ChaCha8Rng;
 use rand_core::SeedableRng;
 
 mod reasoning;
+#[cfg(test)]
+pub(crate) use reasoning::{MASK_LEAVE, MASK_STOPS};
 pub use reasoning::{ReasoningStop, StopMask, pick_next, pick_verify_row, run_cut};
 
 #[derive(Debug, Clone)]
@@ -62,8 +64,9 @@ pub struct SamplingParams {
     pub no_repeat_ngram: (usize, usize, bool),
     /// The reasoning-stop policy (`sampler/reasoning.rs`): while the reply's
     /// reasoning block is open the model's own stop tokens do not end it. Set
-    /// by the runner when the rendered prompt opened a think block; None =
-    /// stops are final everywhere.
+    /// by the runner when the rendered prompt opened a think block, or when
+    /// the reply opens one itself (its `open`); None = stops are final
+    /// everywhere.
     pub reasoning: Option<ReasoningStop>,
 }
 
@@ -189,17 +192,26 @@ pub struct Sampler {
     scratch: Vec<(u32, f32)>,
     /// the reasoning-stop policy's state while the block is open
     reasoning: Option<reasoning::Reasoning>,
+    /// the policy waits for the reply to open its block: the next opener
+    /// pick it expects (the block is not open yet)
+    reasoning_open: Option<usize>,
+    /// the backend masks stops on device ([`Self::arm_stop_mask`]), for a
+    /// block the reply opens later
+    mask_device: bool,
 }
 
 impl Sampler {
     pub fn new(params: SamplingParams) -> Self {
         let rng = ChaCha8Rng::seed_from_u64(params.seed);
-        let reasoning = params.reasoning.as_ref().map(|_| Default::default());
+        let opens = params.reasoning.as_ref().map(|p| !p.open.is_empty());
+        let reasoning = (opens == Some(false)).then(Default::default);
         Self {
             params,
             rng,
             scratch: Vec::new(),
             reasoning,
+            reasoning_open: (opens == Some(true)).then_some(0),
+            mask_device: false,
         }
     }
 
@@ -365,6 +377,8 @@ impl Sampler {
             rng: self.rng.clone(),
             scratch: Vec::new(),
             reasoning: None,
+            reasoning_open: None,
+            mask_device: false,
         };
         tmp.device_plan_trunc()
     }
@@ -451,6 +465,8 @@ impl Sampler {
             rng: self.rng.clone(),
             scratch: Vec::new(),
             reasoning: None,
+            reasoning_open: None,
+            mask_device: false,
         };
         tmp.device_plan()
     }

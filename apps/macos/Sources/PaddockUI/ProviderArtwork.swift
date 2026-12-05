@@ -14,6 +14,8 @@ import Foundation
     "MiniMax": "MiniMax", "Hugging Face": "HuggingFace", "OpenRouter": "OpenRouter",
     "Prism ML": "PrismML", "Aleph Alpha": "AlephAlpha", "LightOn": "LightOn",
     "OpenBMB": "OpenBMB", "The Intelligence Company": "IntelligenceCompany",
+    "Recursive": "Recursive", "Ricursive": "Ricursive", "Gradium": "Gradium",
+    "UniFace": "UniFace", "Thinking Machines": "ThinkingMachines", "ConvAI Innovations": "ConvAI",
     "Exa": "Exa", "Tavily": "Tavily", "Firecrawl": "Firecrawl", "Brave": "Brave",
   ]
 
@@ -27,8 +29,11 @@ import Foundation
     return Bundle.module
   }()
 
+  // An SVG where the maker publishes a vector mark, a PNG where it does not
+  // (Thinking Machines, ConvAI Innovations).
   private static let images: [String: NSImage] = names.values.reduce(into: [:]) { images, name in
-    if let url = resources?.url(forResource: name, withExtension: "svg"),
+    if let url = resources?.url(forResource: name, withExtension: "svg")
+      ?? resources?.url(forResource: name, withExtension: "png"),
       let image = NSImage(contentsOf: url)
     {
       images[name] = image
@@ -63,15 +68,19 @@ import Foundation
   // alpha-only template would erase the artwork into a solid circle. Desaturate
   // just this original image, never the workspace or future user image content.
   // LightOn's emblem is the same case: its starburst is opaque white paint on
-  // the disc, so a template would flatten it to a plain circle.
+  // the disc, so a template would flatten it to a plain circle. So are the
+  // square tiles - UniFace's and The Intelligence Company's glyphs are paint
+  // on an opaque tile - and ConvAI Innovations' full-color raster.
   static func usesTemplate(for vendor: String?) -> Bool {
-    vendor != "KBLab" && vendor != "LightOn"
+    vendor != "KBLab" && vendor != "LightOn" && vendor != "UniFace"
+      && vendor != "The Intelligence Company" && vendor != "ConvAI Innovations"
   }
 
   // IBM has no square symbol. Preserve the 58:23 wordmark, with optical insets
   // that keep its eight bars legible in the 34-point list avatar on Retina.
-  // The Intelligence Company's 52:20 mark is the same shape and gets the same.
+  // Thinking Machines' stacked wordmark is the same kind of shape and gets
+  // the same.
   static func insetFraction(for vendor: String?) -> CGFloat {
-    vendor == "IBM" || vendor == "The Intelligence Company" ? 0.06 : 0.2
+    vendor == "IBM" || vendor == "Thinking Machines" ? 0.06 : 0.2
   }
 }

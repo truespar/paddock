@@ -32,6 +32,7 @@ mod embedding_gemma2;
 pub mod embeddings;
 pub mod events;
 pub mod extract;
+pub mod faces;
 pub mod filters;
 pub mod forced_align;
 pub mod forensics;
@@ -66,6 +67,7 @@ mod responses_stream;
 pub mod rnnt_asr;
 pub mod rnnt_realtime;
 pub mod routes;
+pub mod rtsp;
 pub mod segmentations;
 pub mod service;
 pub mod serving;
@@ -399,6 +401,7 @@ pub async fn run(
     let mut laya = None;
     let mut clef = None;
     let mut tabular = None;
+    let mut faces = None;
     let mut diarization = None;
     let mut speech = None;
     let mut rnnt_asr = None;
@@ -504,10 +507,23 @@ pub async fn run(
                 std::env::set_var("PADDOCK_KV_CACHE_DTYPE", "f16");
             },
             "fp8_e4m3" => unsafe { std::env::set_var("PADDOCK_KV_CACHE_DTYPE", "fp8_e4m3") },
+            // Qwen4's trained KV format: the qwen4exp lane alone stores it
+            // (and refuses it at load for a checkpoint not trained for it)
+            "nvfp4" if arch == "qwen4exp" => unsafe {
+                std::env::set_var("PADDOCK_KV_CACHE_DTYPE", "nvfp4")
+            },
+            "nvfp4" => {
+                return Err(format!(
+                    "--kv-cache-dtype \"nvfp4\": only Qwen4 stores an NVFP4 KV cache (this model is \
+                     {arch}); expected auto, f16, or fp8_e4m3"
+                )
+                .into());
+            }
             other => {
-                return Err(
-                    format!("--kv-cache-dtype {other:?}: expected auto, f16, or fp8_e4m3").into(),
-                );
+                return Err(format!(
+                    "--kv-cache-dtype {other:?}: expected auto, f16, fp8_e4m3, or nvfp4 (Qwen4)"
+                )
+                .into());
             }
         }
         if paddock_models::phonon::is_model(path) {
@@ -572,6 +588,29 @@ pub async fn run(
             tracing::info!(
                 "Nemotron 3 Diarization ready (eight overlapping speakers, 10-ms frames)"
             );
+        } else if faces::is_bundle(path) {
+            if cfg.mmproj.is_some()
+                || cfg.kv_offload.enabled
+                || cfg.spec.as_deref().is_some_and(|s| s != "off")
+            {
+                return Err("a faces bundle is a detector + recognizer; remove vision, KV-offload and speculative-decoding overrides".into());
+            }
+            let m = faces::load(
+                cfg.served_model_name.clone().unwrap_or(id),
+                path,
+                &cfg.device,
+                gpu_ordinal,
+                cfg.kernel_pack.as_deref(),
+                cfg.vram_budget.map(|mib| mib << 20),
+            )
+            .map_err(serving::ServeError::Engine)?;
+            tracing::info!(
+                model = %m.id,
+                detector = %m.manifest.detector.model_id,
+                recognizer = %m.manifest.recognizer.model_id,
+                "faces ready (InsightFace Server /v1 surface)"
+            );
+            faces = Some(m);
         } else if tabular::is_kumo(path) {
             if cfg.mmproj.is_some()
                 || cfg.kv_offload.enabled
@@ -1172,6 +1211,7 @@ pub async fn run(
         .or_else(|| laya.as_ref().map(|m| m.decider.metrics()))
         .or_else(|| clef.as_ref().map(|m| m.decider.metrics()))
         .or_else(|| tabular.as_ref().map(|m| m.service.metrics()))
+        .or_else(|| faces.as_ref().map(|m| m.metrics()))
         .or_else(|| diarization.as_ref().map(|m| m.service.metrics()))
         .or_else(|| rnnt_asr.as_ref().map(|m| m.recognizer.metrics()))
         .or_else(|| image.as_ref().map(|m| Arc::clone(&m.metrics)));
@@ -1311,6 +1351,7 @@ pub async fn run(
         laya,
         clef,
         tabular,
+        faces,
         diarization,
         speech,
         rnnt_asr,
@@ -1397,6 +1438,12 @@ pub async fn run(
     });
     // `with_connect_info` so the rate limiter can fall back to the socket peer
     // when it isn't behind a trusted proxy (see `ratelimit::client_key`).
+    // the faces lane's RTSP monitors come back once the server is up, and
+    // hand their cameras a TEARDOWN when it goes
+    let faces_state = state.faces.is_some().then(|| state.clone());
+    if let Some(s) = faces_state.clone() {
+        tokio::spawn(faces::monitors::Monitors::restore(s));
+    }
     let serve = axum::serve(
         listener,
         routes::router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
@@ -1413,6 +1460,9 @@ pub async fn run(
         } => {
             tracing::warn!("shutdown: connections still open after 10 s - proceeding");
         }
+    }
+    if let Some(m) = faces_state.as_ref().and_then(|s| s.faces.as_ref()) {
+        m.monitors.close().await;
     }
     if let Some(engine) = engine_shutdown {
         tracing::info!("shutdown: draining engine and freeing device memory");

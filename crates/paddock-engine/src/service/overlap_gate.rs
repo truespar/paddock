@@ -66,7 +66,7 @@ pub(super) fn log_fused_mixed_tick(
             (
                 s.constraint.is_none(),
                 s.logprobs.is_none(),
-                !s.sampler.in_reasoning(),
+                !s.sampler.watches_picks(),
                 s.sampler.is_device_plannable(),
                 s.sampler.is_trunc_plannable(),
             )

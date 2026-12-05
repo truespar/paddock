@@ -1092,6 +1092,23 @@ int pd_vision_attn_x(const void* q, const void* k, const void* v, void* out, uin
                                    scale, (cudaStream_t)stream);
 }
 
+// Slot 1047: pd_vision_attn_x on the exact f32 kernel whatever the head size
+// - the f32 classes of small towers that hold a reference's f32 numbers
+// (PP-OCRv6's recognizer); the MMA path rounds q / k / v to f16.
+PD_EXPORT
+int pd_vision_attn_x_f32(const void* q, const void* k, const void* v, void* out, uint32_t nq,
+                         uint32_t nkv, uint32_t n_heads, uint32_t head_dim, uint32_t n_batch,
+                         float scale, void* stream) {
+    if (nq == 0 || nkv == 0 || n_heads == 0 || n_batch == 0) return 0;
+    if (head_dim > PD_VA_MAXD) return cudaErrorInvalidValue;
+    pd_vision_attn_carveout();
+    dim3 grid(n_heads, (nq + PD_VA_QT - 1u) / PD_VA_QT, n_batch);
+    pd_vision_attn_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(
+        (const float*)q, (const float*)k, (const float*)v, (float*)out, nq, nkv, n_heads, head_dim,
+        scale);
+    return pd_launch_status();
+}
+
 // 620: the same attention on the half interface - q (PRE-SCALED by the caller,
 // see pd_vm_qpair), k, v and out are all [batch][row][head][dim] halves. There
 // is no f32 fallback to fall to: head_dim must be a multiple of 8 in

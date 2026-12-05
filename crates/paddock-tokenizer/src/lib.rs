@@ -299,16 +299,29 @@ impl GgufTokenizer {
     ///   such as Gemma 4 which publish more than two terminal ids.
     /// - `chat_template.jinja` - the family template comes from this file
     ///   (tokenizer_config carries none for this family).
+    ///
+    /// Qwen4's official repos keep tokenizer.json, tokenizer_config.json and
+    /// chat_template.jinja under `tokenizer-compat/` (their primary encoder is
+    /// a tiktoken script); with no tokenizer.json at the top, those three come
+    /// from there. generation_config.json stays at the top either way.
     pub fn from_hf_dir(dir: &std::path::Path) -> Result<Self, TokenizerError> {
-        let tok_path = dir.join("tokenizer.json");
+        let compat = dir.join("tokenizer-compat");
+        let tdir =
+            if !dir.join("tokenizer.json").is_file() && compat.join("tokenizer.json").is_file() {
+                compat.as_path()
+            } else {
+                dir
+            };
+        let tok_path = tdir.join("tokenizer.json");
         let bytes = std::fs::read(&tok_path)
             .map_err(|_| TokenizerError::MissingSidecar(tok_path.display().to_string()))?;
         let inner = from_json(&bytes)?;
 
-        let json = |name: &str| -> Option<serde_json::Value> {
-            serde_json::from_slice(&std::fs::read(dir.join(name)).ok()?).ok()
+        let json_in = |d: &std::path::Path, name: &str| -> Option<serde_json::Value> {
+            serde_json::from_slice(&std::fs::read(d.join(name)).ok()?).ok()
         };
-        let tc = json("tokenizer_config.json");
+        let json = |name: &str| json_in(dir, name);
+        let tc = json_in(tdir, "tokenizer_config.json");
         // bos/eos in tokenizer_config are token STRINGS (or {content: ...});
         // resolve through the vocab rather than trusting any numeric field.
         let tok_str = |v: Option<&serde_json::Value>| -> Option<String> {
@@ -369,7 +382,7 @@ impl GgufTokenizer {
             );
         }
 
-        let chat_template = std::fs::read_to_string(dir.join("chat_template.jinja"))
+        let chat_template = std::fs::read_to_string(tdir.join("chat_template.jinja"))
             .ok()
             .or_else(|| {
                 tc.as_ref()
@@ -556,6 +569,7 @@ fn build_gpt2_bpe(f: &GgufFile, tokens: &[&str]) -> Result<Tokenizer, TokenizerE
 
     let bpe = BPE::builder()
         .vocab_and_merges(build_vocab(tokens), parse_merges(f, false)?)
+        .ignore_merges(pre_tokenizer::ignores_merges(pre))
         .build()
         .map_err(|e| TokenizerError::Library(e.to_string()))?;
 

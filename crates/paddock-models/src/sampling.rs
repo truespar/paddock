@@ -217,6 +217,26 @@ pub fn elected(arch: &str) -> Option<Elected> {
         // Qwen3.6's generation_config.json ships the thinking row verbatim
         // (temperature 1.0, top_k 20, top_p 0.95) which is the tiebreak for
         // Qwen3.5-9B, whose repo has no generation_config.json at all.
+        // Qwen4 (identity key: it shares `qwen4exp` with Qwen3.8-Flash-Next).
+        // generation_config.json carries the thinking row; the card's Best
+        // Practices give both. presence_penalty 1.5 for thinking-off stays out
+        // for the reason in the module docs.
+        QWEN4 => Elected {
+            thinking: Knobs {
+                temperature: 1.0,
+                top_k: 20,
+                top_p: 0.95,
+                min_p: 0.0,
+            },
+            instruct: Some(Knobs {
+                temperature: 0.7,
+                top_k: 20,
+                top_p: 0.8,
+                min_p: 0.0,
+            }),
+            source: "Qwen4-35B-A3B model card, Best Practices (thinking + non-thinking \
+                     rows); generation_config.json carries the thinking row verbatim",
+        },
         "qwen35" | "qwen35moe" => Elected {
             thinking: Knobs {
                 temperature: 1.0,
@@ -331,6 +351,10 @@ pub const LIGHTONOCR3: &str = "lightonocr-3";
 /// card samples nothing like Lightning's ([`elected`]).
 pub const TRANSCRIBE: &str = "nemotron-3.5-transcribe";
 
+/// The identity key for Qwen4 checkpoints - the `qwen4exp` graph Qwen3.8-Flash
+/// Next also uses, with Qwen4's own card ([`elected`]).
+pub const QWEN4: &str = "qwen4";
+
 /// What the CHECKPOINT itself publishes, read off its own header.
 ///
 /// [`elected`] is keyed on `general.architecture`, and that key is not always
@@ -444,6 +468,12 @@ mod tests {
         assert_eq!(lo.thinking.top_k, 0, "unstated, so off");
         // the identity key must not inherit its base graph's row
         assert_ne!(lo.thinking, q.thinking);
+        let q4 = elected(QWEN4).expect("the Qwen4 card publishes sampling");
+        assert_eq!((q4.knobs(true).top_p, q4.knobs(false).top_p), (0.95, 0.8));
+        assert!(
+            elected("qwen4exp").is_none(),
+            "Flash-Next keeps its header's row"
+        );
         let tr = elected(TRANSCRIBE).expect("the Transcribe card publishes sampling");
         assert_eq!((tr.thinking.temperature, tr.thinking.top_p), (0.6, 0.95));
         assert_eq!(tr.knobs(false).temperature, 0.0, "reasoning off is greedy");
@@ -558,6 +588,7 @@ mod tests {
             "nemotron_h_moe",
             LIGHTONOCR3,
             TRANSCRIBE,
+            QWEN4,
         ] {
             let e = elected(arch).unwrap();
             assert!(

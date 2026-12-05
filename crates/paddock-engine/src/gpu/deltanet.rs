@@ -2613,6 +2613,60 @@ impl GpuExecutor {
         Ok(true)
     }
 
+    /// Slot 1052: a verify walk's GDN conv + SiLU over its runs in one launch.
+    /// Each run continues its slot: its first k-1 rows' taps come from the
+    /// slot's window in `wins` (`[slots][k-1][conv_dim]`, oldest first) and
+    /// the window is shifted in place, every row bit-identical to
+    /// `causal_conv1d_silu` over [window ; run]. Run tables as
+    /// [`Self::gated_delta_recurrent_runs_slots`]; runs must name distinct
+    /// slots. `Ok(false)` when the pack predates the slot or declines `k`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv_runs_silu(
+        &self,
+        wins: &mut CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        w: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        run_off: &CudaSlice<u32>,
+        run_len: &CudaSlice<u32>,
+        run_slot: &CudaSlice<u32>,
+        n_runs: usize,
+        conv_dim: usize,
+        k: usize,
+    ) -> Result<bool, GpuError> {
+        let Some(f) = self.kernels.conv_runs_silu else {
+            return Ok(false);
+        };
+        let (wnp, _g1) = wins.device_ptr_mut(&self.stream);
+        let (xp, _g2) = x.device_ptr(&self.stream);
+        let (wp, _g3) = w.device_ptr(&self.stream);
+        let (op, _g4) = out.device_ptr_mut(&self.stream);
+        let (rop, _g5) = run_off.device_ptr(&self.stream);
+        let (rlp, _g6) = run_len.device_ptr(&self.stream);
+        let (rsp, _g7) = run_slot.device_ptr(&self.stream);
+        // SAFETY: ABI contract (slot 1052); -1 (unsupported k) is Ok(false).
+        let rc = unsafe {
+            f(
+                wnp as *mut _,
+                xp as *const _,
+                wp as *const _,
+                op as *mut _,
+                rop as *const _,
+                rlp as *const _,
+                rsp as *const _,
+                n_runs as u32,
+                conv_dim as u32,
+                k as u32,
+                self.stream_ptr(),
+            )
+        };
+        if rc == -1 {
+            return Ok(false);
+        }
+        check(rc)?;
+        Ok(true)
+    }
+
     /// Slot 599: the decode GDN body (slot 564's per-token state load/store
     /// and, with `gn`, its fused gated norm) walked over each run's rows in
     /// one launch - every row lands where the decode tick lands on that token,

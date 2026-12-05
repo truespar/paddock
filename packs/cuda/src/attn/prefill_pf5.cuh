@@ -2850,7 +2850,17 @@ static int pd_attn_prefill_f16_paged_impl(
                     ::fprintf(stderr, "[pf7rp] ENGAGED (repacked-pane hd256 fp8)\n");
                     arp = true;
                 }
-                dim3 g7(n_kv_heads, (batch * g_ + 63u) / 64u);
+                // a registered run table (a multi-run walk: a prefill wave
+                // or a mixed tick's spans) takes the kernel's run arm -
+                // grid.z over runs, each CTA re-aimed at its run. Launched
+                // without it, every run attended through the first run's
+                // slot (Qwen4's G=8 picked this arm; Flash-Next's G=12 took
+                // v4, which always honoured the table).
+                const bool multi7 = pd_pf_runs_offs != nullptr;
+                const dim3 g7 = multi7
+                    ? dim3(n_kv_heads, (pd_pf_runs_maxn * g_ + 63u) / 64u, pd_pf_runs_n)
+                    : dim3(n_kv_heads, (batch * g_ + 63u) / 64u);
+                const uint32_t* ro7 = multi7 ? (const uint32_t*)pd_pf_runs_offs : nullptr;
 #define PD_PF7RP_LAUNCH(GV)                                                    \
     pd_attn_prefill_pf7rp_kernel<GV>                                           \
         <<<g7, 128, RPSM, (cudaStream_t)stream>>>(                             \
@@ -2858,7 +2868,7 @@ static int pd_attn_prefill_f16_paged_impl(
             (const unsigned char*)pool_v, (const float*)sinks, (float*)out,    \
             (const unsigned int*)positions, (const uint32_t*)block_tables,     \
             blocks_per_slot, (const unsigned int*)slots, n_heads, kv_dim,      \
-            swa_window, batch, scale, nullptr, nullptr, wp)
+            swa_window, batch, scale, nullptr, ro7, wp)
                 if (g_ == 4u) PD_PF7RP_LAUNCH(4u);
                 else if (g_ == 6u) PD_PF7RP_LAUNCH(6u);
                 else PD_PF7RP_LAUNCH(8u);
@@ -2894,7 +2904,12 @@ static int pd_attn_prefill_f16_paged_impl(
                     ::fprintf(stderr, "[pf7] ENGAGED (hd256 fp8 fa2-class)\n");
                     a7 = true;
                 }
-                dim3 g7(n_kv_heads, (batch * g_ + 63u) / 64u);
+                // the run arm, as pf7rp above
+                const bool multi7 = pd_pf_runs_offs != nullptr;
+                const dim3 g7 = multi7
+                    ? dim3(n_kv_heads, (pd_pf_runs_maxn * g_ + 63u) / 64u, pd_pf_runs_n)
+                    : dim3(n_kv_heads, (batch * g_ + 63u) / 64u);
+                const uint32_t* ro7 = multi7 ? (const uint32_t*)pd_pf_runs_offs : nullptr;
 #define PD_PF7_LAUNCH(GV)                                                      \
     pd_attn_prefill_pf7_kernel<256u, GV>                                             \
         <<<g7, 128, P7SM, (cudaStream_t)stream>>>(                             \
@@ -2902,7 +2917,7 @@ static int pd_attn_prefill_f16_paged_impl(
             (const unsigned char*)pool_v, (const float*)sinks, (float*)out,    \
             (const unsigned int*)positions, (const uint32_t*)block_tables,     \
             blocks_per_slot, (const unsigned int*)slots, n_heads, kv_dim,      \
-            swa_window, batch, scale, nullptr, nullptr, wp)
+            swa_window, batch, scale, nullptr, ro7, wp)
                 if (g_ == 4u) PD_PF7_LAUNCH(4u);
                 else if (g_ == 6u) PD_PF7_LAUNCH(6u);
                 else PD_PF7_LAUNCH(8u);

@@ -48,6 +48,7 @@ use crate::gpu_model::qwen35::{gemv_any, mmq_pre_any, prefill_mm_pre};
 use crate::kv_plan;
 use crate::kv_pool::{BlockTable, KvPool};
 
+use super::cuts::PfCuts;
 use super::*;
 
 /// Rows per prefill chunk. GEMMs run whole chunks; the SWA append/attend
@@ -110,95 +111,6 @@ pub(crate) fn pf_rows_wide(nv: bool) -> usize {
 /// span cuts - a mismatch aliases live window blocks (gemma4's invariant).
 pub(crate) const SWA_SPAN: usize = 512;
 
-/// Prefill-mode dispatch cuts for one chunk. `runs` = contiguous same-slot
-/// row runs - an attention launch must never mix two slots' QUERY rows (the
-/// tile walk assumes one sequence), so full layers attend per run and the
-/// SWA ladder's sub-spans are cut at run boundaries too. `swa` = the
-/// append+attend ladder: same-slot spans, each ≤ SWA_SPAN (ring aliasing
-/// invariant above). Single-prompt chunks carry runs = [(0, r)], which keeps
-/// the whole-chunk attend calls byte-for-byte on yesterday's path.
-///
-/// `spec` = the spec-VERIFY flavor: same ragged appends/attends, but the
-/// projections/MoE keep the DECODE numeric class (quantize_q8 + mmq_pre_any
-/// small-r rungs, token-batched MoE, decode-rows attention). The prefill
-/// class's fixed costs amortize over ~1024-row chunks and measured 4×
-/// slower on 8-row verify rounds; spec rounds
-/// need no warm==cold byte invariance - only self-consistency with the
-/// picks they emit.
-struct PfCuts {
-    swa: Vec<(usize, usize)>,
-    runs: Vec<(usize, usize)>,
-    spec: bool,
-    /// a draft tree's verify rows (Ripple, see `tree`): RoPE and the window
-    /// read the rows' logical positions, attention their ancestor masks
-    tree: bool,
-    /// Leading rows that are DECODE rows (q_len 1, one per slot) in a fused
-    /// mixed tick. They form one band - `runs[0]` = `swa[0]` = (0, dec) - and
-    /// the attention dispatch sends that band to the DECODE-batch kernel.
-    ///
-    /// Without this the band arrives as `dec` separate one-row runs, each
-    /// paying its own WMMA prefill launch (16-row tiles, 1 row used) at every
-    /// one of the 40 layers: 33 launches/layer at c32 instead of 2, which
-    /// measured as a real throughput loss until the band was folded. It is
-    /// also the industry shape - FlashInfer/vLLM dispatch a unified batch as
-    /// a decode wrapper over the q_len==1 rows plus a prefill wrapper over
-    /// the chunk, not one ragged kernel.
-    dec: usize,
-}
-
-impl PfCuts {
-    /// Cuts for `runs` (contiguous same-slot spans covering 0..r in order):
-    /// the SWA ladder steps each run at SWA_SPAN.
-    fn new(runs: Vec<(usize, usize)>) -> Self {
-        let mut swa = Vec::new();
-        for &(off, len) in &runs {
-            let mut o = 0usize;
-            while o < len {
-                let l = SWA_SPAN.min(len - o);
-                swa.push((off + o, l));
-                o += l;
-            }
-        }
-        Self {
-            swa,
-            runs,
-            spec: false,
-            tree: false,
-            dec: 0,
-        }
-    }
-
-    /// The FUSED mixed-tick flavor: `dec` decode rows at the front (one band,
-    /// never laddered - each row appends exactly one token, so nothing it
-    /// reads can be recycled within the band), then the chunk's same-slot
-    /// runs at offsets >= dec.
-    fn fused(dec: usize, chunk_runs: Vec<(usize, usize)>) -> Self {
-        let mut c = Self::new(chunk_runs);
-        if dec > 0 {
-            c.runs.insert(0, (0, dec));
-            c.swa.insert(0, (0, dec));
-            c.dec = dec;
-        }
-        c
-    }
-
-    /// The spec-verify flavor (decode class; see struct docs).
-    fn spec(runs: Vec<(usize, usize)>) -> Self {
-        Self {
-            spec: true,
-            ..Self::new(runs)
-        }
-    }
-
-    /// A draft tree's verify rounds: one run a slot (its tree's nodes).
-    pub(super) fn tree(runs: Vec<(usize, usize)>) -> Self {
-        Self {
-            tree: true,
-            ..Self::spec(runs)
-        }
-    }
-}
-
 /// VRAM slack the slot-fit math leaves untouched (graph/scratch churn).
 const VRAM_HEADROOM: usize = 1 << 30;
 /// Retained-prefix slack above the addressable ceiling, in slots' worth of
@@ -230,7 +142,7 @@ pub(crate) fn laguna_spec_on() -> bool {
 }
 
 /// FlashDecoding split ceiling (partial-scratch sizing).
-const MAX_ATTN_SPLITS: usize = 16;
+pub(super) const MAX_ATTN_SPLITS: usize = 16;
 
 /// KV splits for the batched decode attention. The unsplit kernel is
 /// n_heads×batch blocks - 48-64 at r=1 on laguna - which leaves most of even
@@ -588,6 +500,10 @@ pub(crate) struct BatchState {
     /// [pool_blocks blocks]; both [blocks, 16, kv_dim] × f16
     pub kv: Vec<LayerKv>,
     pub sc: BatchScratch,
+    /// Kolibri 1.1's selection planes (sparse.rs); None elsewhere
+    pub sparse: Option<super::sparse::SparseState>,
+    /// the highest position the last upload_rows staged (sparse.rs's dense span)
+    pub pass_max_pos: u32,
     /// device bytes the KV stores hold (accounting)
     pub kv_bytes: u64,
     /// radix prefix cache + SWA window checkpoints (prefix.rs); None when
@@ -662,13 +578,25 @@ impl GpuLaguna {
         let bps = self.max_ctx.div_ceil(16);
         let ring = ((SWA_SPAN + hp.swa_window).div_ceil(16) + 1).min(bps);
         let n_swa = self.layers.iter().filter(|l| l.is_swa).count();
-        let n_full = self.layers.len() - n_swa;
+        // the full layers holding their own K / V (Kolibri 1.1's others
+        // attend over these)
+        let n_full = self
+            .layers
+            .iter()
+            .enumerate()
+            .filter(|&(i, l)| !l.is_swa && l.kv_src == i)
+            .count();
 
         // slot-fit: rings are the only per-slot KV cost; the full layers ride
         // the shared pool
         let per_slot = n_swa * ring * 16 * kv_dim * 2 * kvb;
-        // (+ Ripple's drafter stripes beside every pool block)
-        let block_bytes = n_full * 16 * kv_dim * 2 * kvb + self.d2_stripe_bytes();
+        // (+ Ripple's drafter stripes and Kolibri 1.1's block summaries beside
+        // every pool block)
+        let summ_bytes = hp
+            .sparse
+            .as_ref()
+            .map_or(0, |sp| super::sparse::summary_block_bytes(sp, &self.layers));
+        let block_bytes = n_full * 16 * kv_dim * 2 * kvb + self.d2_stripe_bytes() + summ_bytes;
         // Prefill scratch PROFILED at load (the qwen35/granite shape,
         // 2026-09-06): allocated here, before the grant is read, so the plan
         // meets its true cost in the ledger. It was a flat 512 MiB reserve.
@@ -703,8 +631,8 @@ impl GpuLaguna {
             || self.layers.iter().any(|l| {
                 l.proj.quant().is_some_and(|p| {
                     q8(&p.wq)
-                        || q8(&p.wk)
-                        || q8(&p.wv)
+                        || p.wk.as_ref().is_some_and(q8)
+                        || p.wv.as_ref().is_some_and(q8)
                         || p.g_proj.as_ref().is_some_and(q8)
                         || q8(&p.wo)
                 }) || match &l.ffn {
@@ -812,6 +740,11 @@ impl GpuLaguna {
             attn_o: e.alloc(n_heads_max * max_batch * MAX_ATTN_SPLITS * hp.head_dim)?,
             attn_ml: e.alloc(n_heads_max * max_batch * MAX_ATTN_SPLITS * 2)?,
         };
+        let mut sparse = hp
+            .sparse
+            .as_ref()
+            .map(|sp| super::sparse::SparseState::scratch(e, sp, cap, bps))
+            .transpose()?;
         let v_scratch1 = cudarc::driver::result::mem_get_info()
             .map(|(f, _)| f)
             .unwrap_or(0);
@@ -896,9 +829,16 @@ impl GpuLaguna {
 
         let mut kv = Vec::with_capacity(self.layers.len());
         let mut kv_bytes = 0u64;
-        for l in &self.layers {
-            let blocks = if l.is_swa { slots * ring } else { pool_blocks };
-            let bytes = blocks * 16 * kv_dim * kvb;
+        for (i, l) in self.layers.iter().enumerate() {
+            let blocks = if l.kv_src != i {
+                // attends over its source's planes (a placeholder pair)
+                0
+            } else if l.is_swa {
+                slots * ring
+            } else {
+                pool_blocks
+            };
+            let bytes = (blocks * 16 * kv_dim * kvb).max(1);
             kv_bytes += 2 * bytes as u64;
             kv.push(LayerKv {
                 k: e.alloc_u8(bytes)?,
@@ -906,6 +846,9 @@ impl GpuLaguna {
             });
         }
 
+        if let (Some(st), Some(sp)) = (sparse.as_mut(), hp.sparse.as_ref()) {
+            st.summaries(e, sp, &self.layers, pool_blocks)?;
+        }
         self.w16r = super::nv::W16r::new(e, hp, &self.layers, cap)?;
         self.batch = Some(BatchState {
             n_slots: slots,
@@ -920,6 +863,8 @@ impl GpuLaguna {
             d_bt: e.alloc_u32(slots * bps)?,
             kv,
             sc,
+            sparse,
+            pass_max_pos: 0,
             kv_bytes,
             prefix: None,
             graphs: HashMap::new(),
@@ -1396,6 +1341,7 @@ impl GpuLaguna {
             // head_row clobbers x[0] and head_logits[0..vocab]. Stream order
             // is the guarantee: every read below is enqueued first.
             self.head_rows(dec_n)?;
+            self.mask_stops(&(0..dec_n).collect::<Vec<_>>())?;
             {
                 let sc = &mut self.batch.as_mut().expect("batch enabled").sc;
                 exec.sample_rows_at(
@@ -1760,6 +1706,7 @@ impl GpuLaguna {
         };
         let exec = self.exec.clone();
         let vocab = self.hp.n_vocab;
+        self.mask_stops(&(0..r).collect::<Vec<_>>())?;
         let picks = {
             let sc = &mut self.batch.as_mut().expect("batch enabled").sc;
             exec.argmax_rows(&sc.head_logits, &mut sc.d_spec_out, r, vocab)?;
@@ -1841,6 +1788,7 @@ impl GpuLaguna {
         let Some(r) = self.spec_verify_rows(reqs)? else {
             return Ok(None);
         };
+        self.mask_stops(&(0..r).collect::<Vec<_>>())?;
         let picks = self.spec_picks(Some(&packed), r)?;
         // same accept-walk replay as the greedy round: the service commits
         // off these exact picks, so the internal walk matches it bit-for-bit
@@ -2121,6 +2069,7 @@ impl GpuLaguna {
     ) -> Result<(), GpuModelError> {
         let r = tokens.len();
         let bs = self.batch.as_mut().expect("batch enabled");
+        bs.pass_max_pos = positions.iter().copied().max().unwrap_or(0);
         let sc = &mut bs.sc;
         let mut mrope = Vec::with_capacity(4 * r);
         for _ in 0..4 {
@@ -2322,8 +2271,8 @@ impl GpuLaguna {
                     // per band.
                     let band_kq = q.qkg.is_some()
                         || matches!(q.wq, QuantW::Kq(_))
-                        || matches!(q.wk, QuantW::Kq(_))
-                        || matches!(q.wv, QuantW::Kq(_))
+                        || matches!(q.wk, Some(QuantW::Kq(_)))
+                        || matches!(q.wv, Some(QuantW::Kq(_)))
                         || matches!(q.g_proj, Some(QuantW::Kq(_)));
                     if band_kq {
                         exec.quantize_q8_sums(&sc.xn, &mut sc.xq, &mut sc.xs, &mut sc.ssums, embd)?;
@@ -2331,6 +2280,7 @@ impl GpuLaguna {
                 }
                 if qk_fused {
                     let qkg = q.qkg.as_ref().expect("checked");
+                    let wv = q.wv.as_ref().expect("a [q | k] plane has its v");
                     if g8 {
                         let needs = crate::gpu::kq_needs_sums(qkg.ty);
                         exec.kquant_gemv_w4a8(
@@ -2340,10 +2290,10 @@ impl GpuLaguna {
                             needs.then_some(&sc.ssums),
                             &mut sc.q,
                         )?;
-                        gemv8_any(&exec, &q.wv, &sc.xn, &sc.xq, &sc.xs, &sc.ssums, &mut sc.v)?;
+                        gemv8_any(&exec, wv, &sc.xn, &sc.xq, &sc.xs, &sc.ssums, &mut sc.v)?;
                     } else {
                         exec.kquant_gemv(qkg, &sc.xn, &mut sc.q)?;
-                        gemv_any(&exec, &q.wv, &sc.xn, &mut sc.v)?;
+                        gemv_any(&exec, wv, &sc.xn, &mut sc.v)?;
                     }
                 } else if g8 {
                     // (q|k) + (v|g): the Q8_0 multi (entry 317) folds the band's
@@ -2352,9 +2302,12 @@ impl GpuLaguna {
                     // ~6.7us median (launch floor), 43.5% of decode GPU time.
                     // Bit-identical per row to the splits.
                     match (&q.wq, &q.wk, &q.wv, &q.g_proj) {
-                        (QuantW::Q8(wq), QuantW::Q8(wk), QuantW::Q8(wv), Some(QuantW::Q8(wg)))
-                            if exec.has_q8_0_gemv_repacked_multi() && !no_gemv_multi() =>
-                        {
+                        (
+                            QuantW::Q8(wq),
+                            Some(QuantW::Q8(wk)),
+                            Some(QuantW::Q8(wv)),
+                            Some(QuantW::Q8(wg)),
+                        ) if exec.has_q8_0_gemv_repacked_multi() && !no_gemv_multi() => {
                             exec.q8_0_gemv_repacked_multi(
                                 &mut [(wq, &mut sc.q), (wk, &mut sc.k)],
                                 &sc.xn,
@@ -2366,8 +2319,10 @@ impl GpuLaguna {
                         }
                         _ => {
                             gemv8_any(&exec, &q.wq, &sc.xn, &sc.xq, &sc.xs, &sc.ssums, &mut sc.q)?;
-                            gemv8_any(&exec, &q.wk, &sc.xn, &sc.xq, &sc.xs, &sc.ssums, &mut sc.k)?;
-                            gemv8_any(&exec, &q.wv, &sc.xn, &sc.xq, &sc.xs, &sc.ssums, &mut sc.v)?;
+                            if let (Some(wk), Some(wv)) = (&q.wk, &q.wv) {
+                                gemv8_any(&exec, wk, &sc.xn, &sc.xq, &sc.xs, &sc.ssums, &mut sc.k)?;
+                                gemv8_any(&exec, wv, &sc.xn, &sc.xq, &sc.xs, &sc.ssums, &mut sc.v)?;
+                            }
                             if let Some(g) = &q.g_proj {
                                 gemv8_any(
                                     &exec,
@@ -2383,8 +2338,10 @@ impl GpuLaguna {
                     }
                 } else if r1 {
                     gemv_any(&exec, &q.wq, &sc.xn, &mut sc.q)?;
-                    gemv_any(&exec, &q.wk, &sc.xn, &mut sc.k)?;
-                    gemv_any(&exec, &q.wv, &sc.xn, &mut sc.v)?;
+                    if let (Some(wk), Some(wv)) = (&q.wk, &q.wv) {
+                        gemv_any(&exec, wk, &sc.xn, &mut sc.k)?;
+                        gemv_any(&exec, wv, &sc.xn, &mut sc.v)?;
+                    }
                     if let Some(g) = &q.g_proj {
                         gemv_any(&exec, g, &sc.xn, &mut sc.gate_h)?;
                     }
@@ -2412,28 +2369,11 @@ impl GpuLaguna {
                         &mut sc.q,
                         r,
                     )?;
-                    pf_mm(
-                        &exec,
-                        &q.wk,
-                        &sc.xq,
-                        &sc.xs,
-                        &sc.yq,
-                        &sc.xsums,
-                        &mut sc.skfix,
-                        &mut sc.k,
-                        r,
-                    )?;
-                    pf_mm(
-                        &exec,
-                        &q.wv,
-                        &sc.xq,
-                        &sc.xs,
-                        &sc.yq,
-                        &sc.xsums,
-                        &mut sc.skfix,
-                        &mut sc.v,
-                        r,
-                    )?;
+                    if let (Some(wk), Some(wv)) = (&q.wk, &q.wv) {
+                        let (xq, xs, yq, xsums) = (&sc.xq, &sc.xs, &sc.yq, &sc.xsums);
+                        pf_mm(&exec, wk, xq, xs, yq, xsums, &mut sc.skfix, &mut sc.k, r)?;
+                        pf_mm(&exec, wv, xq, xs, yq, xsums, &mut sc.skfix, &mut sc.v, r)?;
+                    }
                     if let Some(g) = &q.g_proj {
                         pf_mm(
                             &exec,
@@ -2456,9 +2396,12 @@ impl GpuLaguna {
                     // same launch economics as the r1 entry-317 merge above.
                     // r<=4 mirrors mmq_pre's own nc-rung condition exactly.
                     match (&q.wq, &q.wk, &q.wv, &q.g_proj) {
-                        (QuantW::Q8(wq), QuantW::Q8(wk), QuantW::Q8(wv), Some(QuantW::Q8(wg)))
-                            if r <= 4 && exec.has_q8_0_gemv_dp4a_nc_multi() && !no_gemv_multi() =>
-                        {
+                        (
+                            QuantW::Q8(wq),
+                            Some(QuantW::Q8(wk)),
+                            Some(QuantW::Q8(wv)),
+                            Some(QuantW::Q8(wg)),
+                        ) if r <= 4 && exec.has_q8_0_gemv_dp4a_nc_multi() && !no_gemv_multi() => {
                             exec.q8_0_gemv_dp4a_nc_multi(
                                 &mut [
                                     (wq, &mut sc.q),
@@ -2482,26 +2425,29 @@ impl GpuLaguna {
                                 &mut sc.q,
                                 r,
                             )?;
-                            mmq_pre_any(
-                                &exec,
-                                &q.wk,
-                                &sc.xq,
-                                &sc.xs,
-                                &mut sc.ssums,
-                                &mut sc.part,
-                                &mut sc.k,
-                                r,
-                            )?;
-                            mmq_pre_any(
-                                &exec,
-                                &q.wv,
-                                &sc.xq,
-                                &sc.xs,
-                                &mut sc.ssums,
-                                &mut sc.part,
-                                &mut sc.v,
-                                r,
-                            )?;
+                            if let (Some(wk), Some(wv)) = (&q.wk, &q.wv) {
+                                let (xq, xs) = (&sc.xq, &sc.xs);
+                                mmq_pre_any(
+                                    &exec,
+                                    wk,
+                                    xq,
+                                    xs,
+                                    &mut sc.ssums,
+                                    &mut sc.part,
+                                    &mut sc.k,
+                                    r,
+                                )?;
+                                mmq_pre_any(
+                                    &exec,
+                                    wv,
+                                    xq,
+                                    xs,
+                                    &mut sc.ssums,
+                                    &mut sc.part,
+                                    &mut sc.v,
+                                    r,
+                                )?;
+                            }
                             if let Some(g) = &q.g_proj {
                                 mmq_pre_any(
                                     &exec,
@@ -2536,7 +2482,12 @@ impl GpuLaguna {
                 && matches!(hp.flavor, Flavor::Kolibri | Flavor::Flint | Flavor::Ripple)
                 && exec.has_qkv_norm_rope_batch()
                 && paddock_models::dev_var_os!("PADDOCK_NO_KOLIBRI_NR").is_none();
-            if nr_done {
+            // Kolibri 1.1: a layer reading another's K / V norms its q alone
+            // (the sparse layers are NoPE - no rope either)
+            let owns_kv = layer.kv_src == li;
+            if !owns_kv {
+                exec.rmsnorm_batch(&sc.q, &layer.q_norm.buf, &mut sc.qn, hd, eps, r * nh)?;
+            } else if nr_done {
                 // q, k and v landed normed + roped in the projection's grid
             } else if !dec_nra && kolibri_pf {
                 // q straight into the f16 wide attention rung's halves where
@@ -2638,16 +2589,53 @@ impl GpuLaguna {
                     )?;
                 }
             }
+            // Kolibri 1.1's sparse layers store their K / V NVFP4-rounded, the
+            // checkpoint's trained class (slot 1015; exact in the f16 store)
+            if owns_kv && !layer.is_swa && hp.sparse.is_some() {
+                let groups = (r * kv_dim / 16) as u32;
+                exec.kolibri11_round_nvfp4(&mut sc.kn, groups)?;
+                exec.kolibri11_round_nvfp4(&mut sc.v, groups)?;
+            }
             // append + attend, per cache kind (Flint's learned sinks or the
             // -inf no-op row)
+            // (a shared-KV layer attends over its source's planes)
+            let kvs = &mut bs.kv[layer.kv_src];
+            // a prompt pass inside the dense span takes the dense lanes below
+            // (sparse.rs stored the K / V and their summaries already)
+            let max_pos = bs.pass_max_pos as usize;
+            let pass = super::sparse::Pass {
+                decode: cuts.is_none(),
+                dense: cuts.is_some_and(|c| !c.spec && !c.tree)
+                    && hp
+                        .sparse
+                        .as_ref()
+                        .is_some_and(|sp| max_pos < sp.dense_through()),
+                one_slot: cuts.is_some_and(|c| c.runs.len() == 1 && c.dec == 0 && !c.tree),
+                max_pos,
+            };
+            let sparse = match bs.sparse.as_mut().filter(|_| !layer.is_swa) {
+                Some(st) => Some(super::sparse::attend(
+                    &exec,
+                    sc,
+                    st,
+                    kvs,
+                    (&bs.d_bt, bps),
+                    hp,
+                    (li, layer),
+                    r,
+                    pass,
+                )?),
+                None => None,
+            };
+            let (sparse_done, appended) = (sparse == Some(true), sparse.is_some());
             let sinks = layer.sinks.as_ref().map_or(&sc.sinks, |t| &t.buf);
             let (bt, window) = if layer.is_swa {
                 (&bs.swa_bt, hp.swa_window)
             } else {
                 (&bs.d_bt, 0usize)
             };
-            let kvs = &mut bs.kv[li];
             match cuts {
+                _ if sparse_done => {}
                 Some(c) => {
                     let a = super::attend::PfAttend {
                         sinks: layer.sinks.as_ref().map(|t| &t.buf),
@@ -2662,6 +2650,7 @@ impl GpuLaguna {
                         kv_dtype,
                         wmma_pf,
                         tree,
+                        append: owns_kv && !appended,
                     };
                     let swa = layer.is_swa.then_some((&c.swa[..], ring));
                     let ripple = matches!(layer.proj, Proj::Ripple { .. });
@@ -2712,7 +2701,7 @@ impl GpuLaguna {
                             r,
                             kv_dtype,
                         )?;
-                    } else {
+                    } else if owns_kv && !appended {
                         exec.kv_append_batch_paged(
                             &sc.kn,
                             &mut kvs.k,
@@ -3114,9 +3103,17 @@ impl GpuLaguna {
                     // (≤64 activations lose to the mostly-PAD sorted grid).
                     // Class keys on (mode, r) so captured verify graphs stay
                     // signature-deterministic.
-                    let sorted = kq_pair
+                    // all-Q8_0 experts (Kolibri 1.1's Q8_0 build) take the
+                    // int8-MMA sorted pair qwen35 runs - token-batched they
+                    // re-read every expert a (row, active) pair: 200 tok/s
+                    let q8_trip = matches!(
+                        (&w.gate_exps, &w.up_exps, &w.down_exps),
+                        (ExpW::Q8(_), ExpW::Q8(_), ExpW::Q8(_))
+                    ) && exec.kernels().is_ok_and(|k| {
+                        k.q8_0_moe_gate_up_mma.is_some() && k.q8_0_moe_down_mma.is_some()
+                    });
+                    let sorted = ((kq_pair && exec.has_kquant_moe_mma()) || q8_trip)
                         && (pf || (spec && r > 8))
-                        && exec.has_kquant_moe_mma()
                         && exec.compute_capability().0 >= 8
                         && paddock_models::dev_var_os!("PADDOCK_NO_SORTED_QMOE").is_none();
                     if sorted {
@@ -3131,73 +3128,109 @@ impl GpuLaguna {
                             m.n_expert,
                             max_blocks,
                         )?;
-                        let (ExpW::Kq(g), ExpW::Kq(u)) = (&w.gate_exps, &w.up_exps) else {
-                            unreachable!("kq_pair checked")
-                        };
-                        exec.kquant_moe_gate_up_mma(
-                            g,
-                            u,
-                            &sc.srow,
-                            &sc.bexp,
-                            &sc.xq,
-                            &sc.xs,
-                            needs_gu.then_some(&sc.ssums),
-                            &mut sc.moe_fq,
-                            &mut sc.moe_fs,
-                            max_blocks,
-                        )?;
-                        let ExpW::Kq(d) = &w.down_exps else {
-                            unreachable!("kq_pair checked")
-                        };
-                        let needs_d = crate::gpu::kq_needs_sums(d.ty);
-                        if needs_d {
-                            // sums over the SORTED fq rows (PAD rows are zeros)
-                            exec.q8_sums_strided(
+                        if let (ExpW::Q8(g), ExpW::Q8(u), ExpW::Q8(d)) =
+                            (&w.gate_exps, &w.up_exps, &w.down_exps)
+                        {
+                            let (srow, bexp, xq, xs) = (&sc.srow, &sc.bexp, &sc.xq, &sc.xs);
+                            let (fq, fs) = (&mut sc.moe_fq, &mut sc.moe_fs);
+                            exec.q8_0_moe_gate_up_mma(
+                                g, u, srow, bexp, xq, xs, fq, fs, max_blocks, 32,
+                            )?;
+                            let (sslot, wts) = (&sc.sslot, &sc.moe_w);
+                            let (fq, fs) = (&sc.moe_fq, &sc.moe_fs);
+                            let na = m.n_active;
+                            exec.q8_0_moe_down_mma(
+                                d,
+                                srow,
+                                sslot,
+                                bexp,
+                                wts,
+                                fq,
+                                fs,
+                                &mut sc.moe_part,
+                                na,
+                                max_blocks,
+                                32,
+                            )?;
+                            exec.stream
+                                .memset_zeros(&mut sc.proj)
+                                .map_err(|e| GpuError::Driver(e.to_string()))?;
+                            exec.moe_slot_combine(&sc.moe_part, &mut sc.proj, embd, na, r)?;
+                        } else {
+                            let (ExpW::Kq(g), ExpW::Kq(u)) = (&w.gate_exps, &w.up_exps) else {
+                                unreachable!("kq_pair checked")
+                            };
+                            exec.kquant_moe_gate_up_mma(
+                                g,
+                                u,
+                                &sc.srow,
+                                &sc.bexp,
+                                &sc.xq,
+                                &sc.xs,
+                                needs_gu.then_some(&sc.ssums),
+                                &mut sc.moe_fq,
+                                &mut sc.moe_fs,
+                                max_blocks,
+                            )?;
+                            let ExpW::Kq(d) = &w.down_exps else {
+                                unreachable!("kq_pair checked")
+                            };
+                            let needs_d = crate::gpu::kq_needs_sums(d.ty);
+                            if needs_d {
+                                // sums over the SORTED fq rows (PAD rows are zeros)
+                                exec.q8_sums_strided(
+                                    &sc.moe_fq,
+                                    &mut sc.moe_ssums,
+                                    m.moe_ff,
+                                    max_blocks * 32,
+                                )?;
+                            }
+                            // Kolibri: bf16 partials (slot 749) - its [rows, 6, 2560]
+                            // f32 plane was the down's largest cost; the fold stays f32
+                            let p16 = hp.flavor == Flavor::Kolibri
+                                && exec.has_kquant_moe_down_mma_b16()
+                                && exec.has_moe_slot_combine_bf16()
+                                && paddock_models::dev_var_os!("PADDOCK_NO_KOLIBRI_P16").is_none();
+                            let down_mma = if p16 {
+                                crate::gpu::GpuExecutor::kquant_moe_down_mma_b16
+                            } else {
+                                crate::gpu::GpuExecutor::kquant_moe_down_mma
+                            };
+                            down_mma(
+                                &exec,
+                                d,
+                                &sc.srow,
+                                &sc.sslot,
+                                &sc.bexp,
+                                &sc.moe_w,
                                 &sc.moe_fq,
-                                &mut sc.moe_ssums,
-                                m.moe_ff,
-                                max_blocks * 32,
-                            )?;
-                        }
-                        // Kolibri: bf16 partials (slot 749) - its [rows, 6, 2560]
-                        // f32 plane was the down's largest cost; the fold stays f32
-                        let p16 = hp.flavor == Flavor::Kolibri
-                            && exec.has_kquant_moe_down_mma_b16()
-                            && exec.has_moe_slot_combine_bf16()
-                            && paddock_models::dev_var_os!("PADDOCK_NO_KOLIBRI_P16").is_none();
-                        let down_mma = if p16 {
-                            crate::gpu::GpuExecutor::kquant_moe_down_mma_b16
-                        } else {
-                            crate::gpu::GpuExecutor::kquant_moe_down_mma
-                        };
-                        down_mma(
-                            &exec,
-                            d,
-                            &sc.srow,
-                            &sc.sslot,
-                            &sc.bexp,
-                            &sc.moe_w,
-                            &sc.moe_fq,
-                            &sc.moe_fs,
-                            needs_d.then_some(&sc.moe_ssums),
-                            &mut sc.moe_part,
-                            m.n_active,
-                            max_blocks,
-                        )?;
-                        exec.stream
-                            .memset_zeros(&mut sc.proj)
-                            .map_err(|e| GpuError::Driver(e.to_string()))?;
-                        if p16 {
-                            exec.moe_slot_combine_bf16(
-                                &sc.moe_part,
-                                &mut sc.proj,
-                                embd,
+                                &sc.moe_fs,
+                                needs_d.then_some(&sc.moe_ssums),
+                                &mut sc.moe_part,
                                 m.n_active,
-                                r,
+                                max_blocks,
                             )?;
-                        } else {
-                            exec.moe_slot_combine(&sc.moe_part, &mut sc.proj, embd, m.n_active, r)?;
-                        }
+                            exec.stream
+                                .memset_zeros(&mut sc.proj)
+                                .map_err(|e| GpuError::Driver(e.to_string()))?;
+                            if p16 {
+                                exec.moe_slot_combine_bf16(
+                                    &sc.moe_part,
+                                    &mut sc.proj,
+                                    embd,
+                                    m.n_active,
+                                    r,
+                                )?;
+                            } else {
+                                exec.moe_slot_combine(
+                                    &sc.moe_part,
+                                    &mut sc.proj,
+                                    embd,
+                                    m.n_active,
+                                    r,
+                                )?;
+                            }
+                        } // the k-quant sorted pair
                     } else {
                         match (&w.gate_exps, &w.up_exps) {
                             (ExpW::Kq(g), ExpW::Kq(u)) => {
@@ -3633,6 +3666,7 @@ impl GpuLaguna {
         if self.dflash_armed() {
             self.dflash_append_features(positions, ident, None)?;
         }
+        self.mask_stops(&(0..r).collect::<Vec<_>>())?;
         {
             let sc = &mut self.batch.as_mut().expect("batch enabled").sc;
             exec.sample_rows_at(&sc.head_logits, &sc.d_par, 0, &mut sc.d_out, 0, r, vocab)?;

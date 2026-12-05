@@ -222,6 +222,8 @@ mod tests {
                 reasoning: Some(ReasoningStop {
                     leave: vec![CLOSE],
                     exit: vec![5, 6, CLOSE],
+                    open: Vec::new(),
+                    lead: Vec::new(),
                 }),
                 ..SamplingParams::default()
             },

@@ -612,6 +612,33 @@ int pd_bf16_gemv_mrow_f32(const void* w, const void* bias, const void* x,
     return pd_launch_status();
 }
 
+// slot 1059: the multi-row twin of pd_bf16_gemv_f32, row for row - the
+// mrow kernel at the batch-1 GEMV's 128 threads, so every row walks the same
+// tid*16 stride, shuffle tree and serial cross-warp sum as a one-row call
+// (the speculative verify's exact arm). Any batch, in launches of <= 8 rows;
+// y is [batch, out_dim]. `w` may point at a row segment of a plane.
+PD_EXPORT
+int pd_bf16_gemv_mrow_exact_f32(const void* w, const void* x, void* y, uint32_t in_dim,
+                                uint32_t out_dim, uint32_t batch, void* stream) {
+    if (out_dim == 0 || in_dim == 0 || batch == 0) return 0;
+    for (uint32_t b0 = 0; b0 < batch; b0 += 8u) {
+        const uint32_t nb = batch - b0 < 8u ? batch - b0 : 8u;
+        const float* xb = (const float*)x + (size_t)b0 * in_dim;
+        float* yb = (float*)y + (size_t)b0 * out_dim;
+#define PD_MROWX_GO(BT)                                                                     \
+    pd_pdl_go(pd_bf16_gemv_mrow_f32_kernel<BT>, out_dim, 128u, 0u, (cudaStream_t)stream,   \
+              (const __nv_bfloat16*)w, (const float*)nullptr, xb, yb,                       \
+              (__nv_bfloat16*)nullptr, in_dim, out_dim, nb, 0u, 1.0f, (float*)nullptr, 0u)
+        if (nb > 4u) { PD_MROWX_GO(8u); }
+        else if (nb > 2u) { PD_MROWX_GO(4u); }
+        else { PD_MROWX_GO(2u); }
+#undef PD_MROWX_GO
+        const int rc = pd_launch_status();
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
 PD_EXPORT
 int pd_bf16_gemv_up_hcmix(const void* w, const void* x, const void* xn,
                           void* out, void* out16, uint32_t in_dim,

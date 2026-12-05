@@ -162,16 +162,20 @@ impl GpuLaguna {
                 Flavor::Kolibri | Flavor::Flint | Flavor::Ripple => Router::LogitSigmoid,
             },
         };
-        let (want_gating, want_name) = match flavor {
-            Flavor::Laguna => (GATING_FUNC_SIGMOID, "sigmoid"),
+        // Kolibri's router is one math under two stamps: the community
+        // converter's own `sigmoid_logit_add` (5), and upstream llama.cpp's
+        // kolibri1 arch - Aleph Alpha's official GGUFs - which stamps sigmoid
+        // (2) and builds the logits + bias selection into the graph itself
+        let gating = u("expert_gating_func").unwrap_or(GATING_FUNC_SIGMOID);
+        let gating_ok = match flavor {
+            Flavor::Laguna => gating == GATING_FUNC_SIGMOID,
             Flavor::Kolibri | Flavor::Flint | Flavor::Ripple => {
-                (GATING_FUNC_SIGMOID_LOGIT_ADD, "sigmoid_logit_add")
+                gating == GATING_FUNC_SIGMOID_LOGIT_ADD || gating == GATING_FUNC_SIGMOID
             }
         };
-        let gating = u("expert_gating_func").unwrap_or(GATING_FUNC_SIGMOID);
-        if gating != want_gating {
+        if !gating_ok {
             return Err(GpuModelError::Unsupported(format!(
-                "{fam}: expert_gating_func {gating} (only {want_name} = {want_gating} shipped)"
+                "{fam}: expert_gating_func {gating} is not a shipped router class"
             )));
         }
         // Kolibri's router never renormalizes (norm_topk_prob false); a file
@@ -191,11 +195,32 @@ impl GpuLaguna {
                 "{fam}: the kernel pack has no sigmoid_logit_add router (slot 748) - update the pack"
             )));
         }
-        // Kolibri routes every layer (no dense lead, no key)
+        // Kolibri 1 routes every layer (no key); Kolibri 1.1 leads with two
+        // dense FFNs and says so
         let n_dense_lead = match flavor {
             Flavor::Laguna => u("leading_dense_block_count")? as usize,
-            Flavor::Kolibri | Flavor::Flint | Flavor::Ripple => 0,
+            Flavor::Kolibri | Flavor::Flint | Flavor::Ripple => {
+                u("leading_dense_block_count").map_or(0, |v| v as usize)
+            }
         };
+        if n_dense_lead >= n_layer {
+            return Err(GpuModelError::Unsupported(format!(
+                "{fam}: {n_dense_lead} dense lead layers of {n_layer}"
+            )));
+        }
+        let (sparse, kv_src) = sparse_plan(map, fam, n_layer, &swa_pattern, head_dim)?;
+        if sparse.is_some() && (head_dim != 128 || n_heads[0] != 12 * n_kv_heads) {
+            return Err(GpuModelError::Unsupported(format!(
+                "{fam}: sparse attention over head {head_dim}, {} q / {n_kv_heads} kv heads \
+                 (the lane's selection is Kolibri 1.1's 128 / 48 / 4)",
+                n_heads[0]
+            )));
+        }
+        if sparse.is_some() && !exec.has_kolibri11_round_nvfp4() {
+            return Err(GpuModelError::Unsupported(format!(
+                "{fam}: Kolibri 1.1 needs the kernel pack's NVFP4 rounding (slot 1015) - update the pack"
+            )));
+        }
 
         // Rope, per layer type. Full layers: YaRN over n_rot=64 of 128 dims
         // (partial rotary - the tail passes through untouched); the GGUF
@@ -402,7 +427,9 @@ impl GpuLaguna {
             if gated {
                 qkg_names.push(format!("blk.{i}.attn_gate.weight"));
             }
-            let qkg = if fuse_gemv && same_kq(&qkg_names) {
+            // a layer reading another's K / V projects q alone: no [q | k] plane
+            let owns_kv = kv_src[i] == i;
+            let qkg = if fuse_gemv && owns_kv && same_kq(&qkg_names) {
                 let names: Vec<&str> = qkg_names.iter().map(String::as_str).collect();
                 let p = exec.repack_kquant_concat(map, &names)?;
                 qkg_dup_bytes += (p.data.len() + p.scales.len()) as u64;
@@ -420,8 +447,8 @@ impl GpuLaguna {
                 attn_norm: dt("attn_norm.weight")?,
                 proj: Proj::Quant(QProj {
                     wq: qt("attn_q.weight")?,
-                    wk: qt("attn_k.weight")?,
-                    wv: qt("attn_v.weight")?,
+                    wk: owns_kv.then(|| qt("attn_k.weight")).transpose()?,
+                    wv: owns_kv.then(|| qt("attn_v.weight")).transpose()?,
                     wo: qt("attn_output.weight")?,
                     g_proj: if gated {
                         Some(qt("attn_gate.weight")?)
@@ -431,7 +458,13 @@ impl GpuLaguna {
                     qkg,
                 }),
                 q_norm: dt("attn_q_norm.weight")?,
-                k_norm: dt("attn_k_norm.weight")?,
+                // (a K-less layer ships no k norm; the q norm's copy stands
+                // in and is never read)
+                k_norm: dt(if owns_kv {
+                    "attn_k_norm.weight"
+                } else {
+                    "attn_q_norm.weight"
+                })?,
                 ffn_norm: dt("ffn_norm.weight")?,
                 post_attn_norm: sandwich("post_attention_norm.weight")?,
                 post_ffn_norm: sandwich("post_ffw_norm.weight")?,
@@ -442,6 +475,7 @@ impl GpuLaguna {
                 n_heads: n_heads[i],
                 valres: None,
                 ffn_act: None,
+                kv_src: kv_src[i],
             };
             let q = layer.proj.quant().expect("GGUF planes");
             attn_bytes += va.saturating_sub(vfree());
@@ -527,6 +561,7 @@ impl GpuLaguna {
             moe.n_active,
         );
 
+        let selection = exec.has_kolibri11_select();
         Ok(Self {
             exec,
             hp: Hparams {
@@ -546,12 +581,25 @@ impl GpuLaguna {
                 embed_scale: 1.0,
                 ffn_clamp: None,
                 pf_w4a4: false,
+                sparse: sparse.clone(),
             },
             tok_embd,
             layers,
             output_norm,
             lm_head,
-            max_ctx: max_ctx.min(ctx_train),
+            max_ctx: match &sparse {
+                // a pack without the selection (slots 1016-1020) serves the
+                // span where the sparse layers are dense attention exactly
+                Some(sp) if !selection => {
+                    let cap = max_ctx.min(ctx_train).min(sp.dense_through());
+                    tracing::warn!(
+                        "{fam}: the kernel pack has no sparse attention selection - serving \
+                         {cap} tokens, where Kolibri 1.1's sparse layers are dense attention"
+                    );
+                    cap
+                }
+                _ => max_ctx.min(ctx_train),
+            },
             weights_bytes,
             content_id: (
                 crate::kv_tier::fingerprint::weights(map),
@@ -560,8 +608,14 @@ impl GpuLaguna {
             // KV8 (fp8-e4m3) by default since 2026-10-04 - the class this
             // family's boards and rivals run, with fp8 arms on every serving
             // path; a die that cannot store fp8 gets f16 back (serving.rs)
-            // and an explicit kv_cache_dtype wins
-            kv_dtype: KvDtype::Fp8E4m3,
+            // and an explicit kv_cache_dtype wins. Kolibri 1.1 stores f16:
+            // its sparse layers' K / V are NVFP4-rounded, exact in f16 and
+            // not in e4m3 (and its shared KV is small either way)
+            kv_dtype: if sparse.is_some() {
+                KvDtype::Fp16
+            } else {
+                KvDtype::Fp8E4m3
+            },
             decode: None,
             scratch: None,
             batch: None,
@@ -570,6 +624,87 @@ impl GpuLaguna {
             dflash2: None,
             chunked: Vec::new(),
             w16r: None,
+            stop: Default::default(),
         })
     }
+}
+
+/// Kolibri 1.1's sparse attention from its `attention.indexer.*` and
+/// `attention.kv_source_map` keys (None and every layer its own K / V where
+/// the file has no indexer), checked the way llama.cpp's loader checks them:
+/// sliding layers neither share K / V nor index, a full layer's K / V come
+/// from an earlier full layer that has its own, and a full layer that is not
+/// an indexer has one before it to take its pool from.
+fn sparse_plan(
+    map: &MappedGguf,
+    fam: &str,
+    n_layer: usize,
+    swa: &[bool],
+    head_dim: usize,
+) -> Result<(Option<Sparse>, Vec<usize>), GpuModelError> {
+    let g = map.gguf();
+    let own: Vec<usize> = (0..n_layer).collect();
+    let Some(top_k) = g
+        .arch_field("attention.indexer.top_k")
+        .and_then(Value::as_u64)
+    else {
+        return Ok((None, own));
+    };
+    let bad = |what: String| GpuModelError::Unsupported(format!("{fam}: sparse attention: {what}"));
+    let u = |k: &str| {
+        g.arch_field(k)
+            .and_then(Value::as_u64)
+            .ok_or_else(|| GpuModelError::MissingMeta(k.to_owned()))
+    };
+    let block = u("attention.indexer.candidate_block_size")? as usize;
+    let blocks = u("attention.indexer.candidate_top_k_blocks")? as usize;
+    let arr = |k: &str| -> Result<&[Value], GpuModelError> {
+        match g.arch_field(k) {
+            Some(Value::Array(items)) if items.len() == n_layer => Ok(items),
+            _ => Err(GpuModelError::MissingMeta(k.to_owned())),
+        }
+    };
+    let indexer = arr("attention.indexer.types")?
+        .iter()
+        .map(|v| match v {
+            Value::Bool(b) => Ok(*b),
+            _ => Err(GpuModelError::MissingMeta("attention.indexer.types".into())),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let src = arr("attention.kv_source_map")?
+        .iter()
+        .map(|v| {
+            v.as_u64()
+                .map(|x| x as usize)
+                .ok_or_else(|| GpuModelError::MissingMeta("attention.kv_source_map".into()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    // the pool's blocks are the paged cache's own 16-position blocks
+    if top_k == 0 || block != 16 || blocks == 0 || !head_dim.is_multiple_of(16) {
+        return Err(bad(format!(
+            "top_k {top_k}, block {block} x {blocks}, head {head_dim}"
+        )));
+    }
+    let mut has_indexer = false;
+    for i in 0..n_layer {
+        let s = src[i];
+        let ok = if swa[i] {
+            !indexer[i] && s == i
+        } else {
+            (indexer[i] || has_indexer) && s <= i && !swa[s] && src[s] == s
+        };
+        if !ok {
+            return Err(bad(format!(
+                "layer {i}: indexer {} reading the K / V of layer {s}",
+                indexer[i]
+            )));
+        }
+        has_indexer |= !swa[i] && indexer[i];
+    }
+    let sparse = Sparse {
+        indexer,
+        top_k: top_k as usize,
+        blocks,
+    };
+    Ok((Some(sparse), src))
 }

@@ -98,7 +98,9 @@ Every model below runs on the engine today. Sizes are the checkpoint's own, and
 
 **Text, vision and tool use**
 
-- **Qwen** - 3.5 9B, 3.6 27B, 3.6 35B-A3B, 3.8 27B, and 3.8 Flash Next
+- **Qwen** - 3.5 9B, 3.6 27B, 3.6 35B-A3B, 3.8 27B, 3.8 Flash Next, and 4
+  35B-A3B; Qwen 4 reads pictures and runs on NVIDIA GPUs for now (its official
+  FP8 build on Ada or newer)
 - **Gemma 4** - 31B, 26B-A4B, and 12B; the 12B also takes speech, on NVIDIA
   GPUs for now
 - **DiffusionGemma** - 26B-A4B, which writes a whole block of text per step
@@ -112,7 +114,8 @@ Every model below runs on the engine today. Sizes are the checkpoint's own, and
 - **Nemotron 3.5 Super VL** - 120B-A12B; reads pictures and documents. About
   75 GB of weights, on a DGX Spark or a 96 GB RTX PRO Blackwell card; not yet
   on the B200
-- **Kolibri 1** (Aleph Alpha) - 78B with 3.5B active, German and English, text only
+- **Kolibri 1** and **1.1** (Aleph Alpha) - 78B and 75B, each with about 3.5B
+  active, German and English, text only; 1.1 on NVIDIA GPUs for now
 - **Flint** (Recursive) - 40B with 2.5B active, for coding agents; text only, on
   NVIDIA GPUs (Ada or newer)
 - **Ripple 65B Preview** (Ricursive) - 65B dense, for agentic coding, with its
@@ -140,6 +143,14 @@ Every model below runs on the engine today. Sizes are the checkpoint's own, and
 - **Kumo Tabular** (NVIDIA) - small, medium and large, each for classification
   and regression: give it labelled rows and it predicts the missing column of
   new ones, with no training; it powers the Studio's Tables page
+
+**Faces**
+
+- **Faces** (UniFace's commercially usable set) - finds and recognises faces
+  in pictures, a camera or RTSP streams, behind InsightFace Server's `/v1` API,
+  with liveness, quality, age and gender, head pose and gaze, landmarks and
+  face mesh as add-ons, and reads the machine-readable zone of a passport or
+  ID card; it powers the Studio's Faces page. NVIDIA GPUs for now
 
 **Masks and maps**
 

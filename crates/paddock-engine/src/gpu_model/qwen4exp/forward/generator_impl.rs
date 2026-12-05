@@ -161,6 +161,61 @@ impl crate::generator::Generator for Qwen4ExpGpu {
     /// The service checks this before drawing per-row uniforms, so answering
     /// truthfully is what keeps a slot's seed stream from paying for a path
     /// that will not run.
+    /// Pictures prefill into a batch slot, whole-prompt (the chunked queue
+    /// takes text only).
+    fn supports_mm_slots(&self) -> bool {
+        self.has_vision()
+    }
+
+    fn forward_prefill_multimodal(
+        &mut self,
+        slot: usize,
+        chunks: &[crate::service::MmChunk],
+    ) -> Result<(Vec<f32>, usize), crate::generator::GenError> {
+        self.prefill_multimodal(slot, chunks).map_err(q4x_gen_err)
+    }
+
+    /// The pass's picture prompts together: one tower pass, prefill waves.
+    fn forward_prefill_multimodal_batch(
+        &mut self,
+        items: Vec<(usize, Vec<crate::service::MmChunk>)>,
+    ) -> Vec<(usize, Result<(Vec<f32>, usize), crate::generator::GenError>)> {
+        self.prefill_multimodal_batch(items)
+            .into_iter()
+            .map(|(s, r)| (s, r.map_err(q4x_gen_err)))
+            .collect()
+    }
+
+    /// Picture prompts join the chunked queue like text.
+    fn supports_chunked_multimodal(&self) -> bool {
+        self.has_vision() && self.chunked_supported()
+    }
+
+    fn prefill_begin_multimodal(
+        &mut self,
+        items: Vec<(usize, Vec<crate::service::MmChunk>)>,
+    ) -> Vec<(usize, crate::generator::MmAdmit)> {
+        self.prefill_begin_multimodal_impl(items)
+    }
+
+    /// The serial lane: slot 0 is the single stream `forward` decodes.
+    fn forward_multimodal(
+        &mut self,
+        chunks: &[crate::service::MmChunk],
+    ) -> Result<Option<(Vec<f32>, usize)>, crate::generator::GenError> {
+        if !self.has_vision() {
+            return Ok(None);
+        }
+        self.reset().map_err(q4x_gen_err)?;
+        self.prefill_multimodal(0, chunks)
+            .map(Some)
+            .map_err(q4x_gen_err)
+    }
+
+    fn vision_budget(&self) -> Option<crate::generator::VisionBudget> {
+        Qwen4ExpGpu::vision_budget(self)
+    }
+
     fn take_prefill_reused(&mut self, slot: usize) -> usize {
         self.prefix.as_mut().map_or(0, |p| p.take_reused(slot))
     }
@@ -384,6 +439,13 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         if self.mtp.is_none() {
             return Ok(None);
         }
+        // depth 1 over several slots: one head pass for all of them
+        if k == 1 && pendings.len() > 1 && super::super::mtp_multi_on() {
+            return self
+                .mtp_draft_multi(pendings)
+                .map(Some)
+                .map_err(q4x_gen_err);
+        }
         let mut out = Vec::with_capacity(pendings.len());
         for &(slot, tok) in pendings {
             out.push(self.mtp_draft(slot, tok, k).map_err(q4x_gen_err)?);
@@ -446,13 +508,30 @@ impl crate::generator::Generator for Qwen4ExpGpu {
     ///
     /// Re-measure in serving when the verify row's cost moves (the
     /// routed-expert seat, the expert byte count, the walk's kernel election).
+    ///
+    /// Qwen4 elects depth 1, measured the same way (Q8_0 GGUF, greedy, 400
+    /// tokens, serving): 56.1 / 61.5 tok/s at depth 1 (80% accepted), 49.3 /
+    /// 56.4 at 2, 47.5 / 53.0 at 3, against 54 with no drafting at all. Its
+    /// head's second step is right about half the time it is reached.
     fn spec_depth_cap(&self) -> Option<usize> {
-        Some(super::super::spec_depth_override().unwrap_or(3))
+        let elected = if self.cfg.qwen4 { 1 } else { 3 };
+        Some(super::super::spec_depth_override().unwrap_or(elected))
     }
 
     /// The drafter decides warmth per slot (a cold slot gets an empty draft
     /// list and rides the verify as a one-row chunk).
     fn spec_draft_per_slot_warm(&self) -> bool {
+        self.mtp.is_some()
+    }
+
+    /// The MTP head drafts in KV-row space: warmth is the slot's own KV
+    /// position (`mtp_warm`), its rows are the trunk's streams, and its token
+    /// stream is the engine's - a picture's rows included, their embeddings
+    /// spliced into the head's passes as into the trunk's. So a picture slot,
+    /// whose position runs past the scheduler's token history, drafts like a
+    /// text one. Answered false, every picture request decoded at the
+    /// no-draft rate (44 against 57 tok/s at one stream).
+    fn spec_draft_kv_space(&self) -> bool {
         self.mtp.is_some()
     }
 

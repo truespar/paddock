@@ -36,7 +36,11 @@
 //!   forced end - and catches the cycle; [`degenerate`] also takes the
 //!   phase before it, where a random draw over two or three items never
 //!   repeats exactly. Measured on 404 Gemma 4 thoughts from that campaign:
-//!   none comes within 2x of either threshold.
+//!   none comes within 2x of either threshold. And [`Laps`] takes the lap
+//!   that is never exact: Ripple-65B on a byte-budgeted keyword task, greedy,
+//!   recounted its candidate list in numbered lines lap after lap, the list
+//!   a few words longer each time - 65K tokens, no close, every window too
+//!   varied for the other two checks; the lap check ends it near pick 21K.
 //!
 //! The host draw and the device's stop mask (pack slot 850, launched on the
 //! logits rows right before the sampling kernels) compute both the same way,
@@ -91,6 +95,19 @@ const LOOP_MIN_SPAN: usize = 256;
 const LOOP_MIN_COUNT: usize = 3;
 /// Checks in a row that must find the loop - one is a dip.
 const LOOP_HITS: u8 = 2;
+/// The lap check ([`Laps`]): a pick whose last [`LAP_GRAM`] picks the block
+/// already wrote at least twice is retracing a third lap; [`LAP_SHARE`] of
+/// the last [`LAP_WINDOW`] picks doing so is a loop. Spans are remembered
+/// for the last [`LAP_HISTORY`] picks. Measured with Ripple's tokenizer: the
+/// runaway above holds 1.0 from ~21K picks on, 14 healthy thoughts on the
+/// same tasks (greedy and sampled, up to 20K picks) peak at 0.31, a source
+/// file in three successive drafts at 0.82, the kernel ABI table (220K
+/// tokens of near-identical rows) at 0.52 - and a file written twice, a
+/// second lap only, at 0.
+const LAP_GRAM: usize = 32;
+const LAP_WINDOW: usize = 4096;
+const LAP_HISTORY: usize = 32768;
+const LAP_SHARE: f32 = 0.9;
 /// Picks the tail keeps: the longest span the cycle check reads.
 const LOOP_TAIL: usize = {
     let laps = LOOP_MAX_PERIOD * LOOP_MIN_COUNT;
@@ -109,6 +126,17 @@ pub struct ReasoningStop {
     pub leave: Vec<u32>,
     /// the forced exit, ending with the block's close
     pub exit: Vec<u32>,
+    /// the opener the reply writes itself when the rendered prompt did not
+    /// open the block (Ripple's generation prompt ends at the assistant
+    /// header and the model writes `<think>`): the policy waits for these as
+    /// the reply's first picks, and a reply that starts any other way never
+    /// had a block - the policy is off for it. Empty = the prompt opened it.
+    pub open: Vec<u32>,
+    /// where the close is spelled in pieces whose first merges into what
+    /// precedes it (Ripple's `.</` `think` `>`): `leave` is the piece after,
+    /// and ends the block only right after one of these (sorted) - a bare
+    /// `think` in `rethink` does not. Empty = a leave pick ends it alone.
+    pub lead: Vec<u32>,
 }
 
 /// One device row's stop mask (pack slot 850): the row's stops set to -inf
@@ -187,6 +215,68 @@ pub(super) struct Reasoning {
     /// a loop was found inside a device run: the exit is forced from the
     /// pick after the run (the run's own cut is the masks')
     loop_pending: bool,
+    /// the block's last pick, for [`ReasoningStop::lead`]
+    prev: Option<u32>,
+    /// the lap check's spans
+    laps: Laps,
+}
+
+/// The lap check's state: how often the block wrote each span of its last
+/// [`LAP_HISTORY`] picks, and which of its last [`LAP_WINDOW`] picks closed
+/// a third lap.
+#[derive(Debug, Clone, Default)]
+struct Laps {
+    seen: std::collections::HashMap<u64, u32>,
+    /// the spans' hashes, oldest first
+    hist: std::collections::VecDeque<u64>,
+    win: std::collections::VecDeque<bool>,
+    /// third laps in `win`
+    hits: usize,
+}
+
+impl Laps {
+    /// The pick that just joined `tail` (the block's picks, oldest first).
+    fn push(&mut self, tail: &std::collections::VecDeque<u32>) {
+        let n = tail.len();
+        if n < LAP_GRAM {
+            return;
+        }
+        // FNV-1a over the span's ids
+        let h = tail
+            .range(n - LAP_GRAM..)
+            .fold(0xcbf2_9ce4_8422_2325u64, |h, &t| {
+                (h ^ u64::from(t)).wrapping_mul(0x100_0000_01b3)
+            });
+        let c = self.seen.entry(h).or_insert(0);
+        let lap = *c >= 2;
+        *c += 1;
+        self.hist.push_back(h);
+        if self.hist.len() > LAP_HISTORY
+            && let Some(old) = self.hist.pop_front()
+            && let std::collections::hash_map::Entry::Occupied(mut e) = self.seen.entry(old)
+        {
+            *e.get_mut() -= 1;
+            if *e.get() == 0 {
+                e.remove();
+            }
+        }
+        self.win.push_back(lap);
+        self.hits += usize::from(lap);
+        if self.win.len() > LAP_WINDOW && self.win.pop_front() == Some(true) {
+            self.hits -= 1;
+        }
+    }
+
+    /// The window is retracing laps.
+    fn lapped(&self) -> Option<String> {
+        let share = self.hits as f32 / LAP_WINDOW as f32;
+        (self.win.len() == LAP_WINDOW && share >= LAP_SHARE).then(|| {
+            format!(
+                "{:.0}% of its last {LAP_WINDOW} picks retrace {LAP_GRAM}-token spans written twice before",
+                share * 100.0
+            )
+        })
+    }
 }
 
 impl Sampler {
@@ -194,6 +284,15 @@ impl Sampler {
     /// final here.
     pub fn in_reasoning(&self) -> bool {
         self.reasoning.is_some()
+    }
+
+    /// The policy must see every pick this reply makes: its block is open,
+    /// or it waits for the reply to open one. The paths that carry no stop
+    /// mask and report no picks back (the overlap pipe, mixed spec rows, the
+    /// strip round) stay off such a slot - stops are still final while it
+    /// waits, so this is not [`Self::in_reasoning`].
+    pub fn watches_picks(&self) -> bool {
+        self.reasoning.is_some() || self.reasoning_open.is_some()
     }
 
     /// Inside the block with no device mask to lean on, or forcing its exit:
@@ -209,9 +308,36 @@ impl Sampler {
     /// that do not fit one kernel row keep the slot on the host.
     pub fn arm_stop_mask(&mut self, stops: &[u32]) {
         let leave = self.params.reasoning.as_ref().map_or(0, |p| p.leave.len());
+        self.mask_device = !stops.is_empty() && stops.len() <= MASK_STOPS && leave <= MASK_LEAVE;
         if let Some(r) = self.reasoning.as_mut() {
-            r.device = !stops.is_empty() && stops.len() <= MASK_STOPS && leave <= MASK_LEAVE;
+            r.device = self.mask_device;
         }
+    }
+
+    /// While the policy waits for the reply to open its block: `t` is the
+    /// next opener pick (the block opens on the last) or not (the reply has
+    /// no block - the policy is off). False once the wait is over.
+    fn note_opening(&mut self, t: u32) -> bool {
+        let Some(i) = self.reasoning_open else {
+            return false;
+        };
+        let open = self
+            .params
+            .reasoning
+            .as_ref()
+            .map_or(&[][..], |p| &p.open[..]);
+        self.reasoning_open = None;
+        if open.get(i) == Some(&t) {
+            if i + 1 < open.len() {
+                self.reasoning_open = Some(i + 1);
+            } else {
+                self.reasoning = Some(Reasoning {
+                    device: self.mask_device,
+                    ..Default::default()
+                });
+            }
+        }
+        true
     }
 
     /// The mask the device row `ahead` picks from now must carry (0 = this
@@ -245,6 +371,14 @@ impl Sampler {
         Some(m)
     }
 
+    /// `t` is one of the block's leave picks.
+    fn is_leave(&self, t: u32) -> bool {
+        self.params
+            .reasoning
+            .as_ref()
+            .is_some_and(|p| p.leave.contains(&t))
+    }
+
     /// The exit id this pick is while the exit is being forced (no draw).
     fn forced_exit(&self) -> Option<u32> {
         let i = self.reasoning.as_ref()?.forcing?;
@@ -274,10 +408,16 @@ impl Sampler {
     /// [`Self::note_drawn`] with a loop only marked: inside a device run the
     /// exit waits for the run's end.
     fn note_pick(&mut self, t: u32, pressure: bool) {
+        if self.note_opening(t) {
+            return;
+        }
         let (Some(p), Some(r)) = (self.params.reasoning.as_ref(), self.reasoning.as_mut()) else {
             return;
         };
-        if p.leave.contains(&t) {
+        let after = r.prev.replace(t);
+        if p.leave.contains(&t)
+            && (p.lead.is_empty() || after.is_some_and(|q| p.lead.binary_search(&q).is_ok()))
+        {
             self.reasoning = None;
             return;
         }
@@ -287,8 +427,9 @@ impl Sampler {
             if r.tail.len() > LOOP_TAIL {
                 r.tail.pop_front();
             }
+            r.laps.push(&r.tail);
             if r.picks >= LOOP_MIN_PICKS && r.picks.is_multiple_of(LOOP_EVERY) && loop_break_on() {
-                match degenerate(r.tail.make_contiguous()) {
+                match degenerate(r.tail.make_contiguous()).or_else(|| r.laps.lapped()) {
                     Some(why) => {
                         r.loop_hits += 1;
                         if r.loop_hits >= LOOP_HITS && !r.loop_pending {
@@ -336,12 +477,25 @@ impl Sampler {
     /// a mask that no longer applies, so the walk treats them as rejected.
     pub fn walk_device_run(&mut self, picks: &[u32], pressure: &[bool]) -> usize {
         let last = picks.len().saturating_sub(1);
+        if self.reasoning_open.is_some() {
+            // the run was drawn before the block opened - no row carried a
+            // mask, so nothing cuts it (the families' walks agree: their
+            // masks were all None); the picks still open, and run on in, the
+            // block for the policy's state
+            for &t in picks {
+                self.note_pick(t, false);
+            }
+            self.start_loop_exit();
+            return last;
+        }
         if !self.in_reasoning() {
             return last;
         }
         for (r, &t) in picks.iter().enumerate() {
             self.note_pick(t, pressure.get(r).copied().unwrap_or(false));
-            if self.host_reasoning() || !self.in_reasoning() {
+            // a leave pick ends the run even where its lead left the block
+            // open (`rethink`): `run_cut` reads the leave alone
+            if self.host_reasoning() || !self.in_reasoning() || self.is_leave(t) {
                 return r;
             }
         }
@@ -502,6 +656,8 @@ mod tests {
             reasoning: Some(ReasoningStop {
                 leave: vec![CLOSE, CALL],
                 exit: vec![5, 6, CLOSE],
+                open: Vec::new(),
+                lead: Vec::new(),
             }),
             ..SamplingParams::default()
         })
@@ -576,6 +732,118 @@ mod tests {
             assert_eq!(pick(&mut s, eos), 1);
         }
         assert!(s.in_reasoning());
+    }
+
+    /// The opener a reply writes itself (Ripple's `<th`, `ink`).
+    const OPEN: [u32; 2] = [7, 8];
+
+    /// Ripple's close: the `think` piece (CLOSE) after a lead (`</`, `.</`).
+    const LEAD: [u32; 2] = [5, 6];
+
+    fn opening_policy() -> Sampler {
+        Sampler::new(SamplingParams {
+            temperature: 0.0,
+            seed: 1,
+            reasoning: Some(ReasoningStop {
+                leave: vec![CLOSE],
+                exit: vec![5, CLOSE],
+                open: OPEN.to_vec(),
+                lead: LEAD.to_vec(),
+            }),
+            ..SamplingParams::default()
+        })
+    }
+
+    /// A row whose top is `top`, EOS at `eos`.
+    fn row_top(top: u32, eos: f32) -> Vec<f32> {
+        let mut r = vec![eos, 1.0, 0.5, -9.0, -9.0, -9.0, -9.0, -9.0, -9.0];
+        r[top as usize] = 10.0;
+        r
+    }
+
+    fn pick_row(s: &mut Sampler, mut r: Vec<f32>) -> u32 {
+        pick_next(s, &mut r, &[], &mut None, &[EOS]).unwrap()
+    }
+
+    /// Where the reply opens its own block, the policy waits for the
+    /// opener: stops are final until it is written, masked once it is.
+    #[test]
+    fn a_block_the_reply_opens_arms_on_its_opener() {
+        let mut s = opening_policy();
+        assert!(!s.in_reasoning() && s.is_device_plannable());
+        assert_eq!(pick_row(&mut s, row_top(7, -9.0)), 7);
+        assert!(!s.in_reasoning(), "half an opener opens nothing");
+        assert_eq!(pick_row(&mut s, row_top(8, -9.0)), 8);
+        assert!(s.in_reasoning(), "the opener's last pick opens the block");
+        assert_eq!(
+            pick_row(&mut s, row_top(1, 20.0)),
+            1,
+            "a stop inside is masked"
+        );
+    }
+
+    /// A reply that starts any other way never had a block: the policy is
+    /// off for it and a stop ends it - also after a false start.
+    #[test]
+    fn a_reply_without_the_opener_keeps_its_stops() {
+        let mut s = opening_policy();
+        assert_eq!(pick_row(&mut s, row_top(1, -9.0)), 1);
+        assert!(!s.in_reasoning());
+        assert_eq!(
+            pick_row(&mut s, row_top(7, -9.0)),
+            7,
+            "an opener later is just text"
+        );
+        assert!(!s.in_reasoning());
+        assert_eq!(pick_row(&mut s, row_top(1, 20.0)), EOS);
+
+        let mut s = opening_policy();
+        assert_eq!(pick_row(&mut s, row_top(7, -9.0)), 7);
+        assert_eq!(pick_row(&mut s, row_top(2, -9.0)), 2);
+        assert!(!s.in_reasoning());
+        assert_eq!(pick_row(&mut s, row_top(1, 20.0)), EOS);
+    }
+
+    /// A device run drawn before the block opened carried no masks, so its
+    /// walk cuts nothing - and the block it opened is open (on the device
+    /// mask, when the backend has one) from the next pick on.
+    #[test]
+    fn a_device_run_that_opens_the_block_is_not_cut() {
+        let mut s = opening_policy();
+        s.arm_stop_mask(&[EOS]);
+        assert_eq!(s.walk_device_run(&[7, 8, 1, 2], &[]), 3);
+        assert!(s.in_reasoning());
+        assert!(s.is_device_plannable(), "the device mask carries the block");
+        assert!(s.stop_mask(&[EOS], 0).is_some());
+    }
+
+    /// A piece-spelled close leaves the block after any of its leads, a
+    /// bare leave piece (`rethink`) does not - but a device run still ends
+    /// at it, where `run_cut` ends the families' runs.
+    #[test]
+    fn a_close_in_pieces_leaves_after_its_lead() {
+        for lead in LEAD {
+            let mut s = opening_policy();
+            s.arm_stop_mask(&[EOS]);
+            assert_eq!(s.walk_device_run(&[7, 8, 1, lead, CLOSE, 2], &[]), 5);
+            assert!(!s.in_reasoning(), "the close after {lead} ends the block");
+        }
+        let mut s = opening_policy();
+        s.arm_stop_mask(&[EOS]);
+        assert_eq!(s.walk_device_run(&[7, 8], &[]), 1);
+        assert_eq!(
+            s.walk_device_run(&[1, CLOSE, 2], &[]),
+            1,
+            "the run ends at the piece"
+        );
+        assert!(s.in_reasoning(), "a bare piece is reasoning text");
+        let m = s.stop_mask(&[EOS], 0).expect("the block is open");
+        assert_eq!(run_cut(&[Some(m); 3], &[1, CLOSE, 2], &[]), 1);
+        assert_eq!(
+            pick_row(&mut s, row_top(1, 20.0)),
+            1,
+            "its stops stay masked"
+        );
     }
 
     /// A tool call's opener leaves the block: the turn may end on the call.
@@ -769,6 +1037,50 @@ mod tests {
             n, 928,
             "first hit at the check after 900, confirmed 16 later"
         );
+    }
+
+    /// Device runs of a lap: each `lap` id as a pick, in runs of five.
+    fn walk_lap(s: &mut Sampler, lap: &[u32]) {
+        for run in lap.chunks(5) {
+            s.walk_device_run(run, &[]);
+        }
+    }
+
+    /// The lap that is never exact - 1000 distinct ids, one of them redrawn
+    /// each lap - is out of the cycle check's reach and too varied for the
+    /// diversity check; the lap check ends it once its window is retracing.
+    #[test]
+    fn a_lap_that_never_repeats_exactly_forces_the_exit() {
+        let mut s = policy(0.0, 1);
+        s.arm_stop_mask(&[EOS]);
+        let mut next = xorshift(0x5851f42d4c957f2d);
+        let mut lap: Vec<u32> = (0..1000).map(|i| 100 + i).collect();
+        let mut laps = 0;
+        while s.stop_mask(&[EOS], 0).is_some() {
+            let at = (next() % 1000) as usize;
+            lap[at] = 2000 + (next() % 100_000) as u32;
+            walk_lap(&mut s, &lap);
+            laps += 1;
+            assert!(laps <= 12, "never forced");
+        }
+        assert_eq!(s.forced_exit(), Some(5));
+        // two laps, then a window's worth of the third and on
+        assert_eq!(laps, 2 + LAP_WINDOW / 1000, "fired in lap {laps}");
+    }
+
+    /// A long draft written out again - a second lap, past the cycle check's
+    /// longest period - is not a loop; writing it a third time is.
+    #[test]
+    fn a_redraft_is_not_a_loop_a_third_is() {
+        let mut s = policy(0.0, 1);
+        s.arm_stop_mask(&[EOS]);
+        let mut next = xorshift(0x2545f4914f6cdd1d);
+        let draft: Vec<u32> = (0..6000).map(|_| 7 + (next() % 50_000) as u32).collect();
+        walk_lap(&mut s, &draft);
+        walk_lap(&mut s, &draft);
+        assert!(s.forced_exit().is_none() && s.stop_mask(&[EOS], 0).is_some());
+        walk_lap(&mut s, &draft);
+        assert_eq!(s.forced_exit(), Some(5));
     }
 
     /// Reasoning over a real vocabulary never trips it: 4000 picks drawn from

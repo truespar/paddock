@@ -35,12 +35,13 @@
 //    the wordmark beside it left off. Monochrome in the source (#171717), so
 //    currentColor like OpenAI/IBM; path geometry and viewBox unchanged. Source:
 //    https://aleph-alpha.com/_astro/logo-bm.C1UmWdTa_ZKMPHl.svg
-//  - The Intelligence Company (TIC Forestry): the company's own mark, from
-//    its BIMI logo (the verified-mark SVG its website serves under
-//    /vmc/). Monochrome black in the source, so currentColor like
-//    OpenAI/IBM; the white BIMI backdrop is dropped and the viewBox is the
-//    glyph's own 52:20 box, fit to HEIGHT like IBM's - letterboxed into a
-//    square it would be 5px tall at the inline call sites.
+//  - The Intelligence Company (TIC Forestry): the square mark tic.io serves
+//    in its header, both of its variants - a #1f1f1f tile with a white glyph
+//    on light pages (logo_light.svg) and a #e4e2df tile with a #1f1f1f glyph
+//    on dark ones (logo_dark.svg). Path geometry and the 61 x 61 frame are
+//    unchanged; the clip that trims the glyph's last 0.0001 is left off.
+//    Sources: https://tic.io/images/logo_light.svg and
+//    https://tic.io/images/logo_dark.svg
 //  - LightOn (LightOnOCR-3): the official square emblem, lighton.ai's own
 //    site icon, as an <img> asset unchanged - full color (a teal gradient
 //    disc, white starburst), and like Google/KBLab its gradient and clip defs
@@ -50,6 +51,31 @@
 //    favicon.svg, path geometry and viewBox unchanged. Its blue is lifted on
 //    dark like Qwen's; the cyan reads on both grounds as shipped. Source:
 //    https://www.openbmb.cn/favicon.svg
+//  - Recursive (Flint): the emblem of recursive.com's header logo (the
+//    data-URI SVG its stylesheet draws), the wordmark beside it left off.
+//    One path, unchanged, in currentColor - the site draws it in its light
+//    ink on a dark header. Source: https://recursive.com/
+//  - Ricursive (Ripple): the circuit emblem of ricursive.com's header logo
+//    (the inline symbol its page renders), the wordmark left off. Four
+//    paths, unchanged, monochrome black in the source, so currentColor.
+//    Source: https://www.ricursive.com/
+//  - Gradium (Phonon): the compact "Gr" mark gradium.ai serves beside its
+//    full wordmark, monochrome (#707070) in the source, so currentColor;
+//    path geometry unchanged, the frame cropped square around the glyphs.
+//    Source: https://gradium.ai/_next/static/media/logo-gr.4f1eddb0.svg
+//  - UniFace (the faces bundle): the project's own square icon from its
+//    repository, as an <img> asset unchanged - full color, and its clip
+//    and mask defs keep their ids scoped to the file like Google/KBLab.
+//    Source: https://github.com/yakhyo/uniface/blob/main/.github/logos/icon/uniface-icon.svg
+//  - Thinking Machines (Inkling): no vector mark is published (the site's
+//    own icon is a plain square), so this is the stacked wordmark of the
+//    lab's Hugging Face avatar, cropped to the words and turned into an
+//    alpha mask, drawn in currentColor through CSS so it reads in both
+//    themes; fit to HEIGHT like IBM's.
+//    Source: https://huggingface.co/thinkingmachines
+//  - ConvAI Innovations (Laya): a raster logo only - convaiinnovations.com's
+//    own Logo.png, its caption cropped off and scaled to 128 px, as an <img>
+//    asset in full color. Source: https://convaiinnovations.com/Logo.png
 //  - Everyone else (the cloud-model makers): official marks from
 //    simple-icons, drawn in currentColor so they read in both themes -
 //    same treatment as OpenAI/IBM. Brands simple-icons doesn't carry
@@ -76,6 +102,9 @@ import {
 import googleG from '@/assets/google-g.svg'
 import kblabLogo from '@/assets/kblab.svg'
 import lightonLogo from '@/assets/lighton.svg'
+import unifaceLogo from '@/assets/uniface.svg'
+import convaiLogo from '@/assets/convai.png'
+import thinkingMachinesLogo from '@/assets/thinking-machines.png'
 
 withDefaults(defineProps<{ vendor: string; size?: number }>(), { size: 28 })
 
@@ -159,22 +188,16 @@ const SI: Record<string, { path: string; title: string }> = {
   </svg>
   <svg
     v-else-if="vendor === 'The Intelligence Company'"
-    :width="(size * 52) / 20"
+    :width="size"
     :height="size"
-    viewBox="0 0 52 20"
-    preserveAspectRatio="xMidYMid meet"
-    fill="currentColor"
+    viewBox="0 0 61 61"
     role="img"
     aria-label="The Intelligence Company"
   >
-    <path d="m 22.6348,6.66667 h 6.7288 V 0 h -6.7288 z" />
-    <path
-      fill-rule="evenodd"
-      d="M 38.542,0 H 51.9996 V 6.66667 H 38.542 Z M 31.8125,19.9991 V 6.66577 h 6.7288 v 6.66663 h 13.4576 v 6.6667 z"
-    />
-    <path
-      d="M 9.76562e-4,13.3333 H 6.72979 V 20 h 6.72881 v -6.6667 h 6.7288 V 6.66667 H 13.4586 V 0 H 6.72979 V 6.66667 H 9.76562e-4 Z"
-    />
+    <rect class="vl__tic-tile" width="61" height="61" rx="15" />
+    <path class="vl__tic-ink" d="M5 33.8333H11.7288V40.5H18.4576V33.8333H25.1864V27.1667H18.4576V20.5H11.7288V27.1667H5V33.8333Z" />
+    <path class="vl__tic-ink" d="M27.1864 27.1667H33.9152V20.5H27.1864V27.1667Z" />
+    <path class="vl__tic-ink" fill-rule="evenodd" d="M42.5694 20.5H56.0001V27.1667H42.5694V20.5ZM35.8534 40.4991V27.1658H42.5687V33.8324H55.9994V40.4991H35.8534Z" />
   </svg>
   <svg
     v-else-if="vendor === 'OpenBMB'"
@@ -351,6 +374,64 @@ const SI: Record<string, { path: string; title: string }> = {
     />
   </svg>
   <svg
+    v-else-if="vendor === 'Recursive'"
+    :width="size"
+    :height="size"
+    viewBox="3.44 3.81 27 27"
+    fill="currentColor"
+    role="img"
+    aria-label="Recursive"
+  >
+    <path d="M 27.994 15.379 L 27.994 19.238 L 9.234 30.043 L 5.885 28.114 L 5.885 6.503 L 9.234 4.574 Z M 9.501 29.274 L 27.46 18.93 L 27.46 15.994 L 12.05 24.828 L 12.05 13.908 L 9.501 12.358 Z M 6.687 6.657 L 22.098 15.534 L 12.583 21.014 L 12.583 23.907 L 27.192 15.533 L 9.234 5.19 Z M 12.583 20.398 L 17.946 17.309 L 12.583 14.22 Z" />
+  </svg>
+  <svg
+    v-else-if="vendor === 'Ricursive'"
+    :width="size"
+    :height="size"
+    viewBox="-1 -4.38 43.3 43.3"
+    fill="currentColor"
+    role="img"
+    aria-label="Ricursive"
+  >
+    <path d="M40.1797 17.2667C40.1797 8.34717 32.949 1.11647 24.0295 1.11645C15.11 1.11645 7.87933 8.34716 7.87933 17.2667C7.87935 26.1861 15.1101 33.4169 24.0295 33.4169V34.5333L23.8062 34.5318C14.4473 34.4132 6.8827 26.8487 6.76419 17.4897L6.76288 17.2667C6.76288 7.73056 14.4934 0 24.0295 0L24.2526 0.00130834C33.6859 0.120758 41.2962 7.80504 41.2962 17.2667L41.2947 17.4897C41.1752 26.923 33.4911 34.5333 24.0295 34.5333V33.4169C32.949 33.4169 40.1797 26.1861 40.1797 17.2667Z" />
+    <path d="M30.2054 4.53035L29.5617 7.2456C30.4941 7.76018 31.3582 8.4067 32.1248 9.17323C34.2716 11.32 35.4776 14.2317 35.4776 17.2677C35.4776 20.3038 34.2715 23.2155 32.1248 25.3622C31.3582 26.1288 30.494 26.7753 29.5615 27.2899L30.2054 30.0051L24.0302 28.1569L28.7185 23.7331L29.2931 26.1571C30.0313 25.7201 30.7185 25.1898 31.3354 24.5729C33.2728 22.6355 34.3612 20.0077 34.3612 17.2677C34.3612 14.5278 33.2728 11.9 31.3354 9.96259C30.7185 9.34571 30.0312 8.81562 29.2931 8.37862L28.7185 10.8023L24.0302 6.3786L30.2054 4.53035Z" />
+    <path d="M3.30556e-07 16.7091L17.9756 16.7091L17.9756 14.0444L23.5578 17.2673L17.9756 20.4902L17.9756 17.8255L2.32952e-07 17.8255L3.30556e-07 16.7091Z" />
+    <path d="M24.588 10.3184L24.588 24.2136L23.4716 24.2136L23.4716 10.3184L24.588 10.3184Z" />
+  </svg>
+  <svg
+    v-else-if="vendor === 'Gradium'"
+    :width="size"
+    :height="size"
+    viewBox="-1.1 -5.04 30 30"
+    fill="currentColor"
+    role="img"
+    aria-label="Gradium"
+  >
+    <path d="M9.87568 12.1405H14.583L14.5653 12.2787C14.5102 12.9425 14.262 13.5971 13.8206 14.2422C13.3791 14.8878 12.7675 15.4175 11.9861 15.8324C11.2042 16.2473 10.3262 16.4546 9.35161 16.4546C8.26626 16.4546 7.28701 16.1876 6.41366 15.6526C5.53999 15.1181 4.85035 14.3576 4.3447 13.3712C3.83877 12.3851 3.58615 11.2464 3.58615 9.95572C3.58615 8.66542 3.83877 7.52688 4.3447 6.54031C4.85035 5.55425 5.53999 4.7938 6.41366 4.25886C7.28701 3.72433 8.26626 3.45686 9.35161 3.45686C10.4551 3.45686 11.4572 3.75197 12.3585 4.34175C13.2592 4.93205 13.9123 5.68782 14.3171 6.60948H18.0413C17.7102 5.46658 17.1537 4.38797 16.3723 3.37387C15.5904 2.36018 14.5972 1.54427 13.393 0.926435C12.1882 0.308915 10.8413 0 9.35162 0C7.64126 0 6.06883 0.424318 4.63441 1.27212C3.19989 2.12034 2.06895 3.30044 1.24129 4.81187C0.413727 6.32384 0 8.03845 0 9.95572C0 11.8734 0.408961 13.588 1.2275 15.0995C2.04563 16.6114 3.17233 17.7915 4.60685 18.6393C6.04127 19.4875 7.62272 19.9114 9.35162 19.9114C10.1792 19.9114 10.9654 19.7914 11.7102 19.5519C12.455 19.3126 13.1076 18.9988 13.6688 18.6117C14.2296 18.2246 14.6848 17.8193 15.0343 17.3949H15.1723L15.4482 19.6349H18.1791V9.51322H9.87568V12.1405Z" />
+    <path d="M23.7016 5.97337C23.2878 6.19461 22.9521 6.48068 22.6947 6.83073H22.5567L22.2809 5.6416H19.3843V19.6349H22.7499V11.5873C22.7499 10.6843 22.9796 9.99717 23.4395 9.52704C23.8989 9.05692 24.5705 8.82185 25.4532 8.82185H27.7981V5.6416H25.2326C24.6257 5.6416 24.1154 5.75223 23.7016 5.97337Z" />
+  </svg>
+  <img
+    v-else-if="vendor === 'UniFace'"
+    :src="unifaceLogo"
+    :width="size"
+    :height="size"
+    alt="UniFace"
+  />
+  <span
+    v-else-if="vendor === 'Thinking Machines'"
+    class="vl__mask"
+    role="img"
+    aria-label="Thinking Machines"
+    :style="{ width: `${(size * 168) / 66}px`, height: `${size}px`, '--vl-mask': `url(${thinkingMachinesLogo})` }"
+  />
+  <img
+    v-else-if="vendor === 'ConvAI Innovations'"
+    :src="convaiLogo"
+    :width="size"
+    :height="size"
+    alt="ConvAI Innovations"
+  />
+  <svg
     v-else-if="SI[vendor]"
     :width="size"
     :height="size"
@@ -388,6 +469,30 @@ const SI: Record<string, { path: string; title: string }> = {
 }
 [data-theme='dark'] .vl__obmb {
   fill: #6b8bff;
+}
+/* TIC's square as tic.io themes it: a dark tile on light pages, a light
+   tile on dark ones, the glyph in the other. */
+.vl__tic-tile {
+  fill: #1f1f1f;
+}
+.vl__tic-ink {
+  fill: #fff;
+}
+[data-theme='dark'] .vl__tic-tile {
+  fill: #e4e2df;
+}
+[data-theme='dark'] .vl__tic-ink {
+  fill: #1f1f1f;
+}
+/* a raster mark drawn as an alpha mask in the text color (Thinking
+   Machines' wordmark), so it reads in both themes like the currentColor
+   marks */
+.vl__mask {
+  display: inline-block;
+  flex: none;
+  background-color: currentColor;
+  -webkit-mask: var(--vl-mask) center / contain no-repeat;
+  mask: var(--vl-mask) center / contain no-repeat;
 }
 .vl__fallback {
   display: inline-flex;

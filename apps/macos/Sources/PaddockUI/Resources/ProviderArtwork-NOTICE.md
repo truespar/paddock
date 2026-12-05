@@ -40,6 +40,36 @@ so like KBLab it keeps its original luminance rather than an alpha template.
 Source: https://www.lighton.ai/icon.svg
 The mark remains LightOn's property.
 
+The Intelligence Company's mark became its square tile on 2026-11-30: the
+light-theme variant tic.io serves in its header (a #1f1f1f tile, the glyph in
+white), path geometry and the 61 x 61 frame unchanged, the clip trimming the
+glyph's last 0.0001 left off. Opaque paint on a tile, so it keeps its colors
+rather than an alpha template. The Studio also uses the dark-theme variant.
+Sources: https://tic.io/images/logo_light.svg, https://tic.io/images/logo_dark.svg
+
+Added 2026-11-30, each shared with `VendorLogo.vue` (sources recorded there
+too); the marks remain their owners' property:
+
+- Recursive (Flint): the emblem path of recursive.com's header logo, unchanged,
+  the wordmark left off; monochrome, native views supply the ink.
+  Source: https://recursive.com/
+- Ricursive (Ripple): the four emblem paths of ricursive.com's header logo,
+  unchanged, the wordmark left off; monochrome. Source: https://www.ricursive.com/
+- Gradium (Phonon): gradium.ai's compact "Gr" mark, paths unchanged, the frame
+  cropped square; monochrome.
+  Source: https://gradium.ai/_next/static/media/logo-gr.4f1eddb0.svg
+- UniFace (the faces bundle): the project's own square icon, an exact copy of
+  `studio/src/assets/uniface.svg`; full color, so no template.
+  Source: https://github.com/yakhyo/uniface/blob/main/.github/logos/icon/uniface-icon.svg
+- Thinking Machines (Inkling): no vector mark is published; the stacked
+  wordmark of the lab's Hugging Face avatar, cropped to the words as an alpha
+  mask PNG (an exact copy of `studio/src/assets/thinking-machines.png`), tinted
+  like the monochrome marks. Source: https://huggingface.co/thinkingmachines
+- ConvAI Innovations (Laya): a raster logo only - convaiinnovations.com's
+  Logo.png with its caption cropped off, 128 px (an exact copy of
+  `studio/src/assets/convai.png`); full color, so no template.
+  Source: https://convaiinnovations.com/Logo.png
+
 The following SVGs are copied from Studio's installed simple-icons 16.28.0.
 The package's full license and disclaimer are bundled as
 `SimpleIcons-LICENSE.md` and `SimpleIcons-DISCLAIMER.md`. Package CC0 is not a

@@ -212,6 +212,28 @@ impl GpuExecutor {
         }
     }
 
+    /// Keep up to `bytes` of freed stream-ordered allocations in the
+    /// device's mempool across synchronizations. CUDA's default release
+    /// threshold of 0 hands them back to the OS at every sync, so a lane that
+    /// allocates per request regrows the pool every time (1.5 - 4 ms a large
+    /// allocation on GB10). For the lanes with a small, bounded working set
+    /// (the faces runner); best-effort.
+    pub fn keep_mem_pool(&self, bytes: u64) {
+        // SAFETY: the device's own pool; the attribute's value is a u64
+        unsafe {
+            if let Ok(dev) = cudarc::driver::result::device::get(self.ctx.ordinal() as i32)
+                && let Ok(pool) = cudarc::driver::result::device::get_mem_pool(dev)
+            {
+                let mut v = bytes;
+                let _ = cudarc::driver::result::mem_pool::set_attribute(
+                    pool,
+                    cudarc::driver::sys::CUmemPool_attribute::CU_MEMPOOL_ATTR_RELEASE_THRESHOLD,
+                    (&mut v as *mut u64).cast(),
+                );
+            }
+        }
+    }
+
     pub fn alloc_u32(&self, n: usize) -> Result<CudaSlice<u32>, GpuError> {
         self.stream.alloc_zeros(n).map_err(drv)
     }

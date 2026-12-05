@@ -333,6 +333,7 @@ impl GpuLaguna {
                 n_heads,
                 valres: None,
                 ffn_act: None,
+                kv_src: i,
             });
         }
         let vh = vfree();
@@ -389,6 +390,7 @@ impl GpuLaguna {
                 embed_scale: 1.0,
                 ffn_clamp: None,
                 pf_w4a4: false,
+                sparse: None,
             },
             tok_embd,
             layers,
@@ -411,6 +413,7 @@ impl GpuLaguna {
             dflash2: None,
             chunked: Vec::new(),
             w16r: None,
+            stop: Default::default(),
         })
     }
 }

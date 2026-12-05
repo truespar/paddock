@@ -144,14 +144,20 @@ pub enum KvDtype {
     F16,
     /// E4M3 - halves the dominant term on FP8-capable cards.
     Fp8E4m3,
+    /// NVFP4 - Qwen4's trained KV format: e2m1 codes plus one e4m3 scale per
+    /// 16 values, 4.5 bits a value (a 256-wide head row is 144 bytes).
+    Nvfp4,
 }
 
 impl KvDtype {
-    pub fn bytes(self) -> u64 {
+    /// Bytes of `elems` cached values (one token's K or V across a layer's
+    /// heads): whole bytes a value, or NVFP4's 9 bytes per 16 values.
+    pub fn row_bytes(self, elems: u64) -> u64 {
         match self {
-            KvDtype::F32 => 4,
-            KvDtype::F16 => 2,
-            KvDtype::Fp8E4m3 => 1,
+            KvDtype::F32 => elems * 4,
+            KvDtype::F16 => elems * 2,
+            KvDtype::Fp8E4m3 => elems,
+            KvDtype::Nvfp4 => (elems * 9).div_ceil(16),
         }
     }
 }
@@ -234,7 +240,7 @@ impl CrossKv {
     /// ride the same `--kv-cache-dtype` election as its self-attention, so
     /// this must not be hard-coded to f16.
     pub fn bytes_per_slot(&self, kv: KvDtype) -> u64 {
-        self.layers * self.frames * (self.k_dim + self.v_dim) * kv.bytes()
+        self.layers * self.frames * kv.row_bytes(self.k_dim + self.v_dim)
     }
 }
 
@@ -507,7 +513,7 @@ impl ModelShape {
     pub fn kv_per_sequence(&self, ctx: u64, kv: KvDtype) -> u64 {
         self.kv_layers
             .iter()
-            .map(|l| (l.k_dim + l.v_dim) * kv.bytes() * l.window.map_or(ctx, |w| w.min(ctx)))
+            .map(|l| kv.row_bytes(l.k_dim + l.v_dim) * l.window.map_or(ctx, |w| w.min(ctx)))
             .sum()
     }
 
@@ -901,7 +907,7 @@ pub fn estimate(shape: &ModelShape, env: &Envelope, dev: &Device) -> Estimate {
             let per_layer = shape
                 .kv_layers
                 .first()
-                .map_or(0, |l| (l.k_dim + l.v_dim) * env.kv_dtype.bytes());
+                .map_or(0, |l| env.kv_dtype.row_bytes(l.k_dim + l.v_dim));
             let mtp_kv = live * shape.max_ctx * per_layer;
             // (2) the draft chain's own logits rows.
             let draft_logits = live * rows * shape.vocab * 4;

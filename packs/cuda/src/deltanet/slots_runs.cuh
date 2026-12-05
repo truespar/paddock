@@ -142,3 +142,62 @@ int pd_gated_delta_recurrent_runs_slots(const void* q, const void* k, const void
     PD_DN_RUNS_SLOTS_T(64u);
 #undef PD_DN_RUNS_SLOTS_T
 }
+
+// The verify walk's GDN conv over its runs in one launch (slot 1052). Every
+// run of a verify walk continues its slot, so row t's taps reach back into
+// the slot's window for t < k-1; the runs walk did that per run - conv the
+// run, stage [window ; head rows], conv them again, copy them back, shift the
+// window - seven launches a run a layer, ~170 us a layer at 8 live slots.
+// Here a thread holds one channel of one run: it loads the window's k-1
+// values, walks the run's rows in order and stores the shifted window. Each
+// output is causal_conv1d_silu's arithmetic (acc from 0.0f, ascending taps,
+// the same SiLU) over the same operands, so every row lands on the runs
+// walk's bits. Rows walk serially in a thread: short runs only (the caller
+// gates on run length). Continuing runs only - a fresh prompt's taps before
+// its first row are absent, not the window's.
+template <uint32_t K>
+__global__ void pd_conv_runs_silu_kernel(float* __restrict__ wins, const float* __restrict__ x,
+                                         const float* __restrict__ w, float* __restrict__ out,
+                                         const unsigned int* __restrict__ run_off,
+                                         const unsigned int* __restrict__ run_len,
+                                         const unsigned int* __restrict__ run_slot,
+                                         uint32_t conv_dim) {
+    const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
+    if (c >= conv_dim) return;
+    const uint32_t off = run_off[r], len = run_len[r];
+    float* win = wins + (size_t)run_slot[r] * (K - 1u) * conv_dim + c;
+    float hist[K - 1u];   // the k-1 inputs before the row, oldest first
+    float wk[K];
+    #pragma unroll
+    for (uint32_t j = 0; j + 1u < K; ++j) hist[j] = win[(size_t)j * conv_dim];
+    #pragma unroll
+    for (uint32_t j = 0; j < K; ++j) wk[j] = w[(size_t)c * K + j];
+    for (uint32_t t = 0; t < len; ++t) {
+        const size_t at = (size_t)(off + t) * conv_dim + c;
+        const float xt = x[at];
+        float acc = 0.0f;
+        #pragma unroll
+        for (uint32_t j = 0; j < K; ++j) acc += wk[j] * (j + 1u < K ? hist[j] : xt);
+        out[at] = acc / (1.0f + expf(-acc));   // SiLU
+        #pragma unroll
+        for (uint32_t j = 0; j + 2u < K; ++j) hist[j] = hist[j + 1u];
+        hist[K - 2u] = xt;
+    }
+    #pragma unroll
+    for (uint32_t j = 0; j + 1u < K; ++j) win[(size_t)j * conv_dim] = hist[j];
+}
+
+PD_EXPORT
+int pd_conv_runs_silu(void* wins, const void* x, const void* w, void* out, const void* run_off,
+                      const void* run_len, const void* run_slot, uint32_t n_runs,
+                      uint32_t conv_dim, uint32_t k, void* stream) {
+    if (n_runs == 0 || conv_dim == 0) return 0;
+    if (k != 4u) return -1;   // the GDN conv's width; others keep the runs walk
+    const uint32_t threads = 256u;
+    const dim3 grid((conv_dim + threads - 1u) / threads, n_runs);
+    pd_conv_runs_silu_kernel<4u><<<grid, threads, 0, (cudaStream_t)stream>>>(
+        (float*)wins, (const float*)x, (const float*)w, (float*)out,
+        (const unsigned int*)run_off, (const unsigned int*)run_len,
+        (const unsigned int*)run_slot, conv_dim);
+    return pd_launch_status();
+}

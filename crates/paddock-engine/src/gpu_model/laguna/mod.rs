@@ -68,6 +68,7 @@ use crate::gpu::{
 
 mod attend;
 mod batch;
+mod cuts;
 mod dflash;
 mod dflash2;
 #[doc(hidden)]
@@ -83,6 +84,7 @@ mod nv;
 mod prefix;
 mod profile;
 mod ripple;
+mod sparse;
 mod tree;
 
 pub use dflash::DflashSelftest;
@@ -237,9 +239,11 @@ impl Ffn {
 pub(crate) struct QProj {
     /// `attn_q` [embd, n_heads*head_dim] - width varies per layer.
     pub wq: QuantW,
-    /// `attn_k` / `attn_v` [embd, n_kv_heads*head_dim] (uniform).
-    pub wk: QuantW,
-    pub wv: QuantW,
+    /// `attn_k` / `attn_v` [embd, n_kv_heads*head_dim] (uniform). None on a
+    /// layer that attends over another's K / V (Kolibri 1.1's shared-KV
+    /// sparse layers ship only their q).
+    pub wk: Option<QuantW>,
+    pub wv: Option<QuantW>,
     /// `attn_output` [n_heads*head_dim, embd].
     pub wo: QuantW,
     /// `attn_gate` [embd, n_heads] - the per-head softplus output gate
@@ -333,6 +337,10 @@ pub(crate) struct LagunaLayer {
     /// Ripple's static activation scales (ModelOpt `input_scale`) for the
     /// W4A4 prefill FFN: [the gate|up input, the down input].
     pub ffn_act: Option<[f32; 2]>,
+    /// The layer whose K / V this one stores and attends over - its own
+    /// index, except on Kolibri 1.1's sparse layers that read an earlier
+    /// sparse layer's cache (`attention.kv_source_map`): those append nothing.
+    pub kv_src: usize,
 }
 
 impl LagunaLayer {
@@ -404,6 +412,41 @@ pub(crate) struct Hparams {
     /// fp4 GEMM) - the class the checkpoint was calibrated for (Ripple's
     /// static input scales); decode keeps the W4A16 GEMVs.
     pub pf_w4a4: bool,
+    /// Kolibri 1.1's sparse attention on the full layers; None elsewhere.
+    pub sparse: Option<Sparse>,
+}
+
+/// Kolibri 1.1's sparse attention (llama.cpp's `attention.indexer.*` keys).
+/// A full layer's query at position p attends to its first [`Sparse::SINK`]
+/// keys, its last [`Sparse::RECENT`], and the `top_k` best of the rest: keys
+/// scored by the mean over the 12 query heads of KV head 0 of relu(q . k) /
+/// sqrt(head), q and the cached k NVFP4-rounded. The K / V those layers store
+/// are NVFP4-rounded too. An indexer layer chooses the pool its candidates
+/// come from - the whole context, or past `block * blocks` keys the `blocks`
+/// best complete blocks of `block` positions, each scored by its mean key -
+/// and the full layers after it reuse that pool until the next indexer.
+#[derive(Clone, Debug)]
+pub(crate) struct Sparse {
+    /// per layer: an indexer
+    pub indexer: Vec<bool>,
+    pub top_k: usize,
+    /// pool blocks a query keeps past them all (a block is the cache's own
+    /// 16 positions)
+    pub blocks: usize,
+}
+
+impl Sparse {
+    /// the leading keys every sparse query attends to
+    pub(crate) const SINK: usize = 8;
+    /// the most recent keys every sparse query attends to (its own included)
+    pub(crate) const RECENT: usize = 128;
+
+    /// The longest context whose every query attends to all of its keys:
+    /// up to here the sparse layers are dense attention over the rounded
+    /// K / V.
+    pub(crate) fn dense_through(&self) -> usize {
+        self.top_k + Self::SINK + Self::RECENT
+    }
 }
 
 /// Token-embedding residency: gathered from its file quant (Q4_K on the
@@ -465,4 +508,9 @@ pub struct GpuLaguna {
     /// Flint's prefill experts on the W16 pair (nv.rs): its scratch, built
     /// beside the batch state; None on every other build.
     pub(crate) w16r: Option<nv::W16r>,
+    /// The reasoning stop masks (pack slot 850) the service set for the next
+    /// device-sampled call: launched on the head's logits right before every
+    /// device pick, so the picks inside an open think block keep their
+    /// device plans and spec rounds.
+    pub(crate) stop: crate::gpu::StopMaskLane,
 }

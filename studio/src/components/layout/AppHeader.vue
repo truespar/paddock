@@ -11,6 +11,7 @@ import { useUpdatesStore } from '@/stores/updates'
 import { useReadsStore } from '@/stores/reads'
 import { useTablesStore } from '@/stores/tables'
 import { useMasksStore } from '@/stores/masks'
+import { useFacesStore } from '@/stores/faces'
 import { predictorLabel } from '@/lib/tables'
 import { modelLabel } from '@/lib/model-name'
 import { selectStudioModel } from '@/lib/select-model'
@@ -185,6 +186,26 @@ const maskerSel = computed<string | number>({
   get: () => masksStore.port,
   set: (v) => (masksStore.port = Number(v)),
 })
+
+// Faces, the same again: the picker chooses the faces endpoint the page
+// sends its pictures and camera frames to.
+const facesStore = useFacesStore()
+const onFaces = computed(() => route.name === 'faces')
+const facesOptions = computed(() =>
+  models.models
+    .filter((m) => m.kind === 'faces')
+    .map((m) => ({
+      value: m.port ?? 0,
+      label: m.display ?? modelLabel(m.id),
+      hint: `port ${m.port}`,
+      vendor: m.vendor,
+      title: m.id,
+    })),
+)
+const facesSel = computed<string | number>({
+  get: () => facesStore.port,
+  set: (v) => (facesStore.port = Number(v)),
+})
 </script>
 
 <template>
@@ -224,6 +245,12 @@ const maskerSel = computed<string | number>({
         <template v-if="maskerOptions.length">
           <span class="header__sep">/</span>
           <Select v-model="maskerSel" :options="maskerOptions" ghost />
+        </template>
+      </template>
+      <template v-else-if="onFaces">
+        <template v-if="facesOptions.length">
+          <span class="header__sep">/</span>
+          <Select v-model="facesSel" :options="facesOptions" ghost />
         </template>
       </template>
       <template v-else-if="area === 'studio' && currentModel && pickerOptions.length">

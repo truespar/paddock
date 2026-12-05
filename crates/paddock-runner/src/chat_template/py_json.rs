@@ -102,6 +102,22 @@ pub(super) fn tojson(value: Value, args: Rest<Value>) -> Result<Value, Error> {
     Ok(Value::from_safe_string(out))
 }
 
+/// `json.dumps(v, ensure_ascii=False)` of a request value: the bytes the
+/// filter writes, for an encoder that builds its prompt without a template.
+pub(super) fn dumps(v: &serde_json::Value) -> String {
+    let opts = Opts {
+        ensure_ascii: false,
+        indent: None,
+        item_sep: ", ".to_owned(),
+        key_sep: ": ".to_owned(),
+        sort_keys: false,
+    };
+    let mut out = String::new();
+    // every serde_json value has a JSON form, so `dump` cannot refuse one
+    let _ = dump(&Value::from_serialize(v), &opts, 0, &mut out);
+    out
+}
+
 struct Opts {
     ensure_ascii: bool,
     indent: Option<String>,

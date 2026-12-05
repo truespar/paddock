@@ -106,6 +106,18 @@ impl Qwen4ExpGpu {
         slot: usize,
         tokens: Vec<u32>,
     ) -> Result<(), GpuModelError> {
+        self.prefill_begin_planned(slot, tokens, None)
+    }
+
+    /// [`Self::prefill_begin_impl`] for a prompt that may carry pictures:
+    /// `plan` resumes it on its radix keys and rides the slot until the
+    /// prompt is in (each span's picture rows are spliced as it walks).
+    pub(super) fn prefill_begin_planned(
+        &mut self,
+        slot: usize,
+        tokens: Vec<u32>,
+        plan: Option<std::sync::Arc<super::multimodal::MmPlan>>,
+    ) -> Result<(), GpuModelError> {
         if slot >= self.slots {
             return Err(GpuModelError::Unsupported(format!(
                 "slot {slot} but this instance carries {}",
@@ -128,11 +140,13 @@ impl Qwen4ExpGpu {
                 "chunked prefill queue is full".into(),
             ));
         }
-        let start = self.prefix_resume(slot, &tokens)?;
+        let keys = super::multimodal::keyed(plan.as_deref(), &tokens).into_owned();
+        let start = self.prefix_resume(slot, &keys)?;
         if start == 0 {
             self.reset_slot(slot)?;
         }
         self.mtp_begin(slot, start);
+        self.mm[slot] = plan;
         self.stream[slot] = vec![self.cfg.bos_id as i64; 2];
         self.stream[slot].extend(tokens.iter().map(|&i| i as i64));
         self.pos[slot] = start;
@@ -153,6 +167,7 @@ impl Qwen4ExpGpu {
         if self.chunked.len() == n {
             return false;
         }
+        self.mm[slot] = None;
         self.mtp_clear(slot);
         true
     }
@@ -341,7 +356,18 @@ impl Qwen4ExpGpu {
             self.walk_qsa = self.qsa_for_runs(&runs);
             self.cur_runs = runs;
             self.walk_lead = nd;
+            // each span's picture rows, at its offset
+            self.walk_splice = spans
+                .iter()
+                .flat_map(|s| {
+                    let mut sp =
+                        super::multimodal::splices(self.mm[s.slot].as_deref(), s.from, s.to);
+                    sp.iter_mut().for_each(|x| x.dst += s.off);
+                    sp
+                })
+                .collect();
             let w = self.device_walk(rows, Phase::PrefillRuns);
+            self.walk_splice.clear();
             self.walk_lead = 0;
             self.cur_runs.clear();
             w
@@ -447,6 +473,7 @@ impl Qwen4ExpGpu {
                     self.prefix_publish(s.slot, &ids, s.to, false)?;
                     self.attach_cuts(s.slot, &ids, &w.reserved);
                     self.reply_track_admit(s.slot);
+                    self.drop_pictures(s.slot);
                 } else if s.at_cut {
                     self.prefix_cut(s.slot, &ids, s.to)?;
                 }

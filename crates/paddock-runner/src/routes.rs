@@ -292,6 +292,9 @@ pub struct AppState {
     /// serves `POST /v1/systemone` only.
     pub clef: Option<crate::systemone::clef::ClefModel>,
     pub tabular: Option<crate::tabular::TabularModel>,
+    /// A faces bundle (detector + recognizer): InsightFace Server's `/v1`
+    /// face surface.
+    pub faces: Option<crate::faces::FacesModel>,
     pub diarization: Option<crate::diarizations::DiarizationModel>,
     pub speech: Option<crate::phonon::SpeechModel>,
     /// Nemotron 3.5 ASR (the native streaming RNN-T lane): serves
@@ -434,6 +437,7 @@ impl AppState {
             laya: None,
             clef: None,
             tabular: None,
+            faces: None,
             diarization: None,
             speech: None,
             rnnt_asr: None,
@@ -540,7 +544,160 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/v1/messages/count_tokens",
             post(crate::messages::count_tokens),
         )
-        .route("/v1/embeddings", post(crate::embeddings::embeddings))
+        .route("/v1/embeddings", post(embeddings_route))
+        .route("/v1/health", get(crate::faces::api::health))
+        .route("/v1/system", get(crate::faces::api::system))
+        .route(
+            "/v1/detect",
+            post(crate::faces::api::detect).layer(axum::extract::DefaultBodyLimit::max(
+                crate::faces::api::MAX_REQUEST_BYTES,
+            )),
+        )
+        .route("/v1/detect/stream", get(crate::faces::stream::route))
+        .route(
+            "/v1/addons/liveness",
+            get(crate::faces::api::addon_liveness),
+        )
+        .route(
+            "/v1/addons/liveness/enable",
+            post(crate::faces::api::addon_liveness_enable),
+        )
+        .route("/v1/addons/quality", get(crate::faces::api::addon_quality))
+        .route(
+            "/v1/addons/quality/enable",
+            post(crate::faces::api::addon_quality_enable),
+        )
+        .route(
+            "/v1/addons/attributes",
+            get(crate::faces::api::addon_attributes),
+        )
+        .route(
+            "/v1/addons/attributes/enable",
+            post(crate::faces::api::addon_attributes_enable),
+        )
+        .route(
+            "/v1/addons/head_pose",
+            get(crate::faces::addons::addon_head_pose),
+        )
+        .route(
+            "/v1/addons/head_pose/enable",
+            post(crate::faces::addons::addon_head_pose_enable),
+        )
+        .route("/v1/addons/gaze", get(crate::faces::addons::addon_gaze))
+        .route(
+            "/v1/addons/landmarks",
+            get(crate::faces::addons::addon_landmarks),
+        )
+        .route(
+            "/v1/addons/landmarks/enable",
+            post(crate::faces::addons::addon_landmarks_enable),
+        )
+        .route("/v1/addons/mesh", get(crate::faces::addons::addon_mesh))
+        .route("/v1/addons/mrz", get(crate::faces::mrz::api::addon_mrz))
+        .route(
+            "/v1/addons/mrz/enable",
+            post(crate::faces::mrz::api::addon_mrz_enable),
+        )
+        .route(
+            "/v1/mrz",
+            post(crate::faces::mrz::api::mrz).layer(axum::extract::DefaultBodyLimit::max(
+                crate::faces::api::MAX_REQUEST_BYTES,
+            )),
+        )
+        .route(
+            "/v1/addons/{name}/disable",
+            post(crate::faces::api::addon_disable),
+        )
+        .route(
+            "/v1/addons/mesh/enable",
+            post(crate::faces::addons::addon_mesh_enable),
+        )
+        .route(
+            "/v1/addons/gaze/enable",
+            post(crate::faces::addons::addon_gaze_enable),
+        )
+        .route(
+            "/v1/addons/recognizer",
+            get(crate::faces::recognizers::recognizer),
+        )
+        .route(
+            "/v1/addons/recognizer/enable",
+            post(crate::faces::recognizers::recognizer_enable),
+        )
+        .route(
+            "/v1/monitors",
+            post(crate::faces::monitors::create).get(crate::faces::monitors::list),
+        )
+        .route(
+            "/v1/monitors/{monitor_id}",
+            get(crate::faces::monitors::get)
+                .patch(crate::faces::monitors::patch)
+                .delete(crate::faces::monitors::delete),
+        )
+        .route(
+            "/v1/monitors/{monitor_id}/state",
+            get(crate::faces::monitors::state),
+        )
+        .route(
+            "/v1/monitors/{monitor_id}/events",
+            get(crate::faces::monitors::events),
+        )
+        .route(
+            "/v1/monitors/{monitor_id}/preview.mjpeg",
+            get(crate::faces::monitors::preview),
+        )
+        .route(
+            "/v1/compare",
+            post(crate::faces::api::compare).layer(axum::extract::DefaultBodyLimit::max(
+                crate::faces::api::MAX_REQUEST_BYTES,
+            )),
+        )
+        .route(
+            "/v1/collections",
+            post(crate::faces::collections::create).get(crate::faces::collections::list),
+        )
+        .route(
+            "/v1/collections/{collection_id}",
+            get(crate::faces::collections::get)
+                .patch(crate::faces::collections::patch)
+                .delete(crate::faces::collections::delete),
+        )
+        .route(
+            "/v1/collections/{collection_id}/persons",
+            post(crate::faces::collections::create_person)
+                .get(crate::faces::collections::list_persons)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::faces::api::MAX_REQUEST_BYTES,
+                )),
+        )
+        .route(
+            "/v1/collections/{collection_id}/persons/{person_id}",
+            get(crate::faces::collections::get_person)
+                .patch(crate::faces::collections::patch_person)
+                .delete(crate::faces::collections::delete_person),
+        )
+        .route(
+            "/v1/collections/{collection_id}/persons/{person_id}/faces",
+            post(crate::faces::collections::add_faces)
+                .get(crate::faces::collections::list_faces)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::faces::api::MAX_REQUEST_BYTES,
+                )),
+        )
+        .route(
+            "/v1/collections/{collection_id}/persons/{person_id}/faces/{face_id}",
+            axum::routing::delete(crate::faces::collections::delete_face),
+        )
+        .route(
+            "/v1/collections/{collection_id}/persons/{person_id}/faces/{face_id}/image",
+            get(crate::faces::collections::face_image),
+        )
+        .route(
+            "/v1/collections/{collection_id}/search",
+            post(crate::faces::collections::search).layer(axum::extract::DefaultBodyLimit::max(
+                crate::faces::api::MAX_REQUEST_BYTES,
+            )),
+        )
         .route("/v1/rerank", post(crate::embeddings::rerank))
         .route(
             "/v1/audio/transcriptions",
@@ -1069,6 +1226,7 @@ async fn server_info(State(state): State<Arc<AppState>>) -> Response {
         "reader": state.laya.as_ref().map(|l| l.id.clone())
             .or_else(|| state.clef.as_ref().map(|c| c.id.clone())),
         "tabular": state.tabular.as_ref().map(|m| serde_json::json!({"model":m.id,"capabilities":m.capabilities()})),
+        "faces": state.faces.as_ref().map(|m| serde_json::json!({"model":m.id,"capabilities":m.capabilities()})),
         "speech": state.speech.as_ref().map(|m|serde_json::json!({"model":m.id,"capabilities":m.capabilities()})),
         "diarization": state.diarization.as_ref().map(|m|serde_json::json!({"model":m.id,"capabilities":m.capabilities()})),
         // The longest clip TRANSCRIPTION can take, same reason and same shape
@@ -1339,6 +1497,28 @@ async fn mcp_approve(
 /// COMPUTED from what is actually loaded, never hand-declared, so the listing
 /// can't lie. Declared aliases ride the served record; parameter variants
 /// (doc §13, `<model>:high`) are listed as selectable entries of their own.
+/// `/v1/embeddings`: a multipart picture is the faces lane's (InsightFace
+/// Server's endpoint of that name), a JSON body the text embeddings'.
+async fn embeddings_route(
+    State(state): State<Arc<AppState>>,
+    scope: Option<axum::Extension<crate::events::EventScope>>,
+    req: axum::extract::Request,
+) -> Response {
+    let multipart = req
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.starts_with("multipart/form-data"));
+    if multipart {
+        return crate::faces::api::embeddings(state, req).await;
+    }
+    use axum::extract::FromRequest as _;
+    match crate::extract::OaiJson::from_request(req, &state).await {
+        Ok(body) => crate::embeddings::embeddings(State(state), scope, body).await,
+        Err(rejection) => rejection,
+    }
+}
+
 async fn list_models(State(state): State<Arc<AppState>>) -> Response {
     let mut data: Vec<ModelObject> = Vec::new();
     if let Some(s) = &state.serving {
@@ -1744,6 +1924,30 @@ async fn list_models(State(state): State<Arc<AppState>>) -> Response {
             ),
         );
     }
+    if let Some(m) = &state.faces {
+        // the OpenAI list with InsightFace Server's ModelsResponse fields
+        // beside it: both clients read their own keys
+        data.push(ModelObject::new(m.id.clone(), 0, "paddock").with_listing_meta(
+            serde_json::json!({"input_modalities":["image"],"output_modalities":["faces","embedding"],"modality":"image->faces"}),
+            m.capabilities(),
+            vec!["image".into(), "max_faces".into(), "threshold".into()],
+            0,
+        ));
+        let mut v = serde_json::to_value(ModelList::new(data)).unwrap_or_default();
+        if let (Some(o), Some(extra)) = (
+            v.as_object_mut(),
+            crate::faces::api::models_fields(m).as_object(),
+        ) {
+            for (k, x) in extra {
+                o.insert(k.clone(), x.clone());
+            }
+            o.insert(
+                "request_id".into(),
+                serde_json::Value::String(uuid::Uuid::new_v4().to_string()),
+            );
+        }
+        return Json(v).into_response();
+    }
     Json(ModelList::new(data)).into_response()
 }
 
@@ -1813,6 +2017,9 @@ pub(crate) fn is_generation_path(path: &str) -> bool {
             | "/v1/audio/diarizations"
             | "/v1/audio/diarizations/stream"
             | "/v1/tabular/contexts"
+            | "/v1/detect"
+            | "/v1/detect/stream"
+            | "/v1/compare"
     )
 }
 
@@ -1896,7 +2103,9 @@ async fn auth_mw(
     if let Some(required) = &state.auth_key {
         let local = peer_is_local(&req, state.trusted_proxy);
         let path = req.uri().path();
-        if !local && (path.starts_with("/v1/") || path.starts_with("/api/")) {
+        // /v1/health is public: InsightFace Server's readiness contract
+        if !local && (path.starts_with("/v1/") || path.starts_with("/api/")) && path != "/v1/health"
+        {
             let ok = req
                 .headers()
                 .get(axum::http::header::AUTHORIZATION)

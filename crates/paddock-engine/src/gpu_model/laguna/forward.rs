@@ -162,6 +162,13 @@ impl GpuLaguna {
 
     /// One token through the whole stack; returns the full logits row.
     fn forward_one(&mut self, token: u32) -> Result<Vec<f32>, GpuModelError> {
+        // Kolibri 1.1's shared-KV sparse layers live on the batched lane only
+        // (the serial lane's dense per-layer KV has no source map)
+        if self.hp.sparse.is_some() {
+            return Err(GpuModelError::Unsupported(
+                "kolibri1: Kolibri 1.1 serves on the batched lane".into(),
+            ));
+        }
         self.ensure_decode()?;
         let exec = self.exec.clone();
         let hp = &self.hp;
@@ -212,8 +219,10 @@ impl GpuLaguna {
             match &layer.proj {
                 Proj::Quant(q) => {
                     gemv_any(&exec, &q.wq, &sc.d_xn, &mut sc.d_q)?;
-                    gemv_any(&exec, &q.wk, &sc.d_xn, &mut sc.d_k)?;
-                    gemv_any(&exec, &q.wv, &sc.d_xn, &mut sc.d_v)?;
+                    // (every layer has its own K / V here: sparse builds refused above)
+                    let kv = q.wk.as_ref().zip(q.wv.as_ref()).expect("own K / V");
+                    gemv_any(&exec, kv.0, &sc.d_xn, &mut sc.d_k)?;
+                    gemv_any(&exec, kv.1, &sc.d_xn, &mut sc.d_v)?;
                     if let Some(g) = &q.g_proj {
                         gemv_any(&exec, g, &sc.d_xn, &mut sc.d_gate_h)?;
                     }
@@ -575,11 +584,29 @@ impl GpuLaguna {
     /// numeric-class notes.
     pub fn set_kv_dtype(&mut self, dtype: KvDtype) {
         self.pipe_abort();
+        // Kolibri 1.1 stores f16: its sparse layers' K / V are NVFP4-rounded,
+        // exact in f16, and its selection reads them so
+        if self.hp.sparse.is_some() && dtype != KvDtype::Fp16 {
+            tracing::warn!("kolibri1: Kolibri 1.1 keeps its K / V in f16 (asked {dtype:?})");
+            return;
+        }
         self.kv_dtype = dtype;
         self.decode = None;
         self.scratch = None;
         self.batch = None;
         self.chunked.clear();
+    }
+
+    /// The reasoning rows' stops masked on the batched head's logits right
+    /// before a device pick (pack slot 850): logits row `r` is call row
+    /// `rows[r]` of the masks the service set. Nothing launches when no row
+    /// carries one.
+    pub(super) fn mask_stops(&mut self, rows: &[usize]) -> Result<(), GpuModelError> {
+        let vocab = self.hp.n_vocab;
+        let sc = &mut self.batch.as_mut().expect("batch enabled").sc;
+        self.stop
+            .launch(&self.exec, &mut sc.head_logits, 0, vocab, rows)?;
+        Ok(())
     }
 }
 
@@ -629,6 +656,20 @@ impl Generator for GpuLaguna {
 
     fn supports_device_trunc(&self) -> bool {
         self.device_trunc_supported()
+    }
+
+    // the reasoning stop masks ride every device pick (`mask_stops`): a
+    // think block keeps its device plans and spec rounds
+    fn supports_stop_mask(&self) -> bool {
+        self.supports_device_sampling_impl() && self.exec.has_stop_mask_rows()
+    }
+
+    fn set_stop_masks(&mut self, masks: Vec<Option<crate::sampler::StopMask>>) {
+        self.stop.set(masks);
+    }
+
+    fn take_stop_pressure(&mut self) -> Vec<bool> {
+        self.stop.take(&self.exec)
     }
 
     // ---- stall-free batching (Sarathi-Serve Algorithm 3) ------------------

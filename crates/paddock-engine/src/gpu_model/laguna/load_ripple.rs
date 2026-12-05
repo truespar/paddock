@@ -203,6 +203,7 @@ impl GpuLaguna {
                 n_heads: ripple::HEADS,
                 valres: Some(1.0 / (1.0 + (-lambda).exp())),
                 ffn_act: Some([act("gate_proj")?, act("down_proj")?]),
+                kv_src: i,
             });
         }
         let output_norm = f32_dt("model.norm.weight", vec![n_embd])?;
@@ -258,6 +259,7 @@ impl GpuLaguna {
                 // the W4A16 tile at a 1.2K chunk on GB10), decode stays W4A16.
                 // PADDOCK_RIPPLE_PF_W4A16=1 pins the tile for A/B.
                 pf_w4a4: paddock_models::dev_var_os!("PADDOCK_RIPPLE_PF_W4A16").is_none(),
+                sparse: None,
             },
             tok_embd,
             layers,
@@ -276,6 +278,7 @@ impl GpuLaguna {
             dflash2: None,
             chunked: Vec::new(),
             w16r: None,
+            stop: Default::default(),
         })
     }
 }

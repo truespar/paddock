@@ -20,6 +20,7 @@ export type ModelKind =
   | 'synthesizer'
   | 'segmenter'
   | 'masker'
+  | 'faces'
 
 /** Can this kind hold a lane in the chat surface - i.e. does it ANSWER a user
  *  turn? Chat models reply in text, transcribers reply with a transcript; both
@@ -516,6 +517,9 @@ interface RunnerRow {
   /** promptable-segmentation runner (SAM 3): /v1/masks and nothing else - a
    *  picture and a prompt in, masks out; it never chats */
   masker?: string | null
+  /** faces runner (detection, recognition, add-ons - InsightFace Server's
+   *  /v1 surface): pictures and camera frames in, faces out; never chats */
+  faces?: string | null
   display?: string | null
   vendor?: string | null
   status?: string
@@ -534,6 +538,7 @@ function rowId(r: RunnerRow): string | null {
     r.speech ??
     r.segmenter ??
     r.masker ??
+    r.faces ??
     r.image ??
     null
   )
@@ -573,7 +578,9 @@ function rowModel(r: RunnerRow, prev: ModelInfo | undefined): ModelInfo {
                     ? 'segmenter'
                     : r.masker
                       ? 'masker'
-                      : 'image',
+                      : r.faces
+                        ? 'faces'
+                        : 'image',
     status: raw === 'unreachable' && prev?.status ? prev.status : raw,
     vision: prev?.vision,
     spec: r.spec ?? undefined,
@@ -773,6 +780,8 @@ export const useModelsStore = defineStore('models', () => {
         /** dense prediction (DINOv3) and promptable segmentation (SAM 3) */
         segmenter?: string | null
         masker?: string | null
+        /** a faces bundle: its id and capabilities */
+        faces?: { model: string } | null
       }
       const c = parseCaps(body)
       // A runner answers /server before its model attaches, and caching that
@@ -796,7 +805,8 @@ export const useModelsStore = defineStore('models', () => {
           body.diarization ||
           body.speech ||
           body.segmenter ||
-          body.masker
+          body.masker ||
+          body.faces
         )
       ) {
         retry()
@@ -1000,7 +1010,8 @@ export const useModelsStore = defineStore('models', () => {
       kind !== 'diarizer' &&
       kind !== 'synthesizer' &&
       kind !== 'segmenter' &&
-      kind !== 'masker'
+      kind !== 'masker' &&
+      kind !== 'faces'
     )
   }
 

@@ -257,6 +257,15 @@ pub struct DenseStage {
     /// row, so each row's output is bit-identical to a decode tick's call on
     /// that row (`kq_matmul_rows_exact`). Set per walk, like the flags below.
     pub row_exact: bool,
+    /// The lane's dense planes take one kernel per row at EVERY width (set
+    /// once, at load): the bf16 planes' fused arms elect by row count (the
+    /// one-row inject+silu, up+mix and swiglu GEMVs against the 2-segment and
+    /// mix GEMMs of a verify), so a lane whose verify must be the decode
+    /// tick runs neither - plain `matmul` / `matmul_rows` and the separate
+    /// row-independent epilogues, which a row-exact walk then takes row by
+    /// row. The GGUF lane's k-quant planes carry exact multi-row arms and
+    /// keep their fused elections.
+    pub exact_band: bool,
     /// A prefill walk (`Phase::Prefill` / `PrefillRuns`): the Q8_0 dense
     /// planes take the prefill-width rungs between 13 and 64 rows (see
     /// `kq_matmul`). Set per walk; the MTP head's passes and every decode walk
@@ -704,6 +713,19 @@ pub(crate) fn mxf8_mma_min() -> usize {
             .and_then(|v| v.parse().ok())
             .filter(|n| *n >= 2)
             .unwrap_or(17)
+    })
+}
+
+/// One head pass for every slot's depth-1 draft (`mtp_draft_multi`); dev
+/// switch `PADDOCK_Q38FN_MTP_MULTI=0` drafts slot by slot (the A/B leg).
+pub(crate) fn mtp_multi_on() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        paddock_models::dev_var!("PADDOCK_Q38FN_MTP_MULTI")
+            .ok()
+            .as_deref()
+            != Some("0")
     })
 }
 
@@ -1410,6 +1432,28 @@ impl DensePlane {
         Ok(true)
     }
 
+    /// The plane's (in_dim, out_dim).
+    pub fn in_out(&self) -> (usize, usize) {
+        match self {
+            DensePlane::Bf16(w) => (w.dims[0], w.dims[1]),
+            DensePlane::Dual {
+                in_dim, out_dim, ..
+            }
+            | DensePlane::F16 {
+                in_dim, out_dim, ..
+            }
+            | DensePlane::F8Row {
+                in_dim, out_dim, ..
+            }
+            | DensePlane::Mxf8 {
+                in_dim, out_dim, ..
+            }
+            | DensePlane::Kq {
+                in_dim, out_dim, ..
+            } => (*in_dim, *out_dim),
+        }
+    }
+
     pub fn matmul(
         &self,
         e: &GpuExecutor,
@@ -1419,6 +1463,50 @@ impl DensePlane {
         stage: &mut DenseStage,
     ) -> Result<(), GpuError> {
         let site = std::panic::Location::caller();
+        // A row-exact walk (the speculative verify): every row where the
+        // decode tick's one-row call lands it. The GGUF classes carry their
+        // own multi-row exact arms (`kq_matmul_rows_exact`); every other
+        // class elects its kernel by row count - the bf16 GEMV / mr / tile
+        // rungs reduce in different orders - so it runs its one-row entry row
+        // by row. Measured on Qwen4's BF16 QSA indexer plane: past 2051
+        // visible tokens the indexer's scores moved, and with them the
+        // selection - a verify row 0.53 off the tick in the logits.
+        if stage.row_exact && batch > 1 && !matches!(self, DensePlane::Kq { .. }) {
+            // bf16 planes: the one-row kernel's multi-row twin, one weight
+            // read for every row (the stock GEMV's for narrow outs and row
+            // segments, the narrow-K arm's for the wide-out planes - see
+            // `bf16_matmul`'s election)
+            if let DensePlane::Bf16(w) | DensePlane::Dual { w, .. } = self {
+                let (wi, wo) = (w.dims[0], w.dims[1]);
+                let twin = if wi <= nk_gemv_max_in() && wo >= nk_gemv_min_out() {
+                    e.bf16_gemv_nk_mr(w, x, y, batch)?
+                } else {
+                    e.bf16_gemv_rows_exact(w, 0, wo, x, y, batch)?
+                };
+                if twin {
+                    dense_site(site, wi, wo, batch, "bf16 row-exact twin");
+                    return Ok(());
+                }
+            }
+            let (in_dim, out_dim) = self.in_out();
+            let (Some(mut xr), Some(mut yr)) = (stage.xrow.take(), stage.yrow.take()) else {
+                return Err(GpuError::Unsupported(
+                    "row-exact matmul without its single-row staging".into(),
+                ));
+            };
+            let mut run = || -> Result<(), GpuError> {
+                for r in 0..batch {
+                    e.copy_region(x, r * in_dim, &mut xr, 0, in_dim)?;
+                    self.matmul(e, &xr, &mut yr, 1, stage)?;
+                    e.copy_region(&yr, 0, y, r * out_dim, out_dim)?;
+                }
+                Ok(())
+            };
+            let res = run();
+            stage.xrow = Some(xr);
+            stage.yrow = Some(yr);
+            return res;
+        }
         match self {
             DensePlane::Bf16(w) => bf16_matmul(e, w, x, y, batch),
             DensePlane::Dual {
@@ -1434,6 +1522,7 @@ impl DensePlane {
                 // 13.5; the wide-out and deep-K planes stay on their bands.
                 let lowm_win = (*in_dim == 640) || (*in_dim == 2560 && *out_dim <= 6144);
                 if (1..=8).contains(&batch)
+                    && !stage.exact_band
                     && lowm_on()
                     && stage.f16_ok
                     && stage.lowm_ok
@@ -1450,6 +1539,7 @@ impl DensePlane {
                 // 2026-08-30; the wide-out pair stays on the bf16 GEMV band
                 // where it is faster).
                 let f16_sel = stage.f16_ok
+                    && !stage.exact_band
                     && tc5b1_on()
                     && batch <= 8
                     && !(*in_dim == 2560 && *out_dim >= 10240);
@@ -1650,6 +1740,37 @@ impl DensePlane {
         batch: usize,
         stage: &mut DenseStage,
     ) -> Result<(), GpuError> {
+        // a row-exact walk: each row as the one-row call lands it (see
+        // `matmul`)
+        if stage.row_exact
+            && batch > 1
+            && matches!(self, DensePlane::Bf16(_) | DensePlane::Dual { .. })
+        {
+            // the one-row GEMV's multi-row twin on the segment
+            if let DensePlane::Bf16(w) | DensePlane::Dual { w, .. } = self
+                && e.bf16_gemv_rows_exact(w, first_row, out_dim, x, y, batch)?
+            {
+                return Ok(());
+            }
+            let (in_dim, _) = self.in_out();
+            let (Some(mut xr), Some(mut yr)) = (stage.xrow.take(), stage.yrow.take()) else {
+                return Err(GpuError::Unsupported(
+                    "row-exact matmul_rows without its single-row staging".into(),
+                ));
+            };
+            let mut run = || -> Result<(), GpuError> {
+                for r in 0..batch {
+                    e.copy_region(x, r * in_dim, &mut xr, 0, in_dim)?;
+                    self.matmul_rows(e, first_row, out_dim, &xr, &mut yr, 1, stage)?;
+                    e.copy_region(&yr, 0, y, r * out_dim, out_dim)?;
+                }
+                Ok(())
+            };
+            let res = run();
+            stage.xrow = Some(xr);
+            stage.yrow = Some(yr);
+            return res;
+        }
         match self {
             DensePlane::Bf16(w) | DensePlane::Dual { w, .. } => {
                 e.bf16_gemm_rows(w, first_row, out_dim, x, y, batch)
@@ -2011,6 +2132,19 @@ fn kq_matmul(
                 e.q8_0_gemm_mt_dp4a_wide(q, &stage.q, &stage.xs, y, batch)
             } else if batch <= 12 {
                 e.q8_0_gemm_repacked_mt(q, None, x, y, batch)
+            } else if batch <= 64 {
+                // A decode walk of 13..=64 rows (a wide batched tick, a
+                // verify off the exact class): the mt tile in 16-row chunks,
+                // one weight pass a chunk, in the decode ticks' f32-activation
+                // class. The plain per-row GEMM below reads the whole plane
+                // once per ROW - at 32 rows every dense projection 32 times.
+                let mut off = 0;
+                while off < batch {
+                    let rows = (batch - off).min(Q8_MT_ROWS);
+                    e.q8_0_gemm_repacked_mt_at(q, x, y, off, rows)?;
+                    off += rows;
+                }
+                Ok(())
             } else {
                 e.q8_0_gemm_repacked(q, None, x, y, batch)
             }
@@ -2162,6 +2296,15 @@ pub enum ExpertSeats {
         gate: RepackedQ8,
         up: RepackedQ8,
         down: RepackedQ8,
+    },
+    /// A 128x128 block-scaled FP8 checkpoint's experts as they ship (e4m3 +
+    /// f32 block scales), W8A8 on the e4m3 tile (`gpu/moe_f8g.rs`): the same
+    /// per-token values at every width, so a verify is the decode tick and a
+    /// prefill row is too. VRAM only.
+    F8g {
+        gate: crate::gpu::F8gPlane,
+        up: crate::gpu::F8gPlane,
+        down: crate::gpu::F8gPlane,
     },
 }
 

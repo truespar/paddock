@@ -1009,6 +1009,17 @@ fn embedded_manifest_parses_and_is_well_formed() {
                 assert!(a.runtime.checkpoint_dir);
                 assert_eq!(first, "Qwen3.8-27B-Splash/manifest.json");
                 assert_eq!(a.files[0].sha256, paddock_models::splash::MANIFEST_SHA256);
+            } else if a.runtime.checkpoint_dir && a.capabilities(m).iter().any(|c| c == "faces") {
+                // A faces bundle is a folder of component folders; its
+                // faces.json at the root names them all and is the entry.
+                assert!(first.ends_with("/faces.json"));
+                let root = first.strip_suffix("faces.json").unwrap();
+                assert!(a.files.iter().all(|f| f.dest.starts_with(root)));
+                assert!(
+                    a.files
+                        .iter()
+                        .any(|f| f.dest.ends_with("/model.safetensors"))
+                );
             } else if a.runtime.checkpoint_dir
                 && a.capabilities(m).iter().any(|c| c == "image-generation")
             {

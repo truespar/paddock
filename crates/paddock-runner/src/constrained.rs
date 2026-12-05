@@ -69,6 +69,13 @@ impl VocabBytes {
     fn is_special(&self, id: u32) -> bool {
         self.special.get(id as usize).copied().unwrap_or(true)
     }
+
+    /// Every ordinary token whose text ends in `suffix`, ascending.
+    pub fn ids_ending_with(&self, suffix: &[u8]) -> Vec<u32> {
+        (0..self.special.len() as u32)
+            .filter(|&id| !self.is_special(id) && self.bytes(id).ends_with(suffix))
+            .collect()
+    }
 }
 
 mod json;

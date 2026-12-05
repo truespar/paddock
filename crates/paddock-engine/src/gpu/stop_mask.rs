@@ -76,6 +76,8 @@ pub struct StopMaskLane {
     launched: Vec<usize>,
     /// the flags read back, in the call's row index space
     pressure: Vec<bool>,
+    /// the same flags in launch order (a tree verify's rows share call rows)
+    raw: Vec<bool>,
 }
 
 impl StopMaskLane {
@@ -84,6 +86,7 @@ impl StopMaskLane {
         self.masks = masks;
         self.launched.clear();
         self.pressure.clear();
+        self.raw.clear();
     }
 
     /// Mask the call's rows: logits row `r` (from element `off` of `logits`,
@@ -153,7 +156,21 @@ impl StopMaskLane {
                 *p = f[j] != 0;
             }
         }
+        self.raw.extend(f.iter().map(|&x| x != 0));
         Ok(())
+    }
+
+    /// A draft tree's flags in the call's row space: every node at depth `d`
+    /// launched under call row `off + d` (one slot's chunk), so the rows
+    /// take the flags of the accepted path - `path[d]`, the launch-order row
+    /// of its node at depth `d` - and the rows past it flag nothing. After
+    /// [`Self::read`], before [`Self::cut`].
+    pub fn fold(&mut self, off: usize, path: &[usize], len: usize) {
+        for d in 0..len {
+            if let Some(p) = self.pressure.get_mut(off + d) {
+                *p = path.get(d).and_then(|&j| self.raw.get(j)).copied() == Some(true);
+            }
+        }
     }
 
     /// The last row a verify run (call rows `off..off + picks.len()`) may
@@ -176,6 +193,51 @@ impl StopMaskLane {
             tracing::warn!("stop mask: the pressure flags could not be read back: {e}");
         }
         self.masks.clear();
+        self.raw.clear();
         std::mem::take(&mut self.pressure)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sampler::{MASK_LEAVE, MASK_STOPS};
+
+    /// A row inside the block whose pick leaves it on `leave`, the exit
+    /// forced on its first pressure row.
+    fn mask(leave: u32) -> Option<StopMask> {
+        let mut m = StopMask {
+            inv_t: 1.0,
+            stops: [0; MASK_STOPS],
+            n: 1,
+            leave: [u32::MAX; MASK_LEAVE],
+            need: 1,
+        };
+        m.leave[0] = leave;
+        Some(m)
+    }
+
+    #[test]
+    fn a_tree_takes_its_paths_flags() {
+        // two chunks of 4 rows; the second slot's 6 nodes launched after the
+        // first's, its path through nodes 0, 2 and 5 (launch rows 6, 8, 11)
+        let mut lane = StopMaskLane {
+            masks: vec![mask(9); 8],
+            ..Default::default()
+        };
+        // the call-row collapse read() leaves: a depth's last node wins
+        lane.pressure = vec![true; 8];
+        lane.raw = vec![false; 6];
+        lane.raw.extend([false, true, true, false, true, false]);
+        lane.fold(4, &[6, 8, 11], 4);
+        assert_eq!(&lane.pressure[4..], [false, true, false, false]);
+        // the run ends at its first pressure row; a leave pick ends it too
+        assert_eq!(lane.cut(4, &[1, 2, 3]), 1);
+        lane.fold(4, &[6, 9], 4);
+        assert_eq!(lane.cut(4, &[1, 9]), 1);
+        lane.fold(4, &[6, 7], 4);
+        assert_eq!(lane.cut(4, &[1, 2]), 1);
+        lane.fold(4, &[6, 9, 11], 4);
+        assert_eq!(lane.cut(4, &[1, 2, 3]), 2);
     }
 }

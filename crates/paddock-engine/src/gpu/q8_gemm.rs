@@ -583,6 +583,53 @@ impl GpuExecutor {
         })
     }
 
+    /// [`Self::q8_0_gemm_repacked_mt`] over rows `[row_off, row_off + rows)` of
+    /// `x` / `y` (rows <= 16): a decode walk wider than one tile takes the
+    /// tile in 16-row chunks, one weight pass a chunk.
+    #[allow(clippy::too_many_arguments)]
+    pub fn q8_0_gemm_repacked_mt_at(
+        &self,
+        w: &RepackedQ8,
+        x: &CudaSlice<f32>,
+        y: &mut CudaSlice<f32>,
+        row_off: usize,
+        rows: usize,
+    ) -> Result<(), GpuError> {
+        let f = self
+            .kernels
+            .q8_0_gemm_repacked_mt
+            .ok_or(GpuError::MissingOp("q8_0_gemm_repacked_mt"))?;
+        let (in_dim, out_dim) = (w.dims[0], w.dims[1]);
+        if x.len() < (row_off + rows) * in_dim || y.len() < (row_off + rows) * out_dim {
+            return Err(GpuError::Unsupported(format!(
+                "q8_0_gemm_repacked_mt_at: rows {row_off}..{} past x {} / y {}",
+                row_off + rows,
+                x.len(),
+                y.len()
+            )));
+        }
+        let (dp, _g1) = w.data.device_ptr(&self.stream);
+        let (scp, _g2) = w.scale.device_ptr(&self.stream);
+        let (xp, _g3) = x.device_ptr(&self.stream);
+        let (yp, _g4) = y.device_ptr_mut(&self.stream);
+        let xo = xp + (row_off * in_dim * 4) as u64;
+        let yo = yp + (row_off * out_dim * 4) as u64;
+        // SAFETY: ABI contract; the row window is inside both planes (checked)
+        check(unsafe {
+            f(
+                dp as *const _,
+                scp as *const _,
+                core::ptr::null(),
+                xo as *const _,
+                yo as *mut _,
+                in_dim as u32,
+                out_dim as u32,
+                rows as u32,
+                self.stream_ptr(),
+            )
+        })
+    }
+
     /// int8 MMQ small-batch GEMM: pre-quantized activations (`xq`/`xs` from
     /// `quantize_q8`) × repacked Q8_0 weight via dp4a, f32 accumulate. The
     /// spec-verify fast path - weight read once at full bandwidth. Not bit-exact

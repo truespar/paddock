@@ -318,6 +318,8 @@ pub const KOLIBRI_Q4KM: &[&str] = &[
 ];
 /// The compressed-tensors NVFP4 checkpoint directory.
 pub const KOLIBRI_NVFP4: &[&str] = &["Kolibri-1-NVFP4"];
+/// Aleph Alpha's official Kolibri 1.1 GGUF (the catalog's q4).
+pub const KOLIBRI11_Q4KM: &[&str] = &["Kolibri-1.1-GGUF/Kolibri-1.1-Q4_K_M.gguf"];
 /// Ricursive's Ripple-65B Preview, the official ModelOpt NVFP4 dir.
 pub const RIPPLE_NVFP4: &[&str] = &["Ripple-65B-Preview-NVFP4"];
 /// Its official DFlash2 drafter (BF16 safetensors dir).

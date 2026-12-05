@@ -10,7 +10,7 @@ publish.workspace = true
 default = ["cuda"]
 # The scheduler, generation contract and logical caches also serve Metal.
 # Device-specific model graphs and offload transports are CUDA-only.
-cuda = ["dep:cudarc", "dep:paddock-tokenizer"]
+cuda = ["dep:cudarc", "dep:paddock-tokenizer", "dep:libloading"]
 # Weld the CUDA kernels into the binary instead of dlopen'ing a pack.
 # Off by default: dev keeps --kernel-pack and the fast rebuild loop,
 # GPU-less CI keeps building. Release turns it on.
@@ -24,6 +24,9 @@ hardened = ["paddock-models/hardened"]
 tracing = { workspace = true }
 thiserror = { workspace = true }
 cudarc = { workspace = true, optional = true }
+# NVDEC: the driver's libnvcuvid, opened at run time (it ships with the
+# driver, not the toolkit)
+libloading = { workspace = true, optional = true }
 half = { workspace = true }
 tokio = { workspace = true }
 # No `rand` - the only thing the engine wanted from it was `SeedableRng`, which
