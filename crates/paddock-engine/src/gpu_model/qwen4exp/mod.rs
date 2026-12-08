@@ -266,6 +266,9 @@ pub struct DenseStage {
     /// row. The GGUF lane's k-quant planes carry exact multi-row arms and
     /// keep their fused elections.
     pub exact_band: bool,
+    /// The lane decodes (and verifies) its wide Q8_0 planes in the int8
+    /// class (`q8_int8_decode`). Set once, at load (`wide_decode_lane`).
+    pub wide_decode: bool,
     /// A prefill walk (`Phase::Prefill` / `PrefillRuns`): the Q8_0 dense
     /// planes take the prefill-width rungs between 13 and 64 rows (see
     /// `kq_matmul`). Set per walk; the MTP head's passes and every decode walk
@@ -729,6 +732,19 @@ pub(crate) fn mtp_multi_on() -> bool {
     })
 }
 
+/// Qwen4's speculation width cap (`spec_live_cap`): 8 live slots, or
+/// `PADDOCK_Q4X_SPEC_LIVE_MAX=<n>` for the A/Bs.
+pub(crate) fn q4x_spec_live_max() -> usize {
+    use std::sync::OnceLock;
+    static V: OnceLock<usize> = OnceLock::new();
+    *V.get_or_init(|| {
+        paddock_models::dev_var!("PADDOCK_Q4X_SPEC_LIVE_MAX")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8)
+    })
+}
+
 /// A/B override for the elected speculative depth cap (`spec_depth_cap`),
 /// `PADDOCK_Q38FN_SPEC_DEPTH=<n>`. Exists because that cap can only be elected
 /// in serving on this family - the bare draft+verify harness inverts the
@@ -952,18 +968,25 @@ pub(crate) fn q8_launch_rows(in_dim: usize, yq_len: usize) -> usize {
 /// spans buy that back at a TTFT and throughput cost - a rider on a mixed
 /// tick decodes one token where a decode tick speculates (spec-in-mixed is
 /// the lever that would change the trade).
+///
+/// The span is a TIME as much as a row count, and Qwen4-35B-A3B prefills
+/// ~10x faster than the 125B it was elected on: its 1024-row tick is ~0.4 s,
+/// a whole 4096-row walk ~1.1 s - the ~1 s a full tick holds a rider on the
+/// other lanes. So Qwen4 takes the whole walk as its span (the pacer's knee
+/// and depth trims still apply from there): a burst's prompts ingest at the
+/// walk's rate instead of 1024-row ticks at ~2/3 of it.
 /// `PADDOCK_Q38FN_CHUNK_ROWS` overrides (A/B sweeps).
 const CHUNK_ROWS_DEFAULT: usize = 1024;
-pub(crate) fn chunk_rows() -> usize {
+pub(crate) fn chunk_rows(qwen4: bool, walk_rows: usize) -> usize {
     use std::sync::OnceLock;
-    static V: OnceLock<usize> = OnceLock::new();
-    *V.get_or_init(|| {
+    static V: OnceLock<Option<usize>> = OnceLock::new();
+    V.get_or_init(|| {
         paddock_models::dev_var!("PADDOCK_Q38FN_CHUNK_ROWS")
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|&n: &usize| (16..=8192).contains(&n))
-            .unwrap_or(CHUNK_ROWS_DEFAULT)
     })
+    .unwrap_or(if qwen4 { walk_rows } else { CHUNK_ROWS_DEFAULT })
 }
 
 /// The most rows one device walk of this lane carries - the size of every
@@ -998,6 +1021,23 @@ pub(crate) fn chunked_prefill_enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_Q38FN_NO_CHUNKED").is_none())
+}
+
+/// The prefill MoE pair's partials in f32 instead of f16 (slots 1073-1074,
+/// forward/moe_q8.rs) - `PADDOCK_Q4X_MOE_PART_F32=1`, for A/B.
+pub(crate) fn moe_part_f32() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_Q4X_MOE_PART_F32").is_some())
+}
+
+/// A mixed tick's decode rows run as their own decode tick ahead of the
+/// prompt spans' walk (forward/chunked.rs). DEFAULT on;
+/// `PADDOCK_Q4X_BAND_FUSED=1` puts them back in the spans' walk for A/B.
+pub(crate) fn mixed_band_fused() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_Q4X_BAND_FUSED").is_some())
 }
 
 pub(crate) fn inwalk_ckpt_enabled() -> bool {
@@ -1408,7 +1448,7 @@ impl DensePlane {
         &self,
         e: &GpuExecutor,
         x: &CudaSlice<f32>,
-        h: &CudaSlice<f32>,
+        h: crate::gpu::HcPlane<'_>,
         aux: &CudaSlice<f32>,
         out: &mut CudaSlice<f32>,
         batch: usize,
@@ -1925,6 +1965,177 @@ fn q8_sk_split(
     })
 }
 
+/// Whether a Q8_0 plane runs the int8 decode class at `batch` rows: int8
+/// activations per 32 (`quantize_q8`), and every row reduced as
+/// `pd_q8_0_gemm_mt_dp4a_wide` reduces it - its narrow twin (slot 1079) up to
+/// 8 rows, the wide kernel past them, bit for bit either way. So a decode
+/// tick at any width and a speculative verify of any width (its row-exact
+/// walk takes the same call, `kq_matmul_rows_exact`) land every row alike,
+/// and the verify reads each plane once for all its rows. The f32 class the
+/// lane decoded in before is compute-bound past a handful of rows: at 16 rows
+/// a pass cost ~3x the plane's bytes, at 32 the mt tile read it twice (44 of
+/// a 140 ms c32 tick on GB10), and the verify's per-row twins made a depth-1
+/// round at 8 slots ~1.8 decode ticks. The int8 class is the prefill walk's
+/// for these planes and llama.cpp's decode class. Only the planes whose
+/// output rows fill the die; the narrow ones take the class's split-K form
+/// (`q8_int8_narrow`). A lane flag (`wide_decode_lane`).
+fn q8_int8_decode(
+    e: &GpuExecutor,
+    q: &crate::gpu::RepackedQ8,
+    batch: usize,
+    stage: &DenseStage,
+) -> bool {
+    let (in_dim, out_dim) = (q.dims[0], q.dims[1]);
+    stage.wide_decode
+        && (!stage.prefill || stage.row_exact)
+        && batch >= 1
+        && out_dim.div_ceil(8) >= e.sm_count() * 4
+        && in_dim.is_multiple_of(32)
+        && e.has_q8_0_gemm_mt_dp4a_wide()
+        && e.has_q8_0_gemv_dp4a_rows()
+        && stage.q.len() >= batch * in_dim
+        && stage.xs.len() >= batch * in_dim / 32
+}
+
+/// The int8 decode class for the planes `q8_int8_decode` leaves out - too
+/// few output rows to fill the die (the hyper-connection down [8192 -> 256]
+/// and its inject rows, the shared-expert gate / up [2048 -> 512], the QSA k
+/// / v): the split-K form (slot 1081), each row's K in spans folded in a
+/// fixed order, at the split this returns. Before it these planes ran the
+/// batch-1 f32 K-split GEMV and its token twin at every width - 21 + 10 us
+/// for the down plane and its f32 inject at one row, ~52 at a 16-row verify,
+/// against a ~8 us byte floor - about a tenth of a one-row decode tick.
+/// `out_b` counts the rows of a second plane riding the same launch.
+fn q8_int8_narrow(
+    e: &GpuExecutor,
+    q: &crate::gpu::RepackedQ8,
+    out_b: usize,
+    batch: usize,
+    stage: &DenseStage,
+) -> Option<usize> {
+    let (in_dim, out_dim) = (q.dims[0], q.dims[1]);
+    let out = out_dim + out_b;
+    // the split is the primary plane's: a rider must not move its bits
+    let split = q8_int8_sk_split(e.sm_count(), in_dim, out_dim);
+    (stage.wide_decode
+        && (!stage.prefill || stage.row_exact)
+        && batch >= 1
+        && out_dim.div_ceil(8) < e.sm_count() * 4
+        && in_dim.is_multiple_of(32)
+        && e.has_q8_0_gemv_dp4a_sk()
+        && stage.q.len() >= batch * in_dim
+        && stage.xs.len() >= batch * in_dim / 32
+        && stage.sk_part.len() >= batch * out * split
+        && stage.sk_cnt.len() >= out.div_ceil(8) * batch.div_ceil(16)
+        && paddock_models::dev_var_os!("PADDOCK_Q4X_NO_INT8_SK").is_none())
+    .then_some(split)
+}
+
+/// Slot 1081's split for a plane: from its shape and the die alone, never the
+/// batch (that is what keeps every width on one set of bits). About four
+/// blocks an SM, and spans of at least two 512-column chunks - GB10, 16 rows:
+/// the down plane [8192 -> 260] 25 us at 3 spans, 19 at 6, 23 at 9; the
+/// shared-expert planes [2048 -> 512] 13 us at 2 spans, 15 at 3.
+pub fn q8_int8_sk_split(sms: usize, in_dim: usize, out_rows: usize) -> usize {
+    let groups = out_rows.div_ceil(8).max(1);
+    let chunks = in_dim.div_ceil(512);
+    (4 * sms).div_ceil(groups).clamp(1, (chunks / 2).max(1))
+}
+
+/// Slot 1081's call: `b` a second plane of the same K into its own output.
+#[allow(clippy::too_many_arguments)]
+fn q8_int8_sk_matmul(
+    e: &GpuExecutor,
+    q: &crate::gpu::RepackedQ8,
+    b: Option<(&crate::gpu::RepackedQ8, &mut CudaSlice<f32>)>,
+    x: &CudaSlice<f32>,
+    y: &mut CudaSlice<f32>,
+    batch: usize,
+    split: usize,
+    stage: &mut DenseStage,
+) -> Result<(), GpuError> {
+    let in_dim = in_dim_of(q);
+    e.quantize_q8(x, &mut stage.q, &mut stage.xs, batch * in_dim)?;
+    e.q8_0_gemv_dp4a_sk(
+        q,
+        b,
+        &stage.q,
+        &stage.xs,
+        y,
+        &mut stage.sk_part,
+        &mut stage.sk_cnt,
+        batch,
+        split,
+    )
+}
+
+/// Two Q8_0 planes of one input in one slot 1081 launch - the
+/// hyper-connection down and its inject rows. `Ok(false)` when either is not
+/// a Q8_0 plane or the int8 class does not take them; nothing ran.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn q8_int8_sk_pair(
+    e: &GpuExecutor,
+    a: &DensePlane,
+    b: &DensePlane,
+    x: &CudaSlice<f32>,
+    ya: &mut CudaSlice<f32>,
+    yb: &mut CudaSlice<f32>,
+    batch: usize,
+    stage: &mut DenseStage,
+) -> Result<bool, GpuError> {
+    let (
+        DensePlane::Kq {
+            w: QuantW::Q8(qa), ..
+        },
+        DensePlane::Kq {
+            w: QuantW::Q8(qb), ..
+        },
+    ) = (a, b)
+    else {
+        return Ok(false);
+    };
+    if qb.dims[0] != qa.dims[0] {
+        return Ok(false);
+    }
+    let Some(split) = q8_int8_narrow(e, qa, qb.dims[1], batch, stage) else {
+        return Ok(false);
+    };
+    q8_int8_sk_matmul(e, qa, Some((qb, yb)), x, ya, batch, split, stage)?;
+    Ok(true)
+}
+
+/// The int8 decode class's call (`q8_int8_decode`).
+fn q8_int8_matmul(
+    e: &GpuExecutor,
+    q: &crate::gpu::RepackedQ8,
+    x: &CudaSlice<f32>,
+    y: &mut CudaSlice<f32>,
+    batch: usize,
+    stage: &mut DenseStage,
+) -> Result<(), GpuError> {
+    let in_dim = in_dim_of(q);
+    e.quantize_q8(x, &mut stage.q, &mut stage.xs, batch * in_dim)?;
+    if batch <= 8 {
+        e.q8_0_gemv_dp4a_rows(q, &stage.q, &stage.xs, y, batch)
+    } else {
+        e.q8_0_gemm_mt_dp4a_wide(q, &stage.q, &stage.xs, y, batch)
+    }
+}
+
+/// Whether a lane decodes its wide Q8_0 planes in the int8 class
+/// (`DenseStage::wide_decode`): Qwen4. `PADDOCK_Q4X_F32_DECODE` keeps the
+/// f32 class (A/B; Qwen4 then caps speculation as before).
+pub(crate) fn wide_decode_lane(qwen4: bool) -> bool {
+    qwen4 && !f32_decode()
+}
+
+/// `PADDOCK_Q4X_F32_DECODE`: see `wide_decode_lane`.
+pub(crate) fn f32_decode() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_Q4X_F32_DECODE").is_some())
+}
+
 /// `PADDOCK_Q38FN_VERIFY_PER_ROW=1`: every row-exact dense call takes the
 /// per-row fallback (A/B against the multi-row exact arms; same bits).
 fn verify_per_row_forced() -> bool {
@@ -1954,6 +2165,16 @@ fn kq_matmul_rows_exact(
     out_dim: usize,
     stage: &mut DenseStage,
 ) -> Result<(), GpuError> {
+    if let QuantW::Q8(q) = w
+        && q8_int8_decode(e, q, batch, stage)
+    {
+        return q8_int8_matmul(e, q, x, y, batch, stage);
+    }
+    if let QuantW::Q8(q) = w
+        && let Some(split) = q8_int8_narrow(e, q, 0, batch, stage)
+    {
+        return q8_int8_sk_matmul(e, q, None, x, y, batch, split, stage);
+    }
     if !verify_per_row_forced() {
         match w {
             // Q6_K: the multi-column W4A8 GEMV walks each column exactly as the
@@ -2064,6 +2285,12 @@ fn kq_matmul(
             // the shape (rows the launch has vs the blocks the die holds),
             // not chosen: it is the factor that fills the machine, capped so
             // each chunk stays deep enough to amortize its own reduction.
+            if q8_int8_decode(e, q, batch, stage) {
+                return q8_int8_matmul(e, q, x, y, batch, stage);
+            }
+            if let Some(split) = q8_int8_narrow(e, q, 0, batch, stage) {
+                return q8_int8_sk_matmul(e, q, None, x, y, batch, split, stage);
+            }
             if let Some(split) = q8_sk_split(e, q, batch, stage) {
                 return e.q8_0_gemv_sk(
                     q,
@@ -2340,6 +2567,10 @@ pub struct HcW {
     pub up_p42: Option<CudaSlice<u8>>,
     /// block_inject_weight [4, 4*hidden] f32, when it was not folded in
     pub inject: Option<DeviceTensor>,
+    /// The same inject rows as a Q8_0 plane, when the file ships them so (the
+    /// GGUF's fused down + inject tensor): the int8 decode class reads them in
+    /// the down plane's launch (`q8_int8_sk_pair`), not as an f32 matvec.
+    pub inject_q8: Option<DensePlane>,
 }
 
 /// GDN (gated DeltaNet) mixer - split planes, sigmoid output gate.

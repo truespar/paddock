@@ -1503,16 +1503,18 @@ impl GpuExecutor {
         &self,
         w: &RepackedQ8,
         yq: &CudaSlice<u8>,
-        h: &CudaSlice<f32>,
+        h: super::HcPlane<'_>,
         aux: &CudaSlice<f32>,
         out: &mut CudaSlice<f32>,
         batch: usize,
         hidden: usize,
     ) -> Result<(), GpuError> {
-        let f = self
-            .kernels
-            .q8_0_gemm_mmq_pipe_hcmix_rn
-            .ok_or(GpuError::MissingOp("q8_0_gemm_mmq_pipe_hcmix_rn"))?;
+        let f = if h.is_h16() {
+            self.kernels.q8_0_gemm_mmq_pipe_hcmix_rn_h16
+        } else {
+            self.kernels.q8_0_gemm_mmq_pipe_hcmix_rn
+        }
+        .ok_or(GpuError::MissingOp("q8_0_gemm_mmq_pipe_hcmix_rn"))?;
         let (in_dim, out_dim) = (w.dims[0], w.dims[1]);
         if out_dim != 4 * hidden {
             return Err(GpuError::Unsupported(format!(
@@ -1525,7 +1527,7 @@ impl GpuExecutor {
         let (dp, _g1) = w.data.device_ptr(&self.stream);
         let (scp, _g2) = w.scale.device_ptr(&self.stream);
         let (yqp, _g3) = yq.device_ptr(&self.stream);
-        let (hp, _g4) = h.device_ptr(&self.stream);
+        let (hp, _g4) = h.ptr(&self.stream);
         let (ap, _g5) = aux.device_ptr(&self.stream);
         let (op, _g6) = out.device_ptr_mut(&self.stream);
         // SAFETY: pack ABI contract (slot 608); planes sized as asserted,

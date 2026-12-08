@@ -138,13 +138,22 @@ fn expert_prefill_variants_execution_cost() {
 }
 
 fn expert_prefill_variant_cases(measure: bool) {
-    let d = MetalDevice::new(Some(2 << 30)).unwrap();
+    let source = measure.then(|| {
+        let path = std::env::var("PADDOCK_FLASH_NEXT_MLX_MODEL").unwrap();
+        super::mlx::Source::open(Path::new(&path)).unwrap()
+    });
+    let g = source
+        .as_ref()
+        .map_or(super::geometry::Geometry::FLASH, |s| s.geometry);
+    let d = if g.qwen4() {
+        MetalDevice::new_qwen4_planned(Some(2 << 30), 2 << 30).unwrap()
+    } else {
+        MetalDevice::new(Some(2 << 30)).unwrap()
+    };
     if !d.tensor_accelerated() {
         return;
     }
-    let w = if measure {
-        let path = std::env::var("PADDOCK_FLASH_NEXT_MLX_MODEL").unwrap();
-        let source = super::mlx::Source::open(Path::new(&path)).unwrap();
+    let w = if let Some(source) = &source {
         source
             .weight(
                 &d,
@@ -173,7 +182,7 @@ fn expert_prefill_variant_cases(measure: bool) {
             ty: affine::A4G32,
         }
     };
-    let (k, n) = (w.k, w.n / 512);
+    let (k, n) = (w.k, w.n / g.experts);
     let kernels = [
         "q4a_expert_mm_group32_packed",
         "q4a_expert_mm_k128_n32",
@@ -191,46 +200,59 @@ fn expert_prefill_variant_cases(measure: bool) {
         "q4a_expert_mm_locality2",
         "q4a_expert_mm_locality4",
         "q4a_expert_mm_locality4_hoisted",
+        "q4a_expert_mm_prefetch",
     ];
     let mut failures = Vec::new();
     for rows in if measure {
-        vec![205, 512, 1024, 2048]
+        if g.qwen4() {
+            vec![128, 1024]
+        } else {
+            vec![205, 512, 1024, 2048]
+        }
     } else {
         vec![1, 9, 33, 205, 2048]
     } {
         for concentrated in [false, true] {
-            let entries = rows * 10;
+            let entries = rows * g.active;
             let ids = d
                 .upload(
                     &(0..entries)
                         .flat_map(|i| {
-                            (if concentrated && i / 10 % 2 == 0 {
-                                i % 10
+                            (if concentrated && i / g.active % 2 == 0 {
+                                i % g.active
                             } else {
-                                (i / 10 * 37 + i % 10 * 17) % 512
+                                (i / g.active * 37 + i % g.active * 17) % g.experts
                             } as u32)
                                 .to_le_bytes()
                         })
                         .collect::<Vec<_>>(),
                 )
                 .unwrap();
-            let lists = d.alloc(512 * entries * 4).unwrap();
-            let counts = d.alloc(512 * 4).unwrap();
-            let tiles = d.alloc((1 + 2 * (entries.div_ceil(32) + 512)) * 4).unwrap();
+            let lists = d.alloc(g.experts * entries * 4).unwrap();
+            let counts = d.alloc(g.experts * 4).unwrap();
+            let tiles = d
+                .alloc((1 + 2 * (entries.div_ceil(32) + g.experts)) * 4)
+                .unwrap();
             let wide_tiles = d.alloc(tiles.len()).unwrap();
             let cmd = d.begin().unwrap();
             cmd.dispatch(
                 "moe_align",
                 &[&ids, &lists, &counts],
                 &[entries as u32],
-                [512, 1, 1],
+                [g.experts, 1, 1],
                 256,
             );
-            cmd.dispatch("iq_tiles512", &[&counts, &tiles], &[512], [1, 1, 1], 512);
+            cmd.dispatch(
+                "iq_tiles512",
+                &[&counts, &tiles],
+                &[g.experts as u32],
+                [1, 1, 1],
+                512,
+            );
             cmd.dispatch(
                 "q4a_expert_tiles64",
                 &[&counts, &wide_tiles],
-                &[512],
+                &[g.experts as u32],
                 [1, 1, 1],
                 512,
             );
@@ -264,14 +286,14 @@ fn expert_prefill_variant_cases(measure: bool) {
                     n as u32,
                     entries as u32,
                     u32::from(per_entry),
-                    512,
+                    g.experts as u32,
                 ];
                 p.extend([u32::MAX; affine::MAX_ROWS.div_ceil(32)]);
                 for row in (0..rows).step_by(7) {
                     p[5 + row / 32] &= !(1 << (row % 32));
                 }
                 let mut expected: Option<Vec<u32>> = None;
-                let mut times: [Vec<f64>; 16] = Default::default();
+                let mut times: [Vec<f64>; 17] = Default::default();
                 for round in 0..if measure { 7 } else { 1 } {
                     for index in 0..kernels.len() {
                         let route = (round + index) % kernels.len();
@@ -290,7 +312,7 @@ fn expert_prefill_variant_cases(measure: bool) {
                             &p,
                             [
                                 n.div_ceil(if route == 1 { 32 } else { 64 }),
-                                entries.div_ceil(32) + 512,
+                                entries.div_ceil(32) + g.experts,
                                 1,
                             ],
                             if route == 5 {
@@ -305,7 +327,7 @@ fn expert_prefill_variant_cases(measure: bool) {
                         let got = unsafe { y.read_f32(0, entries * n + 32) };
                         assert!(got[entries * n..].iter().all(|v| v.is_nan()));
                         for row in 0..rows {
-                            let span = &got[row * 10 * n..(row + 1) * 10 * n];
+                            let span = &got[row * g.active * n..(row + 1) * g.active * n];
                             assert!(span.iter().all(|v| if row % 7 == 0 {
                                 v.is_nan()
                             } else {
@@ -1009,6 +1031,11 @@ fn expert_gate_up_cases(measure: bool, ordered: bool) {
                     ("q4a_expert_gate_up_pair2", 2, 64),
                     ("q4a_expert_gate_up_pair4", 4, 64),
                     ("q4a_expert_gate_up_pair4", 4, 128),
+                    ("q4a_gate_up_x_c1u2", 1, 64),
+                    ("q4a_gate_up_x_c1u4", 1, 128),
+                    ("q4a_gate_up_x_c2u1", 2, 64),
+                    ("q4a_gate_up_x_c2u2", 2, 128),
+                    ("q4a_gate_up_x_c4u1", 4, 64),
                 ]
             };
             let mut times = vec![Vec::new(); variants.len()];
@@ -3529,5 +3556,390 @@ fn extended_expert_order_preserves_bits_routes_and_guards() {
                 assert_eq!(unsafe { input.read_u32(entries) }, ids);
             }
         }
+    }
+}
+
+/// Qwen4 64-row dense tiles (q4a_mm4_device128_m64, q4a_mm4_pair_m64) against
+/// the 32-row kernels, bit for bit, at row counts that are not multiples of
+/// 64. Staged rows past the 32-row zero padding are NaN: they may only reach
+/// output rows that are never stored. (measure) also times them.
+fn qwen4_dense_tiles(measure: bool) {
+    let d = MetalDevice::new_qwen4_planned(Some(1 << 30), 1 << 30).unwrap();
+    if !d.tensor_accelerated() {
+        return;
+    }
+    let weight = |k: usize, n: usize, salt: usize| {
+        let mut raw = (0..k * n / 2)
+            .map(|i| ((i * 37 + i / 127 + 19 + salt) % 251) as u8)
+            .collect::<Vec<_>>();
+        for bias in [false, true] {
+            raw.extend((0..k * n / 64).flat_map(|i| {
+                let v = if bias {
+                    -0.04 + ((i + salt) % 17) as f32 * 0.001
+                } else {
+                    0.002 + (i % 31) as f32 * 0.00002
+                };
+                half::bf16::from_f32(v).to_le_bytes()
+            }));
+        }
+        d.upload(&raw).unwrap()
+    };
+    let shapes: &[(usize, usize)] = if measure {
+        &[
+            (2048, 8192),
+            (4096, 2048),
+            (256, 8192),
+            (2048, 512),
+            (512, 2048),
+        ]
+    } else {
+        &[(2048, 512), (4096, 2048), (256, 8192)]
+    };
+    for &(k, n) in shapes {
+        let w = weight(k, n, 0);
+        let w2 = weight(k, 4096, 7);
+        for rows in if measure {
+            vec![1024usize]
+        } else {
+            vec![257, 300, 1000, 1024]
+        } {
+            let x = d
+                .upload(
+                    &(0..rows * k)
+                        .flat_map(|i| (((i % 137) as f32 / 97.) - 0.7).to_le_bytes())
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            let stage = d.alloc(rows.next_multiple_of(64) * k * 2).unwrap();
+            unsafe { stage.write_u32(&vec![0x7fc0_7fc0; rows.next_multiple_of(64) * k / 2]) };
+            let p = [k as u32, n as u32, rows as u32, 4, 64, 1, 0];
+            let cmd = d.begin().unwrap();
+            cmd.dispatch(
+                "q4a_input",
+                &[&x, &stage],
+                &p,
+                [(rows.next_multiple_of(32) * k).div_ceil(256), 1, 1],
+                256,
+            );
+            cmd.finish().unwrap();
+            let y = d.alloc((rows * n + 32) * 4).unwrap();
+            let y2 = d.alloc((rows * 4096 + 32) * 4).unwrap();
+            let mut pair = [0u32; 17];
+            pair[..7].copy_from_slice(&p);
+            pair.copy_within(..7, 7);
+            pair[8] = 4096;
+            pair[16] = 1;
+            let routes = [
+                ("q4a_mm4_device128_pad8", 32usize, false, 32usize),
+                ("q4a_mm4_device128_m64", 64, false, 32),
+                ("q4a_mm4_nax_s16", 64, false, 64),
+                ("q4a_mm4_pair", 32, true, 32),
+                ("q4a_mm4_pair_m64", 64, true, 32),
+            ];
+            let mut times = vec![Vec::new(); routes.len()];
+            let mut expected: [Option<Vec<u32>>; 2] = [None, None];
+            for round in 0..if measure { 9 } else { 1 } {
+                for route in (0..routes.len()).map(|i| (i + round) % routes.len()) {
+                    let (name, bm, paired, bn) = routes[route];
+                    poison_output(&y, rows * n);
+                    poison_output(&y2, rows * 4096);
+                    let cmd = d.begin().unwrap();
+                    if paired {
+                        cmd.dispatch(
+                            name,
+                            &[&w, &w2, &stage, &y, &y2],
+                            &pair,
+                            [(n + 4096) / 32, rows.div_ceil(bm), 1],
+                            128,
+                        );
+                    } else {
+                        cmd.dispatch(
+                            name,
+                            &[&w, &stage, &y],
+                            &p,
+                            [n / bn, rows.div_ceil(bm), 1],
+                            128,
+                        );
+                    }
+                    let gpu = cmd.finish().unwrap();
+                    let mut got = unsafe { y.read_u32(rows * n + 32) };
+                    assert!(got[rows * n..].iter().all(|&v| f32::from_bits(v).is_nan()));
+                    got.truncate(rows * n);
+                    assert!(got.iter().all(|&v| f32::from_bits(v).is_finite()), "{name}");
+                    if paired {
+                        got.extend(unsafe { y2.read_u32(rows * 4096) });
+                    }
+                    let slot = &mut expected[usize::from(paired)];
+                    match slot {
+                        None => *slot = Some(got),
+                        Some(e) => {
+                            assert!(got == *e, "{name} changed bits k={k} n={n} rows={rows}")
+                        }
+                    }
+                    if round > 0 {
+                        times[route].push(gpu * 1e6);
+                    }
+                }
+            }
+            // q4a_mm4_nax_s16 honours the output row offset p[6] like the
+            // 64-row tile: the same rows land 3 rows further down.
+            if !measure {
+                let shifted = d.alloc(((rows + 3) * n + 32) * 4).unwrap();
+                poison_output(&shifted, (rows + 3) * n);
+                let mut q = p;
+                q[6] = 3;
+                let cmd = d.begin().unwrap();
+                cmd.dispatch(
+                    "q4a_mm4_nax_s16",
+                    &[&w, &stage, &shifted],
+                    &q,
+                    [n / 64, rows.div_ceil(64), 1],
+                    128,
+                );
+                cmd.finish().unwrap();
+                let got = unsafe { shifted.read_u32((rows + 3) * n) };
+                assert!(got[..3 * n].iter().all(|&v| f32::from_bits(v).is_nan()));
+                assert!(
+                    got[3 * n..] == expected[0].as_ref().unwrap()[..],
+                    "s16 offset k={k} n={n} rows={rows}"
+                );
+            }
+            if measure {
+                let line = routes
+                    .iter()
+                    .zip(&mut times)
+                    .map(|(r, t)| {
+                        t.sort_by(f64::total_cmp);
+                        format!("{}={:.0}us", r.0, t[t.len() / 2])
+                    })
+                    .collect::<Vec<_>>();
+                eprintln!(
+                    "QWEN4_DENSE_TILES k={k} n={n} rows={rows} {}",
+                    line.join(" ")
+                );
+            }
+        }
+    }
+}
+#[test]
+fn qwen4_dense_tiles_are_exact() {
+    qwen4_dense_tiles(false);
+}
+#[test]
+#[ignore = "rotated GPU 32/64-row dense tile costs"]
+fn qwen4_dense_tiles_cost() {
+    qwen4_dense_tiles(true);
+}
+
+/// Split-K tiles on the HC down shape (k=8192 n=256, 2 partitions; MLX's
+/// split) and a wide-K dense one: q4a_mm4_nax_s16_split + q4a_mm_join must
+/// give the q4a_mm4_split_device128_pad8 + join bits; prints GPU times.
+#[test]
+fn qwen4_split_tiles_are_exact() {
+    let d = MetalDevice::new_qwen4_planned(Some(1 << 30), 1 << 30).unwrap();
+    if !d.tensor_accelerated() {
+        return;
+    }
+    for (k, n, parts) in [(8192usize, 256usize, 2usize), (4096, 512, 4)] {
+        let mut raw = (0..k * n / 2)
+            .map(|i| ((i * 37 + i / 127 + 19) % 251) as u8)
+            .collect::<Vec<_>>();
+        for bias in [false, true] {
+            raw.extend((0..k * n / 64).flat_map(|i| {
+                let v = if bias {
+                    -0.04 + (i % 17) as f32 * 0.001
+                } else {
+                    0.002 + (i % 31) as f32 * 0.00002
+                };
+                half::bf16::from_f32(v).to_le_bytes()
+            }));
+        }
+        let w = d.upload(&raw).unwrap();
+        for rows in [77usize, 1998, 2048] {
+            let x = d
+                .upload(
+                    &(0..rows.next_multiple_of(64) * k)
+                        .flat_map(|i| {
+                            half::bf16::from_f32(((i % 137) as f32 / 97.) - 0.7).to_le_bytes()
+                        })
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            let partial = d.alloc(rows * n * parts * 4).unwrap();
+            let p = [k as u32, n as u32, rows as u32, 4, 64, parts as u32, 0];
+            let mut want: Option<Vec<u32>> = None;
+            for (name, bn, bm) in [
+                ("q4a_mm4_split_device128_pad8", 32usize, 32usize),
+                ("q4a_mm4_nax_s16_split", 64, 64),
+            ] {
+                let y = d.alloc((rows * n + 32) * 4).unwrap();
+                poison_output(&y, rows * n);
+                let mut times = Vec::new();
+                for round in 0..6 {
+                    let cmd = d.begin().unwrap();
+                    cmd.dispatch(
+                        name,
+                        &[&w, &x, &partial],
+                        &p,
+                        [n / bn, rows.div_ceil(bm), parts],
+                        128,
+                    );
+                    cmd.dispatch(
+                        "q4a_mm_join",
+                        &[&partial, &y],
+                        &p,
+                        [(rows * n).div_ceil(256), 1, 1],
+                        256,
+                    );
+                    let gpu = cmd.finish().unwrap();
+                    if round > 0 {
+                        times.push(gpu * 1e6);
+                    }
+                }
+                let got = unsafe { y.read_u32(rows * n + 32) };
+                assert!(got[rows * n..].iter().all(|&v| f32::from_bits(v).is_nan()));
+                let got = got[..rows * n].to_vec();
+                assert!(got.iter().all(|&v| f32::from_bits(v).is_finite()), "{name}");
+                times.sort_by(f64::total_cmp);
+                eprintln!(
+                    "QWEN4_SPLIT_TILES k={k} n={n} parts={parts} rows={rows} {name} {:.0}us",
+                    times[2]
+                );
+                match &want {
+                    None => want = Some(got),
+                    Some(e) => assert!(got == *e, "{name} changed bits k={k} n={n} rows={rows}"),
+                }
+            }
+        }
+    }
+}
+
+/// Sustained-load drift: QWEN4_SUSTAINED_KERNEL (default q4a_mm4_device128_m64)
+/// at M=2048 K=2048 N=8192, 160 command buffers of 8 dispatches back to back;
+/// prints each buffer's GPU time per dispatch (clock/power drift probe).
+#[test]
+#[ignore = "sustained GPU load probe"]
+fn qwen4_dense_sustained() {
+    let name = std::env::var("QWEN4_SUSTAINED_KERNEL").unwrap_or("q4a_mm4_device128_m64".into());
+    let (m, k, n) = (2048usize, 2048usize, 8192usize);
+    let d = MetalDevice::new_qwen4_planned(Some(1 << 30), 1 << 30).unwrap();
+    let mut raw = (0..k * n / 2)
+        .map(|i| ((i * 2654435761usize) >> 7) as u8)
+        .collect::<Vec<_>>();
+    for bias in [false, true] {
+        raw.extend((0..k * n / 64).flat_map(|i| {
+            half::bf16::from_f32(if bias {
+                ((i * 31) % 41) as f32 * 0.003 - 0.06
+            } else {
+                0.004 + ((i * 17) % 23) as f32 * 0.0007
+            })
+            .to_le_bytes()
+        }));
+    }
+    let w = d.upload(&raw).unwrap();
+    let x = d
+        .upload(
+            &(0..m * k)
+                .flat_map(|i| half::bf16::from_f32(((i % 137) as f32 / 97.) - 0.7).to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+    let y = d.alloc((m * n + 32) * 4).unwrap();
+    let p = [k as u32, n as u32, m as u32, 4, 64, 1, 0];
+    let (tile_n, tile_m, threads) = match name.as_str() {
+        "q4a_mm4_device128_m64" => (32usize, 64usize, 128usize),
+        "q4a_nax_dense_exact" | "q4a_nax_dense_relaxed" => (64, 64, 128),
+        "q4a_nax_staged64" => (64, 64, 64),
+        "q4a_mm4_nax_s16" => (64, 64, 128),
+        _ => (64, 128, 128),
+    };
+    let mut line = Vec::new();
+    for b in 0..160 {
+        let cmd = d.begin().unwrap();
+        for _ in 0..8 {
+            cmd.dispatch(
+                &name,
+                &[&w, &x, &y],
+                &p,
+                [n / tile_n, m / tile_m, 1],
+                threads,
+            );
+        }
+        let gpu = cmd.finish().unwrap();
+        line.push(format!("{:.0}", gpu / 8. * 1e6));
+        if b % 20 == 19 {
+            eprintln!("QWEN4_SUSTAINED {name} {}", line.join(" "));
+            line.clear();
+        }
+    }
+}
+
+/// Dense A4G64 schedules against MLX's own quantized_matmul on one problem
+/// written by an MLX script (QWEN4_MLX_DENSE_DIR: w.u32, scales.bf16,
+/// biases.bf16, x.bf16, y.bf16; M=1024, K=N=2048): BF16 mismatch count and
+/// GPU time per schedule.
+#[test]
+#[ignore = "needs an MLX-written problem in QWEN4_MLX_DENSE_DIR"]
+fn qwen4_dense_schedules_against_mlx() {
+    let dir = std::path::PathBuf::from(std::env::var("QWEN4_MLX_DENSE_DIR").unwrap());
+    let read = |name: &str| std::fs::read(dir.join(name)).unwrap();
+    let (m, k, n) = (1024usize, 2048usize, 2048usize);
+    let d = MetalDevice::new_qwen4_planned(Some(1 << 30), 1 << 30).unwrap();
+    let mut raw = read("w.u32");
+    raw.extend(read("scales.bf16"));
+    raw.extend(read("biases.bf16"));
+    let w = d.upload(&raw).unwrap();
+    let x = d.upload(&read("x.bf16")).unwrap();
+    let want = read("y.bf16")
+        .chunks(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect::<Vec<_>>();
+    let y = d.alloc((m * n + 32) * 4).unwrap();
+    let p = [k as u32, n as u32, m as u32, 4, 64, 1, 0];
+    for (name, tile_n, tile_m) in [
+        ("q4a_mm4_device128_m64", 32usize, 64usize),
+        ("q4a_nax_dense_exact", 64, 64),
+        ("q4a_nax_dense_relaxed", 64, 64),
+        ("q4a_nax_staged64", 64, 64),
+        ("q4a_nax_staged128", 64, 128),
+        ("q4a_nax_staged128n", 64, 128),
+        ("q4a_mm4_nax_s16", 64, 64),
+    ] {
+        let mut times = Vec::new();
+        for round in 0..6 {
+            poison_output(&y, m * n);
+            let cmd = d.begin().unwrap();
+            let reps = if round == 0 { 1 } else { 16 };
+            for _ in 0..reps {
+                let threads = if name.starts_with("q4a_nax_staged") {
+                    tile_m
+                } else {
+                    128
+                };
+                cmd.dispatch(
+                    name,
+                    &[&w, &x, &y],
+                    &p,
+                    [n / tile_n, m / tile_m, 1],
+                    threads,
+                );
+            }
+            let gpu = cmd.finish().unwrap();
+            if round > 0 {
+                times.push(gpu / reps as f64 * 1e6);
+            }
+        }
+        let got = unsafe { y.read_f32(0, m * n) };
+        let differ = got
+            .iter()
+            .zip(&want)
+            .filter(|(g, w)| half::bf16::from_f32(**g).to_bits() != **w)
+            .count();
+        times.sort_by(f64::total_cmp);
+        eprintln!(
+            "QWEN4_MLX_DENSE {name} differ={differ}/{} median_us={:.1}",
+            m * n,
+            times[times.len() / 2]
+        );
     }
 }

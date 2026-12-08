@@ -13,16 +13,19 @@ impl FlashNext {
         batch: usize,
         budget: Option<u64>,
     ) -> Result<Self> {
-        Self::memory(context, batch)?;
         let source = mlx::Source::open(path)?;
+        let g = source.geometry;
+        Self::memory_rows_for(g, context, batch, CHUNK)?;
         let markers = prompt::Markers::load(path);
-        let (device, chunk, cache_bytes, scratch_bytes, prefix_entries, paged) = Self::mlx_device(
-            context,
-            batch,
-            source.plan.resident_weight_bytes,
-            source.plan.ple_bytes,
-            budget,
-        )?;
+        let (device, chunk, cache_bytes, scratch_bytes, prefix_entries, paged) =
+            Self::mlx_device_for(
+                g,
+                context,
+                batch,
+                source.plan.resident_weight_bytes,
+                source.plan.ple_bytes,
+                budget,
+            )?;
         let weight_bytes =
             source.plan.resident_weight_bytes - if paged { source.plan.ple_bytes } else { 0 };
         let required = weight_bytes + cache_bytes + scratch_bytes;
@@ -58,8 +61,8 @@ impl FlashNext {
             device.allocated_bytes()
         );
         // All expert planes stream straight into their final allocation.
-        let mut layers = Vec::with_capacity(48);
-        for li in 0..48 {
+        let mut layers = Vec::with_capacity(g.layers);
+        for li in 0..g.layers {
             let hc = HyperConnection::load_mlx(
                 &device,
                 &source,
@@ -91,7 +94,8 @@ impl FlashNext {
                 );
                 tracing::info!(
                     layers = li + 1,
-                    "loading native Metal Flash Next affine checkpoint"
+                    family = if g.qwen4() { "Qwen4" } else { "Flash Next" },
+                    "loading native Metal affine checkpoint"
                 );
             }
         }
@@ -105,6 +109,7 @@ impl FlashNext {
             )));
         }
         tracing::warn!(
+            family = if g.qwen4() { "Qwen4" } else { "Flash Next" },
             weight_bytes,
             cache_bytes,
             scratch_bytes,
@@ -119,7 +124,7 @@ impl FlashNext {
                 "resident"
             },
             ple_checkpoint_bytes = source.plan.ple_bytes,
-            "EXPERIMENTAL native Flash Next MLX text graph; BF16 KV/activations, F32 recurrent state; no vision/MTP or registry election; generation/performance qualification pending"
+            "native affine text graph: BF16 KV/activations, F32 recurrent state; vision/MTP unavailable on this path; generation/performance qualification pending"
         );
         Ok(Self {
             device,
@@ -143,6 +148,7 @@ impl FlashNext {
             weight_bytes,
             cache_bytes,
             poisoned: false,
+            pipe: None,
             last_gpu_seconds: 0.,
         })
     }
@@ -150,7 +156,19 @@ impl FlashNext {
     /// Prefer wider prefill without stealing a previously admissible cache
     /// budget. A rejected new_planned memory check precedes queue/compiler/
     /// weight allocation. Never retry other errors or raise an explicit grant.
+    #[cfg(test)]
     pub(super) fn mlx_device(
+        context: usize,
+        batch: usize,
+        weights: u64,
+        ple_bytes: u64,
+        budget: Option<u64>,
+    ) -> Result<(MetalDevice, usize, u64, u64, usize, bool)> {
+        Self::mlx_device_for(Geometry::FLASH, context, batch, weights, ple_bytes, budget)
+    }
+
+    pub(super) fn mlx_device_for(
+        g: Geometry,
         context: usize,
         batch: usize,
         weights: u64,
@@ -170,7 +188,7 @@ impl FlashNext {
             [MLX_CHUNK, 512, 256, CHUNK].into_iter().flat_map(|chunk| {
                 [false, true]
                     .into_iter()
-                    .filter(move |&paged| !paged || ple_bytes > 0)
+                    .filter(move |&paged| !paged || (ple_bytes > 0 && !g.qwen4()))
                     .map(move |paged| (chunk, paged))
             })
         };
@@ -184,8 +202,8 @@ impl FlashNext {
             .chain(profiles().map(|(chunk, paged)| (chunk, 0, paged)));
         let mut last_memory_error = None;
         for (chunk, count, paged) in choices {
-            let (cache, scratch) = Self::mlx_memory_rows(context, batch, chunk)?;
-            let cache = cache + prefix::PrefixCache::bytes(context, count);
+            let (cache, scratch) = Self::mlx_memory_rows_for(g, context, batch, chunk)?;
+            let cache = cache + prefix::PrefixCache::bytes_for(g, context, count);
             let scratch = scratch
                 + affine::workspace_bytes(chunk) as u64
                 + if paged {
@@ -197,7 +215,11 @@ impl FlashNext {
                 .checked_add(cache)
                 .and_then(|v| v.checked_add(scratch))
                 .ok_or_else(|| MetalError::Memory("Flash Next MLX reservation overflow".into()))?;
-            match MetalDevice::new_planned(budget, required) {
+            match if g.qwen4() {
+                MetalDevice::new_qwen4_planned(budget, required)
+            } else {
+                MetalDevice::new_planned(budget, required)
+            } {
                 Ok(device) => {
                     // Elect the established residency/cache plan first. A
                     // throughput preference may spend only its spare grant:
@@ -210,8 +232,9 @@ impl FlashNext {
                     let wide = wide && WIDE_BATCH_FOR_TEST.with(|v| v.get());
                     if wide {
                         let (wide_cache, wide_scratch) =
-                            Self::mlx_memory_rows(context, batch, affine::MAX_ROWS)?;
-                        let wide_cache = wide_cache + prefix::PrefixCache::bytes(context, count);
+                            Self::mlx_memory_rows_for(g, context, batch, affine::MAX_ROWS)?;
+                        let wide_cache =
+                            wide_cache + prefix::PrefixCache::bytes_for(g, context, count);
                         let wide_scratch = wide_scratch
                             + affine::workspace_bytes(affine::MAX_ROWS) as u64
                             + if paged {

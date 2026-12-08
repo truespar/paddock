@@ -1547,10 +1547,42 @@ int pd_q8_0_gemm_mmq_pipe_hcmix(const void* data, const void* scale, const void*
 // the stored state 414). Eight kernel arguments deliberately - the same tile at
 // ten measured 590 us with its rebuild reduced to a plain load, 383 at eight.
 // Byte-identical to slot 605 over the stored state. dims = in_dim | hidden << 16.
-template <uint32_t HC>
+// The f16 state's epilogue tile through shared memory: a CTA's 128 output
+// rows are 32 consecutive d of the 4 streams (the hcmix permutation), so its
+// h is 4 x 128 rows of 64 B - scalar loads of 16-byte pieces from global (the
+// epilogue's 64 a thread) ran the kernel ~2x off the bus. Staged by cp.async
+// into the K-ring buffer pair the last chunk does not use: streams 0 / 1 and
+// the tokens' 1/rms quads (16 KB + 2 KB) in its weight half, streams 2 / 3 in
+// its activation half; each row's four 16 B chunks XOR-swizzled by (token >>
+// 1) & 3, which leaves the epilogue's reads (lanes: 8 d x 4 tokens 2 apart)
+// conflict-free. A padded token zero-fills.
+__device__ __forceinline__ void pd_hcmix_rn_stage(uint8_t* ra, uint8_t* rb,
+                                                  const __half* __restrict__ h,
+                                                  const float* __restrict__ nscale,
+                                                  uint32_t row_base, uint32_t col_base,
+                                                  uint32_t out_dim, uint32_t hidden,
+                                                  uint32_t batch, uint32_t tid) {
+    const uint32_t d0 = row_base >> 2;
+    #pragma unroll
+    for (uint32_t it = 0; it < 8u; ++it) {   // 4 streams x 128 tokens x 4 chunks
+        const uint32_t i = it * 256u + tid;
+        const uint32_t q = i & 3u, c = (i >> 2) & 127u, s = i >> 9;
+        const bool ok = col_base + c < batch;
+        const __half* src = h + (size_t)(ok ? col_base + c : 0u) * out_dim + (size_t)s * hidden + d0 + q * 8u;
+        uint8_t* dst = ((s < 2u) ? ra : rb) + (((s & 1u) * 128u + c) * 4u + (q ^ ((c >> 1) & 3u))) * 16u;
+        pd_cpa16p(dst, src, ok);
+    }
+    if (tid < 128u) {
+        const bool ok = col_base + tid < batch;
+        pd_cpa16p(ra + 16384u + tid * 16u, nscale + (size_t)(ok ? col_base + tid : 0u) * 4u, ok);
+    }
+    asm volatile("cp.async.commit_group;");
+}
+
+template <uint32_t HC, typename HT = float>
 __global__ void __launch_bounds__(256, 1) pd_q8_0_gemm_mmq_pipe_hcmix_rn_kernel(
         const int8_t* __restrict__ data, const __half* __restrict__ scale,
-        const uint8_t* __restrict__ yq, const float* __restrict__ h,
+        const uint8_t* __restrict__ yq, const HT* __restrict__ h,
         const float* __restrict__ aux, float* __restrict__ out, uint32_t dims, uint32_t batch) {
 #if PD_MMA_OK
     extern __shared__ int pd_mmqp_sh[];
@@ -1561,6 +1593,9 @@ __global__ void __launch_bounds__(256, 1) pd_q8_0_gemm_mmq_pipe_hcmix_rn_kernel(
 
     const uint32_t in_dim = dims & 0xFFFFu, hidden = dims >> 16u;
     const uint32_t out_dim = HC * hidden;
+    // stage the epilogue tile (f16 state, 4 streams: 34 KB fits the free
+    // buffer pair; the f32 state's 66 KB does not)
+    constexpr bool STAGE = std::is_same<HT, __half>::value && HC == 4u;
     const float* norm_w = aux;
     const float* nscale = aux + out_dim;
     const uint32_t tid = threadIdx.x;
@@ -1610,6 +1645,15 @@ __global__ void __launch_bounds__(256, 1) pd_q8_0_gemm_mmq_pipe_hcmix_rn_kernel(
             asm volatile("cp.async.wait_group 0;");
         }
         __syncthreads();
+        if constexpr (STAGE) {
+            // the last chunk's step: the other buffer pair is free (its chunk
+            // was folded before the barrier above, or never filled) - the
+            // epilogue's h tile and 1/rms rows land there under this step
+            if (kc + 1u == n_chunks)
+                pd_hcmix_rn_stage(reinterpret_cast<uint8_t*>((kc & 1u) ? wbuf0 : wbuf1),
+                                  reinterpret_cast<uint8_t*>((kc & 1u) ? ybuf0 : ybuf1), h,
+                                  nscale, row_base, col_base, out_dim, hidden, batch, tid);
+        }
 
         int A[2][4][4];
         float dA[2][2][4];
@@ -1655,6 +1699,10 @@ __global__ void __launch_bounds__(256, 1) pd_q8_0_gemm_mmq_pipe_hcmix_rn_kernel(
         }
         __syncthreads();
     }
+    if constexpr (STAGE) {
+        asm volatile("cp.async.wait_group 0;");
+        __syncthreads();
+    }
 
     // epilogue: this thread's d, its HC streams, its 16 columns - loads first
     const uint32_t p0 = row_base + i0;
@@ -1671,14 +1719,30 @@ __global__ void __launch_bounds__(256, 1) pd_q8_0_gemm_mmq_pipe_hcmix_rn_kernel(
     float ns[16][HC];
     #pragma unroll
     for (uint32_t j = 0; j < 16u; ++j) {
-        const uint32_t c = col_base + (j >> 1) * 16u + joff + 2u * t + (j & 1u);
-        const uint32_t cs = c < batch ? c : 0u;  // a padded column loads row 0, never stores
-        const float4 nv = *reinterpret_cast<const float4*>(nscale + (size_t)cs * HC);
-        ns[j][0] = nv.x; ns[j][1] = nv.y; ns[j][2] = nv.z; ns[j][3] = nv.w;
-        #pragma unroll
-        for (uint32_t s = 0; s < HC; ++s) {
-            const float4 v = *reinterpret_cast<const float4*>(h + (size_t)cs * out_dim + (size_t)s * hidden + dl);
-            hs[j][s] = dk == 0u ? v.x : dk == 1u ? v.y : dk == 2u ? v.z : v.w;
+        const uint32_t cl = (j >> 1) * 16u + joff + 2u * t + (j & 1u);
+        if constexpr (STAGE) {
+            // the staged tile: the same values (a padded column reads zeros,
+            // never stores)
+            const uint8_t* ra = reinterpret_cast<const uint8_t*>((n_chunks & 1u) ? wbuf1 : wbuf0);
+            const uint8_t* rb = reinterpret_cast<const uint8_t*>((n_chunks & 1u) ? ybuf1 : ybuf0);
+            const float4 nv = *reinterpret_cast<const float4*>(ra + 16384u + cl * 16u);
+            ns[j][0] = nv.x; ns[j][1] = nv.y; ns[j][2] = nv.z; ns[j][3] = nv.w;
+            const uint32_t dr = d - (row_base >> 2);
+            const uint32_t q = (dr >> 3) ^ ((cl >> 1) & 3u);
+            #pragma unroll
+            for (uint32_t s = 0; s < HC; ++s) {
+                const uint8_t* rg = (s < 2u) ? ra : rb;
+                hs[j][s] = __half2float(*reinterpret_cast<const __half*>(
+                    rg + (((s & 1u) * 128u + cl) * 4u + q) * 16u + (dr & 7u) * 2u));
+            }
+        } else {
+            const uint32_t c = col_base + cl;
+            const uint32_t cs = c < batch ? c : 0u;  // a padded column loads row 0, never stores
+            const float4 nv = *reinterpret_cast<const float4*>(nscale + (size_t)cs * HC);
+            ns[j][0] = nv.x; ns[j][1] = nv.y; ns[j][2] = nv.z; ns[j][3] = nv.w;
+            #pragma unroll
+            for (uint32_t s = 0; s < HC; ++s)
+                hs[j][s] = PdH<HT>::ld(h, (size_t)cs * out_dim + (size_t)s * hidden + d);
         }
     }
     #pragma unroll
@@ -1702,25 +1766,43 @@ __global__ void __launch_bounds__(256, 1) pd_q8_0_gemm_mmq_pipe_hcmix_rn_kernel(
 #endif
 }
 
-PD_EXPORT
-int pd_q8_0_gemm_mmq_pipe_hcmix_rn(const void* data, const void* scale, const void* yq,
-                                   const void* h, const void* aux, void* out, uint32_t in_dim,
-                                   uint32_t hidden, uint32_t batch, void* stream) {
+template <typename HT>
+static int pd_q8_0_gemm_mmq_pipe_hcmix_rn_go(const void* data, const void* scale, const void* yq,
+                                             const void* h, const void* aux, void* out,
+                                             uint32_t in_dim, uint32_t hidden, uint32_t batch,
+                                             void* stream) {
     if (hidden == 0 || batch == 0) return 0;
     if ((in_dim & 31u) || in_dim > 0xFFFFu || (hidden & 7u) || hidden > 0xFFFFu || h == nullptr ||
         aux == nullptr)
         return cudaErrorInvalidValue;
     static cudaError_t attr = cudaFuncSetAttribute(
-        (const void*)pd_q8_0_gemm_mmq_pipe_hcmix_rn_kernel<4u>,
+        (const void*)pd_q8_0_gemm_mmq_pipe_hcmix_rn_kernel<4u, HT>,
         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_MMQ_PIPE_SMEM);
     if (attr != cudaSuccess) return attr;
     const uint32_t batch_pad = (batch + 127u) & ~127u;
     const uint32_t nct = batch_pad >> 7;
     const uint32_t ntiles = ((4u * hidden + 127u) / 128u) * nct;
-    pd_q8_0_gemm_mmq_pipe_hcmix_rn_kernel<4u><<<ntiles, 256, PD_MMQ_PIPE_SMEM, (cudaStream_t)stream>>>(
-        (const int8_t*)data, (const __half*)scale, (const uint8_t*)yq, (const float*)h,
+    pd_q8_0_gemm_mmq_pipe_hcmix_rn_kernel<4u, HT><<<ntiles, 256, PD_MMQ_PIPE_SMEM, (cudaStream_t)stream>>>(
+        (const int8_t*)data, (const __half*)scale, (const uint8_t*)yq, (const HT*)h,
         (const float*)aux, (float*)out, in_dim | (hidden << 16), batch);
     return pd_launch_status();
+}
+
+PD_EXPORT
+int pd_q8_0_gemm_mmq_pipe_hcmix_rn(const void* data, const void* scale, const void* yq,
+                                   const void* h, const void* aux, void* out, uint32_t in_dim,
+                                   uint32_t hidden, uint32_t batch, void* stream) {
+    return pd_q8_0_gemm_mmq_pipe_hcmix_rn_go<float>(data, scale, yq, h, aux, out, in_dim, hidden,
+                                                   batch, stream);
+}
+
+// slot 1071: the same tile over an f16 hc state (PdH)
+PD_EXPORT
+int pd_q8_0_gemm_mmq_pipe_hcmix_rn_h16(const void* data, const void* scale, const void* yq,
+                                       const void* h, const void* aux, void* out, uint32_t in_dim,
+                                       uint32_t hidden, uint32_t batch, void* stream) {
+    return pd_q8_0_gemm_mmq_pipe_hcmix_rn_go<__half>(data, scale, yq, h, aux, out, in_dim,
+                                                           hidden, batch, stream);
 }
 
 // ---------------------------------------- mmq_pipe64 (small-grid variant)

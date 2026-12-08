@@ -211,6 +211,54 @@ impl GpuExecutor {
         self.kernels.np_vit_attn.is_some()
     }
 
+    /// Slot 893 over rows `[row0, row0 + n)` of three `[rows][heads][72]`
+    /// planes whose q already carries log2(e)/sqrt(72) in its one f16 round
+    /// (and every bias) - a tower whose q / k come out of a rope pass, the
+    /// qwen35-class one. `out` `[row][heads][72]` at the same rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn np_vit_attn_planes(
+        &self,
+        q: &CudaSlice<f16>,
+        k: &CudaSlice<f16>,
+        v: &CudaSlice<f16>,
+        out: &mut CudaSlice<f16>,
+        row0: usize,
+        n: usize,
+        n_heads: usize,
+    ) -> Result<(), GpuError> {
+        let f = self
+            .kernels
+            .np_vit_attn
+            .ok_or(GpuError::MissingOp("np_vit_attn"))?;
+        let d = n_heads * 72;
+        let end = (row0 + n) * d;
+        if q.len() < end || k.len() < end || v.len() < end || out.len() < end {
+            return Err(oob("np_vit_attn_planes: buffers under the picture rows"));
+        }
+        let off = (row0 * d * 2) as u64;
+        let (qp, _g1) = q.device_ptr(&self.stream);
+        let (kp, _g2) = k.device_ptr(&self.stream);
+        let (vp, _g3) = v.device_ptr(&self.stream);
+        let (op, _g4) = out.device_ptr_mut(&self.stream);
+        // SAFETY: ABI contract (slot 893) on one picture's rows; bounds
+        // checked above, offsets in bytes, no biases (null)
+        check(unsafe {
+            f(
+                (qp + off) as *const _,
+                (kp + off) as *const _,
+                (vp + off) as *const _,
+                (op + off) as *mut _,
+                n as u32,
+                n_heads as u32,
+                d as u32,
+                core::ptr::null(),
+                core::ptr::null(),
+                1.0,
+                self.stream_ptr(),
+            )
+        })
+    }
+
     /// Slot 893 over rows `[row0, row0 + n)` of one page, reading q, k and v
     /// straight off the fused qkv GEMM landing (`[row][3][heads][72]`):
     /// q's bias + `qscale` (log2(e)/sqrt(72)) applied at its load, v's bias

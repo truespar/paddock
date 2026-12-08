@@ -149,7 +149,7 @@ fn complete_hc_routed_shared_ffn_matches_mps_across_schedules() {
                 h.extend([9876.5; 17]);
                 let h = upload(&d, &h);
                 let cmd = d.begin().unwrap();
-                w.encode_ffn(&cmd, &h, &hc, &s, n, false).unwrap();
+                w.encode_ffn(&cmd, &h, &hc, &s, n, false, None).unwrap();
                 cmd.submit().unwrap().wait().unwrap();
                 assert_eq!(unsafe { s.invalid.read_u32(n) }, vec![0; n]);
                 let actual_ids = unsafe { s.ids.read_u32(n * 10) };
@@ -242,7 +242,7 @@ fn complete_hc_routed_shared_ffn_matches_mps_across_schedules() {
         let prior = unsafe { s.output.read_u32(128 * WIDTH) };
         let cmd = d.begin().unwrap();
         for n in [0, 2, 129, usize::MAX] {
-            assert!(w.encode_ffn(&cmd, &h, &hc, &s, n, false).is_err());
+            assert!(w.encode_ffn(&cmd, &h, &hc, &s, n, false, None).is_err());
         }
         cmd.submit().unwrap().wait().unwrap();
         assert_eq!(
@@ -253,7 +253,10 @@ fn complete_hc_routed_shared_ffn_matches_mps_across_schedules() {
         let small_hc = residual::Workspace::new(&d, 1).unwrap();
         let two = upload(&d, &hidden[..2 * residual::WIDE]);
         let cmd = d.begin().unwrap();
-        assert!(w.encode_ffn(&cmd, &two, &small_hc, &s, 2, false).is_err());
+        assert!(
+            w.encode_ffn(&cmd, &two, &small_hc, &s, 2, false, None)
+                .is_err()
+        );
         cmd.submit().unwrap().wait().unwrap();
         assert_eq!(
             unsafe { two.read_f32(0, 2 * residual::WIDE) },
@@ -368,4 +371,251 @@ fn all_48_ffn_weights_load_and_release_at_exact_raw_size() {
         assert_eq!(d.allocated_bytes(), 0);
         eprintln!("Flash Next FFN load layer={layer} exact_bytes={expected}");
     }
+}
+
+/// Routed gate/up with 64-row expert tiles (q4a_expert_mm_prefetch64) against
+/// the production 32-row q4a_expert_mm_prefetch, bit for bit, with real
+/// checkpoint weights and spread or skewed routing. (measure) times gate+up
+/// per route, including the BF16 input conversion. (Sorted direct-A reads,
+/// q4a_expert_mm_direct with and without weight prefetch, measured slower:
+/// 1024 rows 1725-1955 vs 1307-1578 us.)
+fn sorted_expert_cases(measure: bool) {
+    let path = std::env::var("PADDOCK_QWEN4_MLX_MODEL").unwrap();
+    let source = super::super::mlx::Source::open(std::path::Path::new(&path)).unwrap();
+    let g = source.geometry;
+    let d = MetalDevice::new_qwen4_planned(Some(2 << 30), 2 << 30).unwrap();
+    if !d.tensor_accelerated() {
+        return;
+    }
+    let root = super::super::mlx::ROOT;
+    let gate = source
+        .weight(&d, &format!("{root}.layers.3.mlp.switch_mlp.gate_proj"))
+        .unwrap();
+    let up = source
+        .weight(&d, &format!("{root}.layers.3.mlp.switch_mlp.up_proj"))
+        .unwrap();
+    let down = source
+        .weight(&d, &format!("{root}.layers.3.mlp.switch_mlp.down_proj"))
+        .unwrap();
+    let u32s = |v: &[u32]| {
+        d.upload(&v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>())
+            .unwrap()
+    };
+    for rows in if measure {
+        vec![1024usize, 2048, 4096]
+    } else {
+        vec![37, 300, 1024]
+    } {
+        for (skew, stage) in [(false, 0), (true, 0), (false, 1), (true, 1)] {
+            // Stage 0: gate+up from token rows; 1: down from routed entries.
+            let weights = if stage == 0 {
+                vec![&gate, &up]
+            } else {
+                vec![&down]
+            };
+            let (k, n) = (weights[0].k, weights[0].n / g.experts);
+            let entries = rows * g.active;
+            let input_rows = if stage == 0 { rows } else { entries };
+            // Skewed: expert rank ~ E * u^2 (the top 1% of experts take ~10%
+            // of the routes), distinct per token, fixed seed.
+            let mut seed = 0x9e37_79b9u64;
+            let mut ids = Vec::with_capacity(entries);
+            for t in 0..rows {
+                let mut picked: Vec<u32> = Vec::new();
+                while picked.len() < g.active {
+                    let e = if skew {
+                        seed = seed
+                            .wrapping_mul(6364136223846793005)
+                            .wrapping_add(1442695040888963407);
+                        let u = (seed >> 11) as f64 / (1u64 << 53) as f64;
+                        (((g.experts as f64) * u * u) as usize * 97 % g.experts) as u32
+                    } else {
+                        ((t * 37 + picked.len() * 17) % g.experts) as u32
+                    };
+                    if !picked.contains(&e) {
+                        picked.push(e);
+                    }
+                }
+                ids.extend(picked);
+            }
+            let ids = u32s(&ids);
+            let tiles_len = super::Workspace::tiles_for(g, rows);
+            let lists = d.alloc(g.experts * entries * 4).unwrap();
+            let counts = d.alloc(g.experts * 4).unwrap();
+            let tiles = d.alloc((1 + 2 * tiles_len) * 4).unwrap();
+            let wide = d.alloc((1 + 2 * tiles_len) * 4).unwrap();
+            let cmd = d.begin().unwrap();
+            cmd.dispatch(
+                "moe_align",
+                &[&ids, &lists, &counts],
+                &[entries as u32],
+                [g.experts, 1, 1],
+                256,
+            );
+            cmd.dispatch(
+                "iq_tiles512",
+                &[&counts, &tiles],
+                &[g.experts as u32],
+                [1, 1, 1],
+                512,
+            );
+            cmd.dispatch(
+                "q4a_expert_tiles64",
+                &[&counts, &wide],
+                &[g.experts as u32],
+                [1, 1, 1],
+                512,
+            );
+            cmd.finish().unwrap();
+            let x = upload(
+                &d,
+                &(0..input_rows * k)
+                    .map(|i| (((i * 29 % 137) as f32) - 68.) / 97.)
+                    .collect::<Vec<_>>(),
+            );
+            let packed = d.alloc(input_rows.next_multiple_of(32) * k * 2).unwrap();
+            let ys = weights
+                .iter()
+                .map(|_| d.alloc(entries * n * 4).unwrap())
+                .collect::<Vec<_>>();
+            let mut p = vec![k as u32, n as u32, entries as u32, stage, g.experts as u32];
+            p.extend(vec![
+                u32::MAX;
+                rows.div_ceil(32).max(affine::MAX_ROWS.div_ceil(32))
+            ]);
+            let ablate = std::env::var("QWEN4_EXPERT_ABLATE").is_ok();
+            let custom = std::env::var("QWEN4_EXPERT_ROUTES").ok();
+            let custom = custom.as_deref().map(|v| {
+                v.split(',')
+                    .map(|r| &*r.to_string().leak())
+                    .collect::<Vec<&str>>()
+            });
+            let routes: &[&str] = if let Some(custom) = &custom {
+                custom
+            } else if ablate {
+                &[
+                    "q4a_expert_mm_prefetch",
+                    "q4a_expert_mm_ablate1",
+                    "q4a_expert_mm_ablate2",
+                ]
+            } else {
+                &[
+                    "q4a_expert_mm_prefetch",
+                    "q4a_expert_mm_sg64",
+                    "q4a_expert_mm_sg128",
+                    "q4a_expert_mm_w64",
+                ]
+            };
+            let mut times = vec![Vec::new(); routes.len()];
+            let mut expected: Option<Vec<u32>> = None;
+            for round in 0..if measure { 9 } else { 1 } {
+                for route in (0..routes.len()).map(|i| (i + round) % routes.len()) {
+                    for y in &ys {
+                        unsafe { y.write_u32(&vec![f32::NAN.to_bits(); entries * n]) };
+                    }
+                    let cmd = d.begin().unwrap();
+                    cmd.dispatch(
+                        "q4a_input",
+                        &[&x, &packed],
+                        &[k as u32, n as u32, input_rows as u32, 0, 0, 0, 0],
+                        [(input_rows.next_multiple_of(32) * k).div_ceil(256), 1, 1],
+                        256,
+                    );
+                    for (w, y) in weights.iter().zip(&ys) {
+                        cmd.dispatch(
+                            routes[route],
+                            &[
+                                &w.buffer,
+                                &packed,
+                                &lists,
+                                &counts,
+                                if routes[route] == "q4a_expert_mm_prefetch64"
+                                    || routes[route].contains("w64")
+                                {
+                                    &wide
+                                } else {
+                                    &tiles
+                                },
+                                y,
+                            ],
+                            &p,
+                            [
+                                n.div_ceil(if routes[route].ends_with("sg128") {
+                                    128
+                                } else {
+                                    64
+                                }),
+                                tiles_len,
+                                1,
+                            ],
+                            if routes[route].contains("w64") {
+                                256
+                            } else if routes[route].ends_with("sg64") {
+                                64
+                            } else {
+                                128
+                            },
+                        );
+                    }
+                    let gpu = cmd.finish().unwrap();
+                    let got = ys
+                        .iter()
+                        .flat_map(|y| unsafe { y.read_u32(entries * n) })
+                        .collect::<Vec<_>>();
+                    assert!(
+                        ablate || got.iter().all(|&v| f32::from_bits(v).is_finite()),
+                        "{}",
+                        routes[route]
+                    );
+                    match &expected {
+                        _ if ablate => {}
+                        None => expected = Some(got),
+                        Some(e) => {
+                            let bad = got
+                                .iter()
+                                .zip(e)
+                                .enumerate()
+                                .filter(|(_, (a, b))| a != b)
+                                .map(|(i, (a, b))| (i, f32::from_bits(*a), f32::from_bits(*b)))
+                                .collect::<Vec<_>>();
+                            assert!(
+                                bad.is_empty(),
+                                "{} changed bits rows={rows} skew={skew} stage={stage} n={} first={:?}",
+                                routes[route],
+                                bad.len(),
+                                &bad[..bad.len().min(6)]
+                            )
+                        }
+                    }
+                    if round > 0 {
+                        times[route].push(gpu * 1e6);
+                    }
+                }
+            }
+            if measure {
+                let line = routes
+                    .iter()
+                    .zip(&mut times)
+                    .map(|(r, t)| {
+                        t.sort_by(f64::total_cmp);
+                        format!("{r}={:.0}us", t[t.len() / 2])
+                    })
+                    .collect::<Vec<_>>();
+                eprintln!(
+                    "QWEN4_SORTED_EXPERTS rows={rows} skew={skew} stage={stage} {}",
+                    line.join(" ")
+                );
+            }
+        }
+    }
+}
+#[test]
+#[ignore = "PADDOCK_QWEN4_MLX_MODEL; checkpoint expert weights"]
+fn qwen4_sorted_experts_are_exact() {
+    sorted_expert_cases(false);
+}
+#[test]
+#[ignore = "PADDOCK_QWEN4_MLX_MODEL; sorted expert gate/up timing"]
+fn qwen4_sorted_experts_cost() {
+    sorted_expert_cases(true);
 }

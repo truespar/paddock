@@ -35,6 +35,7 @@
 #include "src/vision.cuh"
 #include "src/attn/varlen.cuh"     // packed variable-length bidirectional attention (text encoders: ModernBERT / Laya); needs decode_spec's pd_fa_mma16 + f32_qkv's launch helpers
 #include "src/gemm/int8_mma.cuh"
+#include "src/gemm/int8_decode.cuh"   // int8 dp4a decode class: wide GEMM, slot 1079 rows, K <= 256 half-warp rows, slot 1081 split-K
 #include"src/gemm/f16_dense.cuh"   // in-house f16xf16->f32 wmma GEMM (PADDOCK_INHOUSE_F16 cuBLAS-removal); needs int8_mma's PD_MMA_OK
 #include "src/gemm/f16_tower.cuh"  // tower FFN-up landings, exact / quick GELU with a scratch fallback (needs f16_dense's tile election)
 #include "src/deltanet/split.cuh"   // split walk/o-pass + shared tf32 mma helpers (needs int8_mma's PD_DNC_* defines; stage2_sample's launcher dispatches it)

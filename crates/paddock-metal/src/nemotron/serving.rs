@@ -1,6 +1,10 @@
 use super::*;
 use paddock_engine::generator::{GenError, Generator};
 impl Generator for Nemotron {
+    fn idle_upkeep(&mut self, quiet: std::time::Duration) {
+        // Keep the GPU from parking between requests (device/upkeep.rs).
+        self.device.idle_upkeep(quiet);
+    }
     fn reply_pin(&mut self, slot: usize) {
         self.pin_reply(slot);
     }

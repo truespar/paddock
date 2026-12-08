@@ -99,7 +99,12 @@ const Q8_BM64_FILL: usize = 64;
 
 /// The routed pair on all-Q8_0 seats (the MTP head's block): the qwen3.6-A3B
 /// Q8_0 SwiGLU class - int8 activations per 32, f32 block scales, exact int
-/// dots. Leaves `d_mix` = the top-k-weighted routed output, as the other arms.
+/// dots. Leaves `d_mix` = the top-k-weighted routed output, as the other arms,
+/// unless `tail16` (the caller folds the shared expert's gated add next) and
+/// the walk takes the mmq-tile pair: then it returns true with the partials
+/// left in f16 in `wide.part` for `moe_slot_combine_gated_h16`. The partials
+/// are most of a prefill MoE layer's traffic (a 4096-row walk writes and
+/// re-reads 268 MB of them in f32), and that fold takes the shared add along.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn q8_moe_routed(
     e: &GpuExecutor,
@@ -111,13 +116,16 @@ pub(super) fn q8_moe_routed(
     n: usize,
     wide: Option<&mut Q8Wide>,
     row_exact: bool,
-) -> Result<(), GpuModelError> {
+    tail16: bool,
+    // `d_hcq` already holds `d_bi`'s mmq rows (bi_q.rs): the pair reads them
+    bi_q: bool,
+) -> Result<bool, GpuModelError> {
     let (h, k, ff) = (c.hidden, c.n_active, c.moe_ff);
     let sorted = n > q8_sorted_min_rows() && !row_exact;
     // the mmq-tile pair takes the sorted arm once its 128-row blocks fill
     let pm = sorted
         && wide.as_deref().is_some_and(|wd| wd.yq.is_some())
-        && n * k >= c.n_expert * PM_FILL
+        && n * k >= c.n_expert * pm_fill()
         && !pm_pinned_off();
     if !pm {
         e.quantize_q8(&sc.d_bi, &mut sc.d_xq, &mut sc.d_xs, n * h)?;
@@ -149,19 +157,25 @@ pub(super) fn q8_moe_routed(
                     "Q8_0 expert seat: {nb} blocks of {PM_BM} overrun the sorted scratch"
                 )));
             }
-            e.quantize_q8_mmq(&sc.d_bi, yq, h, n)?;
+            if !bi_q {
+                e.quantize_q8_mmq(&sc.d_bi, yq, h, n)?;
+            }
             e.moe_align_bm(&sc.d_idx, srow, sslot, bexp, n, k, c.n_expert, PM_BM, nb)?;
             e.q8_0_moe_gate_up_pm(
                 gate,
                 up,
                 srow,
                 bexp,
-                yq,
+                if bi_q { &sc.d_hcq } else { yq },
                 yo,
                 n.next_multiple_of(128),
                 nb,
                 false,
             )?;
+            if tail16 && e.has_q8_moe_tail_h16() && !super::super::moe_part_f32() {
+                e.q8_0_moe_down_pm_h16(down, srow, sslot, bexp, &sc.d_topw, yo, part, k, nb)?;
+                return Ok(true);
+            }
             e.q8_0_moe_down_pm(down, srow, sslot, bexp, &sc.d_topw, yo, part, k, nb)?;
             e.zero_region(&mut sc.d_mix, 0, n * h)?;
             e.moe_slot_combine(part, &mut sc.d_mix, h, k, n)?;
@@ -335,7 +349,7 @@ pub(super) fn q8_moe_routed(
             )?;
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 /// Routed rows a block of the mmq-tile prefill pair (slots 1053-1054).
@@ -345,9 +359,22 @@ const PM_BM: usize = 128;
 /// the sorted arm. GB10, gate|up + down a layer at this expert shape: 1024
 /// tokens (32 pairs an expert) 5495 us on the 64-row bodies vs 5615, 2048
 /// tokens 6099 vs 5940, 4096 7567 vs 6944 - its 128-row blocks pad a third of
-/// their rows at 128 pairs an expert, so the bigger tile only pays once the
-/// blocks fill.
-const PM_FILL: usize = 64;
+/// their rows at 128 pairs an expert, so the bigger tile only paid once the
+/// blocks filled (64). Re-elected at 32 once the pair's f16 tail landed
+/// (slots 1073-1074, which only the pair has): whole prompts, TTFT at 1.5K
+/// tokens 0.42 -> 0.38 s, 1.9K 0.49 -> 0.45; 16 and 24 measured no better.
+const PM_FILL: usize = 32;
+
+/// [`PM_FILL`], or `PADDOCK_Q4X_PM_FILL` (sweeps).
+fn pm_fill() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        paddock_models::dev_var!("PADDOCK_Q4X_PM_FILL")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(PM_FILL)
+    })
+}
 
 /// The mmq-tile prefill pair is in the pack and the shape is its (hidden and
 /// expert ff whole 128-K chunks).

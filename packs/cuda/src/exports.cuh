@@ -721,6 +721,7 @@ extern "C" int pd_kumo_qgate(void*, const void*, const void*, const void*, const
 extern "C" int pd_kumo_rows_stats(void*, void*, void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_nvf4_moe_gu_swiglu_bs(const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, void*, void*, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_gated_delta_recurrent_runs_slots(const void*, const void*, const void*, const void*, const void*, void*, void*, const void*, const void*, const void*, const void*, const void*, float, uint32_t, uint32_t, uint32_t, void*);
+extern "C" int pd_gated_delta_recurrent_runs_slots_hold(const void*, const void*, const void*, const void*, const void*, void*, void*, const void*, const void*, const void*, const void*, const void*, float, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_bf16_hc_perm_pad(const void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_q4x_moe_gu_swiglu(const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_q4x_combine_norm(void*, const void*, const void*, const void*, void*, uint32_t, uint32_t, uint32_t, float, void*, void*);
@@ -2206,6 +2207,28 @@ static const KernelTableV1 PD_KERNELS = {
     pd_f8g_moe_gate_up,
     pd_f8g_moe_down,
     pd_bf16_gemv_mrow_exact_f32,
+    pd_q4x_gdn_inpass,
+    pd_gated_delta_recurrent_seg_gp,
+    pd_q4x_group_norm_1p_h16,
+    pd_q4x_hc_inject_rn_h16,
+    pd_q4x_hc_combine_h16,
+    pd_q4x_hc_bcast_h16,
+    pd_q4x_hc_add_h16,
+    pd_q4x_combine_norm_h16,
+    pd_q4x_combine_norm_q8mmq_h16,
+    pd_q4x_combine_norm_q8mmq_ns_h16,
+    pd_q4x_combine_norm_q8mmq_nsi_h16,
+    pd_q8_0_gemm_mmq_pipe_hcmix_rn_h16,
+    pd_q4x_hc_widen_h16,
+    pd_q8_0_moe_down_pm_h16,
+    pd_moe_slot_combine_gated_h16,
+    pd_q4x_gdn_gated_norm_q8mmq,
+    pd_q4x_mul_sigmoid_q8mmq,
+    pd_q4x_gdn_inpass_runs,
+    pd_gated_delta_recurrent_seg_gp_runs,
+    pd_q8_0_gemv_dp4a_rows,
+    pd_gated_delta_recurrent_runs_slots_hold,
+    pd_q8_0_gemv_dp4a_sk,
 };
 
 PD_EXPORT const PackInfo* paddock_pack_info(void) {

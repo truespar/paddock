@@ -87,6 +87,13 @@ impl ResidentSet {
         group.raw.commit();
         group.bytes -= buffer.length() as u64;
     }
+    /// Renew every non-empty set's residency request (idle upkeep).
+    pub(super) fn renew(&self) {
+        let groups = self.groups.lock().unwrap_or_else(|e| e.into_inner());
+        for group in groups.iter().filter(|g| g.bytes > 0) {
+            group.raw.requestResidency();
+        }
+    }
     #[cfg(test)]
     pub(super) fn allocations(&self) -> usize {
         self.groups

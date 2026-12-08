@@ -14,11 +14,65 @@
 //! Every entry point is parity-gated against `paddock_kernels::reference::
 //! qwen4exp` in `tests/gpu_qwen4exp_ops.rs`.
 
-use cudarc::driver::{CudaSlice, DevicePtr, DevicePtrMut};
+use cudarc::driver::{CudaSlice, DevicePtr, DevicePtrMut, SyncOnDrop};
 
 use super::error::check;
 use super::types::{Nvf4MoeLayout, Nvf4MoePlane};
 use super::{GpuError, GpuExecutor};
+
+/// A hyper-connection state plane: f32, or f16 - a prompt walk keeps its
+/// 4-stream state in f16 (the passes over it are most of its traffic; the
+/// math stays f32, stores saturate). The hc wrappers take one and pick the
+/// matching kernel.
+pub enum HcPlane<'a> {
+    F32(&'a CudaSlice<f32>),
+    F16(&'a CudaSlice<half::f16>),
+}
+
+/// [`HcPlane`], written.
+pub enum HcPlaneMut<'a> {
+    F32(&'a mut CudaSlice<f32>),
+    F16(&'a mut CudaSlice<half::f16>),
+}
+
+impl HcPlane<'_> {
+    pub fn is_h16(&self) -> bool {
+        matches!(self, HcPlane::F16(_))
+    }
+    pub fn len(&self) -> usize {
+        match self {
+            HcPlane::F32(p) => p.len(),
+            HcPlane::F16(p) => p.len(),
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub(crate) fn ptr<'s>(
+        &'s self,
+        stream: &'s std::sync::Arc<cudarc::driver::CudaStream>,
+    ) -> (u64, SyncOnDrop<'s>) {
+        match self {
+            HcPlane::F32(p) => p.device_ptr(stream),
+            HcPlane::F16(p) => p.device_ptr(stream),
+        }
+    }
+}
+
+impl HcPlaneMut<'_> {
+    pub fn is_h16(&self) -> bool {
+        matches!(self, HcPlaneMut::F16(_))
+    }
+    pub(crate) fn ptr<'s>(
+        &'s mut self,
+        stream: &'s std::sync::Arc<cudarc::driver::CudaStream>,
+    ) -> (u64, SyncOnDrop<'s>) {
+        match self {
+            HcPlaneMut::F32(p) => p.device_ptr_mut(stream),
+            HcPlaneMut::F16(p) => p.device_ptr_mut(stream),
+        }
+    }
+}
 
 impl GpuExecutor {
     /// True when the pack carries the whole qwen4_exp family. The lane elects
@@ -79,7 +133,7 @@ impl GpuExecutor {
     #[allow(clippy::too_many_arguments)]
     pub fn q4x_hc_combine_at(
         &self,
-        h: &mut CudaSlice<f32>,
+        mut h: HcPlaneMut<'_>,
         block_out: &CudaSlice<f32>,
         inj: &CudaSlice<f32>,
         inj_off: usize,
@@ -87,13 +141,15 @@ impl GpuExecutor {
         hc: usize,
         hidden: usize,
     ) -> Result<(), GpuError> {
-        let f = self
-            .kernels
-            .q4x_hc_combine
-            .ok_or(GpuError::MissingOp("q4x_hc_combine"))?;
+        let f = if h.is_h16() {
+            self.kernels.q4x_hc_combine_h16
+        } else {
+            self.kernels.q4x_hc_combine
+        }
+        .ok_or(GpuError::MissingOp("q4x_hc_combine"))?;
         let (bp, _g2) = block_out.device_ptr(&self.stream);
         let (ip, _g3) = inj.device_ptr(&self.stream);
-        let (hp, _g1) = h.device_ptr_mut(&self.stream);
+        let (hp, _g1) = h.ptr(&self.stream);
         // SAFETY: ABI contract; the offset stays inside `inj` by construction
         // (the caller owns the fused layout that put it there)
         check(unsafe {
@@ -119,7 +175,7 @@ impl GpuExecutor {
     #[allow(clippy::too_many_arguments)]
     pub fn q4x_combine_norm(
         &self,
-        h: &mut CudaSlice<f32>,
+        mut h: HcPlaneMut<'_>,
         block_out: &CudaSlice<f32>,
         inj: &CudaSlice<f32>,
         inj_off: usize,
@@ -131,14 +187,16 @@ impl GpuExecutor {
         hidden: usize,
         eps: f32,
     ) -> Result<(), GpuError> {
-        let f = self
-            .kernels
-            .q4x_combine_norm
-            .ok_or(GpuError::MissingOp("q4x_combine_norm"))?;
+        let f = if h.is_h16() {
+            self.kernels.q4x_combine_norm_h16
+        } else {
+            self.kernels.q4x_combine_norm
+        }
+        .ok_or(GpuError::MissingOp("q4x_combine_norm"))?;
         let (bp, _g2) = block_out.device_ptr(&self.stream);
         let (ip, _g3) = inj.device_ptr(&self.stream);
         let (wp, _g4) = norm_w.device_ptr(&self.stream);
-        let (hp, _g1) = h.device_ptr_mut(&self.stream);
+        let (hp, _g1) = h.ptr(&self.stream);
         let (op, _g5) = xn.device_ptr_mut(&self.stream);
         let mp = match xn16 {
             Some(m) => {
@@ -179,7 +237,7 @@ impl GpuExecutor {
     #[allow(clippy::too_many_arguments)]
     pub fn q4x_combine_norm_q8mmq(
         &self,
-        h: &mut CudaSlice<f32>,
+        mut h: HcPlaneMut<'_>,
         block_out: &CudaSlice<f32>,
         inj: &CudaSlice<f32>,
         inj_off: usize,
@@ -192,17 +250,19 @@ impl GpuExecutor {
         eps: f32,
         group_rows: usize,
     ) -> Result<(), GpuError> {
-        let f = self
-            .kernels
-            .q4x_combine_norm_q8mmq
-            .ok_or(GpuError::MissingOp("q4x_combine_norm_q8mmq"))?;
+        let f = if h.is_h16() {
+            self.kernels.q4x_combine_norm_q8mmq_h16
+        } else {
+            self.kernels.q4x_combine_norm_q8mmq
+        }
+        .ok_or(GpuError::MissingOp("q4x_combine_norm_q8mmq"))?;
         debug_assert!(
             yq.len() >= rows.div_ceil(group_rows) * (hc * hidden).div_ceil(128) * group_rows * 144
         );
         let (bp, _g2) = block_out.device_ptr(&self.stream);
         let (ip, _g3) = inj.device_ptr(&self.stream);
         let (wp, _g4) = norm_w.device_ptr(&self.stream);
-        let (hp, _g1) = h.device_ptr_mut(&self.stream);
+        let (hp, _g1) = h.ptr(&self.stream);
         let (op, _g5) = xn.device_ptr_mut(&self.stream);
         let (qp, _g6) = yq.device_ptr_mut(&self.stream);
         // SAFETY: ABI contract (slot 602); the inject offset is inside `inj` by
@@ -243,7 +303,7 @@ impl GpuExecutor {
     #[allow(clippy::too_many_arguments)]
     pub fn q4x_combine_norm_q8mmq_ns(
         &self,
-        h: &mut CudaSlice<f32>,
+        mut h: HcPlaneMut<'_>,
         block_out: &CudaSlice<f32>,
         inj: &CudaSlice<f32>,
         inj_off: usize,
@@ -257,10 +317,12 @@ impl GpuExecutor {
         eps: f32,
         group_rows: usize,
     ) -> Result<(), GpuError> {
-        let f = self
-            .kernels
-            .q4x_combine_norm_q8mmq_ns
-            .ok_or(GpuError::MissingOp("q4x_combine_norm_q8mmq_ns"))?;
+        let f = if h.is_h16() {
+            self.kernels.q4x_combine_norm_q8mmq_ns_h16
+        } else {
+            self.kernels.q4x_combine_norm_q8mmq_ns
+        }
+        .ok_or(GpuError::MissingOp("q4x_combine_norm_q8mmq_ns"))?;
         debug_assert!(
             yq.len() >= rows.div_ceil(group_rows) * (hc * hidden).div_ceil(128) * group_rows * 144
         );
@@ -268,7 +330,7 @@ impl GpuExecutor {
         let (bp, _g2) = block_out.device_ptr(&self.stream);
         let (ip, _g3) = inj.device_ptr(&self.stream);
         let (wp, _g4) = norm_w.device_ptr(&self.stream);
-        let (hp, _g1) = h.device_ptr_mut(&self.stream);
+        let (hp, _g1) = h.ptr(&self.stream);
         let (ap, _g5) = aux.device_ptr_mut(&self.stream);
         let (qp, _g6) = yq.device_ptr_mut(&self.stream);
         // SAFETY: ABI contract (slot 606); the inject and aux offsets are inside
@@ -300,7 +362,7 @@ impl GpuExecutor {
     pub fn q4x_hc_inject_rn(
         &self,
         w: &CudaSlice<f32>,
-        h: &CudaSlice<f32>,
+        h: HcPlane<'_>,
         aux: &CudaSlice<f32>,
         out: &mut CudaSlice<f32>,
         hidden: usize,
@@ -308,14 +370,16 @@ impl GpuExecutor {
         out_dim: usize,
         batch: usize,
     ) -> Result<(), GpuError> {
-        let f = self
-            .kernels
-            .q4x_hc_inject_rn
-            .ok_or(GpuError::MissingOp("q4x_hc_inject_rn"))?;
+        let f = if h.is_h16() {
+            self.kernels.q4x_hc_inject_rn_h16
+        } else {
+            self.kernels.q4x_hc_inject_rn
+        }
+        .ok_or(GpuError::MissingOp("q4x_hc_inject_rn"))?;
         debug_assert!(w.len() >= out_dim * hc * hidden && h.len() >= batch * hc * hidden);
         debug_assert!(aux.len() >= hc * hidden + batch * hc && out.len() >= batch * out_dim);
         let (wp, _g1) = w.device_ptr(&self.stream);
-        let (hp, _g2) = h.device_ptr(&self.stream);
+        let (hp, _g2) = h.ptr(&self.stream);
         let (ap, _g3) = aux.device_ptr(&self.stream);
         let (op, _g4) = out.device_ptr_mut(&self.stream);
         // SAFETY: ABI contract (slot 607); planes sized as asserted, pointers +
@@ -350,7 +414,7 @@ impl GpuExecutor {
     #[allow(clippy::too_many_arguments)]
     pub fn q4x_combine_norm_q8mmq_nsi(
         &self,
-        h: &mut CudaSlice<f32>,
+        mut h: HcPlaneMut<'_>,
         block_out: &CudaSlice<f32>,
         inj_in: Option<(&CudaSlice<f32>, usize)>,
         norm_w: &CudaSlice<f32>,
@@ -366,10 +430,12 @@ impl GpuExecutor {
         eps: f32,
         group_rows: usize,
     ) -> Result<(), GpuError> {
-        let f = self
-            .kernels
-            .q4x_combine_norm_q8mmq_nsi
-            .ok_or(GpuError::MissingOp("q4x_combine_norm_q8mmq_nsi"))?;
+        let f = if h.is_h16() {
+            self.kernels.q4x_combine_norm_q8mmq_nsi_h16
+        } else {
+            self.kernels.q4x_combine_norm_q8mmq_nsi
+        }
+        .ok_or(GpuError::MissingOp("q4x_combine_norm_q8mmq_nsi"))?;
         debug_assert!(
             yq.len() >= rows.div_ceil(group_rows) * (hc * hidden).div_ceil(128) * group_rows * 144
         );
@@ -378,7 +444,7 @@ impl GpuExecutor {
         debug_assert!(inj_out.len() >= rows * hc);
         let (bp, _g2) = block_out.device_ptr(&self.stream);
         let (wp, _g4) = norm_w.device_ptr(&self.stream);
-        let (hp, _g1) = h.device_ptr_mut(&self.stream);
+        let (hp, _g1) = h.ptr(&self.stream);
         let (ap, _g5) = aux.device_ptr_mut(&self.stream);
         let (qp, _g6) = yq.device_ptr_mut(&self.stream);
         let (wip, _g7) = w_inj.device_ptr(&self.stream);
@@ -862,6 +928,158 @@ impl GpuExecutor {
         })
     }
 
+    /// [`Self::q4x_group_norm_1p`] over the hyper-connection state, f32 or
+    /// f16 (slot 1062).
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4x_group_norm_1p_hc(
+        &self,
+        x: HcPlane<'_>,
+        w: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        mirror: Option<&mut CudaSlice<half::bf16>>,
+        rows: usize,
+        groups: usize,
+        gd: usize,
+        eps: f32,
+    ) -> Result<(), GpuError> {
+        let x = match x {
+            HcPlane::F32(x) => {
+                return self.q4x_group_norm_1p(x, w, out, mirror, rows, groups, gd, eps);
+            }
+            HcPlane::F16(x) => x,
+        };
+        let f = self
+            .kernels
+            .q4x_group_norm_1p_h16
+            .ok_or(GpuError::MissingOp("q4x_group_norm_1p_h16"))?;
+        let (xp, _g1) = x.device_ptr(&self.stream);
+        let (wp, _g2) = w.device_ptr(&self.stream);
+        let (op, _g3) = out.device_ptr_mut(&self.stream);
+        let m_guard = mirror.map(|m| m.device_ptr_mut(&self.stream));
+        let mp = match &m_guard {
+            Some((p, _)) => *p as *mut core::ffi::c_void,
+            None => std::ptr::null_mut(),
+        };
+        // SAFETY: ABI contract (slot 1062); shapes are the caller's
+        check(unsafe {
+            f(
+                xp as *const _,
+                wp as *const _,
+                op as *mut _,
+                mp,
+                rows as u32,
+                groups as u32,
+                gd as u32,
+                eps,
+                self.stream_ptr(),
+            )
+        })
+    }
+
+    /// True when the pack carries every hc-state pass over an f16 state
+    /// (slots 1062-1072).
+    pub fn has_hc_h16(&self) -> bool {
+        let k = &self.kernels;
+        k.q4x_group_norm_1p_h16.is_some()
+            && k.q4x_hc_inject_rn_h16.is_some()
+            && k.q4x_hc_combine_h16.is_some()
+            && k.q4x_hc_bcast_h16.is_some()
+            && k.q4x_hc_add_h16.is_some()
+            && k.q4x_combine_norm_h16.is_some()
+            && k.q4x_combine_norm_q8mmq_h16.is_some()
+            && k.q4x_combine_norm_q8mmq_ns_h16.is_some()
+            && k.q4x_combine_norm_q8mmq_nsi_h16.is_some()
+            && k.q8_0_gemm_mmq_pipe_hcmix_rn_h16.is_some()
+            && k.q4x_hc_widen_h16.is_some()
+    }
+
+    /// Slot 1065: `x [rows][hidden]` f32 into every stream of an f16 hc state.
+    pub fn q4x_hc_bcast_h16(
+        &self,
+        x: &CudaSlice<f32>,
+        h: &mut CudaSlice<half::f16>,
+        rows: usize,
+        hc: usize,
+        hidden: usize,
+    ) -> Result<(), GpuError> {
+        let f = self
+            .kernels
+            .q4x_hc_bcast_h16
+            .ok_or(GpuError::MissingOp("q4x_hc_bcast_h16"))?;
+        if x.len() < rows * hidden || h.len() < rows * hc * hidden {
+            return Err(GpuError::Unsupported(format!(
+                "q4x_hc_bcast_h16: {rows} rows against undersized planes"
+            )));
+        }
+        let (xp, _g1) = x.device_ptr(&self.stream);
+        let (hp, _g2) = h.device_ptr_mut(&self.stream);
+        // SAFETY: ABI contract (slot 1065); sizes checked above
+        check(unsafe {
+            f(
+                xp as *const _,
+                hp as *mut _,
+                rows as u32,
+                hc as u32,
+                hidden as u32,
+                self.stream_ptr(),
+            )
+        })
+    }
+
+    /// Slot 1066: `h[i] += x[i]` over `n` elements, f32 into an f16 hc state.
+    pub fn q4x_hc_add_h16(
+        &self,
+        h: &mut CudaSlice<half::f16>,
+        x: &CudaSlice<f32>,
+        n: usize,
+    ) -> Result<(), GpuError> {
+        let f = self
+            .kernels
+            .q4x_hc_add_h16
+            .ok_or(GpuError::MissingOp("q4x_hc_add_h16"))?;
+        if x.len() < n || h.len() < n {
+            return Err(GpuError::Unsupported(format!(
+                "q4x_hc_add_h16: {n} elements against undersized planes"
+            )));
+        }
+        let (xp, _g1) = x.device_ptr(&self.stream);
+        let (hp, _g2) = h.device_ptr_mut(&self.stream);
+        // SAFETY: ABI contract (slot 1066); sizes checked above
+        check(unsafe { f(hp as *mut _, xp as *const _, n as u64, self.stream_ptr()) })
+    }
+
+    /// Slot 1072: `n` values of an f16 hc state from `src_off` widened into
+    /// `dst[dst_off..]` (exact).
+    pub fn q4x_hc_widen_h16(
+        &self,
+        h: &CudaSlice<half::f16>,
+        src_off: usize,
+        dst: &mut CudaSlice<f32>,
+        dst_off: usize,
+        n: usize,
+    ) -> Result<(), GpuError> {
+        let f = self
+            .kernels
+            .q4x_hc_widen_h16
+            .ok_or(GpuError::MissingOp("q4x_hc_widen_h16"))?;
+        if h.len() < src_off + n || dst.len() < dst_off + n {
+            return Err(GpuError::Unsupported(format!(
+                "q4x_hc_widen_h16: {n} values past a plane's end"
+            )));
+        }
+        let (hp, _g1) = h.device_ptr(&self.stream);
+        let (dp, _g2) = dst.device_ptr_mut(&self.stream);
+        // SAFETY: ABI contract (slot 1072); the ranges are checked above
+        check(unsafe {
+            f(
+                (hp + (src_off * 2) as u64) as *const _,
+                (dp + (dst_off * 4) as u64) as *mut _,
+                n as u64,
+                self.stream_ptr(),
+            )
+        })
+    }
+
     /// Hyper-connection mix reduce: `out[r,d] = Σ_s sigmoid(gate[r,s,d]) *
     /// xn[r,s,d] / hc`. `xn`/`gate` are `[rows, hc*hidden]`, `out` is
     /// `[rows, hidden]`.
@@ -906,20 +1124,22 @@ impl GpuExecutor {
     /// 2*sigmoid(inj[r,s]/hc)`, in place on the 4-stream state.
     pub fn q4x_hc_combine(
         &self,
-        h: &mut CudaSlice<f32>,
+        mut h: HcPlaneMut<'_>,
         block_out: &CudaSlice<f32>,
         inj: &CudaSlice<f32>,
         rows: usize,
         hc: usize,
         hidden: usize,
     ) -> Result<(), GpuError> {
-        let f = self
-            .kernels
-            .q4x_hc_combine
-            .ok_or(GpuError::MissingOp("q4x_hc_combine"))?;
+        let f = if h.is_h16() {
+            self.kernels.q4x_hc_combine_h16
+        } else {
+            self.kernels.q4x_hc_combine
+        }
+        .ok_or(GpuError::MissingOp("q4x_hc_combine"))?;
         let (bp, _g2) = block_out.device_ptr(&self.stream);
         let (ip, _g3) = inj.device_ptr(&self.stream);
-        let (hp, _g1) = h.device_ptr_mut(&self.stream);
+        let (hp, _g1) = h.ptr(&self.stream);
         // SAFETY: ABI contract
         check(unsafe {
             f(
@@ -1279,6 +1499,83 @@ impl GpuExecutor {
         })
     }
 
+    /// Slot 1075: [`Self::q4x_gdn_gated_norm`] (d = 128) written as the out
+    /// projection's mmq rows into `yq` - `quantize_q8_mmq` of its f32 output,
+    /// byte for byte - for `n_tok` tokens of `hv` heads. False when the pack
+    /// lacks it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4x_gdn_gated_norm_q8mmq(
+        &self,
+        x: &CudaSlice<f32>,
+        z: &CudaSlice<f32>,
+        w: &CudaSlice<f32>,
+        yq: &mut CudaSlice<u8>,
+        n_tok: usize,
+        hv: usize,
+        d: usize,
+        eps: f32,
+    ) -> Result<bool, GpuError> {
+        let Some(f) = self.kernels.q4x_gdn_gated_norm_q8mmq else {
+            return Ok(false);
+        };
+        if d != 128 || yq.len() < hv * n_tok.next_multiple_of(128) * 144 {
+            return Ok(false);
+        }
+        let (xp, _g1) = x.device_ptr(&self.stream);
+        let (zp, _g2) = z.device_ptr(&self.stream);
+        let (wp, _g3) = w.device_ptr(&self.stream);
+        let (yp, _g4) = yq.device_ptr_mut(&self.stream);
+        // SAFETY: ABI contract (slot 1075); yq holds every padded row
+        check(unsafe {
+            f(
+                xp as *const _,
+                zp as *const _,
+                wp as *const _,
+                yp as *mut _,
+                n_tok as u32,
+                hv as u32,
+                d as u32,
+                eps,
+                self.stream_ptr(),
+            )
+        })?;
+        Ok(true)
+    }
+
+    /// Slot 1076: `x * sigmoid(gate)` (`mul_sigmoid`'s expression) written as
+    /// mmq rows into `yq` - `quantize_q8_mmq` of the gated plane, byte for
+    /// byte. False when the pack lacks it.
+    pub fn q4x_mul_sigmoid_q8mmq(
+        &self,
+        x: &CudaSlice<f32>,
+        gate: &CudaSlice<f32>,
+        yq: &mut CudaSlice<u8>,
+        in_dim: usize,
+        batch: usize,
+    ) -> Result<bool, GpuError> {
+        let Some(f) = self.kernels.q4x_mul_sigmoid_q8mmq else {
+            return Ok(false);
+        };
+        if yq.len() < in_dim.div_ceil(128) * batch.next_multiple_of(128) * 144 {
+            return Ok(false);
+        }
+        let (xp, _g1) = x.device_ptr(&self.stream);
+        let (gp, _g2) = gate.device_ptr(&self.stream);
+        let (yp, _g3) = yq.device_ptr_mut(&self.stream);
+        // SAFETY: ABI contract (slot 1076); yq holds every padded row
+        check(unsafe {
+            f(
+                xp as *const _,
+                gp as *const _,
+                yp as *mut _,
+                in_dim as u32,
+                batch as u32,
+                self.stream_ptr(),
+            )
+        })?;
+        Ok(true)
+    }
+
     /// GDN output gated norm: per `d`-wide row, `y = w · rms_norm(x) ·
     /// sigmoid(z)` - plain `w`, SIGMOID gate. Not interchangeable with
     /// [`Self::gated_rmsnorm`], which gates with silu.
@@ -1359,6 +1656,355 @@ impl GpuExecutor {
                 v_heads as u32,
                 k_dim as u32,
                 v_dim as u32,
+                self.stream_ptr(),
+            )
+        })
+    }
+
+    /// True when the pack carries the GDN prefill input pass and its walk
+    /// (slots 1060 / 1061).
+    pub fn has_q4x_gdn_inpass(&self) -> bool {
+        self.kernels.q4x_gdn_inpass.is_some() && self.kernels.gated_delta_recurrent_seg_gp.is_some()
+    }
+
+    /// Slot 1060: `rows` walk rows of `qkv` (pre-conv, `[rows][2 hk kd + hv
+    /// vd]`) through the conv + SiLU (`win`: the k-1 pre-conv rows before a
+    /// continued span, at that element offset; None for a fresh one), split
+    /// into q / k widened to the value heads and v, and `gp` = the segment
+    /// walk's `{exp(g), beta, rn_q / sqrt(D), rn_k}` record a (row, value
+    /// head) - bit for bit the conv, split-widen and prep chain. `Ok(false)`
+    /// where the pack declines the shape (kd / vd other than 128).
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4x_gdn_inpass(
+        &self,
+        qkv: &CudaSlice<f32>,
+        w: &CudaSlice<f32>,
+        win: Option<(&CudaSlice<f32>, usize)>,
+        g: &CudaSlice<f32>,
+        beta: &CudaSlice<f32>,
+        q: &mut CudaSlice<f32>,
+        k: &mut CudaSlice<f32>,
+        v: &mut CudaSlice<f32>,
+        gp: &mut CudaSlice<f32>,
+        rows: usize,
+        taps: usize,
+        (k_heads, v_heads, k_dim, v_dim): (usize, usize, usize, usize),
+        tiled: bool,
+    ) -> Result<bool, GpuError> {
+        let f = self
+            .kernels
+            .q4x_gdn_inpass
+            .ok_or(GpuError::MissingOp("q4x_gdn_inpass"))?;
+        let r = 2 * k_heads * k_dim + v_heads * v_dim;
+        if qkv.len() < rows * r
+            || q.len() < rows * v_heads * k_dim
+            || k.len() < rows * v_heads * k_dim
+            || v.len() < rows * v_heads * v_dim
+            || gp.len() < rows * v_heads * 4
+            || g.len() < rows * v_heads
+            || beta.len() < rows * v_heads
+            || w.len() < r * taps
+            || win.is_some_and(|(p, off)| p.len() < off + (taps - 1) * r)
+        {
+            return Err(GpuError::Unsupported(format!(
+                "q4x_gdn_inpass: {rows} rows of {r} against undersized planes"
+            )));
+        }
+        let (xp, _g1) = qkv.device_ptr(&self.stream);
+        let (wp, _g2) = w.device_ptr(&self.stream);
+        let (gp_, _g3) = g.device_ptr(&self.stream);
+        let (bp, _g4) = beta.device_ptr(&self.stream);
+        let (qp, _g5) = q.device_ptr_mut(&self.stream);
+        let (kp, _g6) = k.device_ptr_mut(&self.stream);
+        let (vp, _g7) = v.device_ptr_mut(&self.stream);
+        let (op, _g8) = gp.device_ptr_mut(&self.stream);
+        let win_guard = win.map(|(p, off)| (p.device_ptr(&self.stream), off));
+        let winp = win_guard.as_ref().map_or(0, |((p, _), off)| {
+            *p + (*off * std::mem::size_of::<f32>()) as u64
+        });
+        // SAFETY: ABI contract (slot 1060); sizes checked above
+        let rc = unsafe {
+            f(
+                xp as *const _,
+                wp as *const _,
+                winp as *const _,
+                gp_ as *const _,
+                bp as *const _,
+                qp as *mut _,
+                kp as *mut _,
+                vp as *mut _,
+                op as *mut _,
+                rows as u32,
+                taps as u32,
+                k_heads as u32,
+                v_heads as u32,
+                k_dim as u32,
+                v_dim as u32,
+                u32::from(tiled),
+                self.stream_ptr(),
+            )
+        };
+        if rc == -1 {
+            return Ok(false);
+        }
+        check(rc).map(|()| true)
+    }
+
+    /// Slot 1061: the segment walk (slot 604's kernel) over rows `[row0,
+    /// row0 + n)` of records slot 1060 wrote - no prep pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gated_delta_recurrent_seg_gp_rows(
+        &self,
+        q: &CudaSlice<f32>,
+        k: &CudaSlice<f32>,
+        v: &CudaSlice<f32>,
+        gp: &CudaSlice<f32>,
+        state: &mut CudaSlice<f32>,
+        state_elem_off: usize,
+        out: &mut CudaSlice<f32>,
+        row0: usize,
+        n_tokens: usize,
+        n_heads: usize,
+        head_dim: usize,
+    ) -> Result<(), GpuError> {
+        let f = self
+            .kernels
+            .gated_delta_recurrent_seg_gp
+            .ok_or(GpuError::MissingOp("gated_delta_recurrent_seg_gp"))?;
+        let kdim = n_heads * head_dim;
+        let end = row0 + n_tokens;
+        if q.len() < end * kdim
+            || k.len() < end * kdim
+            || v.len() < end * kdim
+            || out.len() < end * kdim
+            || gp.len() < end * n_heads * 4
+            || state.len() < state_elem_off + n_heads * head_dim * head_dim
+        {
+            return Err(GpuError::Unsupported(format!(
+                "gated_delta_recurrent_seg_gp: rows {row0}..{end} against undersized planes"
+            )));
+        }
+        let at = |p: u64, per_row: usize| p + (row0 * per_row * 4) as u64;
+        let (qp, _g1) = q.device_ptr(&self.stream);
+        let (kp, _g2) = k.device_ptr(&self.stream);
+        let (vp, _g3) = v.device_ptr(&self.stream);
+        let (xp, _g4) = gp.device_ptr(&self.stream);
+        let (sp, _g5) = state.device_ptr_mut(&self.stream);
+        let (op, _g6) = out.device_ptr_mut(&self.stream);
+        let sp = sp + (state_elem_off * std::mem::size_of::<f32>()) as u64;
+        // SAFETY: ABI contract (slot 1061); row ranges checked above
+        check(unsafe {
+            f(
+                at(qp, kdim) as *const _,
+                at(kp, kdim) as *const _,
+                at(vp, kdim) as *const _,
+                at(xp, n_heads * 4) as *const _,
+                sp as *mut _,
+                at(op, kdim) as *mut _,
+                n_tokens as u32,
+                n_heads as u32,
+                head_dim as u32,
+                self.stream_ptr(),
+            )
+        })
+    }
+
+    /// True when the pack carries the runs walk's GDN input pass and walk
+    /// (slots 1077 / 1078).
+    pub fn has_q4x_gdn_runs(&self) -> bool {
+        self.kernels.q4x_gdn_inpass_runs.is_some()
+            && self.kernels.gated_delta_recurrent_seg_gp_runs.is_some()
+    }
+
+    /// Slot 1077: [`Self::q4x_gdn_inpass`] over a runs walk's `rows` rows -
+    /// `runs` = (run_off, run_slot, run_cont, n_runs) on the device, runs
+    /// contiguous from row 0; a continuing run's taps read its slot's window
+    /// in `win` (`[slots][k-1][qkv row]`). Bit for bit slot 1060 over each run
+    /// alone. `Ok(false)` where the pack declines the shape.
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4x_gdn_inpass_runs(
+        &self,
+        qkv: &CudaSlice<f32>,
+        w: &CudaSlice<f32>,
+        win: &CudaSlice<f32>,
+        (run_off, run_slot, run_cont, n_runs): (
+            &CudaSlice<u32>,
+            &CudaSlice<u32>,
+            &CudaSlice<u32>,
+            usize,
+        ),
+        g: &CudaSlice<f32>,
+        beta: &CudaSlice<f32>,
+        (q, k, v, gp): (
+            &mut CudaSlice<f32>,
+            &mut CudaSlice<f32>,
+            &mut CudaSlice<f32>,
+            &mut CudaSlice<f32>,
+        ),
+        rows: usize,
+        taps: usize,
+        (k_heads, v_heads, k_dim, v_dim): (usize, usize, usize, usize),
+        tiled: bool,
+    ) -> Result<bool, GpuError> {
+        let f = self
+            .kernels
+            .q4x_gdn_inpass_runs
+            .ok_or(GpuError::MissingOp("q4x_gdn_inpass_runs"))?;
+        let r = 2 * k_heads * k_dim + v_heads * v_dim;
+        if qkv.len() < rows * r
+            || q.len() < rows * v_heads * k_dim
+            || k.len() < rows * v_heads * k_dim
+            || v.len() < rows * v_heads * v_dim
+            || gp.len() < rows * v_heads * 4
+            || g.len() < rows * v_heads
+            || beta.len() < rows * v_heads
+            || w.len() < r * taps
+            || run_off.len() < n_runs
+            || run_slot.len() < n_runs
+            || run_cont.len() < n_runs
+        {
+            return Err(GpuError::Unsupported(format!(
+                "q4x_gdn_inpass_runs: {rows} rows of {r} in {n_runs} runs against undersized \
+                 planes"
+            )));
+        }
+        let (xp, _g1) = qkv.device_ptr(&self.stream);
+        let (wp, _g2) = w.device_ptr(&self.stream);
+        let (np, _g3) = win.device_ptr(&self.stream);
+        let (rop, _g4) = run_off.device_ptr(&self.stream);
+        let (rsp, _g5) = run_slot.device_ptr(&self.stream);
+        let (rcp, _g6) = run_cont.device_ptr(&self.stream);
+        let (gp_, _g7) = g.device_ptr(&self.stream);
+        let (bp, _g8) = beta.device_ptr(&self.stream);
+        let (qp, _g9) = q.device_ptr_mut(&self.stream);
+        let (kp, _g10) = k.device_ptr_mut(&self.stream);
+        let (vp, _g11) = v.device_ptr_mut(&self.stream);
+        let (op, _g12) = gp.device_ptr_mut(&self.stream);
+        // SAFETY: ABI contract (slot 1077); sizes checked above, the run
+        // table is the walk's (contiguous from row 0, `rows` in all)
+        let rc = unsafe {
+            f(
+                xp as *const _,
+                wp as *const _,
+                np as *const _,
+                rop as *const _,
+                rsp as *const _,
+                rcp as *const _,
+                n_runs as u32,
+                gp_ as *const _,
+                bp as *const _,
+                qp as *mut _,
+                kp as *mut _,
+                vp as *mut _,
+                op as *mut _,
+                rows as u32,
+                taps as u32,
+                k_heads as u32,
+                v_heads as u32,
+                k_dim as u32,
+                v_dim as u32,
+                u32::from(tiled),
+                self.stream_ptr(),
+            )
+        };
+        if rc == -1 {
+            return Ok(false);
+        }
+        check(rc).map(|()| true)
+    }
+
+    /// Slot 1078: the segment walk (slot 1061) over a runs walk, run r from
+    /// slot `run_slot[r]`'s state - bit for bit slot 1061 over each run
+    /// alone. `cuts` = (cut_row `[runs][3]`, cut_blob `[runs][3]`, snap,
+    /// stride, offset): each run's state is also stored after its local cut
+    /// rows at `snap + blob * stride + offset` (floats).
+    #[allow(clippy::too_many_arguments)]
+    pub fn gated_delta_recurrent_seg_gp_runs(
+        &self,
+        (q, k, v, gp): (
+            &CudaSlice<f32>,
+            &CudaSlice<f32>,
+            &CudaSlice<f32>,
+            &CudaSlice<f32>,
+        ),
+        state: &mut CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        (run_off, run_len, run_slot, n_runs): (
+            &CudaSlice<u32>,
+            &CudaSlice<u32>,
+            &CudaSlice<u32>,
+            usize,
+        ),
+        n_heads: usize,
+        head_dim: usize,
+        cuts: Option<(
+            &CudaSlice<u32>,
+            &CudaSlice<u32>,
+            &mut CudaSlice<f32>,
+            usize,
+            usize,
+        )>,
+    ) -> Result<(), GpuError> {
+        let f = self
+            .kernels
+            .gated_delta_recurrent_seg_gp_runs
+            .ok_or(GpuError::MissingOp("gated_delta_recurrent_seg_gp_runs"))?;
+        if run_off.len() < n_runs
+            || run_len.len() < n_runs
+            || run_slot.len() < n_runs
+            || cuts
+                .as_ref()
+                .is_some_and(|(r, b, _, _, _)| r.len() < 3 * n_runs || b.len() < 3 * n_runs)
+        {
+            return Err(GpuError::Unsupported(format!(
+                "gated_delta_recurrent_seg_gp_runs: {n_runs} runs against undersized tables"
+            )));
+        }
+        let (qp, _g1) = q.device_ptr(&self.stream);
+        let (kp, _g2) = k.device_ptr(&self.stream);
+        let (vp, _g3) = v.device_ptr(&self.stream);
+        let (xp, _g4) = gp.device_ptr(&self.stream);
+        let (sp, _g5) = state.device_ptr_mut(&self.stream);
+        let (op, _g6) = out.device_ptr_mut(&self.stream);
+        let (rop, _g7) = run_off.device_ptr(&self.stream);
+        let (rlp, _g8) = run_len.device_ptr(&self.stream);
+        let (rsp, _g9) = run_slot.device_ptr(&self.stream);
+        let cut_guards = cuts.map(|(r, b, snap, stride, off)| {
+            (
+                r.device_ptr(&self.stream),
+                b.device_ptr(&self.stream),
+                snap.device_ptr_mut(&self.stream),
+                stride,
+                off,
+            )
+        });
+        let (crp, cbp, snp, stride, off) = cut_guards
+            .as_ref()
+            .map_or((0, 0, 0, 0, 0), |((r, _), (b, _), (n, _), st, of)| {
+                (*r, *b, *n, *st, *of)
+            });
+        // SAFETY: ABI contract (slot 1078); the run table is the walk's, each
+        // run's rows inside the planes and its slot inside the state; the
+        // cut blobs inside `snap` (the caller's staging)
+        check(unsafe {
+            f(
+                qp as *const _,
+                kp as *const _,
+                vp as *const _,
+                xp as *const _,
+                sp as *mut _,
+                op as *mut _,
+                rop as *const _,
+                rlp as *const _,
+                rsp as *const _,
+                n_runs as u32,
+                n_heads as u32,
+                head_dim as u32,
+                crp as *const _,
+                cbp as *const _,
+                snp as *mut _,
+                stride as u64,
+                off as u64,
                 self.stream_ptr(),
             )
         })

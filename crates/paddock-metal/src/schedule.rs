@@ -22,6 +22,25 @@ pub(crate) fn row_cap(decodes: usize, capacity: usize) -> usize {
 /// request's TTFT for fewer streaming stalls, so qualification measures both.
 /// Short/asymmetric prompts retain FIFO; existing decodes always take priority.
 pub(crate) fn grants(work: &[(usize, usize)], budget: usize, cold: bool) -> Vec<usize> {
+    grants_with(work, budget, cold, balanced_grants)
+}
+
+/// `grants` with the balanced shares in whole 32-row tiles first
+/// (tiled_grants). Qwen4's grouped prompt passes carry a grant into the next
+/// logical chunk only from a 32-aligned remainder (Plan::pass_rows), so
+/// ragged shares strand capacity: three 4047-token prompts splitting 2048 rows
+/// as 683/683/682 leave the next tick at 1038 rows (277 ms, against ~430 for
+/// a full one). Only the physical slicing changes, never a contraction.
+pub(crate) fn aligned_grants(work: &[(usize, usize)], budget: usize, cold: bool) -> Vec<usize> {
+    grants_with(work, budget, cold, tiled_grants)
+}
+
+fn grants_with(
+    work: &[(usize, usize)],
+    budget: usize,
+    cold: bool,
+    balanced: fn(&[usize], usize) -> Vec<usize>,
+) -> Vec<usize> {
     let total: usize = work.iter().map(|w| w.0).sum();
     let budget = budget.min(total);
     if total == budget {
@@ -40,7 +59,7 @@ pub(crate) fn grants(work: &[(usize, usize)], budget: usize, cold: bool) -> Vec<
             })
             .collect();
     }
-    balanced_grants(&work.iter().map(|w| w.0).collect::<Vec<_>>(), budget)
+    balanced(&work.iter().map(|w| w.0).collect::<Vec<_>>(), budget)
 }
 
 /// Checkpoint boundaries cap a grant, not a request's fair-share weight. Spend
@@ -99,7 +118,6 @@ pub(crate) fn balanced_grants(work: &[usize], budget: usize) -> Vec<usize> {
 
 /// Apportion full recurrent/attention tiles before the ragged remainder.
 /// The caller retains admission order and never withholds completed outputs.
-#[cfg(test)]
 pub(crate) fn tiled_grants(work: &[usize], budget: usize) -> Vec<usize> {
     let budget = budget.min(work.iter().sum());
     let tiles: Vec<_> = work.iter().map(|n| n / 32).collect();

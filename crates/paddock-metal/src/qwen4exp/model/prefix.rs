@@ -3,6 +3,7 @@
 //! Retain a stable logical-boundary fallback plus a page-aligned prompt tail.
 //! ALL arithmetic intervals of the retained prefix must match the new prompt.
 //! Decode states are never substituted for prefill state.
+use super::super::geometry::Geometry;
 use super::*;
 
 fn trace() -> bool {
@@ -30,6 +31,17 @@ impl PrefixCache {
         !self.entries.is_empty()
     }
 
+    /// Whether some stored history is a token prefix of `tokens` - a
+    /// conservative "might restore" (restore_prefix also checks the
+    /// arithmetic contract): admission must not hold a resident hit back.
+    pub(super) fn may_hit(&self, tokens: &[u32]) -> bool {
+        self.entries.iter().any(|e| {
+            !e.history.is_empty()
+                && e.history.len() < tokens.len()
+                && tokens.starts_with(&e.history)
+        })
+    }
+
     pub(super) fn reclaimable_blocks(&self, pool: &KvPool) -> usize {
         if !self.enabled() {
             return 0;
@@ -47,21 +59,32 @@ impl PrefixCache {
             .filter(|&(b, &n)| n > 0 && n == pool.refcount(b as u32))
             .count()
     }
+    #[cfg(test)]
     pub(super) fn state_bytes(context: usize) -> usize {
-        36 * deltanet::Cache::bytes(1)
-            + 12 * (context.div_ceil(BLOCK_TOKENS) * 4 * 128 + 512) * 4
-            + ple::State::cache_bytes(1)
+        Self::state_bytes_for(Geometry::FLASH, context)
     }
 
+    pub(super) fn state_bytes_for(g: Geometry, context: usize) -> usize {
+        (g.layers * 3 / 4) * deltanet::Cache::bytes_for(g, 1)
+            + (g.layers / 4) * (context.div_ceil(BLOCK_TOKENS) * 4 * 128 + 512) * 4
+            + ple::State::cache_bytes_for(g, 1)
+    }
+
+    #[cfg(test)]
     pub(super) fn bytes(context: usize, entries: usize) -> u64 {
-        (Self::state_bytes(context) * entries) as u64
+        Self::bytes_for(Geometry::FLASH, context, entries)
+    }
+
+    pub(super) fn bytes_for(g: Geometry, context: usize, entries: usize) -> u64 {
+        (Self::state_bytes_for(g, context) * entries) as u64
     }
 
     pub(super) fn new(d: &MetalDevice, context: usize, count: usize) -> Result<Self> {
+        let g = d.qwen_geometry();
         let entries = (0..count)
             .map(|_| {
                 Ok(Entry {
-                    state: d.alloc(Self::state_bytes(context))?,
+                    state: d.alloc(Self::state_bytes_for(g, context))?,
                     history: Vec::new(),
                     table: BlockTable::default(),
                     touched: 0,
@@ -72,7 +95,7 @@ impl PrefixCache {
         Ok(Self {
             entries,
             clock: 0,
-            classes: super::super::mlx::arithmetic_classes(),
+            classes: super::super::mlx::arithmetic_classes_for(g),
         })
     }
 
@@ -276,6 +299,7 @@ fn transfer_state<'a>(
     ple: &'a ple::State,
     transfer: Transfer,
 ) -> Result<()> {
+    let g = device.qwen_geometry();
     let Transfer {
         slot,
         pages,
@@ -295,8 +319,8 @@ fn transfer_state<'a>(
     for layer in layers {
         match layer {
             StateLayer::Delta(c) => {
-                region(&c.state, deltanet::CELLS * 4, deltanet::CELLS * 4);
-                region(&c.history, 3 * deltanet::CONV * 4, 3 * deltanet::CONV * 4);
+                region(&c.state, g.cells() * 4, g.cells() * 4);
+                region(&c.history, 3 * g.conv() * 4, 3 * g.conv() * 4);
             }
             StateLayer::Qsa(c) => {
                 region(&c.pooled, pages * 4 * 128 * 4, length / 4 * 128 * 4);
@@ -305,7 +329,7 @@ fn transfer_state<'a>(
         }
     }
     region(&ple.history, 8, 8);
-    region(&ple.ring, 9 * WIDE * 4, 9 * WIDE * 4);
+    region(&ple.ring, 9 * g.wide() * 4, 9 * g.wide() * 4);
     if offset != blob.len() {
         return Err(MetalError::Model(
             "Flash Next checkpoint layout mismatch".into(),
@@ -336,6 +360,12 @@ pub(super) fn cuts(tokens: usize, chunk: usize) -> [usize; 2] {
     // retaining only a fragile near-terminal page. Short cold prompts avoid
     // an extra whole-graph submission solely for caching.
     let tail = tokens.saturating_sub(1 + BLOCK_TOKENS) / BLOCK_TOKENS * BLOCK_TOKENS;
+    #[cfg(test)]
+    let tail = if std::env::var("QWEN4_NO_TAIL_CUT").is_ok() {
+        0
+    } else {
+        tail
+    };
     if tail > last && tokens > 256 {
         [last, tail]
     } else if last == 0 {

@@ -96,9 +96,9 @@ kernel void splash_gateup_bf16(device bfloat* scratch [[buffer(0)]],device float
     out[ulong(p[5])*p[1]+i]=mlx_bf(mlx_bf(gate*mlx_sigmoid_bf(gate))*up);
 }
 
-template<bool Precise=false>
+template<bool Precise=false,typename Out=float>
 inline void mlx_dn_conv_impl(device const float* x,device const float* w,device const float* history,
-    device const uint* meta,device const uint* bounds,device float* out,constant uint* p,uint i) {
+    device const uint* meta,device const uint* bounds,device Out* out,constant uint* p,uint i) {
     uint row=i/p[2],d=i%p[2];if(row>=p[3])return;
     uint first=bounds[row*2],slot=meta[row*2],pos=meta[first*2+1];float sum=0;
     for(uint j=0;j<4;++j) {
@@ -107,13 +107,19 @@ inline void mlx_dn_conv_impl(device const float* x,device const float* w,device 
             (pos>0?history[((ulong(p[5])*p[4]+slot)*3+uint(r-int(first)+3))*p[2]+d]:0.0f);
         sum+=v*w[d*4+j];
     }
-    sum=mlx_bf(sum);out[i]=mlx_bf(sum*mlx_sigmoid_bf_impl<Precise>(sum));
+    sum=mlx_bf(sum);out[i]=Out(mlx_bf(sum*mlx_sigmoid_bf_impl<Precise>(sum)));
 }
 #define MLX_CONV(NAME,PRECISE) \
 kernel void NAME(device const float* x [[buffer(0)]],device const float* w [[buffer(1)]],device const float* history [[buffer(2)]],device const uint* meta [[buffer(3)]],device const uint* bounds [[buffer(4)]],device float* out [[buffer(5)]],constant uint* p [[buffer(6)]],uint i [[thread_position_in_grid]]) {mlx_dn_conv_impl<PRECISE>(x,w,history,meta,bounds,out,p,i);}
 MLX_CONV(mlx_dn_conv,false)
 MLX_CONV(mlx_dn_conv_precise,true)
 #undef MLX_CONV
+// The same BF16-exact values in BF16 storage (mlx_dn_recurrent_packed_bf).
+kernel void mlx_dn_conv_bf(device const float* x [[buffer(0)]],device const float* w [[buffer(1)]],
+    device const float* history [[buffer(2)]],device const uint* meta [[buffer(3)]],device const uint* bounds [[buffer(4)]],
+    device bfloat* out [[buffer(5)]],constant uint* p [[buffer(6)]],uint i [[thread_position_in_grid]]) {
+    mlx_dn_conv_impl<false,bfloat>(x,w,history,meta,bounds,out,p,i);
+}
 kernel void mlx_dn_qk_norm(device float* qkv [[buffer(0)]],constant uint* p [[buffer(1)]],
     uint2 g [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
     ulong base=ulong(g.y)*p[2]+g.x*128;float4 v=*reinterpret_cast<device float4*>(qkv+base+lane*4);
@@ -247,14 +253,16 @@ kernel void bonsai_dn_recurrent(device const float* qkv [[buffer(0)]],device con
 // by two row-local shuffles reproduces the reference's ascending reduction
 // on the qualified Apple10 compiler; do not elect on other GPU families.
 #ifndef PADDOCK_APPLE9
-template<bool Full=false>
-inline void mlx_dn_packed(device const float* qkv,device const float* gates,
+inline float4 mlx_dn_load4(device const float* x) {return *reinterpret_cast<device const float4*>(x);}
+inline float4 mlx_dn_load4(device const bfloat* x) {return float4(*reinterpret_cast<device const bfloat4*>(x));}
+template<bool Full=false,typename In=float,uint Threads=128>
+inline void mlx_dn_packed(device const In* qkv,device const float* gates,
     device float* state,device const uint* spans,device const uint* meta,
     device float* out,device const uint* checkpoints,constant uint* p,uint3 g,uint tid) {
     #pragma clang fp reassociate(off)
     #pragma clang fp contract(off)
     uint first=spans[g.z*4],count=spans[g.z*4+1],slot=spans[g.z*4+2],h=g.y;
-    uint v=g.x*32+tid/4,d=(tid%4)*32,kh=h/(p[1]/p[0]);
+    uint v=g.x*(Threads/4)+tid/4,d=(tid%4)*32,kh=h/(p[1]/p[0]);
     ulong offset=((ulong(p[5])*p[4]+slot)*p[1]+h)*128*128+v*128+d;
     float4 cells[8];
     #pragma unroll
@@ -265,7 +273,7 @@ inline void mlx_dn_packed(device const float* qkv,device const float* gates,
         float4 keys[8];float part[8];
         #pragma unroll
         for(uint j=0;j<8;++j) {
-            keys[j]=*reinterpret_cast<device const float4*>(qkv+base+p[0]*128+kh*128+d+j*4);
+            keys[j]=mlx_dn_load4(qkv+base+p[0]*128+kh*128+d+j*4);
             cells[j]*=decay;
             float dot_key=cells[j].x*keys[j].x;
             dot_key=fma(cells[j].y,keys[j].y,dot_key);dot_key=fma(cells[j].z,keys[j].z,dot_key);dot_key=fma(cells[j].w,keys[j].w,dot_key);
@@ -273,11 +281,11 @@ inline void mlx_dn_packed(device const float* qkv,device const float* gates,
         }
         float sum=((part[0]+part[1])+(part[2]+part[3]))+((part[4]+part[5])+(part[6]+part[7]));
         sum+=simd_shuffle_xor(sum,1);sum+=simd_shuffle_xor(sum,2);
-        float delta=(qkv[base+p[0]*256+h*128+v]-sum)*beta;
+        float delta=(float(qkv[base+p[0]*256+h*128+v])-sum)*beta;
         #pragma unroll
         for(uint j=0;j<8;++j) {
             cells[j]=fma(keys[j],float4(delta),cells[j]);
-            float4 query=*reinterpret_cast<device const float4*>(qkv+base+kh*128+d+j*4);
+            float4 query=mlx_dn_load4(qkv+base+kh*128+d+j*4);
             float dot_query=cells[j].x*query.x;
             dot_query=fma(cells[j].y,query.y,dot_query);dot_query=fma(cells[j].z,query.z,dot_query);dot_query=fma(cells[j].w,query.w,dot_query);
             part[j]=dot_query;
@@ -303,6 +311,20 @@ mlx_dn_packed<FULL>(qkv,gates,state,spans,meta,out,checkpoints,p,g,tid);}
 MLX_DN_PACKED(mlx_dn_recurrent_packed,false)
 MLX_DN_PACKED(bonsai_dn_recurrent_packed,true)
 #undef MLX_DN_PACKED
+// Qwen4 prompt rows: the same recurrence over BF16 convolved rows (every
+// value is BF16-exact, so widening is lossless) in 64-thread groups. Halving
+// the per-step operand bytes and doubling the group count (better balance
+// of 512 SIMD groups over the cores) on M5 Max: 1024-row span 842 -> 684 us,
+// four 1024-row spans 3036 -> 2320 us. Tried and dropped: precomputing the
+// decay (-1%), 32-thread groups (slower), staging each step's operands
+// through threadgroup memory a block ahead (four spans -15%, one span +2%;
+// 8/16 lanes per row slower still - the loop is instruction-bound).
+kernel void mlx_dn_recurrent_packed_bf(device const bfloat* qkv [[buffer(0)]],device const float* gates [[buffer(1)]],
+    device float* state [[buffer(2)]],device const uint* spans [[buffer(3)]],device const uint* meta [[buffer(4)]],
+    device float* out [[buffer(5)]],device const uint* checkpoints [[buffer(6)]],constant uint* p [[buffer(7)]],
+    uint3 g [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
+    mlx_dn_packed<false,bfloat,64>(qkv,gates,state,spans,meta,out,checkpoints,p,g,tid);
+}
 #endif
 
 // Transactional counterpart of mlx_dn_recurrent. Preserve its head mapping,

@@ -40,12 +40,17 @@ use crate::service::MmChunk;
 use paddock_models::mapped::MappedGguf;
 
 /// A picture prompt's layout on its slot.
+#[derive(Clone)]
 pub(crate) struct MmPlan {
     /// [t, h, w] rope position of every prompt row.
     rope: Vec<[u32; 3]>,
     /// (first row, picture) in prompt order. Held only while the prompt is
     /// being walked - the rows are in the KV after that.
     pictures: Vec<(usize, Picture)>,
+    /// A queued prompt's pictures not through the tower yet - (first row,
+    /// the request's pixels as `(rgb, w, h)`), encoded into `pictures` when
+    /// one of its spans is about to walk (`ensure_pictures`).
+    raw: Vec<(usize, Arc<(Vec<u8>, usize, usize)>)>,
     /// Past the prompt, rope position = KV position + delta.
     delta: i64,
     /// The prefix radix's key of every prompt row: the token, or the
@@ -214,9 +219,28 @@ impl Qwen4ExpGpu {
             ));
         }
         let vm = VisionModel::load(self.exec.clone(), mmproj)?;
+        self.set_vision(vm)
+    }
+
+    /// Attach the tower the checkpoint in `dir` ships (`model.visual.*`, BF16
+    /// on Qwen4's FP8 release): the same tensors as the mmproj companion, so
+    /// the same tower and the same picture rows, without the extra file.
+    pub fn attach_vision_hf(&mut self, dir: &std::path::Path) -> Result<(), GpuModelError> {
+        if self.cfg.image_token_id.is_none() {
+            return Err(GpuModelError::Unsupported(
+                "this checkpoint declares no image token; it takes no pictures".into(),
+            ));
+        }
+        let st = paddock_models::safetensors::ShardedSafetensors::open_dir(dir)
+            .map_err(|e| GpuModelError::Unsupported(format!("vision tower: {e}")))?;
+        let vm = VisionModel::load_hf(self.exec.clone(), &st, dir)?;
+        self.set_vision(vm)
+    }
+
+    fn set_vision(&mut self, vm: VisionModel) -> Result<(), GpuModelError> {
         if vm.deepstack_taps() != 0 {
             return Err(GpuModelError::Unsupported(
-                "an mmproj with DeepStack taps is not Qwen4's tower".into(),
+                "a tower with DeepStack taps is not Qwen4's".into(),
             ));
         }
         self.vision = Some(vm);
@@ -237,18 +261,26 @@ impl Qwen4ExpGpu {
         &mut self,
         chunks: impl Iterator<Item = &'a MmChunk>,
     ) -> Result<Vec<Picture>, GpuModelError> {
-        let vm = self.vision.as_ref().ok_or_else(|| {
-            GpuModelError::Unsupported(
-                "loaded without an mmproj - configure `mmproj` to take pictures".into(),
-            )
-        })?;
         let want: Vec<(&[u8], usize, usize)> = chunks
             .filter_map(|c| match c {
                 MmChunk::Image { rgb, w, h } => Some((rgb.as_slice(), *w, *h)),
                 _ => None,
             })
             .collect();
-        let pics = encode_with_store(vm, &mut self.pictures, &want)?;
+        self.encode_pixels(&want)
+    }
+
+    /// [`Self::encode_pictures`] over `(rgb, w, h)` pixels.
+    fn encode_pixels(
+        &mut self,
+        want: &[(&[u8], usize, usize)],
+    ) -> Result<Vec<Picture>, GpuModelError> {
+        let vm = self.vision.as_ref().ok_or_else(|| {
+            GpuModelError::Unsupported(
+                "loaded without a picture tower (no mmproj, or `vision = false`) - it takes no pictures".into(),
+            )
+        })?;
+        let pics = encode_with_store(vm, &mut self.pictures, want)?;
         if let Some(p) = pics
             .iter()
             .find(|p| p.embd.len() != p.nx * p.ny * self.cfg.hidden)
@@ -307,6 +339,7 @@ impl Qwen4ExpGpu {
                 let plan = MmPlan {
                     rope: l.rope,
                     pictures: l.firsts.into_iter().zip(mine.iter().cloned()).collect(),
+                    raw: Vec::new(),
                     delta: l.delta,
                     keys: l.keys,
                 };
@@ -364,47 +397,114 @@ impl Qwen4ExpGpu {
         out
     }
 
-    /// Picture prompts onto the chunked queue: all their pictures in one
-    /// tower pass, then each prompt queued with its plan - it advances in the
-    /// scheduler's mixed ticks beside live decode rows, and streams its first
-    /// token the tick its own last row lands instead of waiting out a whole
-    /// cohort's prefill.
+    /// Picture prompts onto the chunked queue, each with its plan and its
+    /// pictures still as pixels: a prompt's pictures go through the tower
+    /// when its first span is about to walk (`ensure_pictures`), so it
+    /// advances in the scheduler's mixed ticks beside live decode rows and
+    /// streams its first token the tick its own last row lands - not after
+    /// every picture of its cohort was encoded (four pages: the second
+    /// request waited out the third and fourth pages' tower too), and a
+    /// prompt that resumes past its picture rows never runs the tower.
     pub fn prefill_begin_multimodal_impl(
         &mut self,
         items: Vec<(usize, Vec<MmChunk>)>,
     ) -> Vec<(usize, crate::generator::MmAdmit)> {
         use crate::generator::{GenError, MmAdmit};
         let failed = |e: &GpuModelError| MmAdmit::Failed(GenError::Backend(e.to_string()));
-        let pics = match self.encode_pictures(items.iter().flat_map(|(_, c)| c.iter())) {
-            Ok(p) => p,
-            Err(e) => return items.into_iter().map(|(s, _)| (s, failed(&e))).collect(),
-        };
         let image_id = self.cfg.image_token_id.expect("attach_vision checked it");
-        let mut taken = 0usize;
         let mut out = Vec::with_capacity(items.len());
         for (slot, chunks) in items {
-            let n = chunks
-                .iter()
-                .filter(|c| matches!(c, MmChunk::Image { .. }))
-                .count();
-            let mine = &pics[taken..taken + n];
-            taken += n;
-            let grids: Vec<(usize, usize)> = mine.iter().map(|p| (p.nx, p.ny)).collect();
-            let admit = layout(&chunks, &grids, image_id).and_then(|l| {
+            let admit = (|| {
+                let vm = self.vision.as_ref().ok_or_else(|| {
+                    GpuModelError::Unsupported(
+                        "loaded without a picture tower (no mmproj, or `vision = false`) - it takes no pictures".into(),
+                    )
+                })?;
+                let grids: Vec<(usize, usize)> = chunks
+                    .iter()
+                    .filter_map(|c| match c {
+                        MmChunk::Image { w, h, .. } => Some(vm.merged_grid(*w, *h)),
+                        _ => None,
+                    })
+                    .collect();
+                let l = layout(&chunks, &grids, image_id)?;
+                let raw = l
+                    .firsts
+                    .into_iter()
+                    .zip(chunks.into_iter().filter_map(|c| match c {
+                        MmChunk::Image { rgb, w, h } => Some(Arc::new((rgb, w, h))),
+                        _ => None,
+                    }))
+                    .collect();
                 let plan = MmPlan {
                     rope: l.rope,
-                    pictures: l.firsts.into_iter().zip(mine.iter().cloned()).collect(),
+                    pictures: Vec::new(),
+                    raw,
                     delta: l.delta,
                     keys: l.keys,
                 };
-                self.prefill_begin_planned(slot, l.ids, Some(Arc::new(plan)))
-            });
+                self.prefill_begin_planned(slot, l.ids, Some(Arc::new(plan)))?;
+                // `PADDOCK_Q4X_EAGER_TOWER=1`: the tower at admission (A/B)
+                if paddock_models::dev_var_os!("PADDOCK_Q4X_EAGER_TOWER").is_some() {
+                    self.ensure_pictures(slot, 0)?;
+                }
+                Ok(())
+            })();
             out.push((
                 slot,
                 admit.map_or_else(|e| failed(&e), |()| MmAdmit::Queued),
             ));
         }
         out
+    }
+
+    /// Run a queued picture prompt's pictures through the tower (or serve
+    /// them from the store) ahead of its first walked span, which starts at
+    /// row `from`; a no-op once they are, and for a text prompt. Pictures
+    /// wholly before `from` (a prefix-cache resume past them) never run.
+    pub(super) fn ensure_pictures(
+        &mut self,
+        slot: usize,
+        from: usize,
+    ) -> Result<(), GpuModelError> {
+        let Some(plan) = self.mm[slot].as_ref().filter(|p| !p.raw.is_empty()) else {
+            return Ok(());
+        };
+        let vm = self
+            .vision
+            .as_ref()
+            .expect("a plan with pictures has a tower");
+        let raw: Vec<_> = plan
+            .raw
+            .iter()
+            .filter(|(first, p)| {
+                let (nx, ny) = vm.merged_grid(p.1, p.2);
+                first + nx * ny > from
+            })
+            .cloned()
+            .collect();
+        if raw.is_empty() {
+            Arc::make_mut(self.mm[slot].as_mut().expect("checked above"))
+                .raw
+                .clear();
+            return Ok(());
+        }
+        let want: Vec<(&[u8], usize, usize)> = raw
+            .iter()
+            .map(|(_, p)| (p.0.as_slice(), p.1, p.2))
+            .collect();
+        let t0 = std::time::Instant::now();
+        let pics = self.encode_pixels(&want)?;
+        tracing::debug!(
+            slot,
+            pictures = want.len(),
+            ms = t0.elapsed().as_secs_f64() * 1e3,
+            "qwen4exp picture tower"
+        );
+        let plan = Arc::make_mut(self.mm[slot].as_mut().expect("checked above"));
+        plan.pictures = raw.iter().map(|(first, _)| *first).zip(pics).collect();
+        plan.raw.clear();
+        Ok(())
     }
 
     /// The pictures are in the KV once the prompt is walked; keep the rope
@@ -414,11 +514,13 @@ impl Qwen4ExpGpu {
             let plan = Arc::try_unwrap(plan).unwrap_or_else(|p| MmPlan {
                 rope: p.rope.clone(),
                 pictures: Vec::new(),
+                raw: Vec::new(),
                 delta: p.delta,
                 keys: p.keys.clone(),
             });
             self.mm[slot] = Some(Arc::new(MmPlan {
                 pictures: Vec::new(),
+                raw: Vec::new(),
                 ..plan
             }));
         }
@@ -453,6 +555,7 @@ impl Qwen4ExpGpu {
         self.mm_pending = Some(Arc::new(MmPlan {
             rope,
             pictures: firsts.into_iter().zip(pics).collect(),
+            raw: Vec::new(),
             delta,
             keys,
         }));
@@ -500,6 +603,7 @@ mod tests {
         let plan = MmPlan {
             rope,
             pictures: Vec::new(),
+            raw: Vec::new(),
             delta,
             keys,
         };

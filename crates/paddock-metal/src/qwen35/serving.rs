@@ -78,6 +78,10 @@ fn image_rider_cap(cap: usize, decodes: usize, image_pending: bool, fresh_image:
 }
 
 impl Generator for Qwen35 {
+    fn idle_upkeep(&mut self, quiet: std::time::Duration) {
+        // Keep the GPU from parking between requests (device/upkeep.rs).
+        self.device.idle_upkeep(quiet);
+    }
     fn anchor_at(&mut self, slot: usize, tokens: &[u32], upto: usize) {
         let Some(slot) = self.slots.get(slot) else {
             return;

@@ -32,11 +32,27 @@ fn compare(b: &Buffer, f: &SafetensorsFile, name: &str) -> bool {
 #[ignore = "PADDOCK_FLASH_NEXT_MLX_STAGE_REFERENCE: independent same-weights MLX-VLM GPU fixtures"]
 fn flash_next_mlx_stages_match_gpu_reference() {
     let dir = std::env::var("PADDOCK_FLASH_NEXT_MLX_STAGE_REFERENCE").unwrap();
+    stages_match_gpu_reference(&dir);
+}
+
+#[test]
+#[ignore = "PADDOCK_QWEN4_STAGE_REFERENCE: independent same-checkpoint GPU fixtures"]
+fn qwen4_mlx_stages_match_gpu_reference() {
+    stages_match_gpu_reference(&std::env::var("PADDOCK_QWEN4_STAGE_REFERENCE").unwrap());
+}
+
+fn stages_match_gpu_reference(dir: &str) {
     let dir = Path::new(&dir);
     let manifest: serde_json::Value =
         serde_json::from_slice(&std::fs::read(dir.join("manifest.json")).unwrap()).unwrap();
     let s = mlx::Source::open(Path::new(manifest["model"].as_str().unwrap())).unwrap();
-    let d = MetalDevice::new(Some(4 << 30)).unwrap();
+    let g = s.geometry;
+    let d = if g.qwen4() {
+        MetalDevice::new_qwen4_planned(Some(4 << 30), 4 << 30)
+    } else {
+        MetalDevice::new(Some(4 << 30))
+    }
+    .unwrap();
     let hc = residual::HyperConnection::load_mlx(
         &d,
         &s,
@@ -55,11 +71,11 @@ fn flash_next_mlx_stages_match_gpu_reference() {
         let f = SafetensorsFile::open(&dir.join(c["file"].as_str().unwrap())).unwrap();
         let x = d.upload(f.bytes("x").unwrap().1).unwrap();
         let h = d.upload(f.bytes("h").unwrap().1).unwrap();
-        let y = d.alloc(rows * 2560 * 4).unwrap();
+        let y = d.alloc(rows * g.width * 4).unwrap();
         let mut ds = deltanet::State::new(&d, &dn, 128, 1, 128).unwrap();
         let mut qs = qsa::State::new(&d, &qsa, 128, 1, 128).unwrap();
         let positions = (0..rows).map(|i| (0, i)).collect::<Vec<_>>();
-        let cmd = d.begin().unwrap();
+        let cmd = d.begin().unwrap().with_independent_rows(rows <= 4);
         hc.encode(&cmd, &h, &hw, rows);
         hc.combine(&cmd, &h, &x, &hw, rows);
         cmd.finish().unwrap();
@@ -87,7 +103,7 @@ fn flash_next_mlx_stages_match_gpu_reference() {
                 failed.push(format!("{name} rows={rows}"));
             }
         }
-        let a = unsafe { ds.scratch.convolved.read_f32(0, rows * 10240) };
+        let a = unsafe { ds.scratch.convolved.read_f32(0, rows * g.conv()) };
         let b = f
             .bytes("dn_qk")
             .unwrap()
@@ -97,9 +113,9 @@ fn flash_next_mlx_stages_match_gpu_reference() {
             .iter()
             .map(|b| f32::from_le_bytes(*b))
             .collect::<Vec<_>>();
-        for (name, start, end) in [("q", 0, 2048), ("k", 2048, 4096), ("v", 4096, 10240)] {
+        for (name, start, end) in [("q", 0, 2048), ("k", 2048, 4096), ("v", 4096, g.conv())] {
             let unequal = (0..rows)
-                .flat_map(|r| (start..end).map(move |i| r * 10240 + i))
+                .flat_map(|r| (start..end).map(move |i| r * g.conv() + i))
                 .filter(|&i| a[i] != b[i])
                 .count();
             eprintln!("DN_PART {name} rows={rows} unequal={unequal}");
@@ -121,7 +137,7 @@ fn flash_next_mlx_stages_match_gpu_reference() {
         ] {
             compare(b, &f, name);
         }
-        let native = unsafe { mw.ids.read_u32(rows * 10) };
+        let native = unsafe { mw.ids.read_u32(rows * g.active) };
         let reference = f
             .bytes("moe_ids")
             .unwrap()
@@ -132,13 +148,13 @@ fn flash_next_mlx_stages_match_gpu_reference() {
             .map(|b| f32::from_le_bytes(*b) as u32)
             .collect::<Vec<_>>();
         let disagree = native
-            .chunks(10)
-            .zip(reference.chunks(10))
+            .chunks(g.active)
+            .zip(reference.chunks(g.active))
             .filter(|(a, b)| a.iter().any(|i| !b.contains(i)))
             .count();
         eprintln!("ROUTE rows={rows} set_mismatches={disagree}");
         compare(&mw.weights, &f, "moe_weights");
-        let actual = unsafe { mw.down.read_f32(0, rows * 10 * 2560) };
+        let actual = unsafe { mw.down.read_f32(0, rows * g.active * g.width) };
         let expected = f
             .bytes("moe_routed")
             .unwrap()
@@ -151,14 +167,14 @@ fn flash_next_mlx_stages_match_gpu_reference() {
         let mut error = 0f32;
         let mut peak = 0f32;
         for row in 0..rows {
-            for e in 0..10 {
-                if let Some(re) = reference[row * 10..row * 10 + 10]
+            for e in 0..g.active {
+                if let Some(re) = reference[row * g.active..row * g.active + g.active]
                     .iter()
-                    .position(|&id| id == native[row * 10 + e])
+                    .position(|&id| id == native[row * g.active + e])
                 {
-                    for d in 0..2560 {
-                        let a = actual[(row * 10 + e) * 2560 + d];
-                        let b = expected[(row * 10 + re) * 2560 + d];
+                    for d in 0..g.width {
+                        let a = actual[(row * g.active + e) * g.width + d];
+                        let b = expected[(row * g.active + re) * g.width + d];
                         error = error.max((a - b).abs());
                         peak = peak.max(b.abs());
                     }

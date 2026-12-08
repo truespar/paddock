@@ -19,7 +19,26 @@
 //
 // f32 state and the compile-time-D arms only, like the fold it mirrors: every
 // other geometry declines with -1 and the caller keeps its per-row launches.
-template <uint32_t D>
+//
+// HOLD (slot 1080) is the same walk with the state held: a thread loads its
+// column once, carries it in registers from token to token and never stores
+// it. An f32 store followed by a load of the same word gives back that word,
+// so every output row is the store form's bit for bit - but the arena keeps
+// the state from before the walk. That is the verify walk's form when the
+// commit advances the state itself (one store-form launch over the rows each
+// slot kept), which saves the per-round copy of every slot's state and the
+// rollback's restore.
+//
+// "The same arithmetic" has to be spelled out. The compiler contracts the
+// store form's multiply-adds by its own lights and not uniformly: element 0's
+// update folds its decay in unrounded (fma(g, s, delta * k)) while every other
+// element rounds g * s first (and the decode body, slot 564, compiles the same
+// way - that is what the decode tick computes). Fed a carried register instead
+// of a load it chose differently (83 of 2688 outputs a last ulp off), so the
+// held body pins the store form's sequence with rounding intrinsics. The
+// sequence was read off the PTX of every shipped arch (sm_86 .. sm_121a, all
+// alike) for D = 128 only; the held form declines D = 64.
+template <uint32_t D, bool HOLD>
 __global__ __launch_bounds__(D) void pd_gated_delta_recurrent_runs_slots_kernel_t(
         const float* __restrict__ q, const float* __restrict__ k,
         const float* __restrict__ v, const float* __restrict__ g,
@@ -43,6 +62,11 @@ __global__ __launch_bounds__(D) void pd_gated_delta_recurrent_runs_slots_kernel_
     const float scale = rsqrtf((float)D);
     float* s_head = states + ((size_t)run_slot[r] * n_heads + h) * (size_t)D * D;
 
+    float col[D];
+    if (HOLD) {
+        #pragma unroll
+        for (uint32_t i = 0; i < D; ++i) col[i] = pd_dns_ld(s_head + (size_t)i * D + j);
+    }
     for (uint32_t t = 0; t < len; ++t) {
         const uint32_t b = off + t;
         const size_t base = ((size_t)b * n_heads + h) * (size_t)D;
@@ -68,19 +92,34 @@ __global__ __launch_bounds__(D) void pd_gated_delta_recurrent_runs_slots_kernel_
         const float beta_t = beta[(size_t)b * n_heads + h];
 
         float u = 0.0f;
-        float col[D];
-        #pragma unroll
-        for (uint32_t i = 0; i < D; ++i) {
-            col[i] = pd_dns_ld(s_head + (size_t)i * D + j) * g_t;
-            u += col[i] * k_sh[i];
-        }
-        const float delta = beta_t * (vj - u);
         float o = 0.0f;
-        #pragma unroll
-        for (uint32_t i = 0; i < D; ++i) {
-            col[i] += k_sh[i] * delta;
-            o += col[i] * q_sh[i];
-            pd_dns_st(s_head + (size_t)i * D + j, col[i]);
+        if (HOLD) {
+            // the store form's compiled sequence, every rounding pinned (see
+            // the note above): decay rounded, u by fma, the update by fma -
+            // except element 0, whose update carries its decay unrounded
+            #pragma unroll
+            for (uint32_t i = 0; i < D; ++i) u = __fmaf_rn(__fmul_rn(g_t, col[i]), k_sh[i], u);
+            const float delta = __fmul_rn(beta_t, __fsub_rn(vj, u));
+            col[0] = __fmaf_rn(g_t, col[0], __fmul_rn(delta, k_sh[0]));
+            o = __fmaf_rn(col[0], q_sh[0], o);
+            #pragma unroll
+            for (uint32_t i = 1; i < D; ++i) {
+                col[i] = __fmaf_rn(delta, k_sh[i], __fmul_rn(g_t, col[i]));
+                o = __fmaf_rn(col[i], q_sh[i], o);
+            }
+        } else {
+            #pragma unroll
+            for (uint32_t i = 0; i < D; ++i) {
+                col[i] = pd_dns_ld(s_head + (size_t)i * D + j) * g_t;
+                u += col[i] * k_sh[i];
+            }
+            const float delta = beta_t * (vj - u);
+            #pragma unroll
+            for (uint32_t i = 0; i < D; ++i) {
+                col[i] += k_sh[i] * delta;
+                o += col[i] * q_sh[i];
+                pd_dns_st(s_head + (size_t)i * D + j, col[i]);
+            }
         }
         if (gn_w == nullptr) {
             out[base + j] = o;
@@ -103,15 +142,14 @@ __global__ __launch_bounds__(D) void pd_gated_delta_recurrent_runs_slots_kernel_
     }
 }
 
-PD_EXPORT
-int pd_gated_delta_recurrent_runs_slots(const void* q, const void* k, const void* v,
-                                        const void* g, const void* beta, void* states,
-                                        void* out, const void* run_off,
-                                        const void* run_len, const void* run_slot,
-                                        const void* gn_z, const void* gn_w, float gn_eps,
-                                        uint32_t n_runs, uint32_t n_heads,
-                                        uint32_t head_dim, void* stream) {
-    if (n_runs == 0 || n_heads == 0 || head_dim == 0) return 0;
+// slot 599 / 1080's launcher: declines are checked before the empty-walk
+// return, so a zero-run call answers whether a walk of this geometry would run
+template <bool HOLD>
+static int pd_dn_runs_slots_go(const void* q, const void* k, const void* v, const void* g,
+                               const void* beta, void* states, void* out, const void* run_off,
+                               const void* run_len, const void* run_slot, const void* gn_z,
+                               const void* gn_w, float gn_eps, uint32_t n_runs,
+                               uint32_t n_heads, uint32_t head_dim, void* stream) {
     // decline wherever the decode tick would not have run the compile-time-D
     // f32 body this mirrors: a narrow state class, a runtime-D geometry, the
     // generic-kernel pin, or (with the norm) slot 564's own kill switch -
@@ -125,11 +163,13 @@ int pd_gated_delta_recurrent_runs_slots(const void* q, const void* k, const void
         !(head_dim == 128u || head_dim == 64u) || (gn_w != nullptr && gn_off)) {
         return -1;
     }
+    if (HOLD && head_dim != 128u) return -1;   // the pinned sequence is D = 128's
+    if (n_runs == 0 || n_heads == 0) return 0;
     const size_t shmem = ((size_t)2 * head_dim + 2) * sizeof(float);
     const dim3 grid(n_heads, n_runs);
 #define PD_DN_RUNS_SLOTS_T(DD)                                                 \
     do {                                                                       \
-        pd_gated_delta_recurrent_runs_slots_kernel_t<DD>                       \
+        pd_gated_delta_recurrent_runs_slots_kernel_t<DD, HOLD>                 \
             <<<grid, (DD), shmem, (cudaStream_t)stream>>>(                     \
                 (const float*)q, (const float*)k, (const float*)v,             \
                 (const float*)g, (const float*)beta, (float*)states,           \
@@ -141,6 +181,36 @@ int pd_gated_delta_recurrent_runs_slots(const void* q, const void* k, const void
     if (head_dim == 128u) PD_DN_RUNS_SLOTS_T(128u);
     PD_DN_RUNS_SLOTS_T(64u);
 #undef PD_DN_RUNS_SLOTS_T
+}
+
+PD_EXPORT
+int pd_gated_delta_recurrent_runs_slots(const void* q, const void* k, const void* v,
+                                        const void* g, const void* beta, void* states,
+                                        void* out, const void* run_off,
+                                        const void* run_len, const void* run_slot,
+                                        const void* gn_z, const void* gn_w, float gn_eps,
+                                        uint32_t n_runs, uint32_t n_heads,
+                                        uint32_t head_dim, void* stream) {
+    if (n_runs == 0 || n_heads == 0 || head_dim == 0) return 0;
+    return pd_dn_runs_slots_go<false>(q, k, v, g, beta, states, out, run_off, run_len,
+                                      run_slot, gn_z, gn_w, gn_eps, n_runs, n_heads, head_dim,
+                                      stream);
+}
+
+// slot 1080: slot 599's walk with the state held (HOLD above) - the arena is
+// read, never written. Same arguments and declines as slot 599; a zero-run
+// call is a probe (0 = a walk of this geometry runs, -1 = it declines).
+PD_EXPORT
+int pd_gated_delta_recurrent_runs_slots_hold(const void* q, const void* k, const void* v,
+                                             const void* g, const void* beta, void* states,
+                                             void* out, const void* run_off,
+                                             const void* run_len, const void* run_slot,
+                                             const void* gn_z, const void* gn_w, float gn_eps,
+                                             uint32_t n_runs, uint32_t n_heads,
+                                             uint32_t head_dim, void* stream) {
+    return pd_dn_runs_slots_go<true>(q, k, v, g, beta, states, out, run_off, run_len,
+                                     run_slot, gn_z, gn_w, gn_eps, n_runs, n_heads, head_dim,
+                                     stream);
 }
 
 // The verify walk's GDN conv over its runs in one launch (slot 1052). Every

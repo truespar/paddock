@@ -4970,7 +4970,9 @@ revision = "2026-12-05"
 
   # Qwen's own FP8 checkpoint: BF16 everywhere but the routed and MTP
   # experts (e4m3, 128 x 128 block scales), served as it ships - W8A8 on
-  # FP8 tensor cores. Pictures ride the same BF16 tower as the GGUF.
+  # FP8 tensor cores. Its picture tower ships inside it (`model.visual.*`,
+  # bit for bit the mmproj companion's tensors) and loads unless
+  # `vision = false`, so this download needs no companion.
   [[model.artifact]]
   id = "fp8"
   kind = "weights"
@@ -4986,6 +4988,15 @@ revision = "2026-12-05"
   # same envelope and check as the Q8_0 (112K / 256K found; 256K TTFT 122 s)
   default_max_ctx = 262144
   default_max_batch = 4
+  companions = []
+
+  # The tower measured at 262144 x 4 on GB10: 888,646,592 bytes resident (its
+  # f16 planes and f32 norms), and 1 GiB more at the peak of four concurrent
+  # pictures at the lane's largest (4096 tokens each).
+  [model.artifact.runtime.optional_towers.vision]
+  weight_bytes = 888646592
+  workspace_bytes = 1073741824
+  default = true
 
   [model.artifact.source]
   repo = "Qwen/Qwen4-35B-A3B-FP8"
@@ -5309,12 +5320,15 @@ revision = "2026-12-05"
     sha256 = "af00aa80af1c7596b813f6f4123ffc70791aeafcf903f66dc5506cf8d93b7b42"
     size = 6970804
 
+  # The Q8_0's picture tower. workspace: the 1 GiB peak four concurrent
+  # largest pictures add (the same tower as the FP8 checkpoint's own).
   [[model.artifact]]
   id = "vision"
   kind = "vision"
   format = "gguf"
   label = "Vision (image input)"
   default = true
+  workspace = 1073741824
 
     [[model.artifact.file]]
     url = "https://models.truespar.io/models/unsloth/85a51187d937d87d799be9a10fa30732ee31432c/Qwen4-35B-A3B-GGUF/mmproj-BF16.gguf"

@@ -2062,6 +2062,147 @@ impl GpuExecutor {
         })
     }
 
+    /// True when the pack carries slot 1081 (`q8_0_gemv_dp4a_sk`).
+    pub fn has_q8_0_gemv_dp4a_sk(&self) -> bool {
+        self.kernels.q8_0_gemv_dp4a_sk.is_some()
+    }
+
+    /// Slot 1081: the int8 decode class's split-K form for a narrow plane -
+    /// each row's K in `split` spans of whole 512-column chunks, folded
+    /// ascending, at any batch with the same bits a row. `b` adds a second
+    /// plane of the same K to the launch, into its own output. `part` /
+    /// `cnt`: the K-split scratch (counters zeroed, left zeroed).
+    #[allow(clippy::too_many_arguments)]
+    pub fn q8_0_gemv_dp4a_sk(
+        &self,
+        w: &RepackedQ8,
+        b: Option<(&RepackedQ8, &mut CudaSlice<f32>)>,
+        xq: &CudaSlice<i8>,
+        xs: &CudaSlice<f32>,
+        y: &mut CudaSlice<f32>,
+        part: &mut CudaSlice<f32>,
+        cnt: &mut CudaSlice<u32>,
+        batch: usize,
+        split: usize,
+    ) -> Result<(), GpuError> {
+        let f = self
+            .kernels
+            .q8_0_gemv_dp4a_sk
+            .ok_or(GpuError::MissingOp("q8_0_gemv_dp4a_sk"))?;
+        let (in_dim, out_a) = (w.dims[0], w.dims[1]);
+        let out_b = b.as_ref().map_or(0, |(q, _)| q.dims[1]);
+        let out = out_a + out_b;
+        let chunks = in_dim.div_ceil(512);
+        if !in_dim.is_multiple_of(32)
+            || split == 0
+            || split > chunks
+            || b.as_ref()
+                .is_some_and(|(q, yb)| q.dims[0] != in_dim || yb.len() < batch * out_b)
+            || xq.len() < batch * in_dim
+            || xs.len() < batch * in_dim / 32
+            || y.len() < batch * out_a
+            || part.len() < batch * out * split
+            || cnt.len() < out.div_ceil(8) * batch.div_ceil(16)
+        {
+            return Err(GpuError::Unsupported(format!(
+                "q8_0_gemv_dp4a_sk: {batch} rows of [{in_dim}, {out_a} + {out_b}] at split {split}"
+            )));
+        }
+        let (dp, _g1) = w.data.device_ptr(&self.stream);
+        let (scp, _g2) = w.scale.device_ptr(&self.stream);
+        let (xqp, _g3) = xq.device_ptr(&self.stream);
+        let (xsp, _g4) = xs.device_ptr(&self.stream);
+        let (yp, _g5) = y.device_ptr_mut(&self.stream);
+        let (pp, _g6) = part.device_ptr_mut(&self.stream);
+        let (cp, _g7) = cnt.device_ptr_mut(&self.stream);
+        let (bd, _gb1, bs, _gb2, ybp, _gb3);
+        let (bdp, bsp, ybpp) = match b {
+            Some((q, yb)) => {
+                (bd, _gb1) = q.data.device_ptr(&self.stream);
+                (bs, _gb2) = q.scale.device_ptr(&self.stream);
+                (ybp, _gb3) = yb.device_ptr_mut(&self.stream);
+                (
+                    bd as *const core::ffi::c_void,
+                    bs as *const core::ffi::c_void,
+                    ybp as *mut core::ffi::c_void,
+                )
+            }
+            None => (core::ptr::null(), core::ptr::null(), core::ptr::null_mut()),
+        };
+        // SAFETY: ABI contract (slot 1081); planes, rows and scratch checked
+        // above
+        check(unsafe {
+            f(
+                dp as *const _,
+                scp as *const _,
+                bdp,
+                bsp,
+                xqp as *const _,
+                xsp as *const _,
+                yp as *mut _,
+                ybpp,
+                pp as *mut _,
+                cp as *mut _,
+                in_dim as u32,
+                out_a as u32,
+                out_b as u32,
+                batch as u32,
+                split as u32,
+                self.stream_ptr(),
+            )
+        })
+    }
+
+    /// True when the pack carries slot 1079 (`q8_0_gemv_dp4a_rows`).
+    pub fn has_q8_0_gemv_dp4a_rows(&self) -> bool {
+        self.kernels.q8_0_gemv_dp4a_rows.is_some()
+    }
+
+    /// Slot 1079: the wide dp4a GEMM's rows (bit for bit) for 1..=8 rows of
+    /// int8 activations, read from global - the decode tick's narrow twin.
+    pub fn q8_0_gemv_dp4a_rows(
+        &self,
+        w: &RepackedQ8,
+        xq: &CudaSlice<i8>,
+        xs: &CudaSlice<f32>,
+        y: &mut CudaSlice<f32>,
+        batch: usize,
+    ) -> Result<(), GpuError> {
+        let f = self
+            .kernels
+            .q8_0_gemv_dp4a_rows
+            .ok_or(GpuError::MissingOp("q8_0_gemv_dp4a_rows"))?;
+        let (in_dim, out_dim) = (w.dims[0], w.dims[1]);
+        if batch > 8
+            || !in_dim.is_multiple_of(32)
+            || xq.len() < batch * in_dim
+            || y.len() < batch * out_dim
+        {
+            return Err(GpuError::Unsupported(format!(
+                "q8_0_gemv_dp4a_rows: {batch} rows of [{in_dim}, {out_dim}]"
+            )));
+        }
+        let (dp, _g1) = w.data.device_ptr(&self.stream);
+        let (scp, _g2) = w.scale.device_ptr(&self.stream);
+        let (xqp, _g3) = xq.device_ptr(&self.stream);
+        let (xsp, _g4) = xs.device_ptr(&self.stream);
+        let (yp, _g5) = y.device_ptr_mut(&self.stream);
+        // SAFETY: ABI contract (slot 1079); rows and planes checked above
+        check(unsafe {
+            f(
+                dp as *const _,
+                scp as *const _,
+                xqp as *const _,
+                xsp as *const _,
+                yp as *mut _,
+                in_dim as u32,
+                out_dim as u32,
+                batch as u32,
+                self.stream_ptr(),
+            )
+        })
+    }
+
     /// Batched embedding gather: `out[t] = table[tokens[t]]` (prefill embed).
     pub fn embed_gather_batch(
         &self,

@@ -68,6 +68,10 @@ impl Gemma4 {
     }
 }
 impl Generator for Gemma4 {
+    fn idle_upkeep(&mut self, quiet: std::time::Duration) {
+        // Keep the GPU from parking between requests (device/upkeep.rs).
+        self.device.idle_upkeep(quiet);
+    }
     fn reset(&mut self) {
         if let Some(d) = &mut self.diffusion {
             d.reset();

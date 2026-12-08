@@ -46,6 +46,7 @@ mod spec;
 mod spec_conf;
 mod spec_width;
 pub mod vision;
+mod vision_src;
 
 pub(crate) use ops::*;
 pub(crate) use rotation::{Rotation, rotate_opt};

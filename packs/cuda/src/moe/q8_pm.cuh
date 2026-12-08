@@ -210,12 +210,16 @@ __global__ void __launch_bounds__(256, 1) pd_q8pm_gate_up_kernel(
 }
 
 // down, grid (ceil(embd / 128), blocks): mmq_pipe over the expert's plane and
-// the block's contiguous rows, routed-weight partials out
+// the block's contiguous rows, routed-weight partials out. PT: the partials'
+// storage - f32, or f16 (slot 1073: half the bytes the down writes and the
+// fold reads back, the same value rounded at the store and saturated at
+// +-65504, as the hc state's f16 stores)
+template <typename PT>
 __global__ void __launch_bounds__(256, 1) pd_q8pm_down_kernel(
         const int8_t* __restrict__ dd, const __half* __restrict__ ds,
         const unsigned int* __restrict__ sorted_row, const unsigned int* __restrict__ sorted_slot,
         const unsigned int* __restrict__ block_expert, const float* __restrict__ topk_w,
-        const uint8_t* __restrict__ yo, float* __restrict__ part,
+        const uint8_t* __restrict__ yo, PT* __restrict__ part,
         uint32_t ff, uint32_t embd, uint32_t n_active, uint32_t rows_pad) {
 #if PD_MMA_OK
     const uint32_t blk = blockIdx.y;
@@ -331,7 +335,8 @@ __global__ void __launch_bounds__(256, 1) pd_q8pm_down_kernel(
                 const uint32_t c = j0 + joff + 2u * t + (q & 1u);
                 const unsigned int token = tok[c];
                 if (r >= embd || token == PD_MOE_PAD) continue;
-                part[((size_t)token * n_active + slt[c]) * embd + r] = wk[c] * acc[(j0 >> 3) + n][q];
+                PdH<PT>::st(part, ((size_t)token * n_active + slt[c]) * embd + r,
+                            wk[c] * acc[(j0 >> 3) + n][q]);
             }
         }
     }
@@ -380,6 +385,26 @@ int pd_q8_0_moe_gate_up_pm(const void* gate_data, const void* gate_scale, const 
     return pd_launch_status();
 }
 
+template <typename PT>
+static int pd_q8_0_moe_down_pm_go(const void* down_data, const void* down_scale,
+                                  const void* sorted_row, const void* sorted_slot,
+                                  const void* block_expert, const void* topk_w, const void* yo,
+                                  void* part, uint32_t ff, uint32_t embd, uint32_t n_active,
+                                  uint32_t n_blocks, void* stream) {
+    if (n_blocks == 0 || embd == 0) return 0;
+    if (ff & 127u) return cudaErrorInvalidValue;
+    static cudaError_t attr = cudaFuncSetAttribute(
+        (const void*)pd_q8pm_down_kernel<PT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        (int)PD_MMQ_PIPE_SMEM);
+    if (attr != cudaSuccess) return attr;
+    const dim3 grid((embd + 127u) / 128u, n_blocks);
+    pd_q8pm_down_kernel<PT><<<grid, 256, PD_MMQ_PIPE_SMEM, (cudaStream_t)stream>>>(
+        (const int8_t*)down_data, (const __half*)down_scale, (const unsigned int*)sorted_row,
+        (const unsigned int*)sorted_slot, (const unsigned int*)block_expert, (const float*)topk_w,
+        (const uint8_t*)yo, (PT*)part, ff, embd, n_active, n_blocks * PD_Q8PM_BM);
+    return pd_launch_status();
+}
+
 // down over the same blocks: yo from pd_q8_0_moe_gate_up_pm, part as
 // pd_q8_0_moe_down_mma's (fold with pd_moe_slot_combine). ff a multiple of 128.
 PD_EXPORT
@@ -387,16 +412,59 @@ int pd_q8_0_moe_down_pm(const void* down_data, const void* down_scale, const voi
                         const void* sorted_slot, const void* block_expert, const void* topk_w,
                         const void* yo, void* part, uint32_t ff, uint32_t embd, uint32_t n_active,
                         uint32_t n_blocks, void* stream) {
-    if (n_blocks == 0 || embd == 0) return 0;
-    if (ff & 127u) return cudaErrorInvalidValue;
-    static cudaError_t attr = cudaFuncSetAttribute(
-        (const void*)pd_q8pm_down_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-        (int)PD_MMQ_PIPE_SMEM);
-    if (attr != cudaSuccess) return attr;
-    const dim3 grid((embd + 127u) / 128u, n_blocks);
-    pd_q8pm_down_kernel<<<grid, 256, PD_MMQ_PIPE_SMEM, (cudaStream_t)stream>>>(
-        (const int8_t*)down_data, (const __half*)down_scale, (const unsigned int*)sorted_row,
-        (const unsigned int*)sorted_slot, (const unsigned int*)block_expert, (const float*)topk_w,
-        (const uint8_t*)yo, (float*)part, ff, embd, n_active, n_blocks * PD_Q8PM_BM);
+    return pd_q8_0_moe_down_pm_go<float>(down_data, down_scale, sorted_row, sorted_slot,
+                                         block_expert, topk_w, yo, part, ff, embd, n_active,
+                                         n_blocks, stream);
+}
+
+// slot 1073: the same down, f16 partials (fold with pd_moe_slot_combine_gated_h16)
+PD_EXPORT
+int pd_q8_0_moe_down_pm_h16(const void* down_data, const void* down_scale,
+                            const void* sorted_row, const void* sorted_slot,
+                            const void* block_expert, const void* topk_w, const void* yo,
+                            void* part, uint32_t ff, uint32_t embd, uint32_t n_active,
+                            uint32_t n_blocks, void* stream) {
+    return pd_q8_0_moe_down_pm_go<__half>(down_data, down_scale, sorted_row, sorted_slot,
+                                          block_expert, topk_w, yo, part, ff, embd, n_active,
+                                          n_blocks, stream);
+}
+
+// slot 1074: the MoE layer's whole tail in one pass over f16 partials -
+// out[t] = (sum of t's n_active partials, f32, fixed slot order) + x[t] *
+// sigmoid(s[t * srs]): pd_moe_slot_combine_init over the widened partials,
+// then pd_q4x_add_gated_row's shared-expert add, bit for bit (the same
+// expressions), without the f32 partials, the combined row's store and its
+// re-read. embd % 4 == 0.
+__global__ void pd_moe_slot_combine_gated_h16_kernel(
+    const uint2* __restrict__ part, const float4* __restrict__ x, const float* __restrict__ s,
+    uint32_t srs, float4* __restrict__ out, uint32_t embd4, uint32_t n_active, uint32_t rows) {
+    PD_PDL_ARM();
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t)rows * embd4) return;
+    const size_t t = i / embd4, r = i % embd4;
+    float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+    for (uint32_t k = 0; k < n_active; ++k) {
+        const uint2 pk = part[((size_t)t * n_active + k) * embd4 + r];
+        const float2 lo = __half22float2(*reinterpret_cast<const __half2*>(&pk.x));
+        const float2 hi = __half22float2(*reinterpret_cast<const __half2*>(&pk.y));
+        acc.x += lo.x; acc.y += lo.y; acc.z += hi.x; acc.w += hi.y;
+    }
+    const float sg = pd_q4x_sig(s[t * srs]);
+    const float4 xv = x[i];
+    acc.x += xv.x * sg; acc.y += xv.y * sg; acc.z += xv.z * sg; acc.w += xv.w * sg;
+    out[i] = acc;
+}
+
+PD_EXPORT
+int pd_moe_slot_combine_gated_h16(const void* part, const void* x, const void* s, uint32_t srs,
+                                  void* out, uint32_t embd, uint32_t n_active, uint32_t rows,
+                                  void* stream) {
+    if (rows == 0 || embd == 0) return 0;
+    if (embd & 3u) return cudaErrorInvalidValue;
+    const size_t total = (size_t)rows * (embd >> 2);
+    const uint32_t blocks = (uint32_t)((total + 255u) / 256u);
+    pd_moe_slot_combine_gated_h16_kernel<<<blocks, 256, 0, (cudaStream_t)stream>>>(
+        (const uint2*)part, (const float4*)x, (const float*)s, srs, (float4*)out, embd >> 2,
+        n_active, rows);
     return pd_launch_status();
 }

@@ -4763,6 +4763,68 @@ struct KernelTableV1 {
     int (*f8g_moe_down)(const void*, const void*, const void*, const void*, const void*, const void*,
                         const void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void*);
     int (*bf16_gemv_mrow_exact_f32)(const void*, const void*, void*, uint32_t, uint32_t, uint32_t, void*);
+    int (*q4x_gdn_inpass)(const void*, const void*, const void*, const void*, const void*, void*, void*,
+                          void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                          uint32_t, void*);
+    int (*gated_delta_recurrent_seg_gp)(const void*, const void*, const void*, const void*, void*, void*,
+                                        uint32_t, uint32_t, uint32_t, void*);
+    // 1062-1072: the hc state passes over an f16 state (a prompt walk's), each
+    // its f32 slot's arguments; 1065 the embedding broadcast, 1066 h += x,
+    // 1072 the state widened into f32
+    int (*q4x_group_norm_1p_h16)(const void*, const void*, void*, void*, uint32_t, uint32_t, uint32_t,
+                                 float, void*);
+    int (*q4x_hc_inject_rn_h16)(const void*, const void*, const void*, void*, uint32_t, uint32_t,
+                                uint32_t, uint32_t, void*);
+    int (*q4x_hc_combine_h16)(void*, const void*, const void*, uint32_t, uint32_t, uint32_t, void*);
+    int (*q4x_hc_bcast_h16)(const void*, void*, uint32_t, uint32_t, uint32_t, void*);
+    int (*q4x_hc_add_h16)(void*, const void*, uint64_t, void*);
+    int (*q4x_combine_norm_h16)(void*, const void*, const void*, const void*, void*, uint32_t, uint32_t,
+                                uint32_t, float, void*, void*);
+    int (*q4x_combine_norm_q8mmq_h16)(void*, const void*, const void*, const void*, void*, void*, void*,
+                                      uint32_t, uint32_t, uint32_t, float, uint32_t, void*);
+    int (*q4x_combine_norm_q8mmq_ns_h16)(void*, const void*, const void*, const void*, void*, void*,
+                                         uint32_t, uint32_t, uint32_t, float, uint32_t, void*);
+    int (*q4x_combine_norm_q8mmq_nsi_h16)(void*, const void*, const void*, const void*, void*, void*,
+                                          const void*, void*, void*, uint32_t, uint32_t, uint32_t, float,
+                                          uint32_t, void*);
+    int (*q8_0_gemm_mmq_pipe_hcmix_rn_h16)(const void*, const void*, const void*, const void*,
+                                           const void*, void*, uint32_t, uint32_t, uint32_t, void*);
+    int (*q4x_hc_widen_h16)(const void*, void*, uint64_t, void*);
+    // 1073 q8_0_moe_down_pm with f16 partials; 1074 the MoE tail over them
+    // (slot combine + the shared expert's gated add, one pass)
+    int (*q8_0_moe_down_pm_h16)(const void*, const void*, const void*, const void*, const void*, const void*, const void*,
+                            void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+    int (*moe_slot_combine_gated_h16)(const void*, const void*, const void*, uint32_t, void*, uint32_t,
+                                      uint32_t, uint32_t, void*);
+    // 1075 the GDN gated norm into the out projection's mmq rows; 1076 the
+    // attention output's sigmoid gate into the o projection's
+    int (*q4x_gdn_gated_norm_q8mmq)(const void*, const void*, const void*, void*, uint32_t, uint32_t,
+                                    uint32_t, float, void*);
+    int (*q4x_mul_sigmoid_q8mmq)(const void*, const void*, void*, uint32_t, uint32_t, void*);
+    // 1077 slot 1060 over a runs walk; 1078 slot 1061 over a runs walk with
+    // in-walk checkpoint stores
+    int (*q4x_gdn_inpass_runs)(const void*, const void*, const void*, const void*, const void*,
+                               const void*, uint32_t, const void*, const void*, void*, void*, void*,
+                               void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                               uint32_t, void*);
+    int (*gated_delta_recurrent_seg_gp_runs)(const void*, const void*, const void*, const void*,
+                                             void*, void*, const void*, const void*, const void*,
+                                             uint32_t, uint32_t, uint32_t, const void*,
+                                             const void*, void*, uint64_t, uint64_t, void*);
+    // 1079 the wide dp4a GEMM's per-row arithmetic for 1..8 rows
+    int (*q8_0_gemv_dp4a_rows)(const void*, const void*, const void*, const void*, void*, uint32_t,
+                               uint32_t, uint32_t, void*);
+    // 1080 slot 599's walk with the state held in registers (never stored)
+    int (*gated_delta_recurrent_runs_slots_hold)(const void*, const void*, const void*,
+                                                 const void*, const void*, void*, void*,
+                                                 const void*, const void*, const void*,
+                                                 const void*, const void*, float, uint32_t,
+                                                 uint32_t, uint32_t, void*);
+    // 1081 the int8 decode class's split-K form for narrow planes, an optional
+    // second plane of the same K in the same launch
+    int (*q8_0_gemv_dp4a_sk)(const void*, const void*, const void*, const void*, const void*,
+                             const void*, void*, void*, void*, void*, uint32_t, uint32_t,
+                             uint32_t, uint32_t, uint32_t, void*);
 };
 
 } // extern "C"

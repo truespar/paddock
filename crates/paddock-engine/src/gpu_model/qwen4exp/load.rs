@@ -316,6 +316,7 @@ pub(crate) fn hc_weights(
             down_p42,
             up_p42,
             inject: None,
+            inject_q8: None,
         });
     }
     Ok(HcW {
@@ -333,6 +334,7 @@ pub(crate) fn hc_weights(
         } else {
             None
         },
+        inject_q8: None,
     })
 }
 

@@ -1,4 +1,5 @@
 #include <cuda_bf16.h>
+#include <type_traits>
 // qwen4exp.cuh - Qwen3.8-Flash-Next (`qwen4_exp`) new-math kernels.
 // Textually-included segment of the single pack translation unit.
 // Not standalone-compilable: include order is defined by ../pack.cu.
@@ -25,13 +26,75 @@ __device__ __forceinline__ float pd_q4x_sig(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
 
+// The hyper-connection state's storage, HT: f32, or f16 on a prompt walk -
+// the state's bytes are most of what the hc passes move (each sublayer reads
+// it, writes it and reads it again). f16, not bf16: the state peaks at a few
+// hundred on Qwen4-35B-A3B (p99.99 ~26) against f16's 65504, and the three
+// extra mantissa bits are the difference that shows - a bf16 state moved the
+// step-0 top-5 logprobs ~15% further from an f32 reference on the official
+// weights. Math stays f32; a store rounds to nearest even and SATURATES at
+// +-65504 (an outlier past the measured range clips instead of turning the
+// walk into inf / NaN), and a pass that computes on what it stores takes the
+// stored value (`round*`), so its statistics are of the state as stored. The f32 members are the plain
+// loads and stores (identity rounding): an f32 kernel compiles as it did.
+// Element indices; a 4-wide access starts at a multiple of 4.
+template <typename HT>
+struct PdH;
+template <>
+struct PdH<float> {
+    static __device__ __forceinline__ float ld(const float* p, size_t i) { return p[i]; }
+    static __device__ __forceinline__ void st(float* p, size_t i, float v) { p[i] = v; }
+    static __device__ __forceinline__ float4 ld4(const float* p, size_t i) {
+        return *reinterpret_cast<const float4*>(p + i);
+    }
+    static __device__ __forceinline__ void st4(float* p, size_t i, float4 v) {
+        *reinterpret_cast<float4*>(p + i) = v;
+    }
+    static __device__ __forceinline__ float round(float v) { return v; }
+    static __device__ __forceinline__ float4 round4(float4 v) { return v; }
+};
+__device__ __forceinline__ float pd_q4x_sat16(float v) {
+    return fminf(fmaxf(v, -65504.0f), 65504.0f);
+}
+template <>
+struct PdH<__half> {
+    static __device__ __forceinline__ float ld(const __half* p, size_t i) {
+        return __half2float(p[i]);
+    }
+    static __device__ __forceinline__ void st(__half* p, size_t i, float v) {
+        p[i] = __float2half_rn(pd_q4x_sat16(v));
+    }
+    static __device__ __forceinline__ float4 ld4(const __half* p, size_t i) {
+        const uint2 u = *reinterpret_cast<const uint2*>(p + i);
+        const float2 a = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
+        const float2 b = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
+        return make_float4(a.x, a.y, b.x, b.y);
+    }
+    static __device__ __forceinline__ void st4(__half* p, size_t i, float4 v) {
+        const __half2 a = __floats2half2_rn(pd_q4x_sat16(v.x), pd_q4x_sat16(v.y));
+        const __half2 b = __floats2half2_rn(pd_q4x_sat16(v.z), pd_q4x_sat16(v.w));
+        uint2 u;
+        u.x = *reinterpret_cast<const uint32_t*>(&a);
+        u.y = *reinterpret_cast<const uint32_t*>(&b);
+        *reinterpret_cast<uint2*>(p + i) = u;
+    }
+    static __device__ __forceinline__ float round(float v) {
+        return __half2float(__float2half_rn(pd_q4x_sat16(v)));
+    }
+    static __device__ __forceinline__ float4 round4(float4 v) {
+        return make_float4(round(v.x), round(v.y), round(v.z), round(v.w));
+    }
+};
+
 // ---------------------------------------------------------------- group norm
 
 // Grouped Gemma RMSNorm, (1+w) affine in the FMA form vLLM's kernel uses:
 // each of `groups` equal slices of a row is normalized by its own RMS, then
 // `y = xn + xn*w` with w spanning the full row width.
 // grid.x = groups, grid.y = rows; block must be 256 (power-of-2 tree).
-__global__ void pd_q4x_group_norm_1p_kernel(const float* __restrict__ x,
+// XT: the input's storage (the hc state's, see PdH).
+template <typename XT = float>
+__global__ void pd_q4x_group_norm_1p_kernel(const XT* __restrict__ x,
                                             const float* __restrict__ w,
                                             float* __restrict__ out,
                                             __nv_bfloat16* __restrict__ out16,
@@ -51,7 +114,7 @@ __global__ void pd_q4x_group_norm_1p_kernel(const float* __restrict__ x,
     __shared__ float s_inv;
     const uint32_t g = blockIdx.x, r = blockIdx.y;
     const size_t base = (size_t)r * groups * gd + (size_t)g * gd;
-    const float* xb = x + base;
+    const XT* xb = x + base;
     float* ob = out + base;
     __nv_bfloat16* ob16 = out16 ? out16 + base : nullptr;
     const float* wb = w + (size_t)g * gd;
@@ -62,13 +125,15 @@ __global__ void pd_q4x_group_norm_1p_kernel(const float* __restrict__ x,
     float acc = 0.0f;
     if (vec) {
         const uint32_t n4 = gd >> 2;
-        const float4* x4 = reinterpret_cast<const float4*>(xb);
         for (uint32_t i = tid; i < n4; i += nth) {
-            const float4 v = x4[i];
+            const float4 v = PdH<XT>::ld4(xb, (size_t)i * 4u);
             acc += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
         }
     } else {
-        for (uint32_t i = tid; i < gd; i += nth) acc += xb[i] * xb[i];
+        for (uint32_t i = tid; i < gd; i += nth) {
+            const float v = PdH<XT>::ld(xb, i);
+            acc += v * v;
+        }
     }
     for (uint32_t s = 16; s > 0; s >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, s);
     if (lane == 0) wsum[warp] = acc;
@@ -83,11 +148,10 @@ __global__ void pd_q4x_group_norm_1p_kernel(const float* __restrict__ x,
     const float inv = s_inv;
     if (vec) {
         const uint32_t n4 = gd >> 2;
-        const float4* x4 = reinterpret_cast<const float4*>(xb);
         const float4* w4 = reinterpret_cast<const float4*>(wb);
         float4* o4 = reinterpret_cast<float4*>(ob);
         for (uint32_t i = tid; i < n4; i += nth) {
-            const float4 v = x4[i];
+            const float4 v = PdH<XT>::ld4(xb, (size_t)i * 4u);
             const float4 wv = w4[i];
             float4 o;
             o.x = v.x * inv + (v.x * inv) * wv.x;
@@ -108,7 +172,7 @@ __global__ void pd_q4x_group_norm_1p_kernel(const float* __restrict__ x,
         }
     } else {
         for (uint32_t i = tid; i < gd; i += nth) {
-            const float xn = xb[i] * inv;
+            const float xn = PdH<XT>::ld(xb, i) * inv;
             const float o = xn + xn * wb[i];
             ob[i] = o;
             if (ob16) ob16[i] = __float2bfloat16(o);
@@ -123,9 +187,22 @@ int pd_q4x_group_norm_1p(const void* x, const void* w, void* out, void* out16,
     if (rows == 0 || groups == 0 || gd == 0) return 0;
     dim3 grid(groups, rows);
     // 256 threads = 8 warps, matching the wsum[8] cross-warp slab above
-    pd_q4x_group_norm_1p_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(
+    pd_q4x_group_norm_1p_kernel<float><<<grid, 256, 0, (cudaStream_t)stream>>>(
         (const float*)x, (const float*)w, (float*)out, (__nv_bfloat16*)out16,
         groups, gd, eps);
+    return pd_launch_status();
+}
+
+// slot 1062: the same norm over an f16 hc state (PdH)
+PD_EXPORT
+int pd_q4x_group_norm_1p_h16(const void* x, const void* w, void* out, void* out16,
+                             uint32_t rows, uint32_t groups, uint32_t gd, float eps,
+                             void* stream) {
+    if (rows == 0 || groups == 0 || gd == 0) return 0;
+    if (gd & 3u) return -1;
+    pd_q4x_group_norm_1p_kernel<__half><<<dim3(groups, rows), 256, 0, (cudaStream_t)stream>>>(
+        (const __half*)x, (const float*)w, (float*)out, (__nv_bfloat16*)out16, groups, gd,
+        eps);
     return pd_launch_status();
 }
 
@@ -174,8 +251,8 @@ int pd_q4x_hc_mix(const void* xn, const void* gate, void* out, void* out16,
 // instead of storing the [rows][hc * hidden] state. Byte-identical to the
 // matvec over the stored state at the same BT (the launcher mirrors that
 // election). dims = hidden | hc << 16 | out_dim << 24.
-template <uint32_t BT>
-__global__ void pd_q4x_hc_inject_rn_kernel(const float* __restrict__ w, const float* __restrict__ h,
+template <uint32_t BT, typename HT = float>
+__global__ void pd_q4x_hc_inject_rn_kernel(const float* __restrict__ w, const HT* __restrict__ h,
                                            const float* __restrict__ aux, float* __restrict__ out,
                                            uint32_t dims, uint32_t batch) {
     PD_PDL_ARM();
@@ -194,7 +271,7 @@ __global__ void pd_q4x_hc_inject_rn_kernel(const float* __restrict__ w, const fl
         #pragma unroll
         for (uint32_t b = 0; b < BT; ++b) {
             if (t0 + b < batch) {
-                const float v = h[(size_t)(t0 + b) * in_dim + i];
+                const float v = PdH<HT>::ld(h, (size_t)(t0 + b) * in_dim + i);
                 const float inv = nscale[(size_t)(t0 + b) * hc + s];
                 const float xv = v * inv + (v * inv) * nw;
                 acc[b] += wv * xv;
@@ -222,9 +299,10 @@ __global__ void pd_q4x_hc_inject_rn_kernel(const float* __restrict__ w, const fl
     }
 }
 
-PD_EXPORT
-int pd_q4x_hc_inject_rn(const void* w, const void* h, const void* aux, void* out, uint32_t hidden,
-                        uint32_t hc, uint32_t out_dim, uint32_t batch, void* stream) {
+template <typename HT>
+static int pd_q4x_hc_inject_rn_go(const void* w, const void* h, const void* aux, void* out,
+                                  uint32_t hidden, uint32_t hc, uint32_t out_dim, uint32_t batch,
+                                  void* stream) {
     if (out_dim == 0 || batch == 0) return 0;
     if (hidden > 0xFFFFu || hc == 0 || hc > 0xFFu || out_dim > 0xFFu) return cudaErrorInvalidValue;
     // pd_matvec_f32_batch's own BT election (and its dev pin), so the rebuilt
@@ -239,28 +317,44 @@ int pd_q4x_hc_inject_rn(const void* w, const void* h, const void* aux, void* out
     cudaStream_t st = (cudaStream_t)stream;
     switch (bt) {
     case 16u:
-        pd_pdl_go(pd_q4x_hc_inject_rn_kernel<16u>, grid, 256, 0u, st, (const float*)w, (const float*)h,
-                  (const float*)aux, (float*)out, dims, batch);
+        pd_pdl_go(pd_q4x_hc_inject_rn_kernel<16u, HT>, grid, 256, 0u, st, (const float*)w,
+                  (const HT*)h, (const float*)aux, (float*)out, dims, batch);
         break;
     case 8u:
-        pd_pdl_go(pd_q4x_hc_inject_rn_kernel<8u>, grid, 256, 0u, st, (const float*)w, (const float*)h,
-                  (const float*)aux, (float*)out, dims, batch);
+        pd_pdl_go(pd_q4x_hc_inject_rn_kernel<8u, HT>, grid, 256, 0u, st, (const float*)w,
+                  (const HT*)h, (const float*)aux, (float*)out, dims, batch);
         break;
     case 4u:
-        pd_pdl_go(pd_q4x_hc_inject_rn_kernel<4u>, grid, 256, 0u, st, (const float*)w, (const float*)h,
-                  (const float*)aux, (float*)out, dims, batch);
+        pd_pdl_go(pd_q4x_hc_inject_rn_kernel<4u, HT>, grid, 256, 0u, st, (const float*)w,
+                  (const HT*)h, (const float*)aux, (float*)out, dims, batch);
         break;
     default:
-        pd_pdl_go(pd_q4x_hc_inject_rn_kernel<2u>, grid, 256, 0u, st, (const float*)w, (const float*)h,
-                  (const float*)aux, (float*)out, dims, batch);
+        pd_pdl_go(pd_q4x_hc_inject_rn_kernel<2u, HT>, grid, 256, 0u, st, (const float*)w,
+                  (const HT*)h, (const float*)aux, (float*)out, dims, batch);
         break;
     }
     return pd_launch_status();
 }
 
+PD_EXPORT
+int pd_q4x_hc_inject_rn(const void* w, const void* h, const void* aux, void* out, uint32_t hidden,
+                        uint32_t hc, uint32_t out_dim, uint32_t batch, void* stream) {
+    return pd_q4x_hc_inject_rn_go<float>(w, h, aux, out, hidden, hc, out_dim, batch, stream);
+}
+
+// slot 1063: the same over an f16 hc state
+PD_EXPORT
+int pd_q4x_hc_inject_rn_h16(const void* w, const void* h, const void* aux, void* out,
+                            uint32_t hidden, uint32_t hc, uint32_t out_dim, uint32_t batch,
+                            void* stream) {
+    return pd_q4x_hc_inject_rn_go<__half>(w, h, aux, out, hidden, hc, out_dim, batch,
+                                                 stream);
+}
+
 // H[s,:] += block_out * 2*sigmoid(inj[s]/hc)  - the combine half of the
 // hyper-connection residual. grid.x = ceil(hidden/256), grid.y = hc, grid.z = rows.
-__global__ void pd_q4x_hc_combine_kernel(float* __restrict__ h,
+template <typename HT = float>
+__global__ void pd_q4x_hc_combine_kernel(HT* __restrict__ h,
                                          const float* __restrict__ block_out,
                                          const float* __restrict__ inj,
                                          uint32_t hc, uint32_t hidden) {
@@ -268,8 +362,12 @@ __global__ void pd_q4x_hc_combine_kernel(float* __restrict__ h,
     if (d >= hidden) return;
     const uint32_t s = blockIdx.y, r = blockIdx.z;
     const float wgt = 2.0f * pd_q4x_sig(inj[(size_t)r * hc + s] / (float)hc);
-    h[(size_t)r * hc * hidden + (size_t)s * hidden + d] +=
-        block_out[(size_t)r * hidden + d] * wgt;
+    const size_t i = (size_t)r * hc * hidden + (size_t)s * hidden + d;
+    if constexpr (std::is_same<HT, float>::value) {
+        h[i] += block_out[(size_t)r * hidden + d] * wgt;
+    } else {
+        PdH<HT>::st(h, i, PdH<HT>::ld(h, i) + block_out[(size_t)r * hidden + d] * wgt);
+    }
 }
 
 PD_EXPORT
@@ -277,8 +375,71 @@ int pd_q4x_hc_combine(void* h, const void* block_out, const void* inj,
                       uint32_t rows, uint32_t hc, uint32_t hidden, void* stream) {
     if (rows == 0 || hc == 0 || hidden == 0) return 0;
     dim3 grid((hidden + 255) / 256, hc, rows);
-    pd_q4x_hc_combine_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(
+    pd_q4x_hc_combine_kernel<float><<<grid, 256, 0, (cudaStream_t)stream>>>(
         (float*)h, (const float*)block_out, (const float*)inj, hc, hidden);
+    return pd_launch_status();
+}
+
+// slot 1064: the same over an f16 hc state
+PD_EXPORT
+int pd_q4x_hc_combine_h16(void* h, const void* block_out, const void* inj,
+                          uint32_t rows, uint32_t hc, uint32_t hidden, void* stream) {
+    if (rows == 0 || hc == 0 || hidden == 0) return 0;
+    dim3 grid((hidden + 255) / 256, hc, rows);
+    pd_q4x_hc_combine_kernel<__half><<<grid, 256, 0, (cudaStream_t)stream>>>(
+        (__half*)h, (const float*)block_out, (const float*)inj, hc, hidden);
+    return pd_launch_status();
+}
+
+// slot 1065: x [rows][hidden] f32 into every stream of an f16 hc state
+// [rows][hc][hidden] (the embedding's broadcast at a walk's start).
+__global__ void pd_q4x_hc_bcast_h16_kernel(const float* __restrict__ x, __half* __restrict__ h,
+                                           uint32_t hc, uint32_t hidden) {
+    const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    if (d >= hidden) return;
+    const uint32_t r = blockIdx.y;
+    const float v = x[(size_t)r * hidden + d];
+    for (uint32_t s = 0; s < hc; ++s) PdH<__half>::st(h, ((size_t)r * hc + s) * hidden + d, v);
+}
+
+PD_EXPORT
+int pd_q4x_hc_bcast_h16(const void* x, void* h, uint32_t rows, uint32_t hc, uint32_t hidden,
+                        void* stream) {
+    if (rows == 0 || hc == 0 || hidden == 0) return 0;
+    pd_q4x_hc_bcast_h16_kernel<<<dim3((hidden + 255) / 256, rows), 256, 0, (cudaStream_t)stream>>>(
+        (const float*)x, (__half*)h, hc, hidden);
+    return pd_launch_status();
+}
+
+// slot 1066: h[i] += x[i], f32 x into an f16 hc state (the PLE layer's adds)
+__global__ void pd_q4x_hc_add_h16_kernel(__half* __restrict__ h, const float* __restrict__ x,
+                                         size_t n) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    PdH<__half>::st(h, i, PdH<__half>::ld(h, i) + x[i]);
+}
+
+PD_EXPORT
+int pd_q4x_hc_add_h16(void* h, const void* x, uint64_t n, void* stream) {
+    if (n == 0) return 0;
+    pd_q4x_hc_add_h16_kernel<<<(unsigned)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+        (__half*)h, (const float*)x, (size_t)n);
+    return pd_launch_status();
+}
+
+// slot 1072: n values of an f16 hc state widened into f32 (the MTP head's
+// seed rows out of a prompt walk; exact)
+__global__ void pd_q4x_hc_widen_h16_kernel(const __half* __restrict__ h, float* __restrict__ out,
+                                           size_t n) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out[i] = __half2float(h[i]);
+}
+
+PD_EXPORT
+int pd_q4x_hc_widen_h16(const void* h, void* out, uint64_t n, void* stream) {
+    if (n == 0) return 0;
+    pd_q4x_hc_widen_h16_kernel<<<(unsigned)((n + 255) / 256), 256, 0, (cudaStream_t)stream>>>(
+        (const __half*)h, (float*)out, (size_t)n);
     return pd_launch_status();
 }
 
@@ -558,6 +719,112 @@ int pd_q4x_gdn_gated_norm(const void* x, const void* z, const void* w, void* out
     return pd_launch_status();
 }
 
+// The per-32 int8 record pd_quantize_q8_mmq writes, for one thread's value
+// inside a warp that holds one 32-value block: the same max (exact in any
+// order), scale, reciprocal and rounding - so a pass that ends in this emits
+// the bytes quantizing its f32 output afterwards would have. `blk` is the
+// row's 144 B record of the 128-chunk, `j` the value's index in it.
+__device__ __forceinline__ void pd_q4x_q8mmq_store1(uint8_t* __restrict__ blk, float v, uint32_t j) {
+    float a = fabsf(v);
+    #pragma unroll
+    for (uint32_t m = 16; m > 0; m >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, m));
+    const float scl = a * (1.0f / 127.0f);
+    const float inv = scl > 0.0f ? 1.0f / scl : 0.0f;
+    const int qi = __float2int_rn(v * inv);
+    blk[16u + j] = (uint8_t)(char)(qi < -127 ? -127 : (qi > 127 ? 127 : qi));
+    if ((j & 31u) == 0u) ((float*)blk)[j >> 5] = scl;
+}
+
+// slot 1075: pd_q4x_gdn_gated_norm straight into the out projection's mmq
+// rows - each (token, value head) row of d = 128 IS one 128-chunk of the
+// [tokens][hv * 128] activation, so the norm's block quantizes its own chunk
+// and the f32 plane never lands (it was written, then read back by the
+// quantize). The norm and the gate are pd_q4x_gdn_gated_norm's expressions;
+// rows past n_tok zero-fill (the quantize's padded columns). grid = (hv,
+// tokens padded to 128), block 128.
+__global__ void pd_q4x_gdn_gated_norm_q8mmq_kernel(const float* __restrict__ x,
+                                                   const float* __restrict__ z,
+                                                   const float* __restrict__ w,
+                                                   uint8_t* __restrict__ yq,
+                                                   uint32_t n_tok, uint32_t hv, float eps) {
+    constexpr uint32_t d = 128u;
+    __shared__ float sh[d];
+    const uint32_t hd = blockIdx.x, t = blockIdx.y, j = threadIdx.x;
+    uint8_t* blk = yq + ((size_t)hd * gridDim.y + t) * 144u;
+    if (t >= n_tok) {
+        blk[16u + j] = 0u;
+        if (j < 4u) ((float*)blk)[j] = 0.0f;
+        return;
+    }
+    const size_t off = ((size_t)t * hv + hd) * d;
+    const float xj = x[off + j];
+    sh[j] = xj * xj;
+    __syncthreads();
+    for (uint32_t s = d >> 1; s > 0; s >>= 1) {
+        if (j < s) sh[j] += sh[j + s];
+        __syncthreads();
+    }
+    const float inv = 1.0f / sqrtf(sh[0] / (float)d + eps);
+    const float o = w[j] * (xj * inv) * pd_q4x_sig(z[off + j]);
+    pd_q4x_q8mmq_store1(blk, o, j);
+}
+
+PD_EXPORT
+int pd_q4x_gdn_gated_norm_q8mmq(const void* x, const void* z, const void* w, void* yq,
+                                uint32_t n_tok, uint32_t hv, uint32_t d, float eps, void* stream) {
+    if (n_tok == 0 || hv == 0) return 0;
+    if (d != 128u) return cudaErrorInvalidValue;
+    const dim3 grid(hv, (n_tok + 127u) & ~127u);
+    pd_q4x_gdn_gated_norm_q8mmq_kernel<<<grid, 128, 0, (cudaStream_t)stream>>>(
+        (const float*)x, (const float*)z, (const float*)w, (uint8_t*)yq, n_tok, hv, eps);
+    return pd_launch_status();
+}
+
+// slot 1076: the attention output's sigmoid gate (pd_mul_sigmoid's
+// expression) straight into the o projection's mmq rows - pd_quantize_q8_mmq
+// over x * sigmoid(gate), without the gated plane's store and re-read. grid =
+// (in_dim / 128, rows padded to 128), block 32 (4 values a lane).
+__global__ void pd_q4x_mul_sigmoid_q8mmq_kernel(const float* __restrict__ x,
+                                                const float* __restrict__ gate,
+                                                uint8_t* __restrict__ yq,
+                                                uint32_t in_dim, uint32_t batch) {
+    const uint32_t chunk = blockIdx.x, col = blockIdx.y, lane = threadIdx.x;
+    uint8_t* blk = yq + ((size_t)chunk * gridDim.y + col) * 144u;
+    const uint32_t k0 = chunk * 128u + lane * 4u;
+    float v[4] = {};
+    if (col < batch) {
+        #pragma unroll
+        for (uint32_t j = 0; j < 4u; ++j)
+            if (k0 + j < in_dim) {
+                const size_t i = (size_t)col * in_dim + k0 + j;
+                v[j] = x[i] * (1.0f / (1.0f + expf(-gate[i])));
+            }
+    }
+    float a = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+    #pragma unroll
+    for (uint32_t s = 4; s > 0; s >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, s));
+    const float scl = a * (1.0f / 127.0f);
+    const float inv = scl > 0.0f ? 1.0f / scl : 0.0f;
+    char4 q;
+    int qi;
+    qi = __float2int_rn(v[0] * inv); q.x = (char)(qi < -127 ? -127 : (qi > 127 ? 127 : qi));
+    qi = __float2int_rn(v[1] * inv); q.y = (char)(qi < -127 ? -127 : (qi > 127 ? 127 : qi));
+    qi = __float2int_rn(v[2] * inv); q.z = (char)(qi < -127 ? -127 : (qi > 127 ? 127 : qi));
+    qi = __float2int_rn(v[3] * inv); q.w = (char)(qi < -127 ? -127 : (qi > 127 ? 127 : qi));
+    ((char4*)(blk + 16u))[lane] = q;
+    if ((lane & 7u) == 0u) ((float*)blk)[lane >> 3] = scl;
+}
+
+PD_EXPORT
+int pd_q4x_mul_sigmoid_q8mmq(const void* x, const void* gate, void* yq, uint32_t in_dim,
+                             uint32_t batch, void* stream) {
+    if (in_dim == 0 || batch == 0) return 0;
+    const dim3 grid((in_dim + 127u) / 128u, (batch + 127u) & ~127u);
+    pd_q4x_mul_sigmoid_q8mmq_kernel<<<grid, 32, 0, (cudaStream_t)stream>>>(
+        (const float*)x, (const float*)gate, (uint8_t*)yq, in_dim, batch);
+    return pd_launch_status();
+}
+
 // Split the GDN conv output [rows, 2*hk*kd + hv*vd] into q, k (widened from
 // hk key heads to hv value heads) and v, RAW - pd_gated_delta_recurrent does
 // the L2 norm and the 1/sqrt(D) scale itself (deltanet/core.cuh:217-230).
@@ -616,6 +883,167 @@ int pd_q4x_gdn_split_widen_tiled(const void* conv, void* q, void* k, void* v,
     pd_q4x_gdn_split_widen_kernel<true><<<grid, 256, 0, (cudaStream_t)stream>>>(
         (const float*)conv, (float*)q, (float*)k, (float*)v,
         k_heads, v_heads, k_dim, v_dim);
+    return pd_launch_status();
+}
+
+// slot 1060: the GDN prefill input pass in one - the causal conv1d + SiLU
+// over the walk's qkv rows, the split into q / k widened to the value heads
+// and v, and the segment walk's per-(token, value head) record
+// {exp(g), beta, rn_q / sqrt(D), rn_k} (slot 1061 walks off it). Bit for bit
+// the chain it replaces - pd_causal_conv1d_silu (and, for a span that
+// continues a sequence, its recompute of the first k-1 rows over
+// [window ; rows]), pd_q4x_gdn_split_widen and the segment walk's prep pass:
+// the same taps ascending into one `acc += w * x`, the same SiLU, the same
+// 128-thread smem tree for both norms. The chain moved the qkv plane through
+// three passes (conv out, the widened split, the prep's re-read of q / k);
+// this reads it once and writes the walk's operands.
+// grid (k_heads, rows), 128 threads (k_dim = v_dim = 128): a block owns one
+// key head's q and k channels and the v channels of the value heads it
+// serves (TILED: vh % hk == kh, the GGUF order; else vh / (hv / hk) == kh).
+// `win`: the k-1 pre-conv rows before the span, oldest first, or null for a
+// fresh one (zero left padding).
+// One block's row: `t` indexes the span's rows of `qkv` (the conv taps) and
+// `to` the walk row the outputs land on - slot 1060 has the two equal, slot
+// 1077 a run's local row and its walk row. The same expressions either way.
+template <bool TILED>
+__device__ __forceinline__ void pd_q4x_gdn_inpass_row(
+    const float* __restrict__ qkv, const float* __restrict__ w, const float* __restrict__ win,
+    const float* __restrict__ g, const float* __restrict__ beta, float* __restrict__ q,
+    float* __restrict__ k, float* __restrict__ v, float* __restrict__ gp, uint32_t taps,
+    uint32_t hk, uint32_t hv, uint32_t t, uint32_t to) {
+    constexpr uint32_t D = 128u;
+    const uint32_t kh = blockIdx.x, j = threadIdx.x;
+    const uint32_t kdim = hk * D, R = 2u * kdim + hv * D;
+    const uint32_t km1 = taps - 1u;
+    __shared__ float q_sh[D], k_sh[D];
+    // one channel's conv + SiLU at row t: causal_conv1d_silu's expression
+    // (and its recompute over [window ; rows] where the span continues). The
+    // operand is selected first and fed to ONE explicit fma - the reference's
+    // contracted `acc += w * x`; two branches each with their own `+=` were
+    // merged into an unfused multiply and add (an ulp off on every row).
+    auto conv = [&](uint32_t c) {
+        float acc = 0.0f;
+        for (uint32_t kk = 0; kk < taps; ++kk) {
+            const int64_t ti = (int64_t)t - (int64_t)km1 + (int64_t)kk;
+            const float* src = ti >= 0 ? qkv + (size_t)ti * R
+                               : win != nullptr ? win + (size_t)(ti + (int64_t)km1) * R
+                                                : nullptr;
+            if (src != nullptr) acc = __fmaf_rn(w[(size_t)c * taps + kk], src[c], acc);
+        }
+        return acc / (1.0f + expf(-acc));
+    };
+    const float qj = conv(kh * D + j);
+    const float kj = conv(kdim + kh * D + j);
+    // the prep pass's tree, once for the value heads sharing the key head
+    q_sh[j] = qj * qj;
+    k_sh[j] = kj * kj;
+    __syncthreads();
+    for (uint32_t s = D >> 1; s > 0; s >>= 1) {
+        if (j < s) {
+            q_sh[j] += q_sh[j + s];
+            k_sh[j] += k_sh[j + s];
+        }
+        __syncthreads();
+    }
+    const float rq = rsqrtf(q_sh[0] + 1e-6f) * rsqrtf((float)D);
+    const float rk = rsqrtf(k_sh[0] + 1e-6f);
+    const uint32_t G = hv / hk;
+    for (uint32_t m = 0; m < G; ++m) {
+        const uint32_t vh = TILED ? kh + m * hk : kh * G + m;
+        const size_t th = (size_t)to * hv + vh;
+        q[th * D + j] = qj;
+        k[th * D + j] = kj;
+        v[th * D + j] = conv(2u * kdim + vh * D + j);
+        if (j == 0) {
+            gp[th * 4u] = expf(g[th]);
+            gp[th * 4u + 1u] = beta[th];
+            gp[th * 4u + 2u] = rq;
+            gp[th * 4u + 3u] = rk;
+        }
+    }
+}
+
+template <bool TILED>
+__global__ __launch_bounds__(128) void pd_q4x_gdn_inpass_kernel(
+    const float* __restrict__ qkv, const float* __restrict__ w, const float* __restrict__ win,
+    const float* __restrict__ g, const float* __restrict__ beta, float* __restrict__ q,
+    float* __restrict__ k, float* __restrict__ v, float* __restrict__ gp, uint32_t taps,
+    uint32_t hk, uint32_t hv) {
+    pd_q4x_gdn_inpass_row<TILED>(qkv, w, win, g, beta, q, k, v, gp, taps, hk, hv, blockIdx.y,
+                                 blockIdx.y);
+}
+
+// slot 1077: slot 1060 over a RUNS walk's rows - each run its own sequence:
+// a row's taps read its run's rows and, before them, the run's slot window
+// (`win` [slots][k-1][qkv row]) where `run_cont[r]` says the run continues a
+// sequence, else the zero left padding. Bit for bit slot 1060 over each run
+// alone. grid (k_heads, rows): runs are contiguous and ascending from row 0.
+template <bool TILED>
+__global__ __launch_bounds__(128) void pd_q4x_gdn_inpass_runs_kernel(
+    const float* __restrict__ qkv, const float* __restrict__ w, const float* __restrict__ win,
+    const uint32_t* __restrict__ run_off, const uint32_t* __restrict__ run_slot,
+    const uint32_t* __restrict__ run_cont, uint32_t n_runs, const float* __restrict__ g,
+    const float* __restrict__ beta, float* __restrict__ q, float* __restrict__ k,
+    float* __restrict__ v, float* __restrict__ gp, uint32_t taps, uint32_t hk, uint32_t hv) {
+    const uint32_t t = blockIdx.y;
+    uint32_t r = 0;
+    while (r + 1u < n_runs && run_off[r + 1u] <= t) ++r;
+    const uint32_t base = run_off[r];
+    const size_t R = (size_t)(2u * hk + hv) * 128u;
+    const float* rwin =
+        run_cont[r] != 0u ? win + (size_t)run_slot[r] * (taps - 1u) * R : nullptr;
+    pd_q4x_gdn_inpass_row<TILED>(qkv + (size_t)base * R, w, rwin, g, beta, q, k, v, gp, taps,
+                                 hk, hv, t - base, t);
+}
+
+PD_EXPORT
+int pd_q4x_gdn_inpass(const void* qkv, const void* w, const void* win, const void* g,
+                      const void* beta, void* q, void* k, void* v, void* gp, uint32_t rows,
+                      uint32_t taps, uint32_t k_heads, uint32_t v_heads, uint32_t k_dim,
+                      uint32_t v_dim, uint32_t tiled, void* stream) {
+    if (rows == 0) return 0;
+    if (k_dim != 128u || v_dim != 128u || taps == 0 || k_heads == 0 || v_heads % k_heads != 0)
+        return -1;
+    const dim3 grid(k_heads, rows);
+    const cudaStream_t st = (cudaStream_t)stream;
+    if (tiled)
+        pd_q4x_gdn_inpass_kernel<true><<<grid, 128, 0, st>>>(
+            (const float*)qkv, (const float*)w, (const float*)win, (const float*)g,
+            (const float*)beta, (float*)q, (float*)k, (float*)v, (float*)gp, taps, k_heads,
+            v_heads);
+    else
+        pd_q4x_gdn_inpass_kernel<false><<<grid, 128, 0, st>>>(
+            (const float*)qkv, (const float*)w, (const float*)win, (const float*)g,
+            (const float*)beta, (float*)q, (float*)k, (float*)v, (float*)gp, taps, k_heads,
+            v_heads);
+    return pd_launch_status();
+}
+
+// slot 1077: see the kernel - `rows` the runs' total, `win` the slots' conv
+// windows (may be null when no run continues).
+PD_EXPORT
+int pd_q4x_gdn_inpass_runs(const void* qkv, const void* w, const void* win, const void* run_off,
+                           const void* run_slot, const void* run_cont, uint32_t n_runs,
+                           const void* g, const void* beta, void* q, void* k, void* v, void* gp,
+                           uint32_t rows, uint32_t taps, uint32_t k_heads, uint32_t v_heads,
+                           uint32_t k_dim, uint32_t v_dim, uint32_t tiled, void* stream) {
+    if (rows == 0 || n_runs == 0) return 0;
+    if (k_dim != 128u || v_dim != 128u || taps == 0 || k_heads == 0 || v_heads % k_heads != 0)
+        return -1;
+    const dim3 grid(k_heads, rows);
+    const cudaStream_t st = (cudaStream_t)stream;
+    if (tiled)
+        pd_q4x_gdn_inpass_runs_kernel<true><<<grid, 128, 0, st>>>(
+            (const float*)qkv, (const float*)w, (const float*)win, (const uint32_t*)run_off,
+            (const uint32_t*)run_slot, (const uint32_t*)run_cont, n_runs, (const float*)g,
+            (const float*)beta, (float*)q, (float*)k, (float*)v, (float*)gp, taps, k_heads,
+            v_heads);
+    else
+        pd_q4x_gdn_inpass_runs_kernel<false><<<grid, 128, 0, st>>>(
+            (const float*)qkv, (const float*)w, (const float*)win, (const uint32_t*)run_off,
+            (const uint32_t*)run_slot, (const uint32_t*)run_cont, n_runs, (const float*)g,
+            (const float*)beta, (float*)q, (float*)k, (float*)v, (float*)gp, taps, k_heads,
+            v_heads);
     return pd_launch_status();
 }
 
@@ -844,8 +1272,8 @@ extern "C" int pd_q4x_combine_norm_moe(void* h, const void* cdn, const void* ids
 // the (row, stream) partial ip[r][s][k]; pd_q4x_hc_inj_fold_kernel sums them
 // over s. A re-association of the matvec's dot (a class change); it retires
 // the inject's own read of the residual.
-template <bool Q, bool NS = false, bool I = false>
-__global__ __launch_bounds__(1024) void pd_q4x_combine_norm_kernel(float* __restrict__ h,
+template <bool Q, bool NS = false, bool I = false, typename HT = float>
+__global__ __launch_bounds__(1024) void pd_q4x_combine_norm_kernel(HT* __restrict__ h,
                                            const float* __restrict__ block_out,
                                            const float* __restrict__ inj,
                                            const float* __restrict__ norm_w,
@@ -873,7 +1301,7 @@ __global__ __launch_bounds__(1024) void pd_q4x_combine_norm_kernel(float* __rest
     __shared__ float s_inv;
     const uint32_t s = blockIdx.x, r = blockIdx.y;
     const size_t base = (size_t)r * hc * hidden + (size_t)s * hidden;
-    float* hb = h + base;
+    HT* hb = h + base;
     float* ob = xn + base;
     const float* bo = block_out + (size_t)r * hidden;
     const float* wb = norm_w + (size_t)s * hidden;
@@ -886,20 +1314,21 @@ __global__ __launch_bounds__(1024) void pd_q4x_combine_norm_kernel(float* __rest
     float acc = 0.0f;
     if (vec) {
         const uint32_t n4 = hidden >> 2;
-        float4* h4 = reinterpret_cast<float4*>(hb);
         const float4* b4 = reinterpret_cast<const float4*>(bo);
         for (uint32_t i = tid; i < n4; i += nth) {
-            float4 v = h4[i];
+            float4 v = PdH<HT>::ld4(hb, (size_t)i * 4u);
             const float4 bv = b4[i];
             v.x += bv.x * wgt; v.y += bv.y * wgt;
             v.z += bv.z * wgt; v.w += bv.w * wgt;
-            h4[i] = v;
+            // the stored value (f16: rounded) is what the norm sees
+            v = PdH<HT>::round4(v);
+            PdH<HT>::st4(hb, (size_t)i * 4u, v);
             acc += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
         }
     } else {
         for (uint32_t i = tid; i < hidden; i += nth) {
-            const float v = hb[i] + bo[i] * wgt;
-            hb[i] = v;
+            const float v = PdH<HT>::round(PdH<HT>::ld(hb, i) + bo[i] * wgt);
+            PdH<HT>::st(hb, i, v);
             acc += v * v;
         }
     }
@@ -919,13 +1348,12 @@ __global__ __launch_bounds__(1024) void pd_q4x_combine_norm_kernel(float* __rest
     // pass 2: the (1+w) FMA image of the updated state
     if (vec) {
         const uint32_t n4 = hidden >> 2;
-        const float4* h4 = reinterpret_cast<const float4*>(hb);
         const float4* w4 = reinterpret_cast<const float4*>(wb);
         float4* o4 = reinterpret_cast<float4*>(ob);
         __nv_bfloat162* m2 = (xn16 && !NS) ? reinterpret_cast<__nv_bfloat162*>(xn16 + base) : nullptr;
         float ia[4] = {0.0f, 0.0f, 0.0f, 0.0f};
         for (uint32_t i = tid; i < n4; i += nth) {
-            const float4 v = h4[i];
+            const float4 v = PdH<HT>::ld4(hb, (size_t)i * 4u);
             const float4 wv = w4[i];
             float4 o;
             o.x = v.x * inv + (v.x * inv) * wv.x;
@@ -989,15 +1417,15 @@ __global__ __launch_bounds__(1024) void pd_q4x_combine_norm_kernel(float* __rest
         }
     } else {
         for (uint32_t i = tid; i < hidden; i += nth) {
-            const float t = hb[i] * inv;
+            const float t = PdH<HT>::ld(hb, i) * inv;
             ob[i] = t + t * wb[i];
             if (xn16) xn16[base + i] = __float2bfloat16(ob[i]);
         }
     }
 }
 
-PD_EXPORT
-int pd_q4x_combine_norm(void* h, const void* block_out, const void* inj,
+template <typename HT>
+static int pd_q4x_combine_norm_go(void* h, const void* block_out, const void* inj,
                         const void* norm_w, void* xn, uint32_t rows,
                         uint32_t hc, uint32_t hidden, float eps, void* xn16,
                         void* stream) {
@@ -1021,11 +1449,28 @@ int pd_q4x_combine_norm(void* h, const void* block_out, const void* inj,
         nth_env = (e && *e) ? atoi(e) : 0;
     }
     if (nth_env >= 32 && nth_env <= 1024) nth = (uint32_t)nth_env;
-    pd_pdl_go(pd_q4x_combine_norm_kernel<false>, grid, nth, 0, (cudaStream_t)stream, 
-        (float*)h, (const float*)block_out, (const float*)inj,
+    pd_pdl_go(pd_q4x_combine_norm_kernel<false, false, false, HT>, grid, nth, 0, (cudaStream_t)stream, 
+        (HT*)h, (const float*)block_out, (const float*)inj,
         (const float*)norm_w, (float*)xn, hc, hidden, eps,
         (__nv_bfloat16*)xn16, (uint8_t*)nullptr, 0u, 0u, (const float*)nullptr, (float*)nullptr);
     return pd_launch_status();
+}
+
+PD_EXPORT
+int pd_q4x_combine_norm(void* h, const void* block_out, const void* inj,
+                        const void* norm_w, void* xn, uint32_t rows,
+                        uint32_t hc, uint32_t hidden, float eps, void* xn16,
+                        void* stream) {
+    return pd_q4x_combine_norm_go<float>(h, block_out, inj, norm_w, xn, rows, hc, hidden, eps, xn16, stream);
+}
+
+// slot 1067: the same over an f16 hc state (PdH)
+PD_EXPORT
+int pd_q4x_combine_norm_h16(void* h, const void* block_out, const void* inj,
+                        const void* norm_w, void* xn, uint32_t rows,
+                        uint32_t hc, uint32_t hidden, float eps, void* xn16,
+                        void* stream) {
+    return pd_q4x_combine_norm_go<__half>(h, block_out, inj, norm_w, xn, rows, hc, hidden, eps, xn16, stream);
 }
 
 // slot 602: combine_norm that also emits the next hyper-connection down's mmq
@@ -1036,8 +1481,8 @@ int pd_q4x_combine_norm(void* h, const void* block_out, const void* inj,
 // pd_q8_0_gemm_mmq_pipe launch reads. The epilogue needs one float4 a thread
 // (the lane/chunk alignment), so any shape or thread override that would put
 // the plain launcher on another thread count is declined.
-PD_EXPORT
-int pd_q4x_combine_norm_q8mmq(void* h, const void* block_out, const void* inj,
+template <typename HT>
+static int pd_q4x_combine_norm_q8mmq_go(void* h, const void* block_out, const void* inj,
                               const void* norm_w, void* xn, void* xn16, void* yq,
                               uint32_t rows, uint32_t hc, uint32_t hidden, float eps,
                               uint32_t group_rows, void* stream) {
@@ -1049,12 +1494,29 @@ int pd_q4x_combine_norm_q8mmq(void* h, const void* block_out, const void* inj,
     const char* env = getenv("PADDOCK_Q4X_CN_THREADS");
     if (env && *env && atoi(env) != (int)n4) return cudaErrorInvalidValue;
     dim3 grid(hc, rows);
-    pd_pdl_go(pd_q4x_combine_norm_kernel<true>, grid, n4, 0, (cudaStream_t)stream,
-        (float*)h, (const float*)block_out, (const float*)inj,
+    pd_pdl_go(pd_q4x_combine_norm_kernel<true, false, false, HT>, grid, n4, 0, (cudaStream_t)stream,
+        (HT*)h, (const float*)block_out, (const float*)inj,
         (const float*)norm_w, (float*)xn, hc, hidden, eps,
         (__nv_bfloat16*)xn16, (uint8_t*)yq, (hc * hidden) >> 7, group_rows,
         (const float*)nullptr, (float*)nullptr);
     return pd_launch_status();
+}
+
+PD_EXPORT
+int pd_q4x_combine_norm_q8mmq(void* h, const void* block_out, const void* inj,
+                              const void* norm_w, void* xn, void* xn16, void* yq,
+                              uint32_t rows, uint32_t hc, uint32_t hidden, float eps,
+                              uint32_t group_rows, void* stream) {
+    return pd_q4x_combine_norm_q8mmq_go<float>(h, block_out, inj, norm_w, xn, xn16, yq, rows, hc, hidden, eps, group_rows, stream);
+}
+
+// slot 1068: the same over an f16 hc state (PdH)
+PD_EXPORT
+int pd_q4x_combine_norm_q8mmq_h16(void* h, const void* block_out, const void* inj,
+                              const void* norm_w, void* xn, void* xn16, void* yq,
+                              uint32_t rows, uint32_t hc, uint32_t hidden, float eps,
+                              uint32_t group_rows, void* stream) {
+    return pd_q4x_combine_norm_q8mmq_go<__half>(h, block_out, inj, norm_w, xn, xn16, yq, rows, hc, hidden, eps, group_rows, stream);
 }
 
 // slot 606: slot 602 without the [rows][hc * hidden] normalized state - it
@@ -1063,8 +1525,8 @@ int pd_q4x_combine_norm_q8mmq(void* h, const void* block_out, const void* inj,
 // engine). The inject and the up + mix that read the state rebuild it from h
 // (slots 607 / 608), byte for byte: at 1024 rows the combine drops from ~640 to
 // ~450 us and the chain 1223 -> 1022 us (bench/combine_rn_gb10_bench.cu).
-PD_EXPORT
-int pd_q4x_combine_norm_q8mmq_ns(void* h, const void* block_out, const void* inj,
+template <typename HT>
+static int pd_q4x_combine_norm_q8mmq_ns_go(void* h, const void* block_out, const void* inj,
                                  const void* norm_w, void* nscale, void* yq, uint32_t rows,
                                  uint32_t hc, uint32_t hidden, float eps, uint32_t group_rows,
                                  void* stream) {
@@ -1076,12 +1538,29 @@ int pd_q4x_combine_norm_q8mmq_ns(void* h, const void* block_out, const void* inj
     const char* env = getenv("PADDOCK_Q4X_CN_THREADS");
     if (env && *env && atoi(env) != (int)n4) return cudaErrorInvalidValue;
     dim3 grid(hc, rows);
-    pd_pdl_go(pd_q4x_combine_norm_kernel<true, true>, grid, n4, 0, (cudaStream_t)stream,
-        (float*)h, (const float*)block_out, (const float*)inj,
+    pd_pdl_go(pd_q4x_combine_norm_kernel<true, true, false, HT>, grid, n4, 0, (cudaStream_t)stream,
+        (HT*)h, (const float*)block_out, (const float*)inj,
         (const float*)norm_w, (float*)nscale, hc, hidden, eps,
         (__nv_bfloat16*)nullptr, (uint8_t*)yq, (hc * hidden) >> 7, group_rows,
         (const float*)nullptr, (float*)nullptr);
     return pd_launch_status();
+}
+
+PD_EXPORT
+int pd_q4x_combine_norm_q8mmq_ns(void* h, const void* block_out, const void* inj,
+                                 const void* norm_w, void* nscale, void* yq, uint32_t rows,
+                                 uint32_t hc, uint32_t hidden, float eps, uint32_t group_rows,
+                                 void* stream) {
+    return pd_q4x_combine_norm_q8mmq_ns_go<float>(h, block_out, inj, norm_w, nscale, yq, rows, hc, hidden, eps, group_rows, stream);
+}
+
+// slot 1069: the same over an f16 hc state (PdH)
+PD_EXPORT
+int pd_q4x_combine_norm_q8mmq_ns_h16(void* h, const void* block_out, const void* inj,
+                                 const void* norm_w, void* nscale, void* yq, uint32_t rows,
+                                 uint32_t hc, uint32_t hidden, float eps, uint32_t group_rows,
+                                 void* stream) {
+    return pd_q4x_combine_norm_q8mmq_ns_go<__half>(h, block_out, inj, norm_w, nscale, yq, rows, hc, hidden, eps, group_rows, stream);
 }
 
 // A row's inject logits from slot 609's (row, stream, output) partials: the
@@ -1108,8 +1587,8 @@ __global__ void pd_q4x_hc_inj_fold_kernel(const float* __restrict__ ip, float* _
 // combine has read it). hc 4. The dot re-associates - a class change against
 // the matvec (bench/combine_rn_gb10_bench.cu, 1024 rows: 606 + 607 702 -> 513
 // us, logits max |d| 7e-7 on 4.6).
-PD_EXPORT
-int pd_q4x_combine_norm_q8mmq_nsi(void* h, const void* block_out, const void* inj,
+template <typename HT>
+static int pd_q4x_combine_norm_q8mmq_nsi_go(void* h, const void* block_out, const void* inj,
                                   const void* norm_w, void* nscale, void* yq, const void* w_inj,
                                   void* ip, void* inj_out, uint32_t rows, uint32_t hc,
                                   uint32_t hidden, float eps, uint32_t group_rows, void* stream) {
@@ -1122,14 +1601,31 @@ int pd_q4x_combine_norm_q8mmq_nsi(void* h, const void* block_out, const void* in
     const char* env = getenv("PADDOCK_Q4X_CN_THREADS");
     if (env && *env && atoi(env) != (int)n4) return cudaErrorInvalidValue;
     cudaStream_t st = (cudaStream_t)stream;
-    pd_pdl_go(pd_q4x_combine_norm_kernel<true, true, true>, dim3(hc, rows), n4, 0, st,
-        (float*)h, (const float*)block_out, (const float*)inj,
+    pd_pdl_go(pd_q4x_combine_norm_kernel<true, true, true, HT>, dim3(hc, rows), n4, 0, st,
+        (HT*)h, (const float*)block_out, (const float*)inj,
         (const float*)norm_w, (float*)nscale, hc, hidden, eps,
         (__nv_bfloat16*)nullptr, (uint8_t*)yq, (hc * hidden) >> 7, group_rows,
         (const float*)w_inj, (float*)ip);
     pd_pdl_go(pd_q4x_hc_inj_fold_kernel, dim3((rows + 255u) / 256u), 256u, 0, st,
         (const float*)ip, (float*)inj_out, hc, rows);
     return pd_launch_status();
+}
+
+PD_EXPORT
+int pd_q4x_combine_norm_q8mmq_nsi(void* h, const void* block_out, const void* inj,
+                                  const void* norm_w, void* nscale, void* yq, const void* w_inj,
+                                  void* ip, void* inj_out, uint32_t rows, uint32_t hc,
+                                  uint32_t hidden, float eps, uint32_t group_rows, void* stream) {
+    return pd_q4x_combine_norm_q8mmq_nsi_go<float>(h, block_out, inj, norm_w, nscale, yq, w_inj, ip, inj_out, rows, hc, hidden, eps, group_rows, stream);
+}
+
+// slot 1070: the same over an f16 hc state (PdH)
+PD_EXPORT
+int pd_q4x_combine_norm_q8mmq_nsi_h16(void* h, const void* block_out, const void* inj,
+                                  const void* norm_w, void* nscale, void* yq, const void* w_inj,
+                                  void* ip, void* inj_out, uint32_t rows, uint32_t hc,
+                                  uint32_t hidden, float eps, uint32_t group_rows, void* stream) {
+    return pd_q4x_combine_norm_q8mmq_nsi_go<__half>(h, block_out, inj, norm_w, nscale, yq, w_inj, ip, inj_out, rows, hc, hidden, eps, group_rows, stream);
 }
 
 // ---------------------------------------------------------------------------

@@ -1,5 +1,28 @@
 use super::*;
-use paddock_engine::generator::{GenError, Generator};
+use paddock_engine::generator::{FinishSample, GenError, Generator, RowSample, SampledStep};
+use paddock_engine::sampler::DevicePlan;
+
+/// q4x_sample_rows plan words for one output row. Hole/Host rows are host
+/// rows (mode 0). Only greedy and temperature-only categorical run on this
+/// device; `supports_host_head`/`supports_device_trunc` stay false, so the
+/// scheduler never hands us a truncation or rejection-sampling plan - refuse
+/// one loudly rather than return an id nobody computed.
+pub(super) fn plan_words(plan: &RowSample) -> std::result::Result<[u32; 4], GenError> {
+    Ok(match plan {
+        RowSample::Device(DevicePlan::Greedy) => [1, 0, 0, u32::MAX],
+        RowSample::Device(DevicePlan::Categorical { inv_t, u }) => {
+            [2, inv_t.to_bits(), u.to_bits(), u32::MAX]
+        }
+        RowSample::Device(other) => {
+            return Err(GenError::Backend(format!(
+                "Flash Next device sampling cannot execute {other:?}"
+            )));
+        }
+        RowSample::Hole | RowSample::Host => [0, 0, 0, u32::MAX],
+    })
+}
+
+type MixedOut = (Vec<f32>, Vec<u32>, Vec<(usize, FinishSample, usize)>);
 
 #[cfg(test)]
 thread_local! {
@@ -7,10 +30,34 @@ thread_local! {
     // Arithmetic experiment only. Do not expose a runner bypass for the
     // prefix compatibility guard: qualify the graph before changing it.
     pub(super) static CANONICAL_PREFILL_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Mixed ticks as two passes (see FlashNext::vector_rows).
+    pub(super) static SPLIT_MIXED_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 impl Generator for FlashNext {
+    fn idle_upkeep(&mut self, quiet: std::time::Duration) {
+        // Keep the GPU from parking between requests (device/upkeep.rs).
+        self.device.idle_upkeep(quiet);
+    }
+    fn idle_admission_grace(&self, prompt: &[u32]) -> std::time::Duration {
+        // An idle multi-slot server gathers a near-simultaneous text burst
+        // into one prompt wave (the service bounds the wait to 2 ms and asks
+        // only with nothing in flight and one admission). Without it a lone
+        // first arrival commits its own prefill pass, and peers landing a
+        // millisecond later wait it out: four concurrent 76-token prompts
+        // measured TTFT 0.212 s together, 0.249/0.267 s split (+3% wall).
+        // A lone request pays the grace once; resident prefix hits never do.
+        if self.slots.len() > 1 && prompt.len() > 32 && !self.prefix.may_hit(prompt) {
+            std::time::Duration::from_millis(2)
+        } else {
+            std::time::Duration::ZERO
+        }
+    }
     fn reset(&mut self) {
+        if self.pipe_active() {
+            // settle (and verify) in-flight ticks before any slot goes away
+            let _ = self.pipe_drain();
+        }
         self.pending.clear();
         for i in 0..self.slots.len() {
             self.release(i);
@@ -148,11 +195,218 @@ impl Generator for FlashNext {
         self.release(slot);
         true
     }
+    fn supports_device_sampling(&self) -> bool {
+        true
+    }
+    fn supports_decode_pipe(&self) -> bool {
+        self.pipe_supported()
+    }
+    fn decode_pipe_begin(
+        &mut self,
+        tokens: &[u32],
+        positions: &[u32],
+        plans: &[RowSample],
+    ) -> std::result::Result<(), GenError> {
+        self.pipe_begin(tokens, positions, plans)
+    }
+    fn decode_pipe_next(&mut self, plans: &[RowSample]) -> std::result::Result<Vec<u32>, GenError> {
+        self.pipe_next(plans)
+    }
+    fn decode_pipe_drain(&mut self) -> std::result::Result<Vec<u32>, GenError> {
+        self.pipe_drain()
+    }
+    fn forward_batch_sampled(
+        &mut self,
+        tokens: &[u32],
+        positions: &[u32],
+        plans: &[RowSample],
+    ) -> std::result::Result<SampledStep, GenError> {
+        self.healthy()?;
+        if tokens.len() != positions.len()
+            || tokens.len() != plans.len()
+            || tokens.len() > self.slots.len()
+        {
+            return Err(GenError::Backend("Flash Next batch shape mismatch".into()));
+        }
+        // Same row selection as forward_batch: holes feed (0, 0).
+        let live = (0..tokens.len())
+            .filter(|&i| positions[i] != 0 && !matches!(plans[i], RowSample::Hole))
+            .collect::<Vec<_>>();
+        let rows = live
+            .iter()
+            .map(|&i| (i, tokens[i], positions[i]))
+            .collect::<Vec<_>>();
+        if rows
+            .iter()
+            .any(|r| self.pending.iter().any(|p| p.slot == r.0))
+        {
+            return Err(GenError::Backend(
+                "Flash Next decode overlaps pending prefill".into(),
+            ));
+        }
+        let mut step = SampledStep {
+            ids: vec![0; tokens.len()],
+            host_rows: Vec::new(),
+        };
+        if rows.is_empty() {
+            return Ok(step);
+        }
+        let words = live
+            .iter()
+            .map(|&i| plan_words(&plans[i]))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let (logits, ids) =
+            self.execute_sampled(&rows, &(0..rows.len()).collect::<Vec<_>>(), false, &words)?;
+        let mut host = logits.chunks_exact(VOCAB);
+        for (j, &i) in live.iter().enumerate() {
+            if matches!(words[j][0], 1 | 2) {
+                step.ids[i] = ids[j];
+            } else {
+                let row = host.next().expect("one logits row per host row");
+                step.host_rows.push((i, row.to_vec()));
+            }
+        }
+        Ok(step)
+    }
+    fn forward_mixed_sampled(
+        &mut self,
+        decodes: &[(usize, u32, u32)],
+        budget: usize,
+        plans: &[RowSample],
+        fin_plans: &[(usize, RowSample)],
+    ) -> std::result::Result<(SampledStep, Vec<(usize, FinishSample, usize)>), GenError> {
+        if plans.len() != decodes.len() {
+            return Err(GenError::Backend(
+                "Flash Next mixed plan count mismatch".into(),
+            ));
+        }
+        let (logits, ids, done) =
+            self.forward_mixed_core(decodes, budget, Some((plans, fin_plans)))?;
+        let mut step = SampledStep {
+            ids: vec![0; decodes.len()],
+            host_rows: Vec::new(),
+        };
+        let mut host = logits.chunks_exact(VOCAB);
+        for (i, plan) in plans.iter().enumerate() {
+            if matches!(plan_words(plan)?[0], 1 | 2) {
+                step.ids[i] = ids[i];
+            } else {
+                let row = host.next().expect("one logits row per host decode row");
+                step.host_rows.push((i, row.to_vec()));
+            }
+        }
+        Ok((step, done))
+    }
     fn forward_mixed(
         &mut self,
         decodes: &[(usize, u32, u32)],
         budget: usize,
     ) -> std::result::Result<(Vec<f32>, Vec<(usize, Vec<f32>, usize)>), GenError> {
+        let (logits, _, done) = self.forward_mixed_core(decodes, budget, None)?;
+        let done = done
+            .into_iter()
+            .map(|(slot, out, n)| match out {
+                FinishSample::Logits(v) => (slot, v, n),
+                FinishSample::Sampled(_) => unreachable!("unsampled mixed tick"),
+            })
+            .collect();
+        Ok((logits, done))
+    }
+}
+
+impl FlashNext {
+    /// Which rows of a mixed tick keep singleton (vector) arithmetic, when the
+    /// tick holds both classes: decode rows and prompt spans below the routed
+    /// experts' matrix threshold (logical x active >= 4 x experts, the
+    /// election in moe.rs) next to matrix-class prompt spans. One pass over
+    /// both takes the mixed routes for all of its rows - matrix experts on the
+    /// masked prefetch/direct tiles plus a vector launch over every entry, F32
+    /// HC staging, the vector router over every row - so it runs as two
+    /// passes instead (execute_split). 4 x 4047-token prompts arriving one
+    /// tick apart: 2047 prompt rows + a 1-row tail 766 -> 521 ms. Every row
+    /// keeps its own contract either way: only the physical grouping changes,
+    /// and slots never span the two passes (a grant has a single class).
+    fn vector_rows(&self, rows: &[(usize, u32, u32)], decodes: usize) -> Option<Vec<bool>> {
+        #[cfg(test)]
+        if !SPLIT_MIXED_FOR_TEST.with(|v| v.get()) {
+            return None;
+        }
+        let g = self.device.qwen_geometry();
+        let vector = rows
+            .iter()
+            .enumerate()
+            .map(|(i, r)| {
+                i < decodes
+                    || self.slots[r.0].plan.execution_at(r.2 as usize).0 * g.active < g.experts * 4
+            })
+            .collect::<Vec<_>>();
+        (vector.iter().any(|&v| v) && vector.iter().any(|&v| !v)).then_some(vector)
+    }
+
+    /// `execute_planned` / `execute_sampled` of a mixed tick as two passes:
+    /// the vector rows first, then the matrix rows. Results come back in the
+    /// original output order (logits of host rows concatenated, one id per
+    /// output row), exactly as one pass would return them.
+    fn execute_split(
+        &mut self,
+        rows: &[(usize, u32, u32)],
+        outputs: &[usize],
+        words: Option<&[[u32; 4]]>,
+        vector: &[bool],
+    ) -> std::result::Result<(Vec<f32>, Vec<u32>), GenError> {
+        // (group, index in that group's outputs) per output row
+        let mut place = Vec::with_capacity(outputs.len());
+        let mut parts = Vec::new();
+        for class in [true, false] {
+            let members = (0..rows.len())
+                .filter(|&i| vector[i] == class)
+                .collect::<Vec<_>>();
+            let sub_rows = members.iter().map(|&i| rows[i]).collect::<Vec<_>>();
+            let mut sub_outputs = Vec::new();
+            let mut sub_words = Vec::new();
+            for (k, &o) in outputs.iter().enumerate() {
+                if vector[o] == class {
+                    place.push((k, parts.len(), sub_outputs.len()));
+                    sub_outputs.push(members.binary_search(&o).expect("output row in its group"));
+                    if let Some(words) = words {
+                        sub_words.push(words[k]);
+                    }
+                }
+            }
+            let result = match words {
+                Some(_) => self.execute_sampled(&sub_rows, &sub_outputs, true, &sub_words)?,
+                None => (self.execute_planned(&sub_rows, &sub_outputs)?, Vec::new()),
+            };
+            parts.push(result);
+        }
+        place.sort_unstable();
+        let host = |k: usize| words.is_none_or(|w| !matches!(w[k][0], 1 | 2));
+        let mut cursor = [0usize; 2];
+        let mut logits = Vec::new();
+        let mut ids = Vec::new();
+        for &(k, group, j) in &place {
+            if host(k) {
+                let at = cursor[group];
+                logits.extend_from_slice(&parts[group].0[at * VOCAB..(at + 1) * VOCAB]);
+                cursor[group] += 1;
+            }
+            if words.is_some() {
+                ids.push(parts[group].1[j]);
+            }
+        }
+        Ok((logits, ids))
+    }
+
+    /// One mixed decode+prefill tick. Without plans: every decode row's
+    /// logits plus each finisher's logits (the classic contract). With plans:
+    /// host decode rows' logits only (decode order), one id per decode row,
+    /// and each finisher sampled on device when its fin_plan is a device plan.
+    fn forward_mixed_core(
+        &mut self,
+        decodes: &[(usize, u32, u32)],
+        budget: usize,
+        sampling: Option<(&[RowSample], &[(usize, RowSample)])>,
+    ) -> std::result::Result<MixedOut, GenError> {
         self.healthy()?;
         if decodes.len() > self.slots.len()
             || decodes
@@ -215,7 +469,7 @@ impl Generator for FlashNext {
         } else {
             work
         };
-        let advances = crate::schedule::grants(
+        let advances = crate::schedule::aligned_grants(
             &work,
             budget.min(self.prefill_tick_cap(decodes.len())),
             decodes.is_empty() && (policy == 0 || policy == 3),
@@ -229,15 +483,40 @@ impl Generator for FlashNext {
             }
         }
         if rows.is_empty() {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((Vec::new(), Vec::new(), Vec::new()));
         }
         let outputs = (0..decodes.len())
             .chain(complete.iter().map(|r| r.1))
             .collect::<Vec<_>>();
-        let logits = if mlx {
-            self.execute_planned(&rows, &outputs)?
+        let words = match sampling {
+            None => None,
+            Some((plans, fin_plans)) => {
+                let mut words = plans
+                    .iter()
+                    .map(plan_words)
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                for &(slot, _, _) in &complete {
+                    let plan = fin_plans
+                        .iter()
+                        .find(|f| f.0 == slot)
+                        .map_or(&RowSample::Host, |f| &f.1);
+                    words.push(plan_words(plan)?);
+                }
+                Some(words)
+            }
+        };
+        let split = if mlx {
+            self.vector_rows(&rows, decodes.len())
         } else {
-            self.execute(&rows, &outputs)?
+            None
+        };
+        let (logits, ids) = match (split, &words) {
+            (Some(vector), words) => {
+                self.execute_split(&rows, &outputs, words.as_deref(), &vector)?
+            }
+            (None, Some(words)) => self.execute_sampled(&rows, &outputs, mlx, words)?,
+            (None, None) if mlx => (self.execute_planned(&rows, &outputs)?, Vec::new()),
+            (None, None) => (self.execute(&rows, &outputs)?, Vec::new()),
         };
         for (p, n) in self.pending.iter_mut().zip(advances) {
             p.offset += n;
@@ -256,16 +535,48 @@ impl Generator for FlashNext {
         for (slot, tokens) in captures {
             self.capture_prefix(slot, &tokens)?;
         }
+        self.pending.retain(|p| p.offset < p.tokens.len());
+        let Some(words) = words else {
+            let done = complete
+                .iter()
+                .enumerate()
+                .map(|(i, &(slot, _, n))| {
+                    let r = decodes.len() + i;
+                    (
+                        slot,
+                        FinishSample::Logits(logits[r * VOCAB..(r + 1) * VOCAB].to_vec()),
+                        n,
+                    )
+                })
+                .collect();
+            return Ok((logits[..decodes.len() * VOCAB].to_vec(), Vec::new(), done));
+        };
+        // Host rows' logits arrive concatenated in output order: decode host
+        // rows first, then host finishers.
+        let host_decodes = words[..decodes.len()]
+            .iter()
+            .filter(|w| !matches!(w[0], 1 | 2))
+            .count();
+        let mut finisher_logits = logits[host_decodes * VOCAB..].chunks_exact(VOCAB);
         let done = complete
             .iter()
             .enumerate()
             .map(|(i, &(slot, _, n))| {
                 let r = decodes.len() + i;
-                (slot, logits[r * VOCAB..(r + 1) * VOCAB].to_vec(), n)
+                let out = if matches!(words[r][0], 1 | 2) {
+                    FinishSample::Sampled(ids[r])
+                } else {
+                    FinishSample::Logits(
+                        finisher_logits
+                            .next()
+                            .expect("one logits row per host finisher")
+                            .to_vec(),
+                    )
+                };
+                (slot, out, n)
             })
             .collect();
-        self.pending.retain(|p| p.offset < p.tokens.len());
-        Ok((logits[..decodes.len() * VOCAB].to_vec(), done))
+        Ok((logits[..host_decodes * VOCAB].to_vec(), ids, done))
     }
 }
 

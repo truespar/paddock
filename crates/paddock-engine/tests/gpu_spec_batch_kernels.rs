@@ -788,6 +788,63 @@ fn runs_slots_walk_matches_per_row_slots_gn() {
             "runs walk vs per-row slots{} (norm {with_norm}): {do_} output / {ds} state elements differ",
             if with_norm { "_gn" } else { "" }
         );
+
+        // slot 1080, the held walk: the same rows, the arena untouched
+        let mut st_hold = exec.to_device(&states0).expect("states");
+        let mut out_hold = exec.alloc(rows * hd).expect("out");
+        let held = exec
+            .gated_delta_recurrent_runs_slots_hold(
+                &dq,
+                &dk,
+                &dv,
+                &dg,
+                &db,
+                &mut st_hold,
+                &mut out_hold,
+                &d_off,
+                &d_len,
+                &d_slot,
+                gn,
+                run_len.len(),
+                h,
+                d,
+            )
+            .expect("held walk");
+        if !held {
+            common::missing("pack has no gated_delta_recurrent_runs_slots_hold (slot 1080)");
+            continue;
+        }
+        assert!(
+            exec.runs_slots_hold_ok(with_norm, h, d),
+            "probe declined a walk that ran"
+        );
+        let oh = exec.to_host(&out_hold).unwrap();
+        let sh = exec.to_host(&st_hold).unwrap();
+        for row in 0..rows {
+            let (a, b) = (&oh[row * hd..(row + 1) * hd], &ow[row * hd..(row + 1) * hd]);
+            let n = bits(a, b);
+            if n > 0 {
+                let m = a
+                    .iter()
+                    .zip(b)
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0f32, f32::max);
+                eprintln!(
+                    "held walk (norm {with_norm}): row {row}: {n} elements off, max |d| {m:e}"
+                );
+            }
+        }
+        let (dh, dsh) = (
+            bits(&oh[..rows * hd], &ow[..rows * hd]),
+            bits(&sh, &states0),
+        );
+        assert_eq!(
+            (dh, dsh),
+            (0, 0),
+            "held walk (norm {with_norm}): {dh} output elements off the store walk's, \
+             {dsh} state elements moved"
+        );
+        eprintln!("slot 1080 (norm {with_norm}): rows bit-identical to slot 599's, state held");
     }
 }
 

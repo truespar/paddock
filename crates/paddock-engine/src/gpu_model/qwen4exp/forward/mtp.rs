@@ -66,7 +66,9 @@ pub(crate) struct Mtp {
     stash_n: Vec<usize>,
     /// trunk stream rows not yet fed: [slots, STASH_CAP, hc_width]
     stash: CudaSlice<f32>,
-    /// the chain's carry: the head block's output row from the last step
+    /// the chain's carry: the head block's output row from the last step -
+    /// one a slot for the multi-slot chain (`mtp_chain_multi`), row 0 for the
+    /// per-slot one
     multi: CudaSlice<f32>,
     logits: CudaSlice<f32>,
     pick: CudaSlice<u32>,
@@ -233,14 +235,28 @@ impl Qwen4ExpGpu {
         let bps = super::super::pages::blocks_per_slot(t);
         let kv_bytes =
             slots * bps * crate::kv_pool::BLOCK_TOKENS * c.n_kv_heads * c.head_dim * KV().bytes();
-        let seed = SEED_CHUNK.min(t);
         // the head's seat: Q8_0 (a GGUF head, a transcoded FP8 one) or the
         // 128x128 FP8 tile
         let (q8, f8) = match &w.layer.moe.seats {
             crate::gpu_model::qwen4exp::ExpertSeats::F8g { .. } => (false, true),
             _ => (true, false),
         };
-        let wide = Q8Wide::new(e, c, seed, q8, f8)?;
+        // The head's own sorted scratch covers its narrow passes; a prompt
+        // seeds in passes as wide as the trunk's walk when the trunk's scratch
+        // carries this seat's kind (head_block borrows it): every pass
+        // re-streams the head's experts, so 256-row passes cost a 4K walk
+        // ~45 ms of seeding against ~15 in one
+        let (tq8, tf8) = super::moe_q8::wide_kinds(self.layers.iter().map(|l| &l.moe.seats));
+        let share = self.trunk_wide.is_some() && (!q8 || tq8) && (!f8 || tf8);
+        // `PADDOCK_Q4X_MTP_SEED=<rows>` pins the pass width (A/B)
+        let seed = paddock_models::dev_var!("PADDOCK_Q4X_MTP_SEED")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&r| r > 0 && (share || r <= SEED_CHUNK))
+            .unwrap_or(if share { self.walk_rows } else { SEED_CHUNK })
+            .min(if share { self.walk_rows } else { SEED_CHUNK })
+            .min(t);
+        let wide = Q8Wide::new(e, c, SEED_CHUNK.min(t), q8, f8)?;
         // The added-token tail: the trailing run of non-normal token types
         // (control / user-defined) above the BPE ids - 276 on this tokenizer.
         let draft_tail = match &self.st {
@@ -280,7 +296,7 @@ impl Qwen4ExpGpu {
             end: vec![0; slots],
             stash_n: vec![0; slots],
             stash: e.alloc(slots * STASH_CAP * c.hc_width())?,
-            multi: e.alloc(c.hc_width())?,
+            multi: e.alloc(slots * c.hc_width())?,
             // one row a slot: `mtp_draft_multi` picks for every slot at once
             logits: e.alloc(slots * c.vocab)?,
             pick: e.alloc_u32(slots)?,
@@ -382,6 +398,9 @@ impl Qwen4ExpGpu {
         ids: &[u32],
     ) -> Result<(), GpuModelError> {
         let hw = self.cfg.hc_width();
+        // which plane the walk left its state in - read before the head's
+        // passes below, which reset the flag for their own (f32) state
+        let trunk16 = self.sc.h16;
         let (known, seed) = {
             let Some(m) = self.mtp.as_mut() else {
                 return Ok(());
@@ -408,8 +427,10 @@ impl Qwen4ExpGpu {
             let known = if to < ids.len() { n } else { n - 1 };
             if known < n {
                 // before any head pass: a pass rewrites d_h from row 0
-                self.exec.copy_region(
-                    &self.sc.d_h,
+                h_rows_out(
+                    &self.exec,
+                    &self.sc,
+                    trunk16,
                     (row_off + n - 1) * hw,
                     &mut m.stash,
                     slot * STASH_CAP * hw,
@@ -423,13 +444,21 @@ impl Qwen4ExpGpu {
             let len = (known - done).min(seed);
             // This chunk's rows are still intact: each earlier pass wrote d_h
             // rows [0, its own len), all below this chunk's offset.
-            self.exec.copy_region(
-                &self.sc.d_h,
-                (row_off + done) * hw,
-                &mut self.sc.d_gate,
-                0,
-                len * hw,
-            )?;
+            {
+                let Scratch {
+                    d_h, d_h16, d_gate, ..
+                } = &mut self.sc;
+                match d_h16.as_ref().filter(|_| trunk16) {
+                    Some(p) => {
+                        self.exec
+                            .q4x_hc_widen_h16(p, (row_off + done) * hw, d_gate, 0, len * hw)?
+                    }
+                    None => {
+                        self.exec
+                            .copy_region(d_h, (row_off + done) * hw, d_gate, 0, len * hw)?
+                    }
+                }
+            }
             self.mtp_pass(
                 slot,
                 from + done,
@@ -468,8 +497,10 @@ impl Qwen4ExpGpu {
                 Self::mtp_cold(m, sl, "decode row out of step");
                 continue;
             }
-            self.exec.copy_region(
-                &self.sc.d_h,
+            h_rows_out(
+                &self.exec,
+                &self.sc,
+                self.sc.h16,
                 j * hw,
                 &mut m.stash,
                 (sl * STASH_CAP + m.stash_n[sl]) * hw,
@@ -671,6 +702,7 @@ impl Qwen4ExpGpu {
     pub(super) fn mtp_draft_multi(
         &mut self,
         pendings: &[(usize, u32)],
+        k: usize,
     ) -> Result<Vec<Vec<u32>>, GpuModelError> {
         let mut out = vec![Vec::new(); pendings.len()];
         let hw = self.cfg.hc_width();
@@ -691,7 +723,7 @@ impl Qwen4ExpGpu {
             toks.push(pending);
             if toks.len() != sn || rows + sn > cap {
                 // out of the common shape: this slot drafts on its own
-                out[i] = self.mtp_draft(slot, pending, 1)?;
+                out[i] = self.mtp_draft(slot, pending, k)?;
                 continue;
             }
             rows += sn;
@@ -713,6 +745,7 @@ impl Qwen4ExpGpu {
             stage,
             mtp,
             mm,
+            trunk_wide,
             ..
         } = self;
         let m = mtp.as_mut().expect("MTP head attached");
@@ -808,21 +841,25 @@ impl Qwen4ExpGpu {
             &runs,
             &splice,
             true,
+            trunk_wide.as_mut(),
         )?;
         let Mtp {
-            w, logits, pick, ..
+            w,
+            logits,
+            pick,
+            multi,
+            ..
         } = &mut **m;
         let (h, hc, lr) = (c.hidden, c.hc_count, c.hc_lowrank);
         // every slot's last row's normalized state -> d_pkn row i, then the
-        // head mixer and the full-vocabulary lm_head over the S rows
+        // head mixer and the full-vocabulary lm_head over the S rows; its
+        // block output -> the chain's carry row i
         for (j, r) in runs.iter().enumerate() {
-            e.copy_region(
-                &sc.d_xn,
-                (r.off + r.len - 1) * hw,
-                &mut sc.d_pkn,
-                j * hw,
-                hw,
-            )?;
+            let last = (r.off + r.len - 1) * hw;
+            e.copy_region(&sc.d_xn, last, &mut sc.d_pkn, j * hw, hw)?;
+            if k > 1 {
+                e.copy_region(&sc.d_h, last, multi, j * hw, hw)?;
+            }
         }
         w.head_mix
             .down
@@ -854,7 +891,123 @@ impl Qwen4ExpGpu {
                 t0.elapsed().as_secs_f64() * 1e3
             );
         }
+        if k > 1 {
+            let chain: Vec<(usize, usize)> = items.iter().map(|it| (it.0, it.1)).collect();
+            self.mtp_chain_multi(&chain, &mut out, k)?;
+        }
         Ok(out)
+    }
+
+    /// Steps 2..=k of the slots `mtp_draft_multi` drafted together, one head
+    /// pass a step for all of them: row j is slot j's chain carry (its head
+    /// block output on the previous draft row) with that draft as its token,
+    /// at the slot's next position, as `mtp_draft`'s chain step takes it; then
+    /// one head mixer and lm_head pass over the rows. Per slot, a depth-3
+    /// draft at 8 live slots was 24 sequential head passes, each reading the
+    /// whole 248K-row head, which priced every depth past 1 out of the round.
+    /// The chain stops where the shortest slot's room does.
+    fn mtp_chain_multi(
+        &mut self,
+        items: &[(usize, usize)],
+        out: &mut [Vec<u32>],
+        k: usize,
+    ) -> Result<(), GpuModelError> {
+        let s_n = items.len();
+        let hw = self.cfg.hc_width();
+        let room = items
+            .iter()
+            .map(|&(_, slot)| self.max_tokens.saturating_sub(self.pos[slot] + 1))
+            .min()
+            .unwrap_or(0);
+        let k = k.min(MTP_MAX_DRAFT).min(room);
+        for step in 1..k {
+            let Self {
+                exec: e,
+                cfg: c,
+                embed,
+                lm_head,
+                max_tokens,
+                sc,
+                stage,
+                mtp,
+                mm,
+                trunk_wide,
+                pos: slot_pos,
+                ..
+            } = self;
+            let m = mtp.as_mut().expect("MTP head attached");
+            let mut toks = Vec::with_capacity(s_n);
+            let mut hpos = Vec::with_capacity(s_n);
+            let mut slots = Vec::with_capacity(s_n);
+            let mut rope_rows = Vec::with_capacity(s_n);
+            for &(i, slot) in items {
+                let (p0, base) = (slot_pos[slot] - 1 + step, m.base[slot]);
+                if p0 < base || p0 - base >= *max_tokens {
+                    return Err(GpuModelError::Unsupported(format!(
+                        "MTP chain step at position {p0} (cache base {base}, {} rows)",
+                        *max_tokens
+                    )));
+                }
+                toks.push(out[i][step - 1]);
+                hpos.push((p0 - base) as u32);
+                slots.push(slot as u32);
+                rope_rows.push((slot, p0 - base, base));
+            }
+            let (rope, block) =
+                super::multimodal::rope_planes(mm, rope_rows.into_iter(), QSA_BLOCK);
+            e.upload_u32(&toks, &mut sc.d_tok)?;
+            e.upload_u32(&hpos, &mut sc.d_pos)?;
+            e.upload_u32(&rope, &mut sc.d_mrope)?;
+            e.upload_u32(&block, &mut sc.d_idx_bpos)?;
+            e.upload_u32(&slots, &mut sc.d_slots)?;
+            e.copy_region(&m.multi, 0, &mut sc.d_gate, 0, s_n * hw)?;
+            head_block(
+                e,
+                c,
+                embed,
+                sc,
+                stage,
+                m,
+                *max_tokens,
+                s_n,
+                Phase::DecodeBatch,
+                &[],
+                &[],
+                true,
+                trunk_wide.as_mut(),
+            )?;
+            let Mtp {
+                w,
+                logits,
+                pick,
+                multi,
+                ..
+            } = &mut **m;
+            let (h, hc, lr) = (c.hidden, c.hc_count, c.hc_lowrank);
+            e.copy_region(&sc.d_h, 0, multi, 0, s_n * hw)?;
+            e.copy_region(&sc.d_xn, 0, &mut sc.d_pkn, 0, s_n * hw)?;
+            w.head_mix
+                .down
+                .matmul(e, &sc.d_pkn, &mut sc.d_m, s_n, stage)?;
+            e.q4x_scale_silu(&mut sc.d_m, s_n * lr, 1.0 / hc as f32)?;
+            w.head_mix
+                .up
+                .matmul(e, &sc.d_m, &mut sc.d_gate, s_n, stage)?;
+            e.q4x_hc_mix(&sc.d_pkn, &sc.d_gate, &mut sc.d_bi, None, s_n, hc, h)?;
+            lm_head.matmul(e, &sc.d_bi, logits, s_n, stage)?;
+            e.argmax_rows(logits, pick, s_n, c.vocab)?;
+            let view = pick
+                .try_slice(0..s_n)
+                .ok_or_else(|| GpuError::Driver("MTP pick view".into()))?;
+            let ids = e
+                .stream
+                .clone_dtoh(&view)
+                .map_err(crate::gpu::from_driver)?;
+            for (j, &(i, _)) in items.iter().enumerate() {
+                out[i].push(ids[j]);
+            }
+        }
+        Ok(())
     }
 
     /// One head pass over `toks.len()` rows of `slot` at positions `p0..`:
@@ -883,6 +1036,7 @@ impl Qwen4ExpGpu {
             stage,
             mtp,
             mm,
+            trunk_wide,
             ..
         } = self;
         let m = mtp.as_mut().expect("MTP head attached");
@@ -925,6 +1079,7 @@ impl Qwen4ExpGpu {
             &[],
             &splice,
             draft,
+            trunk_wide.as_mut(),
         )?;
         let Mtp {
             w,
@@ -1065,6 +1220,9 @@ fn head_block(
     runs: &[Run],
     splice: &[super::multimodal::Splice],
     draft: bool,
+    // the trunk's sorted-MoE scratch: a pass wider than the head's own takes
+    // it (the two never run at once; the attach checked its kinds)
+    trunk_wide: Option<&mut Q8Wide>,
 ) -> Result<(), GpuModelError> {
     let (h, hw, hc, eps) = (c.hidden, c.hc_width(), c.hc_count, c.eps);
     let Mtp {
@@ -1107,9 +1265,18 @@ fn head_block(
     } else {
         e.rmsnorm_batch(&sc.d_gate, &w.hnorm.buf, &mut sc.d_xn, hw, eps, n)?;
     }
+    // the head's own state is f32 whatever the trunk's last walk kept
+    sc.h16 = false;
     w.eh_h.matmul(e, &sc.d_xn, &mut sc.d_h, n * hc, stage)?;
     // x_s = h_s + e: the combine at weight exactly 1
-    e.q4x_hc_combine(&mut sc.d_h, &sc.d_mix, zero_inj, n, hc, h)?;
+    e.q4x_hc_combine(
+        crate::gpu::HcPlaneMut::F32(&mut sc.d_h),
+        &sc.d_mix,
+        zero_inj,
+        n,
+        hc,
+        h,
+    )?;
 
     // the block - the trunk's own sub-passes, on the head's weights and KV.
     // The stage flags are per walk; the head's planes are all Kq, which
@@ -1145,6 +1312,10 @@ fn head_block(
         stage,
     )?;
     let mlp_inj = hc_mix_pass(e, c, &l.mlp_hc, sc, stage, n, mlp_pre, false, None)?;
+    let wide = match trunk_wide {
+        Some(tw) if n > wide.max_rows && n <= tw.max_rows => tw,
+        _ => wide,
+    };
     moe_pass(e, c, &l.moe, sc, stage, n, false, n == 1, Some(wide))?;
     let (_normed, _, _) = combine(
         e,
@@ -1159,5 +1330,24 @@ fn head_block(
         eps,
         stage,
     )?;
+    Ok(())
+}
+
+/// `n` values of the last walk's hc state from `src_off` into an f32 plane:
+/// a prompt walk (`h16`, the walk's `Scratch::h16`) kept them in f16, which
+/// widens exactly.
+fn h_rows_out(
+    e: &GpuExecutor,
+    sc: &Scratch,
+    h16: bool,
+    src_off: usize,
+    dst: &mut CudaSlice<f32>,
+    dst_off: usize,
+    n: usize,
+) -> Result<(), GpuModelError> {
+    match sc.d_h16.as_ref().filter(|_| h16) {
+        Some(p) => e.q4x_hc_widen_h16(p, src_off, dst, dst_off, n)?,
+        None => e.copy_region(&sc.d_h, src_off, dst, dst_off, n)?,
+    }
     Ok(())
 }

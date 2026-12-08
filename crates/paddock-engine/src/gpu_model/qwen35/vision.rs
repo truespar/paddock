@@ -27,6 +27,7 @@ use paddock_models::ggml_type::GgmlType;
 use paddock_models::gguf::Value;
 use paddock_models::mapped::MappedGguf;
 
+use super::vision_src::{Src, TowerMeta};
 use crate::gpu::{GpuExecutor, HalfTensor};
 use crate::gpu_model::gpt_oss::GpuModelError;
 
@@ -190,44 +191,48 @@ pub(crate) fn host_f32(
 }
 
 impl VisionModel {
+    /// The tower from its mmproj GGUF.
     pub fn load(exec: Arc<GpuExecutor>, map: &MappedGguf) -> Result<Self, GpuModelError> {
-        let u = |k: &str| {
-            map.gguf()
-                .metadata
-                .get(k)
-                .and_then(Value::as_u64)
-                .unwrap_or_else(|| panic!("missing vision meta {k}"))
-        };
-        let n_layers = u("clip.vision.block_count") as usize;
-        let embd = u("clip.vision.embedding_length") as usize;
-        let n_heads = u("clip.vision.attention.head_count") as usize;
-        let patch = u("clip.vision.patch_size") as usize;
+        Self::load_from(exec, &Src::Gguf(map), TowerMeta::from_gguf(map))
+    }
+
+    /// The tower from a checkpoint's own `model.visual.*` (`dir` holds its
+    /// `config.json` and `preprocessor_config.json`): the same tensors as the
+    /// mmproj under the transformers names, built through the same path.
+    pub fn load_hf(
+        exec: Arc<GpuExecutor>,
+        st: &dyn paddock_models::safetensors::TensorSource,
+        dir: &std::path::Path,
+    ) -> Result<Self, GpuModelError> {
+        Self::load_from(exec, &Src::Hf(st), TowerMeta::from_hf(dir)?)
+    }
+
+    fn load_from(
+        exec: Arc<GpuExecutor>,
+        src: &Src<'_>,
+        meta: TowerMeta,
+    ) -> Result<Self, GpuModelError> {
+        let TowerMeta {
+            n_layers,
+            embd,
+            n_heads,
+            patch,
+            eps,
+            image_mean,
+            image_std,
+            budget,
+            deepstack: taps,
+        } = meta;
         let head_dim = embd / n_heads;
-        let eps = map
-            .gguf()
-            .metadata
-            .get("clip.vision.attention.layer_norm_epsilon")
-            .and_then(Value::as_f32)
-            .unwrap_or(1e-6);
-        let arr3 = |k: &str| -> [f32; 3] {
-            match map.gguf().metadata.get(k) {
-                Some(Value::Array(a)) => {
-                    let v: Vec<f32> = a.iter().filter_map(Value::as_f32).collect();
-                    [v[0], v[1], v[2]]
-                }
-                _ => [0.5, 0.5, 0.5],
-            }
-        };
 
         // device upload helpers. `dt` = f16 GEMM plane (the file's F16/BF16
         // kept at 16 bits rather than widened); `vec1` = f32 norm/bias vector.
         // Cloned Arc so the closures don't hold a borrow across the struct move.
         let e = exec.clone();
-        let dt =
-            move |name: &str| -> Result<HalfTensor, GpuModelError> { Ok(e.upload_f16(map, name)?) };
+        let dt = move |name: &str| -> Result<HalfTensor, GpuModelError> { src.half(&e, name) };
         let e = exec.clone();
         let vec1 = move |name: &str| -> Result<CudaSlice<f32>, GpuModelError> {
-            let (host, _) = host_f32(map, name)?;
+            let (host, _) = src.host(name)?;
             Ok(e.to_device(&host)?)
         };
 
@@ -239,7 +244,7 @@ impl VisionModel {
         let mut patch_w1 = dt("v.patch_embd.weight.1")?;
         patch_w1.dims = vec![patch * patch * 3, embd];
 
-        let (pos_host, pos_dims) = host_f32(map, "v.position_embd.weight")?;
+        let (pos_host, pos_dims) = src.host("v.position_embd.weight")?;
         let n_side = (pos_dims[1] as f64).sqrt() as usize;
         assert_eq!(n_side * n_side, pos_dims[1], "non-square pos-embd grid");
 
@@ -247,8 +252,8 @@ impl VisionModel {
         for i in 0..n_layers {
             let t = |s: &str| format!("v.blk.{i}.{s}");
             // fused qkv [embd, 3*embd]: rows 0..embd = q, embd..2embd = k, rest v
-            let (qkv_w, _) = host_f32(map, &t("attn_qkv.weight"))?;
-            let (qkv_b, _) = host_f32(map, &t("attn_qkv.bias"))?;
+            let (qkv_w, _) = src.host(&t("attn_qkv.weight"))?;
+            let (qkv_b, _) = src.host(&t("attn_qkv.bias"))?;
             let n = embd * embd;
             // host slices of the fused QKV tensor: no named GGUF tensor to
             // upload, so these take the slice-based checked narrow
@@ -278,30 +283,28 @@ impl VisionModel {
             });
         }
 
-        // DeepStack taps: `clip.vision.is_deepstack_layers` flags the tower
-        // blocks a merger follows; their tensors are named by that ABSOLUTE
-        // block index
+        // DeepStack taps: the tower blocks a merger follows; their tensors are
+        // named by that ABSOLUTE block index. A checkpoint's taps
+        // (`deepstack_merger_list`) have no name map yet - refused, not guessed.
+        if !taps.is_empty() && matches!(src, Src::Hf(_)) {
+            return Err(GpuModelError::Unsupported(
+                "vision tower: a checkpoint tower with DeepStack taps is not read yet".into(),
+            ));
+        }
         let mut deepstack = Vec::new();
-        if let Some(Value::Array(flags)) =
-            map.gguf().metadata.get("clip.vision.is_deepstack_layers")
-        {
-            for (i, flag) in flags.iter().enumerate() {
-                if !matches!(flag, Value::Bool(true)) {
-                    continue;
-                }
-                let t = |s: &str| format!("v.deepstack.{i}.{s}");
-                deepstack.push((
-                    i,
-                    Merger {
-                        ln_w: vec1(&t("norm.weight"))?,
-                        ln_b: vec1(&t("norm.bias"))?,
-                        fc1: dt(&t("fc1.weight"))?,
-                        fc1_b: vec1(&t("fc1.bias"))?,
-                        fc2: dt(&t("fc2.weight"))?,
-                        fc2_b: vec1(&t("fc2.bias"))?,
-                    },
-                ));
-            }
+        for i in taps {
+            let t = |s: &str| format!("v.deepstack.{i}.{s}");
+            deepstack.push((
+                i,
+                Merger {
+                    ln_w: vec1(&t("norm.weight"))?,
+                    ln_b: vec1(&t("norm.bias"))?,
+                    fc1: dt(&t("fc1.weight"))?,
+                    fc1_b: vec1(&t("fc1.bias"))?,
+                    fc2: dt(&t("fc2.weight"))?,
+                    fc2_b: vec1(&t("fc2.bias"))?,
+                },
+            ));
         }
 
         let me = Self {
@@ -318,9 +321,9 @@ impl VisionModel {
             pe_dev: std::sync::Mutex::new(Vec::new()),
             align_corners: true,
             deepstack,
-            image_mean: arr3("clip.vision.image_mean"),
-            image_std: arr3("clip.vision.image_std"),
-            budget: PixelBudget::from_gguf(map, patch),
+            image_mean,
+            image_std,
+            budget,
             patch_w0,
             patch_w1,
             patch_bias: vec1("v.patch_embd.bias")?,
@@ -335,7 +338,12 @@ impl VisionModel {
         tracing::info!(
             weight_mib = me.weight_bytes() / (1 << 20),
             deepstack_taps = me.deepstack.len(),
-            "qwen35 mmproj resident at f16 (f32 accumulate)"
+            source = if matches!(src, Src::Gguf(_)) {
+                "mmproj"
+            } else {
+                "checkpoint"
+            },
+            "qwen35 picture tower resident at f16 (f32 accumulate)"
         );
         Ok(me)
     }
@@ -733,6 +741,14 @@ impl VisionModel {
         // layer's rope, because the up GEMM writes the staging plane.
         let fused_ffn = matches!(attn, AttnPlanes::Half(_)) && exec.has_tower_ffn_fused();
         let scale = 1.0 / (self.head_dim as f32).sqrt();
+        // Head dim 72 (the SigLIP-class towers - Qwen3.5 / 3.6 / 3.8 / 4)
+        // takes Nemotron Parse's exact-hd72 FA2 attention: the generic
+        // vision_attn ran ~52 TF/s here against its ~74 (a 1568 x 1176 page:
+        // attention 125 of the tower's 281 ms). `PADDOCK_NO_VIT_HD72=1` keeps
+        // the generic kernel (A/B).
+        let hd72 = self.head_dim == 72
+            && exec.has_np_vit_attn()
+            && paddock_models::dev_var_os!("PADDOCK_NO_VIT_HD72").is_none();
         let theta_scale = 10000f32.powf(-2.0 / (self.head_dim / 2) as f32);
 
         // Per-op-class accounting for `PADDOCK_VIS_PHASES`. It
@@ -787,22 +803,43 @@ impl VisionModel {
                         self.n_heads,
                         self.head_dim,
                         theta_scale,
-                        scale,
+                        if hd72 {
+                            scale * std::f32::consts::LOG2_E
+                        } else {
+                            scale
+                        },
                     )?;
                     mark!(2);
-                    // the pass's pictures share their dims, so one launch
-                    // covers them all, a group per picture over its own rows
-                    exec.vision_attn_h(
-                        q16,
-                        k16,
-                        v16,
-                        &mut s16,
-                        n,
-                        n,
-                        self.n_heads,
-                        self.head_dim,
-                        b,
-                    )?;
+                    if hd72 {
+                        // the exact-hd72 FA2 forward (slot 893), a picture a
+                        // launch: q's rope pass folded log2(e) into its one
+                        // f16 round, the kernel's score units
+                        for bi in 0..b {
+                            exec.np_vit_attn_planes(
+                                q16,
+                                k16,
+                                v16,
+                                &mut s16,
+                                bi * n,
+                                n,
+                                self.n_heads,
+                            )?;
+                        }
+                    } else {
+                        // the pass's pictures share their dims, so one launch
+                        // covers them all, a group per picture over its own rows
+                        exec.vision_attn_h(
+                            q16,
+                            k16,
+                            v16,
+                            &mut s16,
+                            n,
+                            n,
+                            self.n_heads,
+                            self.head_dim,
+                            b,
+                        )?;
+                    }
                     mark!(3);
                 }
                 AttnPlanes::F32(d_a) => {

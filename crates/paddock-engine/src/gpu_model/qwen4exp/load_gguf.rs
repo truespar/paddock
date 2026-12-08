@@ -385,12 +385,14 @@ pub(super) fn hc_weights(
     let hw = c.hc_width();
     let (lr, hc) = (c.hc_lowrank, c.hc_count);
     let fused = format!("{pfx}_down_inject.weight");
-    let (down, inject) = if inject && has(map, &fused) {
+    let (down, inject, inject_q8) = if inject && has(map, &fused) {
         // [down (lr rows) | inject (hc rows)] in one tensor; the inject rows
-        // become f32 (the mix kernels' form) off the same bytes
+        // become f32 (the mix kernels' form) off the same bytes, and stay a
+        // plane of the file's own type for the int8 decode class
         (
             dense_rows(exec, map, &fused, 0, lr, hw, lr + hc)?,
             Some(f32_rows(exec, map, &fused, lr, hc, hw)?),
+            Some(dense_rows(exec, map, &fused, lr, hc, hw, lr + hc)?),
         )
     } else {
         (
@@ -405,6 +407,7 @@ pub(super) fn hc_weights(
             } else {
                 None
             },
+            None,
         )
     };
     Ok(HcW {
@@ -418,6 +421,7 @@ pub(super) fn hc_weights(
         down_p42: None,
         up_p42: None,
         inject,
+        inject_q8,
     })
 }
 

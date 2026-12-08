@@ -175,8 +175,15 @@ fn hc_combine_matches_reference() {
     let mut d_h = exec.to_device(&h).expect("h");
     let d_b = exec.to_device(&block_out).expect("block_out");
     let d_i = exec.to_device(&inj).expect("inj");
-    exec.q4x_hc_combine(&mut d_h, &d_b, &d_i, rows, hc, hidden)
-        .expect("q4x_hc_combine");
+    exec.q4x_hc_combine(
+        paddock_engine::gpu::HcPlaneMut::F32(&mut d_h),
+        &d_b,
+        &d_i,
+        rows,
+        hc,
+        hidden,
+    )
+    .expect("q4x_hc_combine");
     let got = exec.to_host(&d_h).expect("dtoh");
 
     let diff = max_abs_diff(&got, &want);

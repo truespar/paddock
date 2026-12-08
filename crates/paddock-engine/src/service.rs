@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -984,10 +984,11 @@ impl Engine {
                     );
                 } else {
                     let mut mem_seen = None;
+                    let mut quiet = idle::Quiet::default();
                     loop {
                         match rx.recv_timeout(std::time::Duration::from_millis(250)) {
                             Ok(req) => {
-                                run_request(generator.as_mut(), req, &metrics);
+                                run_request(generator.as_mut(), quiet.end(req), &metrics);
                                 refresh_model_mem(
                                     generator.as_ref(),
                                     &metrics,
@@ -995,12 +996,9 @@ impl Engine {
                                     MODEL_MEM_REFRESH,
                                 );
                             }
-                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                                if ctl.stop_requested() {
-                                    break;
-                                }
-                            }
-                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                            Err(RecvTimeoutError::Timeout) if ctl.stop_requested() => break,
+                            Err(RecvTimeoutError::Timeout) => quiet.upkeep(generator.as_mut()),
+                            Err(RecvTimeoutError::Disconnected) => break,
                         }
                     }
                 }
@@ -1328,6 +1326,7 @@ fn run_batched_diffusion(
     let refuse = |events: &UnboundedSender<TokenEvent>, msg: &str| {
         let _ = events.send(TokenEvent::Error(EngineError::invalid(msg)));
     };
+    let mut quiet = idle::Quiet::default();
     loop {
         // ── admission: fill the free slots, blocking only when nothing is live
         let mut pending: Vec<(usize, Vec<u32>)> = Vec::new();
@@ -1337,14 +1336,13 @@ fn run_batched_diffusion(
                 slots.iter().all(Option::is_none) && pending.is_empty() && mm_pending.is_empty();
             let req = if idle {
                 match rx.recv_timeout(std::time::Duration::from_millis(250)) {
-                    Ok(r) => r,
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                        if ctl.stop_requested() {
-                            return;
-                        }
+                    Ok(r) => quiet.end(r),
+                    Err(RecvTimeoutError::Timeout) if ctl.stop_requested() => return,
+                    Err(RecvTimeoutError::Timeout) => {
+                        quiet.upkeep(generator);
                         continue;
                     }
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                    Err(RecvTimeoutError::Disconnected) => return,
                 }
             } else {
                 match rx.try_recv() {
@@ -3485,26 +3483,23 @@ fn run_batched(
             idle_released = false;
             calib.tick(false, &pacers, &spec_ctl);
         } else if !idle_released {
-            calib.tick(true, &pacers, &spec_ctl);
-            generator.release_idle_memory();
-            // and the ledger with it: it refreshes on busy passes only, so an
-            // idle server would keep publishing its last busy reading
-            refresh_model_mem(generator, metrics, &mut None, MODEL_MEM_REFRESH);
+            idle::enter(&mut calib, &pacers, &spec_ctl, &mut *generator, metrics);
             idle_released = true;
         }
         if active == 0 {
+            let quiet = std::time::Instant::now();
             let received = loop {
                 match rx.recv_timeout(std::time::Duration::from_millis(250)) {
                     Ok(r) => break Ok(r),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    Err(RecvTimeoutError::Timeout) => {
                         if ctl.stop_requested() {
                             calib.finish(&pacers, &spec_ctl);
                             idle::leave(&mut *generator, 0);
                             return;
                         }
-                        idle::wake(&mut calib, &pacers, &spec_ctl, &mut *generator);
+                        idle::wake(&mut calib, &pacers, &spec_ctl, &mut *generator, quiet);
                     }
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    Err(RecvTimeoutError::Disconnected) => {
                         break Err(std::sync::mpsc::RecvError);
                     }
                 }

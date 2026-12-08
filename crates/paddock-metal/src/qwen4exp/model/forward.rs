@@ -1,8 +1,16 @@
 use super::*;
+use crate::device::Completion;
+
+/// Fewest rows for a hazard-tracked concurrent pass (prompt passes).
+const TRACKED_ROWS: usize = 64;
 
 #[cfg(test)]
 thread_local! {
     pub(super) static CACHE_ONLY_TAIL_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    pub(super) static LAYER_FUSION_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// Fewest rows a pass needs for hazard-tracked concurrent encoding.
+    pub(super) static TRACKED_ROWS_FOR_TEST: std::cell::Cell<usize> = const { std::cell::Cell::new(TRACKED_ROWS) };
+    pub(super) static BF16_RESIDUAL_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
     pub(super) static PLE_LOOKAHEAD_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static ADAPTIVE_PLE_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
@@ -26,7 +34,10 @@ impl FlashNext {
         outputs: &[usize],
         contracts: Option<&[usize]>,
     ) -> Result<Vec<f32>> {
-        objc2::rc::autoreleasepool(|_| self.execute_inner(rows, outputs, contracts, false))
+        objc2::rc::autoreleasepool(|_| {
+            self.execute_inner(rows, outputs, contracts, false, None, None)
+        })
+        .map(|r| r.done().0)
     }
     /// A physical pass may cross logical prompt boundaries. Derive each
     /// projection's original contraction from the immutable token plan, never
@@ -36,7 +47,45 @@ impl FlashNext {
         rows: &[(usize, u32, u32)],
         outputs: &[usize],
     ) -> Result<Vec<f32>> {
-        objc2::rc::autoreleasepool(|_| self.execute_inner(rows, outputs, None, true))
+        objc2::rc::autoreleasepool(|_| self.execute_inner(rows, outputs, None, true, None, None))
+            .map(|r| r.done().0)
+    }
+    /// `execute`/`execute_planned` with device sampling: `plans[i]` is output
+    /// row i's (mode, inv_t bits, u bits, unused) plan - mode 1 greedy, 2
+    /// categorical, anything else a host row. Returns the host rows' logits
+    /// (concatenated, output order) and one id per output row (meaningful
+    /// only where the plan was a device mode).
+    pub(super) fn execute_sampled(
+        &mut self,
+        rows: &[(usize, u32, u32)],
+        outputs: &[usize],
+        planned: bool,
+        plans: &[[u32; 4]],
+    ) -> Result<(Vec<f32>, Vec<u32>)> {
+        objc2::rc::autoreleasepool(|_| {
+            self.execute_inner(rows, outputs, None, planned, Some(plans), None)
+        })
+        .map(Step::done)
+    }
+    /// One decode pipe tick: every row is an output row with a device plan
+    /// whose fourth word is the row's slot (the carry index). With
+    /// `carried` the rows' input tokens come from the previous tick's picks
+    /// on device - the host tokens in `rows` are placeholders. Committed,
+    /// never waited on: the pipe verifies status and reads the picks.
+    pub(super) fn execute_pipe(
+        &mut self,
+        rows: &[(usize, u32, u32)],
+        plans: &[[u32; 4]],
+        carried: bool,
+    ) -> Result<Completion> {
+        let outputs = (0..rows.len()).collect::<Vec<_>>();
+        objc2::rc::autoreleasepool(|_| {
+            self.execute_inner(rows, &outputs, None, false, Some(plans), Some(carried))
+        })
+        .map(|step| match step {
+            Step::Submitted(done) => done,
+            Step::Done(..) => unreachable!("pipe ticks are only submitted"),
+        })
     }
     fn execute_inner(
         &mut self,
@@ -44,13 +93,22 @@ impl FlashNext {
         outputs: &[usize],
         contracts: Option<&[usize]>,
         planned: bool,
-    ) -> Result<Vec<f32>> {
-        self.healthy()?;
+        plans: Option<&[[u32; 4]]>,
+        pipe: Option<bool>,
+    ) -> Result<Step> {
+        let g = self.device.qwen_geometry();
+        // A pipe tick runs while its predecessor is unverified (poisoned
+        // until the pipe drains); the pipe owns that check.
+        if pipe.is_none() {
+            self.healthy()?;
+        }
+        let carried = pipe == Some(true);
         let n = rows.len();
         if n == 0
             || n > self.capacity
             || outputs.len() > self.slots.len()
             || outputs.iter().any(|&i| i >= n)
+            || plans.is_some_and(|p| p.len() != outputs.len())
         {
             return Err(MetalError::Model(
                 "invalid Flash Next execution/output rows".into(),
@@ -159,19 +217,46 @@ impl FlashNext {
         let s = &self.scratch;
         // Previous whole-model work has completed; only bounded host control
         // buffers are written here. Model math and status accumulation stay GPU.
+        // Pipe ticks after the first write only the double-buffered set
+        // (see Scratch::swap_control): ids/PLE tokens arrive on device, and
+        // the status word keeps accumulating until the pipe drains.
         unsafe {
-            s.ids
-                .write_u32(&rows.iter().map(|r| r.1).collect::<Vec<_>>());
+            if !carried {
+                s.ids
+                    .write_u32(&rows.iter().map(|r| r.1).collect::<Vec<_>>());
+                s.bad.write_u32(&[0]);
+            }
             s.output_rows
                 .write_u32(&outputs.iter().map(|&r| r as u32).collect::<Vec<_>>());
             s.qsa.pages.write_u32(&pages);
-            s.bad.write_u32(&[0]);
+            if let Some(plans) = plans {
+                s.plans
+                    .write_u32(&plans.iter().flatten().copied().collect::<Vec<_>>());
+            }
         }
         s.dn.stage(&dp);
         s.qsa.stage(&qp);
-        s.ple.stage(&pp);
+        if carried {
+            s.ple.stage_positions(&pp);
+        } else {
+            s.ple.stage(&pp);
+        }
         self.poisoned = true;
-        let mut cmd = self.device.begin()?;
+        // Prompt-sized passes encode concurrently under hazard tracking
+        // (MetalDevice::begin_tracked): the same dispatches in the same
+        // order, but neighbours with disjoint buffers may overlap - the
+        // DeltaNet Z projection beside the latency-bound recurrence (see
+        // deltanet.rs). 4047-token chat prompt: 0.885 -> 0.858 s. Decode
+        // and short tails stay serial (no gain there: barrier calls cost).
+        #[cfg(test)]
+        let tracked_rows = TRACKED_ROWS_FOR_TEST.with(|v| v.get());
+        #[cfg(not(test))]
+        let tracked_rows = TRACKED_ROWS;
+        let mut cmd = if n >= tracked_rows {
+            self.device.begin_tracked()?
+        } else {
+            self.device.begin()?
+        };
         if let Some(workspace) = &self.affine_scratch {
             let independent = projection_rows.iter().all(|r| r.2 == 1);
             cmd = cmd
@@ -195,6 +280,17 @@ impl FlashNext {
                 }
             };
         }
+        if carried {
+            let mut p = vec![n as u32];
+            p.extend(rows.iter().map(|r| r.0 as u32));
+            cmd.dispatch(
+                "q4x_pipe_ids",
+                &[&s.pipe_ids, &s.ids, &s.ple.tokens],
+                &p,
+                [n.div_ceil(64), 1, 1],
+                64,
+            );
+        }
         for (slot, (&before, &after)) in lengths.iter().zip(&next).enumerate() {
             if before == 0 && after > 0 {
                 s.ple.encode_reset(&cmd, slot);
@@ -212,30 +308,60 @@ impl FlashNext {
             cmd.dispatch(
                 "embed",
                 &[&self.embedding.buffer, &s.ids, &s.x],
-                &[WIDTH as u32, n as u32, 14, 1f32.to_bits()],
-                [(n * WIDTH).div_ceil(256), 1, 1],
+                &[g.width as u32, n as u32, 14, 1f32.to_bits()],
+                [(n * g.width).div_ceil(256), 1, 1],
                 256,
             );
         }
+        // Layer seams: the FFN residual combine also normalizes for the next
+        // layer's attention HC (q4b_hc_combine_norm, bit-identical to
+        // combine + norm), and one q4x_layer_status replaces the separate
+        // routing/selection/finiteness checks. Both only remove launches.
+        #[cfg(test)]
+        let layer_fusion = LAYER_FUSION_FOR_TEST.with(|v| v.get());
+        #[cfg(not(test))]
+        let layer_fusion = true;
+        // Prompt passes whose HC sites all take the BF16 norm route keep the
+        // four residual streams in BF16 storage: every value written there is
+        // BF16-rounded already (embeddings, combines, the PLE add), and the
+        // per-layer combine/norm streams the whole plane both ways (2048
+        // rows: 64 MB each way at F32). Rows without logits only - the
+        // output HC reads an F32 copy of selected rows.
+        #[cfg(test)]
+        let bf16_residual = BF16_RESIDUAL_FOR_TEST.with(|v| v.get());
+        #[cfg(not(test))]
+        let bf16_residual = true;
+        let bf16_residual = bf16_residual
+            && self.is_mlx()
+            && layer_fusion
+            && outputs.is_empty()
+            && self.layers.first().is_some_and(|l| l.hc.bf16_norm(&cmd, n));
+        cmd = cmd.with_bf16_residual(bf16_residual);
         cmd.dispatch(
-            "q4x_hc_init",
+            if bf16_residual {
+                "q4x_hc_init_bh"
+            } else {
+                "q4x_hc_init"
+            },
             &[&s.x, &s.h],
-            &[WIDTH as u32, n as u32],
-            [(n * WIDE).div_ceil(256), 1, 1],
+            &[g.width as u32, n as u32],
+            [(n * g.wide()).div_ceil(256), 1, 1],
             256,
         );
+        let mut ahead = Ahead::Raw;
         for (li, layer) in self.layers.iter().enumerate() {
             // GGUF blk.1 is the PLE site. It adds to all four residual streams
             // before the attention HC mixer, not after attention or the FFN.
             if li == 1 {
+                debug_assert!(ahead == Ahead::Raw);
                 self.ple_table
                     .encode(&s.ple, &cmd, &self.ple_weights, &pp, &s.h);
             }
-            layer.hc.encode(&cmd, &s.h, &s.hc, n);
-            trace!(li, "hc_norm", &s.hc.norm, WIDE);
-            trace!(li, "hc_low", &s.hc.low, 320);
-            trace!(li, "hc_gate", &s.hc.gate, WIDE);
-            trace!(li, "hc_mix", &s.hc.mixed, WIDTH);
+            layer.hc.encode_ahead(&cmd, &s.h, &s.hc, n, ahead);
+            trace!(li, "hc_norm", &s.hc.norm, g.wide());
+            trace!(li, "hc_low", &s.hc.low, g.low);
+            trace!(li, "hc_gate", &s.hc.gate, g.wide());
+            trace!(li, "hc_mix", &s.hc.mixed, g.width);
             // execute's only consumers are the requested logits and carried
             // caches; no draft head consumes s.h. Do not select/compact rows
             // for mixed calls: their original projection contracts stay intact.
@@ -246,33 +372,68 @@ impl FlashNext {
                 s.qsa.encode_cache(&cmd, w, cache, &qp, &s.hc.mixed, &s.bad);
                 continue;
             }
-            match &layer.mixer {
-                Mixer::Delta(w, cache) => s.dn.encode(&cmd, w, cache, &dp, &s.hc.mixed, &s.delta),
-                Mixer::Qsa(w, cache) => {
-                    s.qsa.encode(&cmd, w, cache, &qp, &s.hc.mixed, &s.delta);
-                    cmd.dispatch(
-                        "q4x_status",
-                        &[&s.qsa.counts, &s.bad],
-                        &[n as u32, 512, 2],
-                        [n.div_ceil(256), 1, 1],
-                        256,
-                    );
+            // Decode: the mixer's output projection commits the attention
+            // residual in its epilogue when the FFN's HC site can take a
+            // committed residual (q4a_hc_norm_down). Same bits, fewer launches.
+            let commit = (layer_fusion && layer.ffn.commit_eligible(&cmd, n)).then(|| {
+                super::super::affine::Commit {
+                    h: &s.h,
+                    gain: &s.hc.inject,
                 }
-            }
-            trace!(li, "mixer", &s.delta, WIDTH);
-            let normalized = layer
+            });
+            let committed = match &layer.mixer {
+                Mixer::Delta(w, cache) => {
+                    s.dn.encode(&cmd, w, cache, &dp, &s.hc.mixed, &s.delta, commit.as_ref())
+                }
+                Mixer::Qsa(w, cache) => {
+                    let committed =
+                        s.qsa
+                            .encode(&cmd, w, cache, &qp, &s.hc.mixed, &s.delta, commit.as_ref());
+                    if !layer_fusion {
+                        cmd.dispatch(
+                            "q4x_status",
+                            &[&s.qsa.counts, &s.bad],
+                            &[n as u32, 512, 2],
+                            [n.div_ceil(256), 1, 1],
+                            256,
+                        );
+                    }
+                    committed
+                }
+            };
+            trace!(li, "mixer", &s.delta, g.width);
+            let ffn_ahead = if committed {
+                Ahead::Committed
+            } else if layer
                 .ffn
-                .prepare_after_mixer(&cmd, &s.h, &s.delta, &s.hc, n);
-            if !normalized {
+                .prepare_after_mixer(&cmd, &s.h, &s.delta, &s.hc, n)
+            {
+                Ahead::Normalized
+            } else {
                 layer.hc.combine(&cmd, &s.h, &s.delta, &s.hc, n);
-            }
-            trace!(li, "attention_out", &s.h, WIDE);
-            layer
+                Ahead::Raw
+            };
+            trace!(li, "attention_out", &s.h, g.wide());
+            // PLE edits H between layers 0 and 1, so that seam stays split.
+            let next = self
+                .layers
+                .get(li + 1)
+                .filter(|_| layer_fusion && li + 1 != 1)
+                .map(|l| &l.hc);
+            let qsa = matches!(layer.mixer, Mixer::Qsa(..));
+            // A committing fold (q4b_fold_commit) also runs this layer's
+            // status checks (q4x_layer_status's).
+            let status = layer_fusion.then_some((qsa.then_some(&s.qsa.counts), &s.bad));
+            ahead = layer
                 .ffn
-                .encode_ffn(&cmd, &s.h, &s.hc, &s.moe, n, normalized)?;
-            trace!(li, "ffn_out", &s.h, WIDE);
+                .encode_ffn_site(&cmd, &s.h, &s.hc, &s.moe, n, ffn_ahead, next, status)?;
+            trace!(li, "ffn_out", &s.h, g.wide());
             // Scratch flags are overwritten by the next layer; accumulate
             // them now, rather than inspecting only layer 47 on the host.
+            // With layer fusion the FFN site ran this layer's status checks.
+            if layer_fusion {
+                continue;
+            }
             cmd.dispatch(
                 "q4x_status",
                 &[&s.moe.invalid, &s.bad],
@@ -283,8 +444,8 @@ impl FlashNext {
             cmd.dispatch(
                 "vis_finite",
                 &[&s.h, &s.bad],
-                &[(n * WIDE) as u32],
-                [(n * WIDE).div_ceil(256), 1, 1],
+                &[(n * g.wide()) as u32],
+                [(n * g.wide()).div_ceil(256), 1, 1],
                 256,
             );
         }
@@ -294,17 +455,26 @@ impl FlashNext {
                 // when the preceding body was a ragged prefill matrix.
                 cmd = cmd.with_independent_rows(true);
             }
+            debug_assert!(!cmd.bf16_residual());
             let m = outputs.len();
             cmd.dispatch(
                 "q4x_select_rows",
                 &[&s.h, &s.output_rows, &s.selected_h],
-                &[WIDE as u32, m as u32],
-                [(m * WIDE).div_ceil(256), 1, 1],
+                &[g.wide() as u32, m as u32],
+                [(m * g.wide()).div_ceil(256), 1, 1],
                 256,
             );
             self.output_hc.encode(&cmd, &s.selected_h, &s.hc, m);
             if self.is_mlx() {
-                super::super::affine::project(&cmd, &self.head, &s.hc.mixed, &s.logits, m);
+                // hc.gate and hc.low are dead once the output HC's up/mix ran.
+                super::super::affine::project_head(
+                    &cmd,
+                    &self.head,
+                    &s.hc.mixed,
+                    &s.logits,
+                    m,
+                    (&s.hc.gate, &s.hc.low),
+                );
             } else {
                 crate::projection::project(&cmd, &[(&self.head, &s.logits)], &s.hc.mixed, m);
             }
@@ -315,6 +485,22 @@ impl FlashNext {
                 [(m * VOCAB).div_ceil(256), 1, 1],
                 256,
             );
+            if plans.is_some_and(|p| p.iter().any(|p| matches!(p[0], 1 | 2))) {
+                cmd.dispatch(
+                    "q4x_sample_rows",
+                    &[&s.logits, &s.plans, &s.sampled, &s.pipe_ids],
+                    &[VOCAB as u32, pipe.is_some() as u32],
+                    [m, 1, 1],
+                    1024,
+                );
+            }
+        }
+        if pipe.is_some() {
+            let done = cmd.submit()?;
+            for (slot, len) in self.slots.iter_mut().zip(next) {
+                slot.length = len;
+            }
+            return Ok(Step::Submitted(done));
         }
         let submitted = trace_started.map(|t| t.elapsed());
         // Only measured slow storage justifies competing with the GPU for
@@ -359,7 +545,23 @@ impl FlashNext {
                 "Flash Next invalid GPU walk (status {status}); state poisoned, reload required"
             )));
         }
-        let logits = unsafe { s.logits.read_f32(0, outputs.len() * VOCAB) };
+        let (logits, ids) = match plans {
+            None => (
+                unsafe { s.logits.read_f32(0, outputs.len() * VOCAB) },
+                Vec::new(),
+            ),
+            Some(plans) => {
+                // Only host rows pay the [vocab] readback; device rows come
+                // back as one u32 each.
+                let mut logits = Vec::new();
+                for (i, plan) in plans.iter().enumerate() {
+                    if !matches!(plan[0], 1 | 2) {
+                        logits.extend(unsafe { s.logits.read_f32(i * VOCAB, VOCAB) });
+                    }
+                }
+                (logits, unsafe { s.sampled.read_u32(plans.len()) })
+            }
+        };
         for (slot, len) in self.slots.iter_mut().zip(next) {
             slot.length = len;
         }
@@ -382,6 +584,21 @@ impl FlashNext {
                 "Flash Next prefill execution"
             );
         }
-        Ok(logits)
+        Ok(Step::Done(logits, ids))
+    }
+}
+
+/// What an execution hands back: a completed walk's host logits and picks,
+/// or (decode pipe) a committed walk whose verification is the pipe's job.
+pub(super) enum Step {
+    Done(Vec<f32>, Vec<u32>),
+    Submitted(Completion),
+}
+impl Step {
+    fn done(self) -> (Vec<f32>, Vec<u32>) {
+        match self {
+            Step::Done(logits, ids) => (logits, ids),
+            Step::Submitted(_) => unreachable!("only pipe ticks are submitted"),
+        }
     }
 }

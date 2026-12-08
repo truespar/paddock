@@ -1,6 +1,7 @@
 //! Flash Next's GGUF DeltaNet: tiled value heads, sigmoid output gate, F32
 //! state and chunk operands. Reuse our WY/TensorOps prefill and register
 //! decode kernels; never widen heads or dequantize whole weight planes.
+use super::geometry::Geometry;
 use super::residual::{self, EPS, WIDTH, load_weight};
 use super::{affine, mlx};
 use crate::{
@@ -13,11 +14,14 @@ pub(super) const KH: usize = 16;
 pub(super) const VH: usize = 48;
 pub(super) const VD: usize = VH * 128;
 pub(super) const CONV: usize = 2 * KH * 128 + VD;
+#[cfg(test)]
 pub(super) const CELLS: usize = VH * 128 * 128;
-const PREPARED: usize = VH * 17408;
 #[cfg(test)]
 thread_local! {
     pub(super) static BASELINE_RECURRENT_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static BF16_RECURRENT_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    pub(super) static FUSED_DECODE_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    pub(super) static LATE_Z_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 pub(super) struct Weights {
@@ -35,7 +39,7 @@ pub(super) struct Weights {
 }
 impl Weights {
     pub(super) fn load_mlx(d: &MetalDevice, s: &mlx::Source, layer: usize) -> Result<Self> {
-        if layer >= 48 || layer % 4 == 3 {
+        if layer >= s.geometry.layers || layer % 4 == 3 {
             return Err(MetalError::Model("not a Flash Next recurrent layer".into()));
         }
         let w = |suffix: &str| {
@@ -184,26 +188,34 @@ pub(super) struct Cache {
     pub(super) history: Buffer,
 }
 impl Cache {
+    #[cfg(test)]
     pub(super) fn bytes(slots: usize) -> usize {
-        slots * (CELLS + 3 * CONV) * 4
+        Self::bytes_for(Geometry::FLASH, slots)
+    }
+
+    pub(super) fn bytes_for(g: Geometry, slots: usize) -> usize {
+        slots * (g.cells() + 3 * g.conv()) * 4
     }
     pub(super) fn new(d: &MetalDevice, slots: usize) -> Result<Self> {
+        let g = d.qwen_geometry();
         Ok(Self {
-            state: d.alloc(slots * CELLS * 4)?,
-            history: d.alloc(slots * 3 * CONV * 4)?,
+            state: d.alloc(slots * g.cells() * 4)?,
+            history: d.alloc(slots * 3 * g.conv() * 4)?,
         })
     }
     pub(super) fn reset(&self, cmd: &Commands<'_>, slot: usize) {
+        let g = cmd.qwen_geometry();
         cmd.dispatch(
             "q4x_dn_reset",
             &[&self.state, &self.history],
             &[slot as u32],
-            [CELLS.div_ceil(256), 1, 1],
+            [g.cells().div_ceil(256), 1, 1],
             256,
         );
     }
     #[cfg(test)]
     pub(super) fn copy(&self, cmd: &Commands<'_>, source: usize, target: usize, slots: usize) {
+        let g = cmd.qwen_geometry();
         cmd.dispatch(
             "dn_checkpoint",
             &[&self.state, &self.history],
@@ -211,11 +223,11 @@ impl Cache {
                 source as u32,
                 target as u32,
                 slots as u32,
-                CELLS as u32,
-                (3 * CONV) as u32,
+                g.cells() as u32,
+                (3 * g.conv()) as u32,
                 1,
             ],
-            [(CELLS + 3 * CONV).div_ceil(256), 1, 1],
+            [(g.cells() + 3 * g.conv()).div_ceil(256), 1, 1],
             256,
         );
     }
@@ -238,12 +250,24 @@ pub(super) struct Workspace {
     prepared: Option<Buffer>,
 }
 impl Workspace {
+    #[cfg(test)]
     pub(super) fn bytes(capacity: usize, slots: usize) -> usize {
-        let chunks = (capacity / 16).max(1);
-        4 * (capacity * (5 + 2 * CONV + 2 * VD + 4 * VH) + slots * 8 + chunks * (4 + PREPARED))
+        Self::bytes_for(Geometry::FLASH, capacity, slots)
     }
+
+    pub(super) fn bytes_for(g: Geometry, capacity: usize, slots: usize) -> usize {
+        let chunks = (capacity / 16).max(1);
+        4 * (capacity * (5 + 2 * g.conv() + 2 * g.value() + 4 * g.value_heads)
+            + slots * 8
+            + chunks * (4 + (g.value_heads * 17408)))
+    }
+    #[cfg(test)]
     pub(super) fn mlx_bytes(capacity: usize, slots: usize) -> usize {
-        Self::bytes(capacity, slots) - (capacity / 16).max(1) * PREPARED * 4
+        Self::mlx_bytes_for(Geometry::FLASH, capacity, slots)
+    }
+
+    pub(super) fn mlx_bytes_for(g: Geometry, capacity: usize, slots: usize) -> usize {
+        Self::bytes_for(g, capacity, slots) - (capacity / 16).max(1) * (g.value_heads * 17408) * 4
     }
     pub(super) fn new(d: &MetalDevice, capacity: usize, slots: usize) -> Result<Self> {
         Self::new_inner(d, capacity, slots, false)
@@ -252,6 +276,7 @@ impl Workspace {
         Self::new_inner(d, capacity, slots, true)
     }
     fn new_inner(d: &MetalDevice, capacity: usize, slots: usize, mlx: bool) -> Result<Self> {
+        let g = d.qwen_geometry();
         let chunks = (capacity / 16).max(1);
         Ok(Self {
             slots,
@@ -261,23 +286,34 @@ impl Workspace {
             chunks: d.alloc(chunks * 4 * 4)?,
             checkpoint_rows: d.upload(&vec![0; capacity * 4])?,
             checkpoint_spans: d.upload(&vec![0; slots * 4 * 4])?,
-            qkv: d.alloc(capacity * CONV * 4)?,
-            convolved: d.alloc(capacity * CONV * 4)?,
-            z: d.alloc(capacity * VD * 4)?,
-            alpha: d.alloc(capacity * VH * 4)?,
-            beta: d.alloc(capacity * VH * 4)?,
-            gates: d.alloc(capacity * VH * 2 * 4)?,
-            attn: d.alloc(capacity * VD * 4)?,
+            qkv: d.alloc(capacity * g.conv() * 4)?,
+            convolved: d.alloc(capacity * g.conv() * 4)?,
+            z: d.alloc(capacity * g.value() * 4)?,
+            alpha: d.alloc(capacity * g.value_heads * 4)?,
+            beta: d.alloc(capacity * g.value_heads * 4)?,
+            gates: d.alloc(capacity * g.value_heads * 2 * 4)?,
+            attn: d.alloc(capacity * g.value() * 4)?,
             // The MLX exact recurrent walk never uses GGUF's WY operands.
             // Do not reserve up to 204 MiB of unreachable workspace for it.
             prepared: if mlx {
                 None
             } else {
-                Some(d.alloc(chunks * PREPARED * 4)?)
+                Some(d.alloc(chunks * (g.value_heads * 17408) * 4)?)
             },
         })
     }
     /// Caller has waited for the previous whole model submission.
+    /// Host-written per-pass control buffers, in a fixed order. The decode
+    /// pipe swaps these with a spare twin each tick so the host never writes
+    /// a buffer the previous, still running tick reads.
+    pub(super) fn control_mut(&mut self) -> [&mut Buffer; 4] {
+        [
+            &mut self.meta,
+            &mut self.bounds,
+            &mut self.spans,
+            &mut self.chunks,
+        ]
+    }
     pub(super) fn stage(&self, plan: &Plan) {
         unsafe {
             self.meta.write_u32(&plan.meta);
@@ -286,6 +322,9 @@ impl Workspace {
             self.chunks.write_u32(&plan.chunks);
         }
     }
+    /// With `commit`, the output projection may also commit the HC
+    /// residual in its epilogue (affine::project_commit); true if it did.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn encode(
         &self,
         cmd: &Commands<'_>,
@@ -294,18 +333,19 @@ impl Workspace {
         plan: &Plan,
         x: &Buffer,
         output: &Buffer,
-    ) {
+        commit: Option<&affine::Commit<'_>>,
+    ) -> bool {
+        let g = cmd.qwen_geometry();
         let n = plan.meta.len() / 2;
         if affine::is_affine(w.qkv.ty) {
-            self.encode_mlx(cmd, w, cache, plan, x, output);
-            return;
+            return self.encode_mlx(cmd, w, cache, plan, x, output, commit);
         }
         let spans = plan.spans.len() / 4;
         let chunks = plan.chunks.len() / 4;
         let p = [
             KH as u32,
-            VH as u32,
-            CONV as u32,
+            g.value_heads as u32,
+            g.conv() as u32,
             n as u32,
             self.slots as u32,
             0,
@@ -330,7 +370,7 @@ impl Workspace {
                 &self.convolved,
             ],
             &p,
-            [(n * CONV).div_ceil(256), 1, 1],
+            [(n * g.conv()).div_ceil(256), 1, 1],
             256,
         );
         cmd.dispatch("dn_qk_norm", &[&self.convolved], &p, [KH * 2, n, 1], 32);
@@ -344,7 +384,7 @@ impl Workspace {
                 &self.gates,
             ],
             &p,
-            [(n * VH).div_ceil(256), 1, 1],
+            [(n * g.value_heads).div_ceil(256), 1, 1],
             256,
         );
         if plan.short {
@@ -360,7 +400,7 @@ impl Workspace {
                     &self.checkpoint_rows,
                 ],
                 &p,
-                [8, VH, spans],
+                [8, g.value_heads, spans],
                 128,
             );
         }
@@ -371,7 +411,7 @@ impl Workspace {
                     kernel,
                     &[&self.convolved, &self.gates, &self.chunks, prepared],
                     &p,
-                    [VH, chunks, 1],
+                    [g.value_heads, chunks, 1],
                     128,
                 );
             }
@@ -387,7 +427,7 @@ impl Workspace {
                     &self.attn,
                 ],
                 &p,
-                [8, VH, spans],
+                [8, g.value_heads, spans],
                 128,
             );
         }
@@ -395,7 +435,7 @@ impl Workspace {
             "q4x_dn_gated_norm",
             &[&self.attn, &self.z, &w.norm.buffer],
             &[EPS.to_bits()],
-            [VH, n, 1],
+            [g.value_heads, n, 1],
             32,
         );
         project(cmd, &w.out, &self.attn, output, n);
@@ -409,11 +449,13 @@ impl Workspace {
                 &self.checkpoint_spans,
             ],
             &p,
-            [CONV.div_ceil(256), spans, 1],
+            [g.conv().div_ceil(256), spans, 1],
             256,
         );
+        false
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_mlx(
         &self,
         cmd: &Commands<'_>,
@@ -422,91 +464,191 @@ impl Workspace {
         plan: &Plan,
         x: &Buffer,
         output: &Buffer,
-    ) {
+        commit: Option<&affine::Commit<'_>>,
+    ) -> bool {
+        let g = cmd.qwen_geometry();
         let n = plan.meta.len() / 2;
         let spans = plan.spans.len() / 4;
-        let p = [
+        let mut p = [
             KH as u32,
-            VH as u32,
-            CONV as u32,
+            g.value_heads as u32,
+            g.conv() as u32,
             n as u32,
             self.slots as u32,
             0,
             EPS.to_bits(),
+            0,
         ];
-        affine::project_group(
-            cmd,
-            &[
-                (&w.qkv, &self.qkv),
-                (&w.z, &self.z),
-                (&w.alpha, &self.alpha),
-                (&w.beta, &self.beta),
-            ],
-            x,
-            n,
-        );
-        cmd.dispatch(
-            "mlx_dn_conv",
-            &[
-                &self.qkv,
-                &w.conv.buffer,
-                &cache.history,
-                &self.meta,
-                &self.bounds,
-                &self.convolved,
-            ],
-            &p,
-            [(n * CONV).div_ceil(256), 1, 1],
-            256,
-        );
-        cmd.dispatch("q4b_dn_qk_norm", &[&self.convolved], &p, [KH * 2, n, 1], 32);
-        cmd.dispatch(
-            "mlx_dn_gates",
-            &[
-                &self.alpha,
-                &self.beta,
-                &w.a.buffer,
-                &w.dt.buffer,
-                &self.gates,
-            ],
-            &p,
-            [(n * VH).div_ceil(256), 1, 1],
-            256,
-        );
-        // Same 16/48-head geometry and arithmetic as the qualified dense-27B
-        // packed encoder. Reuse each query/key across eight value rows on M5
-        // only; decode and older GPU families retain the original route.
-        let packed =
-            cmd.tensor_accelerated() && plan.spans.chunks_exact(4).any(|span| span[1] >= 32);
+        let fused = g.qwen4()
+            && cmd.tensor_accelerated()
+            && n <= 4
+            && plan.spans.chunks_exact(4).all(|span| span[1] == 1);
         #[cfg(test)]
-        let packed = packed && !BASELINE_RECURRENT_FOR_TEST.with(|v| v.get());
-        cmd.dispatch(
-            if packed {
-                "mlx_dn_recurrent_packed"
-            } else {
-                "mlx_dn_recurrent"
-            },
-            &[
-                &self.convolved,
-                &self.gates,
-                &cache.state,
-                &self.spans,
-                &self.meta,
-                &self.attn,
-                &self.checkpoint_rows,
-            ],
-            &p,
-            [if packed { 4 } else { 32 }, VH, spans],
-            128,
-        );
-        cmd.dispatch(
-            "q4b_dn_gated_norm",
-            &[&self.attn, &self.z, &w.norm.buffer],
-            &p,
-            [VH, n, 1],
-            32,
-        );
-        affine::project(cmd, &w.out, &self.attn, output, n);
+        let fused = fused && FUSED_DECODE_FOR_TEST.with(|v| v.get());
+        let fused_gates = fused
+            && cmd.independent_rows()
+            && [&w.alpha, &w.beta]
+                .iter()
+                .all(|w| (w.ty, w.k, w.n) == (affine::A4G64, g.width, g.value_heads));
+        p[7] = u32::from(fused_gates);
+        let projections = [
+            (&w.qkv, &self.qkv),
+            (&w.z, &self.z),
+            (&w.alpha, &self.alpha),
+            (&w.beta, &self.beta),
+        ];
+        // Prompt passes on a tracked (concurrent) encoder: Z is first read by
+        // the gated norm, after the recurrence. Projected right after the
+        // recurrence from the rows QKV staged, it has no barrier against it
+        // and overlaps the latency-bound recurrence (dispatched first, so its
+        // groups start first). 4047-token chat prompt: 0.875 -> 0.858 s on
+        // a tracked encoder; without one the late Z only loses overlap.
+        let late_z = !fused && cmd.tracked() && affine::separate_prompt_projections(n);
+        #[cfg(test)]
+        let late_z = late_z && LATE_Z_FOR_TEST.with(|v| v.get());
+        let staged = if late_z {
+            Some(affine::project_group_shared(
+                cmd,
+                &[projections[0], projections[2], projections[3]],
+                x,
+                n,
+            ))
+        } else {
+            affine::project_group(cmd, &projections[..if fused_gates { 2 } else { 4 }], x, n);
+            None
+        };
+        if fused {
+            cmd.dispatch(
+                "q4b_dn_decode",
+                &[
+                    &self.qkv,
+                    &w.conv.buffer,
+                    &cache.history,
+                    &self.meta,
+                    &self.z,
+                    &self.alpha,
+                    &self.beta,
+                    &w.a.buffer,
+                    &w.dt.buffer,
+                    &w.norm.buffer,
+                    &cache.state,
+                    &self.spans,
+                    &self.checkpoint_rows,
+                    &self.attn,
+                    &self.convolved,
+                    &self.gates,
+                    x,
+                    &w.alpha.buffer,
+                    &w.beta.buffer,
+                ],
+                &p,
+                [g.value_heads, spans, 1],
+                512,
+            );
+        } else {
+            // Same 16/48-head geometry and arithmetic as the qualified dense-27B
+            // packed encoder. Reuse each query/key across eight value rows on M5
+            // only; decode and older GPU families retain the original route.
+            let packed =
+                cmd.tensor_accelerated() && plan.spans.chunks_exact(4).any(|span| span[1] >= 32);
+            #[cfg(test)]
+            let packed = packed && !BASELINE_RECURRENT_FOR_TEST.with(|v| v.get());
+            // The packed route stores the convolved rows as BF16: every value
+            // is already BF16-rounded, so this is the same recurrence on half
+            // the bytes (mlx_dn_recurrent_packed_bf).
+            #[cfg(test)]
+            let bf16 = packed && BF16_RECURRENT_FOR_TEST.with(|v| v.get());
+            #[cfg(not(test))]
+            let bf16 = packed;
+            cmd.dispatch(
+                if bf16 {
+                    "mlx_dn_conv_bf"
+                } else {
+                    "mlx_dn_conv"
+                },
+                &[
+                    &self.qkv,
+                    &w.conv.buffer,
+                    &cache.history,
+                    &self.meta,
+                    &self.bounds,
+                    &self.convolved,
+                ],
+                &p,
+                [(n * g.conv()).div_ceil(256), 1, 1],
+                256,
+            );
+            cmd.dispatch(
+                if bf16 {
+                    "q4b_dn_qk_norm_bf"
+                } else {
+                    "q4b_dn_qk_norm"
+                },
+                &[&self.convolved],
+                &p,
+                [KH * 2, n, 1],
+                32,
+            );
+            cmd.dispatch(
+                "mlx_dn_gates",
+                &[
+                    &self.alpha,
+                    &self.beta,
+                    &w.a.buffer,
+                    &w.dt.buffer,
+                    &self.gates,
+                ],
+                &p,
+                [(n * g.value_heads).div_ceil(256), 1, 1],
+                256,
+            );
+            cmd.dispatch(
+                if bf16 {
+                    "mlx_dn_recurrent_packed_bf"
+                } else if packed {
+                    "mlx_dn_recurrent_packed"
+                } else {
+                    "mlx_dn_recurrent"
+                },
+                &[
+                    &self.convolved,
+                    &self.gates,
+                    &cache.state,
+                    &self.spans,
+                    &self.meta,
+                    &self.attn,
+                    &self.checkpoint_rows,
+                ],
+                &p,
+                [
+                    if bf16 {
+                        8
+                    } else if packed {
+                        4
+                    } else {
+                        32
+                    },
+                    g.value_heads,
+                    spans,
+                ],
+                if bf16 { 64 } else { 128 },
+            );
+            if let Some(staged) = &staged {
+                affine::project_shared(cmd, staged, &w.z, x, &self.z, n);
+            }
+            cmd.dispatch(
+                "q4b_dn_gated_norm",
+                &[&self.attn, &self.z, &w.norm.buffer],
+                &p,
+                [g.value_heads, n, 1],
+                32,
+            );
+        }
+        let committed =
+            commit.is_some_and(|c| affine::project_commit(cmd, &w.out, &self.attn, output, n, c));
+        if !committed {
+            affine::project(cmd, &w.out, &self.attn, output, n);
+        }
         cmd.dispatch(
             "dn_conv_commit",
             &[
@@ -517,9 +659,10 @@ impl Workspace {
                 &self.checkpoint_spans,
             ],
             &p,
-            [CONV.div_ceil(256), spans, 1],
+            [g.conv().div_ceil(256), spans, 1],
             256,
         );
+        committed
     }
 }
 
@@ -537,6 +680,7 @@ pub(super) struct State {
 }
 #[cfg(test)]
 impl State {
+    #[cfg(test)]
     pub(super) fn bytes(capacity: usize, slots: usize, context: usize) -> Result<usize> {
         if !(1..=512).contains(&capacity)
             || !(1..=64).contains(&slots)
@@ -623,8 +767,8 @@ impl State {
         self.healthy()?;
         let plan = Plan::new(rows, &self.lengths, self.capacity, self.context)?;
         if w.layer != self.layer
-            || x.len() < rows.len() * WIDTH * 4
-            || output.len() < rows.len() * WIDTH * 4
+            || x.len() < rows.len() * d.qwen_geometry().width * 4
+            || output.len() < rows.len() * d.qwen_geometry().width * 4
         {
             return Err(MetalError::Model(
                 "invalid Flash Next DeltaNet layer/input/output".into(),
@@ -634,7 +778,8 @@ impl State {
         self.scratch.stage(&plan);
         self.poisoned = true;
         let cmd = d.begin()?;
-        self.scratch.encode(&cmd, w, &self.cache, &plan, x, output);
+        self.scratch
+            .encode(&cmd, w, &self.cache, &plan, x, output, None);
         cmd.submit()?.wait()?;
         self.lengths = plan.lengths;
         self.poisoned = false;

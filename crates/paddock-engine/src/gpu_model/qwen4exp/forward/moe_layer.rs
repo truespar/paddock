@@ -1,0 +1,440 @@
+//! The walk's MoE layer: the router (and the shared expert's scalar gate),
+//! the routed experts on whichever seat class the layer loaded, the shared
+//! expert, and their gated sum into `d_mix`.
+
+use super::*;
+
+/// 512-expert top-10 NVFP4 MoE + the bf16 sigmoid-gated shared expert.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn moe_pass(
+    e: &GpuExecutor,
+    c: &Qwen4ExpConfig,
+    w: &super::super::MoeW,
+    sc: &mut Scratch,
+    stage: &mut DenseStage,
+    n: usize,
+    fork_ok: bool,
+    // DECODE PHASE, not decode WIDTH. The c16 decomposition (2026-08-30)
+    // convicted the n<=32 bound: serve PREFILL CHUNKS of <=32 rows leaked
+    // into the fold (513-row alignment trap) and the sh 2seg - the lone
+    // RFOLD+SH leg ran -6.8% vs base while both arms win at decode widths.
+    decode: bool,
+    // sorted-expert scratch for a Q8_0 seat above token-batch widths (the MTP
+    // head seeding a prompt, a Q8_0 GGUF's trunk); None on other seats
+    mut wide: Option<&mut Q8Wide>,
+) -> Result<bool, GpuModelError> {
+    let (h, k, sff) = (c.hidden, c.n_active, c.shared_ff);
+    // Router: softmax over all experts, top-k, renormalized over the picks -
+    // which is exactly moe_topk_batch's local softmax over the selected logits
+    // (the global denominator cancels). Bias is zero for this family.
+    // one launch covers the router AND the shared expert's scalar gate (row
+    // n_expert). At batch 1 the topk reads logits[0..n_expert] in place; above
+    // it the two are row-segment reads of the same residency, because a fused
+    // output is only contiguous per projection at one row.
+    let fused_router = n == 1;
+    // row stride of the logits plane: the low-M GEMM arm below writes the
+    // PADDED width, every other arm the folded ne+1. `router_folded` says the
+    // plane carries the shared-expert gate as row n_expert (every batch arm
+    // here does; the plain 512-row arm does not).
+    let router_rs = c.n_expert + 1;
+    let mut router_folded = false;
+    if fused_router {
+        {
+            // TGV lane (slot 547) on the bf16 router twin, fed by the
+            // d_bi mirror (already fresh at n==1 - zero extra launches).
+            // block-per-row gemv first: TGV's 64-row tiles grid only 9 CTAs
+            // for a 513-row router (0.49 TB/s), and the gemv reads d_bi in
+            // f32 directly, so it needs no bf16 mirror either.
+            let gemv_done = match &w.router16 {
+                Some(r16) if super::super::router_gemv_on() => {
+                    e.bf16_gemv_bytes(r16, &sc.d_bi, &mut sc.d_logits, h, c.n_expert + 1)?
+                }
+                _ => false,
+            };
+            let tgv_done = gemv_done;
+            let sp = sk_split();
+            let done = tgv_done
+                || (sp >= 2
+                    && e.matvec_f32_sk(
+                        &w.router.buf,
+                        h,
+                        c.n_expert + 1,
+                        &sc.d_bi,
+                        &mut sc.d_logits,
+                        &mut sc.d_skp,
+                        &mut sc.d_skc,
+                        sp,
+                    )?);
+            if !done {
+                e.matvec_f32_raw(
+                    &w.router.buf,
+                    h,
+                    c.n_expert + 1,
+                    &sc.d_bi,
+                    &mut sc.d_logits,
+                    1,
+                )?;
+            }
+        }
+    } else if super::super::router_fold_on() && decode && n <= 32 {
+        // one launch covers router AND the shared gate row, exactly like the
+        // n==1 arm: logits land [n, ne+1]; the strided topk/gated-add below
+        // read the same values in the same order (bit-identical picks).
+        //
+        // DECODE-BAND only (n <= 32). The first board with this unbounded
+        // regressed every batched cell 3-24%, p50 +15% across the ladder:
+        // a PREFILL WAVE also routes here (n up to 512), and the folded
+        // 513-row plane fails the matvec launcher's `out_dim & 7` gate that
+        // sends the 512-row router to the tile kernel at batch >= 16 - the
+        // wave's router fell from the tile arm to the scalar BT walk. The
+        // example bench never runs the wave path, which is why b8/b32 legs
+        // measured clean ([[prefill-path-decides-prefix-reuse]] again).
+        e.matvec_f32_rows(
+            &w.router.buf,
+            0,
+            h,
+            c.n_expert + 1,
+            &sc.d_bi,
+            &mut sc.d_logits,
+            n,
+        )?;
+        router_folded = true;
+    } else if stage.row_exact {
+        // A verify walk: the router's logits are the decode tick's bit for
+        // bit only on the batch matvec's sub-16-row kernel. From 16 rows its
+        // tile kernel sums K in another order, and a near-tie top-k then picks
+        // other experts - measured: every row of a 16-row verify off the
+        // tick by up to 0.17 in the logits, 14 rows exact.
+        e.matvec_f32_rows_exact(
+            &w.router.buf,
+            0,
+            h,
+            c.n_expert,
+            &sc.d_bi,
+            &mut sc.d_logits,
+            n,
+        )?;
+    } else {
+        e.matvec_f32_rows(
+            &w.router.buf,
+            0,
+            h,
+            c.n_expert,
+            &sc.d_bi,
+            &mut sc.d_logits,
+            n,
+        )?;
+    }
+    // The router projection on its own: [h -> ne] at prefill width. Split out
+    // because "pre-route" bills whatever preceded it, and the fork block below
+    // is DECODE-ONLY (fork_ok gates on the phase), so at prefill that window
+    // is not the shared expert it looks like.
+    pm_lap(e, "router");
+    let folded_wide = !fused_router && router_folded;
+    // The shared expert reads `d_bi` and never touches the routed chain - the
+    // two only meet at the gated add below. The routed chain is ~64 us/layer
+    // (topk + gu_swiglu + down_acc) and the shared chain ~30 us, so running
+    // the shared expert on the side stream hides it entirely.
+    let moe_forked = fork_ok && super::super::gdn_fork_enabled() && e.side_fork().is_ok();
+    if moe_forked {
+        // shared expert: swiglu, then a per-token sigmoid scalar gate.
+        // gate|up ride one 2-segment launch when the fused plane is loaded
+        // (per-segment bit-identity is the export's contract).
+        // slot 546 (PADDOCK_Q38FN_SH2): at n=1 the gate|up pair + swiglu run
+        // as one dual-plane GEMV writing silu(g)*u into d_shg directly.
+        let sh2 = n == 1
+            && !stage.exact_band
+            && super::super::sh2_on()
+            && match (
+                super::super::plane_bytes(&w.sh_gate),
+                super::super::plane_bytes(&w.sh_up),
+            ) {
+                (Some(wg), Some(wu)) => {
+                    e.bf16_gemv2_swiglu(&wg.bytes, &wu.bytes, &sc.d_bi, &mut sc.d_shg, h, sff, n)?
+                }
+                _ => false,
+            };
+        let sh_fused = !sh2
+            && n >= 2
+            && decode
+            && !stage.exact_band
+            && match &w.sh_gu {
+                Some(f) => {
+                    e.bf16_gemm_2seg(f, &sc.d_bi, &mut sc.d_shg, &mut sc.d_shu, sff, sff, n)?
+                }
+                None => false,
+            };
+        if !sh2 && !sh_fused {
+            w.sh_gate.matmul(e, &sc.d_bi, &mut sc.d_shg, n, stage)?;
+            w.sh_up.matmul(e, &sc.d_bi, &mut sc.d_shu, n, stage)?;
+        }
+        if !sh2 {
+            e.swiglu(&mut sc.d_shg, &sc.d_shu, n * sff)?;
+        }
+        w.sh_down.matmul(e, &sc.d_shg, &mut sc.d_shd, n, stage)?;
+        e.side_end()?;
+    }
+    // The routed pair's laps used to open at whatever lapped last, so the
+    // router and the shared-expert side billed as "x-quant" - 1.07 ms a layer
+    // for two streaming kernels that move 17 MB. Split here.
+    pm_lap(e, "pre-route");
+    if !(folded_wide
+        && e.moe_topk_batch_s(
+            &sc.d_logits,
+            &sc.d_zero_bias,
+            c.n_expert,
+            router_rs,
+            k,
+            &mut sc.d_idx,
+            &mut sc.d_topw,
+            n,
+        )?)
+    {
+        e.moe_topk_batch(
+            &sc.d_logits,
+            &sc.d_zero_bias,
+            c.n_expert,
+            k,
+            &mut sc.d_idx,
+            &mut sc.d_topw,
+            n,
+        )?;
+    }
+    pm_lap(e, "route");
+    let fused = false;
+    // the Q8_0 pair left its partials in f16 for the fused tail below
+    let mut tail16 = false;
+    // the block input's int8 rows once for the shared expert and the routed
+    // pair (bi_q.rs)
+    let bq = !moe_forked && bi_preq(e, sc, &[&w.sh_gate, &w.sh_up], h, n, stage)?;
+    match &w.seats {
+        ExpertSeats::Nvf4 { gate, up, down } => {
+            // W4A4 PREFILL arm (slot 631 + 408): the checkpoint quantizes the
+            // routed experts at `input_activations` 4-bit, and the GEMV below
+            // serves them W4A16 off f32 - GEMV cost for precision the export
+            // was never quantized at. The bs pair is BM=32 token columns, so
+            // it is the PREFILL geometry by construction: at decode routing a
+            // 32-wide block is ~7.5% live (measured for the _st arm), which is
+            // why the width gate is here and the decode tick keeps the GEMV
+            // until the BM=8 tiled twin exists.
+            // `nvf4_moe_down_bs` lands per-(token, slot) partials at
+            // part[(tok*np + slot)*embd], so a wave needs wave * (k+1) * hidden
+            // floats. `d_moe_part` is a DECODE-BAND buffer (64 rows x the
+            // z-split's halved slots) and a 128-token prefill overruns it 4x -
+            // measured as CUDA_ERROR_ILLEGAL_ADDRESS on the first serve where
+            // this arm actually ran - so the pair has its own plane, sized for
+            // a whole walk up to NVF4_BS_MAX_ROWS tokens.
+            //
+            // A wider walk runs the pair in SUB-WAVES of the plane's width
+            // (`moe_align_at` & co. read one token range, land its partials
+            // local, fold them into that range's residual rows). It used to
+            // fall to the W4A16 GEMV instead, which re-reads every expert per
+            // token: a 4096-row prefill walk spent 395 ms a MoE layer there
+            // against 3.6 ms at 264 rows on the pair (GB10, the MX export),
+            // and a 16K-token prompt took 85 s. Every op of the pair is per
+            // token (the nvfp4 quantize, each output row's K loop, the fold),
+            // so a sub-wave's rows are bit-identical to a full-width wave's.
+            let wave_max = sc.d_nvf4_part.len() / ((k + 1) * h);
+            let bs = n >= super::super::nvf4_bs_min_rows()
+                && e.has_nvf4_moe_gu_swiglu_bs()
+                && e.has_nvf4_moe_bs()
+                && c.hidden.is_multiple_of(32)
+                && c.moe_ff.is_multiple_of(16)
+                && wave_max >= super::super::nvf4_bs_min_rows();
+            if bs {
+                e.quantize_nvf4(&sc.d_bi, &mut sc.d_xq4, &mut sc.d_xs4, n * h)?;
+                let mut t0 = 0usize;
+                while t0 < n {
+                    let m = (n - t0).min(wave_max);
+                    let nb = grp_align_blocks(m * k, c.n_expert, 32);
+                    e.moe_align_at(
+                        &sc.d_idx,
+                        t0,
+                        &mut sc.d_srow32,
+                        &mut sc.d_sslot32,
+                        &mut sc.d_bexp32,
+                        m,
+                        k,
+                        c.n_expert,
+                        nb,
+                    )?;
+                    e.nvf4_moe_gu_swiglu_bs(
+                        gate,
+                        up,
+                        &sc.d_srow32,
+                        &sc.d_bexp32,
+                        &sc.d_xq4,
+                        &sc.d_xs4,
+                        &mut sc.d_nfq,
+                        &mut sc.d_nfs,
+                        nb,
+                        t0,
+                    )?;
+                    e.nvf4_moe_down_bs_at(
+                        down,
+                        &sc.d_srow32,
+                        &sc.d_sslot32,
+                        &sc.d_bexp32,
+                        Some(&sc.d_topw),
+                        &sc.d_nfq,
+                        &sc.d_nfs,
+                        &mut sc.d_nvf4_part,
+                        k,
+                        k + 1,
+                        0,
+                        nb,
+                        t0,
+                    )?;
+                    // the INIT twin: residual = sum. The plain
+                    // `moe_slot_combine` ACCUMULATES, so using it here added
+                    // every layer's MoE on top of the previous layer's stale
+                    // d_mix - coherent-looking text that drifts from the GEMV
+                    // arm on every prompt. The GEMV path beside this one has
+                    // always used _init.
+                    e.moe_slot_combine_init_at(&sc.d_nvf4_part, &mut sc.d_mix, t0, h, k + 1, m)?;
+                    t0 += m;
+                }
+            } else {
+                e.q4x_moe_gu_swiglu(gate, up, &sc.d_idx, &sc.d_bi, &mut sc.d_act, k, n)?;
+                // z-split + deterministic combine (ncu: warp-per-row is CTA-starved;
+                // ascending-z init-fold == the serial walk's exact order)
+                let zs = n <= 64;
+                if zs {
+                    e.nvf4_moe_down_acc(
+                        down,
+                        &sc.d_idx,
+                        &sc.d_topw,
+                        &sc.d_act,
+                        &mut sc.d_mix,
+                        Some(&mut sc.d_moe_part),
+                        k,
+                        n,
+                        false,
+                    )?;
+                    e.moe_slot_combine_init(&sc.d_moe_part, &mut sc.d_mix, h, k.div_ceil(2), n)?;
+                } else {
+                    e.nvf4_moe_down_acc(
+                        down,
+                        &sc.d_idx,
+                        &sc.d_topw,
+                        &sc.d_act,
+                        &mut sc.d_mix,
+                        None,
+                        k,
+                        n,
+                        false,
+                    )?;
+                }
+            }
+        }
+        ExpertSeats::Kq {
+            gate,
+            up,
+            down,
+            cache,
+        } => kq_moe_routed(e, c, gate, up, down, cache.as_deref(), sc, n)?,
+        ExpertSeats::Q8 { gate, up, down } => {
+            // the gated add below takes the f16 tail when it is the plain
+            // (prefill) arm: the decode arms read the gate elsewhere
+            let tail = !fused && !fused_router && !folded_wide;
+            tail16 = q8_moe_routed(
+                e,
+                c,
+                gate,
+                up,
+                down,
+                sc,
+                n,
+                wide.as_deref_mut(),
+                stage.row_exact,
+                tail,
+                bq,
+            )?;
+        }
+        ExpertSeats::F8g { gate, up, down } => {
+            f8g_moe_routed(e, c, gate, up, down, sc, n, wide.as_deref_mut())?
+        }
+    }
+    if moe_forked {
+        e.side_join()?;
+    } else {
+        // shared expert (unforked twin): same fused arm, same fallback
+        // slot 546 (PADDOCK_Q38FN_SH2): at n=1 the gate|up pair + swiglu run
+        // as one dual-plane GEMV writing silu(g)*u into d_shg directly.
+        let sh2 = n == 1
+            && !stage.exact_band
+            && super::super::sh2_on()
+            && match (
+                super::super::plane_bytes(&w.sh_gate),
+                super::super::plane_bytes(&w.sh_up),
+            ) {
+                (Some(wg), Some(wu)) => {
+                    e.bf16_gemv2_swiglu(&wg.bytes, &wu.bytes, &sc.d_bi, &mut sc.d_shg, h, sff, n)?
+                }
+                _ => false,
+            };
+        let sh_fused = !sh2
+            && n >= 2
+            && decode
+            && !stage.exact_band
+            && match &w.sh_gu {
+                Some(f) => {
+                    e.bf16_gemm_2seg(f, &sc.d_bi, &mut sc.d_shg, &mut sc.d_shu, sff, sff, n)?
+                }
+                None => false,
+            };
+        if !sh2 && !sh_fused {
+            let q = bq.then_some(&sc.d_hcq);
+            bi_matmul(e, &w.sh_gate, &sc.d_bi, q, &mut sc.d_shg, n, stage)?;
+            bi_matmul(e, &w.sh_up, &sc.d_bi, q, &mut sc.d_shu, n, stage)?;
+        }
+        if sh2 {
+            w.sh_down.matmul(e, &sc.d_shg, &mut sc.d_shd, n, stage)?;
+        } else {
+            super::bi_q::swiglu_down(e, sc, &w.sh_down, n, sff, stage)?;
+        }
+    }
+    if fused {
+        // the shared row rides the fused combine_norm's gather instead
+    } else if fused_router {
+        e.q4x_add_gated_row_at(&mut sc.d_mix, &sc.d_shd, &sc.d_logits, c.n_expert, n, h)?;
+    } else if folded_wide
+        && e.q4x_add_gated_row_s(
+            &mut sc.d_mix,
+            &sc.d_shd,
+            &sc.d_logits,
+            c.n_expert,
+            router_rs,
+            n,
+            h,
+        )?
+    {
+        // gate came out of the folded router plane; nothing else to launch
+    } else {
+        e.matvec_f32_rows(
+            &w.router.buf,
+            c.n_expert,
+            h,
+            1,
+            &sc.d_bi,
+            &mut sc.d_shgate,
+            n,
+        )?;
+        match wide.as_deref().filter(|_| tail16) {
+            // the routed pair left f16 partials: one pass folds them and adds
+            // the gated shared row (slot 1074)
+            Some(wd) => e.moe_slot_combine_gated_h16(
+                &wd.part,
+                &sc.d_shd,
+                &sc.d_shgate,
+                1,
+                &mut sc.d_mix,
+                h,
+                k,
+                n,
+            )?,
+            None => e.q4x_add_gated_row(&mut sc.d_mix, &sc.d_shd, &sc.d_shgate, n, h)?,
+        }
+    }
+    Ok(fused)
+}

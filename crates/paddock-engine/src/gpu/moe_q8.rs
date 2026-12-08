@@ -2948,6 +2948,124 @@ impl GpuExecutor {
             .kernels
             .q8_0_moe_down_pm
             .ok_or(GpuError::MissingOp("q8_0_moe_down_pm"))?;
+        self.q8_moe_down_pm_call(
+            f,
+            down,
+            sorted_row,
+            sorted_slot,
+            block_expert,
+            topk_w,
+            yo,
+            part,
+            n_active,
+            n_blocks,
+        )
+    }
+
+    /// True when the pack carries the f16-partials MoE tail (slots
+    /// 1073-1074).
+    pub fn has_q8_moe_tail_h16(&self) -> bool {
+        self.kernels.q8_0_moe_down_pm_h16.is_some()
+            && self.kernels.moe_slot_combine_gated_h16.is_some()
+    }
+
+    /// [`Self::q8_0_moe_down_pm`] storing f16 partials (slot 1073), packed
+    /// into the first half of the f32 partial plane's bytes - fold them with
+    /// [`Self::moe_slot_combine_gated_h16`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn q8_0_moe_down_pm_h16(
+        &self,
+        down: &RepackedQ8,
+        sorted_row: &CudaSlice<u32>,
+        sorted_slot: &CudaSlice<u32>,
+        block_expert: &CudaSlice<u32>,
+        topk_w: &CudaSlice<f32>,
+        yo: &CudaSlice<u8>,
+        part: &mut CudaSlice<f32>,
+        n_active: usize,
+        n_blocks: usize,
+    ) -> Result<(), GpuError> {
+        let f = self
+            .kernels
+            .q8_0_moe_down_pm_h16
+            .ok_or(GpuError::MissingOp("q8_0_moe_down_pm_h16"))?;
+        self.q8_moe_down_pm_call(
+            f,
+            down,
+            sorted_row,
+            sorted_slot,
+            block_expert,
+            topk_w,
+            yo,
+            part,
+            n_active,
+            n_blocks,
+        )
+    }
+
+    /// Slot 1074: `out[t] = sum of t's n_active f16 partials (from
+    /// [`Self::q8_0_moe_down_pm_h16`]) + x[t] * sigmoid(s[t * srs])` - the
+    /// slot combine and the shared expert's gated add in one pass.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_slot_combine_gated_h16(
+        &self,
+        part: &CudaSlice<f32>,
+        x: &CudaSlice<f32>,
+        s: &CudaSlice<f32>,
+        srs: usize,
+        out: &mut CudaSlice<f32>,
+        embd: usize,
+        n_active: usize,
+        rows: usize,
+    ) -> Result<(), GpuError> {
+        let f = self
+            .kernels
+            .moe_slot_combine_gated_h16
+            .ok_or(GpuError::MissingOp("moe_slot_combine_gated_h16"))?;
+        // f16 partials: half the plane's f32 elements
+        if 2 * part.len() < rows * n_active * embd
+            || x.len() < rows * embd
+            || out.len() < rows * embd
+            || s.len() < (rows.max(1) - 1) * srs + 1
+        {
+            return Err(GpuError::Unsupported(format!(
+                "moe_slot_combine_gated_h16: {rows} rows against undersized planes"
+            )));
+        }
+        let (pp, _g1) = part.device_ptr(&self.stream);
+        let (xp, _g2) = x.device_ptr(&self.stream);
+        let (sp, _g3) = s.device_ptr(&self.stream);
+        let (op, _g4) = out.device_ptr_mut(&self.stream);
+        // SAFETY: ABI contract (slot 1074); planes sized as checked above
+        check(unsafe {
+            f(
+                pp as *const _,
+                xp as *const _,
+                sp as *const _,
+                srs as u32,
+                op as *mut _,
+                embd as u32,
+                n_active as u32,
+                rows as u32,
+                self.stream_ptr(),
+            )
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn q8_moe_down_pm_call(
+        &self,
+        f: paddock_kernels::abi::Q80MoeDownPmFn,
+        down: &RepackedQ8,
+        sorted_row: &CudaSlice<u32>,
+        sorted_slot: &CudaSlice<u32>,
+        block_expert: &CudaSlice<u32>,
+        topk_w: &CudaSlice<f32>,
+        yo: &CudaSlice<u8>,
+        part: &mut CudaSlice<f32>,
+        n_active: usize,
+        n_blocks: usize,
+    ) -> Result<(), GpuError> {
         let (ff, embd) = (down.dims[0], down.dims[1]);
         let (dd, _g1) = down.data.device_ptr(&self.stream);
         let (ds, _g2) = down.scale.device_ptr(&self.stream);
@@ -2957,7 +3075,7 @@ impl GpuExecutor {
         let (wp, _g6) = topk_w.device_ptr(&self.stream);
         let (yp, _g7) = yo.device_ptr(&self.stream);
         let (pp, _g8) = part.device_ptr_mut(&self.stream);
-        // SAFETY: ABI contract (slot 1054)
+        // SAFETY: ABI contract (slots 1054 / 1073, one argument list)
         check(unsafe {
             f(
                 dd as *const _,

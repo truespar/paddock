@@ -207,24 +207,24 @@ fn mlx_attention_staging_cost() {
 
 #[test]
 fn local_mlx_attention_preserves_partials_and_guards() {
-    attention_local_contracts(false, false);
+    attention_local_contracts(false, false, false);
 }
 
 #[test]
 #[ignore = "isolated on-chip attention timing; not a serving benchmark"]
 fn mlx_attention_local_cost() {
-    attention_local_contracts(true, false);
+    attention_local_contracts(true, false, false);
 }
 
 #[test]
 fn direct_mlx_attention_preserves_partials_and_guards() {
-    attention_local_contracts(false, true);
+    attention_local_contracts(false, true, false);
 }
 
 #[test]
 #[ignore = "exact contiguous-run attention GPU costs; not a serving benchmark"]
 fn mlx_attention_direct_runs_cost() {
-    attention_local_contracts(true, true);
+    attention_local_contracts(true, true, false);
 }
 
 #[test]
@@ -446,8 +446,35 @@ fn attention_pair_contracts(benchmark: bool) {
     }
 }
 
-fn attention_local_contracts(benchmark: bool, direct: bool) {
-    let d = MetalDevice::new(Some(768 << 20)).unwrap();
+#[test]
+fn qwen4_attention_channels_preserve_partials_and_guards() {
+    attention_local_contracts(false, false, true);
+}
+/// Qwen4 geometry: M=8 prefill routes (sparse and contiguous runs).
+#[test]
+fn qwen4_attention_m8_preserves_partials_and_guards() {
+    attention_local_contracts(false, true, true);
+}
+#[test]
+#[ignore = "rotated GPU M=8 prefill attention timing, not serving"]
+fn qwen4_attention_m8_cost() {
+    attention_local_contracts(true, true, true);
+}
+#[test]
+#[ignore = "rotated GPU channel-slice timing, not serving"]
+fn qwen4_attention_channels_cost() {
+    attention_local_contracts(true, false, true);
+}
+
+fn attention_local_contracts(benchmark: bool, direct: bool, channels: bool) {
+    let d = if channels {
+        MetalDevice::new_qwen4_planned(Some(768 << 20), 768 << 20)
+    } else {
+        MetalDevice::new(Some(768 << 20))
+    }
+    .unwrap();
+    let heads = d.qwen_geometry().heads;
+    let query_width = heads * 256;
     let capacity = 2048usize;
     let slots = 64usize;
     let pages_per_slot = 1024usize;
@@ -485,28 +512,39 @@ fn attention_local_contracts(benchmark: bool, direct: bool) {
     );
     let units = capacity + slots * 8 * 3;
     let scratch_len = units * 2 * 8192;
-    let parts_len = units * qsa::HEADS * 258;
+    let parts_len = units * heads * 258;
     let scratch = upload(&d, &vec![-8765.; scratch_len + 17]);
     let parts = upload(&d, &vec![f32::NAN; parts_len + 17]);
-    for (n, bf_query) in [1, 4, 8, 17, 32, 64, 128, 512, 1024, 2048]
+    for (n, bf_query) in [1, 4, 8, 17, 32, 64, 128, 192, 256, 384, 512, 1024, 2048]
         .into_iter()
         .flat_map(|n| [(n, false), (n, true)])
     {
-        let mut query_values = values(n * qsa::Q, 0.019);
+        // Channel slices and decode tiles are small-batch routes; larger
+        // batches only compare the M=8 prefill route (focused timing).
+        if channels && !direct && n > 32 && std::env::var("QSA_COST_FOCUS").is_err() {
+            continue;
+        }
+        let mut query_values = values(n * query_width, 0.019);
         if bf_query {
             for value in &mut query_values {
                 *value = half::bf16::from_f32(*value).to_f32();
             }
         }
         let query = upload(&d, &query_values);
-        let qg = upload(&d, &values(n * qsa::Q * 2, 0.023));
-        let out = upload(&d, &vec![-9876.; n * qsa::Q + 17]);
+        let qg = upload(&d, &values(n * query_width * 2, 0.023));
+        let out = upload(&d, &vec![-9876.; n * query_width + 17]);
         for (position, ragged) in [0usize, 7, 127, 2047, 2050, 8191, 16383]
             .into_iter()
             .map(|p| (p, false))
             .chain([(2050, true), (16383, true)])
         {
             if (n > 64 && ![127, 8191, 16383].contains(&position)) || (benchmark && ragged) {
+                continue;
+            }
+            // Optional focus for timing: QSA_COST_FOCUS=rows:position.
+            if let Ok(focus) = std::env::var("QSA_COST_FOCUS")
+                && (focus != format!("{n}:{position}") || bf_query)
+            {
                 continue;
             }
             let position_at = |i: usize| position - if ragged { i % 19 } else { 0 };
@@ -559,7 +597,38 @@ fn attention_local_contracts(benchmark: bool, direct: bool) {
                     capacity as u32,
                 ];
                 let mut reference: Option<(Vec<u32>, Vec<u32>)> = None;
-                let kernels: &[&str] = if direct {
+                let kernels: &[&str] = if channels && direct {
+                    &[
+                        "q4b_attention_local_vpad1",
+                        "q4b_attention_direct_runs",
+                        "q4b_attention_direct_runs_m8",
+                        "q4b_attention_local_m8",
+                        "q4b_attention_rows_m8",
+                    ]
+                } else if channels && n > 32 {
+                    &[
+                        "q4b_attention_local_vpad1",
+                        "q4b_attention_local_m8",
+                        "q4b_attention_rows_m8",
+                        "tiles-32",
+                    ]
+                } else if channels {
+                    &[
+                        "q4b_attention_local_vpad1",
+                        "q4b_attention_channels64",
+                        "q4b_attention_channels128",
+                        "tiles32",
+                        "tiles64",
+                        "tiles128",
+                        "tiles-32",
+                        "tiles-64",
+                        "tiles-128",
+                        "q4b_attention_local_m8",
+                        "q4b_attention_rows_m8",
+                        "q4b_attention_channels64_m8",
+                        "q4b_attention_channels128_m8",
+                    ]
+                } else if direct {
                     &[
                         "q4b_attention_local_vpad1",
                         "q4b_attention_direct_values",
@@ -591,32 +660,63 @@ fn attention_local_contracts(benchmark: bool, direct: bool) {
                                     f32::NAN.to_bits() + route as u32;
                                     parts_len + 17
                                 ]);
-                                out.write_u32(&vec![(-9876f32).to_bits(); n * qsa::Q + 17]);
+                                out.write_u32(&vec![(-9876f32).to_bits(); n * query_width + 17]);
                             }
                         }
                         let cmd = d.begin().unwrap();
-                        cmd.dispatch(
-                            kernels[route],
-                            &[
-                                &query, &k, &v, &meta, &pages, &selected, &counts, &scratch, &parts,
-                            ],
-                            &p,
-                            [2, n, 4],
-                            128,
-                        );
+                        if let Some(width) = kernels[route].strip_prefix("tiles") {
+                            let width = width.parse::<isize>().unwrap();
+                            qsa::encode_decode_tiles(
+                                &cmd,
+                                [
+                                    &query, &k, &v, &meta, &pages, &selected, &counts, &scratch,
+                                    &parts,
+                                ],
+                                &p,
+                                n,
+                                65,
+                                width,
+                            );
+                        } else {
+                            cmd.dispatch(
+                                kernels[route],
+                                &[
+                                    &query, &k, &v, &meta, &pages, &selected, &counts, &scratch,
+                                    &parts,
+                                ],
+                                &p,
+                                // One SIMD group per (row, KV head), four per group.
+                                if kernels[route].starts_with("q4b_attention_rows_") {
+                                    [n.div_ceil(2), 1, 4]
+                                } else {
+                                    [
+                                        match kernels[route] {
+                                            "q4b_attention_channels64"
+                                            | "q4b_attention_channels64_m8" => 8,
+                                            "q4b_attention_channels128"
+                                            | "q4b_attention_channels128_m8" => 4,
+                                            _ => 2,
+                                        },
+                                        n,
+                                        4,
+                                    ]
+                                },
+                                128,
+                            );
+                        }
                         cmd.dispatch(
                             "q4b_join_gate_compact",
                             &[&parts, &qg, &out, &meta],
                             &p,
-                            [n * qsa::HEADS, 1, 1],
+                            [n * heads, 1, 1],
                             32,
                         );
                         let elapsed = cmd.finish().unwrap();
                         if round > 0 {
                             times[route].push(elapsed);
                         }
-                        let actual = unsafe { out.read_u32(n * qsa::Q + 17) };
-                        assert_eq!(&actual[n * qsa::Q..], &[(-9876f32).to_bits(); 17]);
+                        let actual = unsafe { out.read_u32(n * query_width + 17) };
+                        assert_eq!(&actual[n * query_width..], &[(-9876f32).to_bits(); 17]);
                         assert!(
                             unsafe { parts.read_f32(parts_len, 17) }
                                 .iter()
@@ -637,11 +737,9 @@ fn attention_local_contracts(benchmark: bool, direct: bool) {
                                     capacity + 3 * (slot * 8) + split - 1
                                 };
                                 active.extend(
-                                    unsafe {
-                                        parts.read_f32(unit * qsa::HEADS * 258, qsa::HEADS * 258)
-                                    }
-                                    .into_iter()
-                                    .map(f32::to_bits),
+                                    unsafe { parts.read_f32(unit * heads * 258, heads * 258) }
+                                        .into_iter()
+                                        .map(f32::to_bits),
                                 );
                             }
                         }
@@ -685,7 +783,7 @@ fn attention_local_contracts(benchmark: bool, direct: bool) {
                         }
                     }
                 }
-                assert_eq!(unsafe { out.read_f32(n * qsa::Q, 17) }, [-9876.; 17]);
+                assert_eq!(unsafe { out.read_f32(n * query_width, 17) }, [-9876.; 17]);
                 assert_eq!(unsafe { scratch.read_f32(scratch_len, 17) }, [-8765.; 17]);
                 assert!(
                     unsafe { parts.read_f32(parts_len, 17) }
@@ -1116,4 +1214,559 @@ fn actual_qsa_sparse_boundary_mixed_prefill_decode_reset_and_fork() {
         }
     }
     assert_eq!(d.allocated_bytes(), 0);
+}
+
+/// q4s_select against q4s_select_radix, bit for bit, over score shapes that
+/// stress every pass: distinct values, heavy ties at the threshold, zero and
+/// negative-zero runs, a single repeated value, cached (<= 4096 blocks) and
+/// device-read (> 4096) rows, invalid scores, and (measure) their cost.
+fn select_schedules(measure: bool) {
+    let d = MetalDevice::new(Some(256 << 20)).unwrap();
+    let mut times = [Vec::new(), Vec::new()];
+    for blocks in [513usize, 700, 1011, 2048, 4096, 4097, 9000] {
+        for shape in 0..6u32 {
+            let rows = 4usize;
+            let values = (0..rows * blocks)
+                .map(|i| {
+                    let (r, b) = ((i / blocks) as u32, (i % blocks) as u32);
+                    let h = (b.wrapping_mul(2654435761) ^ r.wrapping_mul(40503)) >> 7;
+                    match shape {
+                        0 => (h % 100000) as f32 * 0.001 + 0.5,
+                        1 => (h % 7) as f32 * 0.25,
+                        2 => {
+                            if h % 3 == 0 {
+                                0.
+                            } else if h % 3 == 1 {
+                                -0.
+                            } else {
+                                1.5
+                            }
+                        }
+                        3 => 2.0,
+                        4 => f32::from_bits(0x3f80_0000 + (h % 4096)),
+                        _ if b == blocks as u32 / 2 && r == 1 => f32::NAN,
+                        _ => (h % 1000) as f32 * 0.01,
+                    }
+                })
+                .collect::<Vec<_>>();
+            let scores = upload(&d, &values);
+            let meta = upload_u(
+                &d,
+                &(0..rows)
+                    .flat_map(|r| [0, (blocks * 4 - 1 - r % 2) as u32, 0, 1])
+                    .collect::<Vec<_>>(),
+            );
+            let mut results = Vec::new();
+            for (k, name) in ["q4s_select_radix", "q4s_select"].iter().enumerate() {
+                let ids = upload_u(&d, &vec![0x12345678; rows * 512 + 17]);
+                let count = upload_u(&d, &vec![0x9abcdef0; rows + 1]);
+                for round in 0..if measure { 5 } else { 1 } {
+                    let cmd = d.begin().unwrap();
+                    for _ in 0..if measure { 20 } else { 1 } {
+                        cmd.dispatch(
+                            name,
+                            &[&scores, &meta, &ids, &count],
+                            &[1, blocks as u32, rows as u32, 1, 4],
+                            [rows, 1, 1],
+                            256,
+                        );
+                    }
+                    let gpu = cmd.finish().unwrap();
+                    if round > 0 && shape == 0 {
+                        times[k].push((blocks, gpu / 20.));
+                    }
+                }
+                results.push(unsafe { (ids.read_u32(rows * 512 + 17), count.read_u32(rows + 1)) });
+            }
+            assert!(
+                results[0] == results[1],
+                "select blocks={blocks} shape={shape}"
+            );
+        }
+    }
+    if measure {
+        for blocks in [513usize, 1011, 2048, 4096, 9000] {
+            let median = |k: usize| {
+                let mut v = times[k]
+                    .iter()
+                    .filter(|t| t.0 == blocks)
+                    .map(|t| t.1 * 1e6)
+                    .collect::<Vec<_>>();
+                v.sort_by(f64::total_cmp);
+                v[v.len() / 2]
+            };
+            eprintln!(
+                "QSA_SELECT blocks={blocks} rows=4 radix={:.1}us fast={:.1}us",
+                median(0),
+                median(1)
+            );
+        }
+    }
+}
+#[test]
+fn select_schedules_are_exact() {
+    select_schedules(false);
+}
+#[test]
+#[ignore = "selection schedule timing"]
+fn select_schedules_cost() {
+    select_schedules(true);
+}
+
+/// q4p_attention_group2 (KV tiles shared by two consecutive prefill tokens of
+/// one sequence, one M = 16 contraction) against q4b_attention_direct_runs_m8,
+/// bit for bit on every partial: one and two sequences, chunks starting
+/// mid-tile and at tile edges, rows crossing into sparse selection, permuted
+/// pages, and decode splits (fallback). (measure) also times them.
+fn grouped_attention_cases(measure: bool) {
+    let d = MetalDevice::new_qwen4_planned(Some(768 << 20), 768 << 20).unwrap();
+    if !d.tensor_accelerated() {
+        return;
+    }
+    let heads = d.qwen_geometry().heads;
+    let query_width = heads * 256;
+    let capacity = 2048usize;
+    let slots = 8usize;
+    let pages_per_slot = 512usize;
+    let length = slots * pages_per_slot * 16;
+    let bf = |scale: f32| {
+        d.upload(
+            &(0..length * qsa::KV)
+                .flat_map(|i| half::bf16::from_f32((i as f32 * scale).sin() * 0.5).to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+    };
+    let k = bf(0.013);
+    let v = bf(0.017);
+    // Slot 0 contiguous pages (direct tiles), others permuted.
+    let pages = upload_u(
+        &d,
+        &(0..slots * pages_per_slot)
+            .map(|i| {
+                let (slot, page) = (i / pages_per_slot, i % pages_per_slot);
+                (slot * pages_per_slot
+                    + if slot == 0 {
+                        page
+                    } else {
+                        (page * 37 + 11) % pages_per_slot
+                    }) as u32
+            })
+            .collect::<Vec<_>>(),
+    );
+    let units = capacity + slots * 8 * 3;
+    let parts_len = units * heads * 258;
+    let packed = d.alloc(2 * capacity * (query_width / 2) * 4).unwrap();
+    let parts = upload(&d, &vec![f32::NAN; parts_len]);
+    // (slot, first position, rows); mask marks decode-split slots.
+    let cases: Vec<(Vec<(usize, usize, usize)>, [u32; 2])> = if measure {
+        vec![
+            (vec![(0, 0, 1024)], [0, 0]),
+            (vec![(0, 1024, 1024)], [0, 0]),
+            (vec![(1, 1024, 1024)], [0, 0]),
+            (vec![(0, 2048, 1024)], [0, 0]),
+            (
+                vec![(0, 0, 512), (1, 0, 512), (2, 512, 512), (3, 512, 512)],
+                [0, 0],
+            ),
+        ]
+    } else {
+        vec![
+            (vec![(0, 0, 37)], [0, 0]),
+            (vec![(1, 5, 70)], [0, 0]),
+            (vec![(0, 1000, 64), (1, 13, 21)], [0, 0]),
+            (vec![(0, 2030, 40)], [0, 0]),
+            (vec![(1, 2040, 3), (0, 0, 9)], [0, 0]),
+            (vec![(0, 30, 7), (2, 31, 5), (3, 61, 9)], [0, 0]),
+            (vec![(0, 0, 300)], [0, 0]),
+            (
+                vec![(2, 77, 1), (3, 500, 1), (0, 0, 33), (1, 3000, 1)],
+                [0b1110, 0],
+            ),
+        ]
+    };
+    for (case, mask) in cases {
+        let rows = case
+            .iter()
+            .flat_map(|&(slot, first, count)| (first..first + count).map(move |p| (slot, p)))
+            .collect::<Vec<_>>();
+        let n = rows.len();
+        let query = upload(
+            &d,
+            &(0..n * query_width)
+                .map(|i| (i as f32 * 0.019).sin() * 0.5)
+                .collect::<Vec<_>>(),
+        );
+        let meta = upload_u(
+            &d,
+            &rows
+                .iter()
+                .enumerate()
+                .flat_map(|(i, &(slot, position))| {
+                    [slot as u32, position as u32, i as u32, i as u32 + 1]
+                })
+                .collect::<Vec<_>>(),
+        );
+        let selected = upload_u(
+            &d,
+            &rows
+                .iter()
+                .flat_map(|&(_, position)| {
+                    let blocks = (position + 1) / 4;
+                    (0..512).map(move |i| {
+                        if blocks > 512 {
+                            (i * blocks / 512) as u32
+                        } else if i < blocks {
+                            i as u32
+                        } else {
+                            !0
+                        }
+                    })
+                })
+                .collect::<Vec<_>>(),
+        );
+        let counts = upload_u(
+            &d,
+            &rows
+                .iter()
+                .map(|&(_, position)| ((position + 1) / 4).min(512) as u32)
+                .collect::<Vec<_>>(),
+        );
+        let p = [
+            pages_per_slot as u32,
+            (pages_per_slot * 4) as u32,
+            n as u32,
+            slots as u32,
+            4,
+            mask[0],
+            mask[1],
+            capacity as u32,
+        ];
+        let kernels = [
+            ("q4b_attention_direct_runs_m8", 1usize),
+            ("q4p_attention_group2", 2),
+        ];
+        let mut expected = None;
+        let mut times = vec![Vec::new(); kernels.len()];
+        for round in 0..if measure { 7 } else { 1 } {
+            for route in (0..kernels.len()).map(|r| (r + round) % kernels.len()) {
+                let (name, group) = kernels[route];
+                unsafe { parts.write_u32(&vec![f32::NAN.to_bits(); parts_len]) };
+                let cmd = d.begin().unwrap();
+                if group > 1 {
+                    let rows8 = n.next_multiple_of(8);
+                    cmd.dispatch(
+                        "q4p_pack_query",
+                        &[&query, &packed],
+                        &[n as u32],
+                        [(rows8 * query_width).div_ceil(256), 1, 1],
+                        256,
+                    );
+                }
+                cmd.dispatch(
+                    name,
+                    &[
+                        &query, &k, &v, &meta, &pages, &selected, &counts, &packed, &parts,
+                    ],
+                    &p,
+                    [2, n.div_ceil(group), group * 4],
+                    128,
+                );
+                let gpu = cmd.finish().unwrap();
+                let got = unsafe { parts.read_u32(parts_len) };
+                match &expected {
+                    None => expected = Some(got),
+                    Some(e) => {
+                        let wrong = got.iter().zip(e).filter(|(a, b)| a != b).count();
+                        assert!(
+                            wrong == 0,
+                            "{name} changed {wrong} partial words: {case:?} mask={mask:?}"
+                        );
+                    }
+                }
+                if round > 0 {
+                    times[route].push(gpu * 1e6);
+                }
+            }
+        }
+        if measure {
+            let summary = kernels
+                .iter()
+                .zip(&mut times)
+                .map(|(k, t)| {
+                    t.sort_by(f64::total_cmp);
+                    format!("{}={:.0}us", k.0, t[t.len() / 2])
+                })
+                .collect::<Vec<_>>();
+            eprintln!("QWEN4_GROUPED_ATTENTION {case:?} {}", summary.join(" "));
+        }
+    }
+}
+#[test]
+fn qwen4_grouped_attention_preserves_partials() {
+    grouped_attention_cases(false);
+}
+#[test]
+#[ignore = "grouped dense-prefill attention timing"]
+fn qwen4_grouped_attention_cost() {
+    grouped_attention_cases(true);
+}
+
+/// Is q4s_score's F32 x F32 matmul2d each block's natural-order F32 FMA
+/// chain over the 128 index dims (as F32 x BF16 is, qwen4_matmul_kperm)?
+/// Decode index scores: q4s_score_dec (one FMA chain per lane) against the
+/// tiled q4s_score, bit for bit, at several lengths, rows and magnitudes.
+#[test]
+fn qwen4_index_score_dec_matches_tiles() {
+    let d = MetalDevice::new_qwen4_planned(Some(1 << 30), 1 << 30).unwrap();
+    if !d.tensor_accelerated() {
+        return;
+    }
+    let (rows, capacity) = (4usize, 2048usize);
+    for seed in 0..3u32 {
+        let value = |i: usize, salt: u32| {
+            let v = ((i as u32)
+                .wrapping_mul(2654435761)
+                .wrapping_add(salt.wrapping_mul(977))
+                >> 9) as f32
+                / 8388608.0
+                - 0.5;
+            v * [1.0f32, 1e-3, 37.0, 1e-5, 3.0][(i * 7 + salt as usize) % 5]
+        };
+        let mut q = (0..rows * 512).map(|i| value(i, seed)).collect::<Vec<_>>();
+        // One head of one row non-finite: that block's score must be NaN.
+        q[3 * 512 + 2 * 128 + 5] = f32::INFINITY;
+        let keys = (0..rows * capacity * 128)
+            .map(|i| value(i, seed + 11))
+            .collect::<Vec<_>>();
+        let positions = [4095u32, 8191, 2050 + seed, 2047 + 4 * seed];
+        let meta = (0..rows)
+            .flat_map(|r| [r as u32, positions[r], 0, positions[r] + 1])
+            .collect::<Vec<_>>();
+        let (qb, kb, mb) = (upload(&d, &q), upload(&d, &keys), upload_u(&d, &meta));
+        let p = [0u32, capacity as u32, rows as u32, rows as u32, 4];
+        let mut runs = Vec::new();
+        for kernel in ["q4s_score", "q4s_score_dec"] {
+            let scores = d.alloc(rows * capacity * 4).unwrap();
+            unsafe { scores.write_u32(&vec![0x7fc0_1234; rows * capacity]) };
+            let cmd = d.begin().unwrap();
+            cmd.dispatch(
+                kernel,
+                &[&qb, &kb, &mb, &scores],
+                &p,
+                [capacity.div_ceil(32), rows, 1],
+                128,
+            );
+            cmd.finish().unwrap();
+            runs.push(unsafe { scores.read_u32(rows * capacity) });
+        }
+        for (i, (a, b)) in runs[0].iter().zip(&runs[1]).enumerate() {
+            let same = a == b
+                || (f32::from_bits(*a).is_nan()
+                    && f32::from_bits(*b).is_nan()
+                    && *a != 0x7fc0_1234
+                    && *b != 0x7fc0_1234);
+            assert!(
+                same || (*a == 0x7fc0_1234 && *b == 0x7fc0_1234),
+                "seed {seed} index {i}: {a:08x} vs {b:08x}"
+            );
+        }
+    }
+}
+
+/// If so, a scalar walk may compute the same scores bit for bit.
+#[test]
+#[ignore = "tensor arithmetic diagnostic"]
+fn qwen4_index_score_is_fma_chain() {
+    let d = MetalDevice::new_qwen4_planned(Some(1 << 30), 1 << 30).unwrap();
+    let (rows, capacity) = (3usize, 2048usize);
+    let mut mismatches = 0usize;
+    let mut total = 0usize;
+    for seed in 0..4u32 {
+        let value = |i: usize, salt: u32| {
+            let v = ((i as u32)
+                .wrapping_mul(2654435761)
+                .wrapping_add(salt.wrapping_mul(977))
+                >> 9) as f32
+                / 8388608.0
+                - 0.5;
+            v * [1.0f32, 1e-3, 37.0, 1e-5, 3.0][(i * 7 + salt as usize) % 5]
+        };
+        let q = (0..rows * 512).map(|i| value(i, seed)).collect::<Vec<_>>();
+        let keys = (0..rows * capacity * 128)
+            .map(|i| value(i, seed + 11))
+            .collect::<Vec<_>>();
+        let positions = [4095u32, 8191, 2050 + seed];
+        let meta = (0..rows)
+            .flat_map(|r| [r as u32, positions[r], 0, positions[r] + 1])
+            .collect::<Vec<_>>();
+        let (qb, kb, mb) = (upload(&d, &q), upload(&d, &keys), upload_u(&d, &meta));
+        let scores = d.alloc(rows * capacity * 4).unwrap();
+        unsafe { scores.write_u32(&vec![f32::NAN.to_bits(); rows * capacity]) };
+        let p = [0u32, capacity as u32, rows as u32, rows as u32, 4];
+        let cmd = d.begin().unwrap();
+        cmd.dispatch(
+            "q4s_score",
+            &[&qb, &kb, &mb, &scores],
+            &p,
+            [capacity.div_ceil(32), rows, 1],
+            128,
+        );
+        cmd.finish().unwrap();
+        let got = unsafe { scores.read_u32(rows * capacity) };
+        // The decode schedule (one FMA chain per lane): the same bits.
+        unsafe { scores.write_u32(&vec![f32::NAN.to_bits(); rows * capacity]) };
+        let cmd = d.begin().unwrap();
+        cmd.dispatch(
+            "q4s_score_dec",
+            &[&qb, &kb, &mb, &scores],
+            &p,
+            [capacity.div_ceil(32), rows, 1],
+            128,
+        );
+        cmd.finish().unwrap();
+        let dec = unsafe { scores.read_u32(rows * capacity) };
+        assert!(
+            got.iter().zip(&dec).all(
+                |(a, b)| a == b || (f32::from_bits(*a).is_nan() && f32::from_bits(*b).is_nan())
+            ),
+            "q4s_score_dec changed index scores"
+        );
+        for r in 0..rows {
+            let blocks = (positions[r] as usize + 1) / 4;
+            // At most 512 blocks: every block is selected, nothing scored.
+            for b in 0..if blocks > 512 { blocks } else { 0 } {
+                let mut sum = 0f32;
+                let mut valid = true;
+                for h in 0..4 {
+                    let mut dot = 0f32;
+                    for k in 0..128 {
+                        dot = q[r * 512 + h * 128 + k]
+                            .mul_add(keys[(r * capacity + b) * 128 + k], dot);
+                    }
+                    valid &= dot.is_finite();
+                    sum += dot.max(0.0);
+                }
+                let want = if valid {
+                    sum * (1.0f32 / 128f32.sqrt())
+                } else {
+                    f32::NAN
+                };
+                let want_rsqrt = sum * (128f32).sqrt().recip();
+                total += 1;
+                let g = got[r * capacity + b];
+                if g != want.to_bits() && g != want_rsqrt.to_bits() {
+                    if mismatches < 5 {
+                        eprintln!(
+                            "QWEN4_INDEX_FMA row={r} block={b} gpu={} cpu={want}",
+                            f32::from_bits(g)
+                        );
+                    }
+                    mismatches += 1;
+                }
+            }
+        }
+    }
+    eprintln!("QWEN4_INDEX_FMA mismatches={mismatches} of {total}");
+    assert_eq!(mismatches, 0);
+}
+
+/// q4s_score_rows8 against q4s_score, bit for bit on every written score and
+/// untouched elsewhere: prompt runs crossing the 512-block threshold, a row
+/// count that is not a multiple of four, groups spanning two sequences, and
+/// (measure) the 1984-row second chunk of a 4047-token prompt.
+fn score_rows_cases(measure: bool) {
+    let d = MetalDevice::new_qwen4_planned(Some(1 << 30), 1 << 30).unwrap();
+    let capacity = 2048usize;
+    let value = |i: usize, salt: u32| {
+        let v = ((i as u32)
+            .wrapping_mul(2654435761)
+            .wrapping_add(salt.wrapping_mul(977))
+            >> 9) as f32
+            / 8388608.0
+            - 0.5;
+        v * [1.0f32, 1e-3, 37.0, 1e-5, 3.0][(i * 7 + salt as usize) % 5]
+    };
+    // (rows, first position, sequence switch row)
+    let cases: &[(usize, usize, usize)] = if measure {
+        &[(1984, 2048, usize::MAX), (2048, 6000, usize::MAX)]
+    } else {
+        &[
+            (37, 2040, usize::MAX),
+            (64, 2050, 30),
+            (13, 4000, 6),
+            (130, 1990, 65),
+        ]
+    };
+    for &(rows, position, switch) in cases {
+        let slots = 2usize;
+        let q = (0..rows * 512).map(|i| value(i, 5)).collect::<Vec<_>>();
+        let keys = (0..slots * capacity * 128)
+            .map(|i| value(i, 9))
+            .collect::<Vec<_>>();
+        let meta = (0..rows)
+            .flat_map(|r| {
+                let (slot, pos) = if r < switch {
+                    (0, position + r)
+                } else {
+                    (1, position + 300 + r)
+                };
+                [slot as u32, pos as u32, 0, pos as u32 + 1]
+            })
+            .collect::<Vec<_>>();
+        let max_blocks = meta
+            .chunks(4)
+            .map(|m| (m[1] as usize + 1) / 4)
+            .max()
+            .unwrap();
+        assert!(max_blocks <= capacity);
+        let (qb, kb, mb) = (upload(&d, &q), upload(&d, &keys), upload_u(&d, &meta));
+        let p = [0u32, capacity as u32, rows as u32, slots as u32, 4];
+        let mut outs = Vec::new();
+        let mut times = Vec::new();
+        for (name, grid) in [
+            ("q4s_score", [max_blocks.div_ceil(32), rows, 1]),
+            (
+                "q4s_score_rows8",
+                [max_blocks.div_ceil(32), rows.div_ceil(8), 1],
+            ),
+        ] {
+            let scores = upload(&d, &vec![-7.0; rows * capacity]);
+            let mut best = f64::MAX;
+            for _ in 0..if measure { 7 } else { 1 } {
+                let cmd = d.begin().unwrap();
+                cmd.dispatch(name, &[&qb, &kb, &mb, &scores], &p, grid, 128);
+                best = best.min(cmd.finish().unwrap());
+            }
+            times.push(best * 1e6);
+            outs.push(unsafe { scores.read_u32(rows * capacity) });
+        }
+        let written = outs[0]
+            .iter()
+            .filter(|&&v| v != (-7.0f32).to_bits())
+            .count();
+        for (k, out) in outs.iter().enumerate().skip(1) {
+            let wrong = outs[0].iter().zip(out).filter(|(a, b)| a != b).count();
+            assert_eq!(
+                wrong, 0,
+                "variant {k} rows={rows} position={position}: {wrong} of {written} scores differ"
+            );
+        }
+        assert!(written > 0);
+        if measure {
+            eprintln!(
+                "QSA_SCORE_ROWS rows={rows} position={position} q4s_score={:.0}us rows8={:.0}us",
+                times[0], times[1]
+            );
+        }
+    }
+}
+#[test]
+fn score_rows8_matches_rows() {
+    score_rows_cases(false);
+}
+#[test]
+#[ignore = "prompt index scoring timing"]
+fn score_rows8_cost() {
+    score_rows_cases(true);
 }

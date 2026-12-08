@@ -13,7 +13,9 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
+mod kernels;
 mod residency;
+mod upkeep;
 use residency::ResidentSet;
 
 pub(crate) const SHADER_SOURCE: &str = concat!(
@@ -34,7 +36,10 @@ pub(crate) const SHADER_SOURCE: &str = concat!(
     include_str!("../../../packs/metal/mlx_affine_few.metal"),
     include_str!("../../../packs/metal/splash.metal"),
     "\n",
+    include_str!("../../../packs/metal/qwen4exp_geometry.metal"),
     include_str!("../../../packs/metal/qwen4exp_affine.metal"),
+    include_str!("../../../packs/metal/qwen4exp_decode.metal"),
+    include_str!("../../../packs/metal/qwen4exp_experts.metal"),
     "\n",
     include_str!("../../../packs/metal/deltanet.metal"),
     "\n",
@@ -109,6 +114,8 @@ pub(crate) const SHADER_SOURCE: &str = concat!(
     include_str!("../../../packs/metal/qwen4exp.metal"),
     "\n",
     include_str!("../../../packs/metal/qwen4exp_qsa.metal"),
+    include_str!("../../../packs/metal/qwen4exp_qsa_decode.metal"),
+    include_str!("../../../packs/metal/qwen4exp_qsa_prefill.metal"),
     include_str!("../../../packs/metal/qwen_image.metal"),
     include_str!("../../../packs/metal/laya.metal"),
     include_str!("../../../packs/metal/kumo.metal"),
@@ -145,6 +152,20 @@ const PROFILE_COUNTER_PAGES: usize = 4;
 #[cfg(test)]
 thread_local! {
     pub(crate) static ISOLATE_ENCODERS_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// 0: the production election (serial; prompt passes begin_tracked,
+    /// i.e. mode 3); 1: concurrent encoder with a buffer
+    /// barrier after every dispatch (same dependencies); 2: concurrent, no
+    /// barriers (diagnostic only: independent dispatches); 3: concurrent,
+    /// a barrier only before a dispatch whose bindings conflict with work
+    /// since the last barrier (read-after-write, write-after-read/write).
+    pub(crate) static CONCURRENT_ENCODER_FOR_TEST: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    /// (dispatches, barriers) of hazard-tracked encoders, accumulated.
+    pub(crate) static HAZARD_STATS_FOR_TEST: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    /// Diagnostic: dispatches whose kernel name starts with any of these are
+    /// dropped (marginal-cost timing only; outputs become meaningless).
+    pub(crate) static SKIP_DISPATCH_FOR_TEST: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Diagnostic: when Some, every dispatch appends "name groups threads".
+    pub(crate) static TRACE_DISPATCH_FOR_TEST: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
     pub(crate) static LIMIT_PIPELINE_THREADS_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -202,9 +223,13 @@ impl Drop for Buffer {
 /// One physical GPU and its allocation ledger. Each model owns its execution
 /// queue; the shared serving scheduler controls when work is submitted.
 pub struct MetalDevice {
+    qwen4: bool,
     raw: Obj<dyn MTLDevice>,
     queue: Obj<dyn MTLCommandQueue>,
     kernels: HashMap<&'static str, Obj<dyn MTLComputePipelineState>>,
+    /// Per kernel: the buffer bindings it may write (reflection access other
+    /// than read-only), for the hazard-tracked concurrent encoder.
+    writes: HashMap<&'static str, u32>,
     #[cfg(test)]
     limited_kernels: HashMap<&'static str, Obj<dyn MTLComputePipelineState>>,
     ledger: Arc<AtomicU64>,
@@ -213,6 +238,45 @@ pub struct MetalDevice {
     profile: bool,
     tensor_accelerated: bool,
     residency: Option<Arc<ResidentSet>>,
+    upkeep: std::sync::Mutex<upkeep::State>,
+}
+
+/// A pipeline and the buffer binding indices its function may write: every
+/// buffer binding whose reflected access is not read-only (a non-const
+/// `device` pointer counts as a write even when the kernel only reads it).
+fn pipeline_with_writes(
+    raw: &Obj<dyn MTLDevice>,
+    fun: &Obj<dyn MTLFunction>,
+    name: &str,
+) -> Result<(Obj<dyn MTLComputePipelineState>, u32)> {
+    let mut reflection = None;
+    let pipeline = unsafe {
+        raw.newComputePipelineStateWithFunction_options_reflection_error(
+            fun,
+            MTLPipelineOption::BindingInfo,
+            Some(&mut reflection),
+        )
+    }
+    .map_err(|e| MetalError::Device(format!("{name}: {e}")))?;
+    let mut mask = 0u32;
+    if let Some(reflection) = reflection {
+        let bindings = reflection.bindings();
+        for i in 0..bindings.count() {
+            let binding = bindings.objectAtIndex(i);
+            if binding.r#type() == MTLBindingType::Buffer
+                && binding.access() != MTLBindingAccess::ReadOnly
+            {
+                assert!(
+                    binding.index() < 32,
+                    "{name}: buffer index past the hazard mask"
+                );
+                mask |= 1 << binding.index();
+            }
+        }
+    } else {
+        mask = u32::MAX;
+    }
+    Ok((pipeline, mask))
 }
 
 impl MetalDevice {
@@ -322,7 +386,7 @@ impl MetalDevice {
     }
 
     pub fn new(budget: Option<u64>) -> Result<Self> {
-        objc2::rc::autoreleasepool(|_| Self::new_inner(budget, None, None))
+        objc2::rc::autoreleasepool(|_| Self::new_inner(budget, None, None, false))
     }
 
     /// Fixed-resident models can use an exact audited reservation instead of
@@ -330,7 +394,19 @@ impl MetalDevice {
     /// an OS limit, and leaves 2 GiB below Apple's recommendation for driver,
     /// compiler and transient allocations outside the native buffer ledger.
     pub(crate) fn new_planned(budget: Option<u64>, required: u64) -> Result<Self> {
-        objc2::rc::autoreleasepool(|_| Self::new_inner(budget, Some(required), None))
+        objc2::rc::autoreleasepool(|_| Self::new_inner(budget, Some(required), None, false))
+    }
+
+    pub(crate) fn new_qwen4_planned(budget: Option<u64>, required: u64) -> Result<Self> {
+        objc2::rc::autoreleasepool(|_| Self::new_inner(budget, Some(required), None, true))
+    }
+
+    pub(crate) fn qwen_geometry(&self) -> crate::qwen4exp::geometry::Geometry {
+        if self.qwen4 {
+            crate::qwen4exp::geometry::Geometry::QWEN4
+        } else {
+            crate::qwen4exp::geometry::Geometry::FLASH
+        }
     }
 
     /// Small standalone graphs compile and specialize only their own pack.
@@ -342,7 +418,7 @@ impl MetalDevice {
         names: &'static [&'static str],
     ) -> Result<Self> {
         objc2::rc::autoreleasepool(|_| {
-            Self::new_inner(budget, Some(required), Some((source, names)))
+            Self::new_inner(budget, Some(required), Some((source, names)), false)
         })
     }
 
@@ -363,6 +439,7 @@ impl MetalDevice {
         budget: Option<u64>,
         required: Option<u64>,
         pack: Option<(&'static str, &'static [&'static str])>,
+        qwen4: bool,
     ) -> Result<Self> {
         let raw = MTLCreateSystemDefaultDevice()
             .ok_or_else(|| MetalError::Device("no Apple GPU".into()))?;
@@ -407,7 +484,12 @@ impl MetalDevice {
         let lib = raw
             .newLibraryWithSource_options_error(
                 &NSString::from_str(&format!(
-                    "{}{}{}",
+                    "{}{}{}{}",
+                    if qwen4 {
+                        "#define PADDOCK_QWEN4_MOE 1\n"
+                    } else {
+                        ""
+                    },
                     if raw.supportsFamily(MTLGPUFamily::Apple10) {
                         ""
                     } else {
@@ -424,1389 +506,10 @@ impl MetalDevice {
             )
             .map_err(|e| MetalError::Device(e.to_string()))?;
         let mut kernels = HashMap::new();
+        let mut writes = HashMap::new();
         #[cfg(test)]
         let mut limited_kernels = HashMap::new();
-        for name in [
-            "phonon_mv",
-            "phonon_norm_mv",
-            "phonon_mm",
-            "phonon_mm32",
-            "phonon_mm_tensor",
-            "phonon_copy",
-            "phonon_denormalize",
-            "phonon_point",
-            "phonon_norm",
-            "phonon_rope",
-            "phonon_attention",
-            "phonon_attention_split",
-            "phonon_attention_join",
-            "phonon_conv_input",
-            "phonon_history",
-            "phonon_transpose_input",
-            "phonon_upsample",
-            "sam3_patch",
-            "sam3_text_embed",
-            "sam3_text_qkv",
-            "sam3_text_attention",
-            "sam3_resize_coeff",
-            "sam3_resize_image",
-            "sam3_resize_video",
-            "sam3_mm",
-            "sam3_position",
-            "sam3_norm",
-            "sam3_qkv",
-            "sam3_attention",
-            "sam3_raster",
-            "sam3_convt",
-            "sam3_conv3",
-            "diar_round",
-            "diar_project64",
-            "diar_project32",
-            "diar_q8_project32",
-            "diar_q8_project32_prepare",
-            "diar_frontend",
-            "diar_attention_bf16",
-            "diar_attention_f32",
-            "diar_attention_q8_input",
-            "diar_attention_row_check",
-            "diar_heads_trace",
-            "diar_norm",
-            "diar_residual_norm_bf16",
-            "diar_residual_norm_f32",
-            "diar_norm_q8_input",
-            "diar_residual_norm_q8_input",
-            "diar_post",
-            "diar_heads",
-            "diar_conv_rows",
-            "kumo_kv",
-            "kumo_mm",
-            "kolibri_route",
-            "kolibri_tiles",
-            "kolibri_expert_mv",
-            "kolibri_grouped",
-            #[cfg(test)]
-            "kolibri_grouped_scalar",
-            "kolibri_fold",
-            "kolibri_rope",
-            "kolibri_store",
-            "kolibri_decode",
-            "kolibri_prefill",
-            "kolibri_round",
-            "clef_mm",
-            "clef_mm_quant",
-            "clef_quant_gather",
-            "clef_vis_resize",
-            "clef_vis_patch_weight",
-            "clef_vis_patches",
-            "clef_vis_position",
-            "clef_vis_qkv",
-            "clef_vis_unpad",
-            "clef_vision_attention",
-            "clef_mlx_qk_norm",
-            "clef_mm_parts",
-            "clef_mm_parts_linear",
-            "clef_mm_parts_k256",
-            "clef_mm_parts_k1024",
-            "clef_prepare",
-            "clef_embed",
-            "clef_norm",
-            "clef_rope",
-            "clef_attn_gate",
-            "clef_conv",
-            "clef_gates",
-            "clef_recurrent",
-            "clef_causal",
-            "clef_attention",
-            "clef_mean",
-            "clef_lex",
-            "clef_gather_add",
-            "clef_route",
-            "clef_features",
-            "clef_score",
-            "kumo_mlp_out",
-            "kumo_norm",
-            "kumo_add_norm",
-            "kumo_heads",
-            "kumo_scale",
-            "kumo_attention",
-            "kumo_add",
-            "kumo_fourier",
-            "kumo_cell_weights",
-            "kumo_cell_mm",
-            "kumo_cell_bias",
-            "kumo_copy_repeat",
-            "kumo_cache_heads",
-            "kumo_attention_tile32",
-            "kumo_attention_tile64",
-            "kumo_single_value",
-            "kumo_rows",
-            "kumo_unrows",
-            "kumo_labels",
-            "laya_mm",
-            "laya_geglu",
-            "laya_embed",
-            "laya_norm",
-            "laya_head_entry",
-            "laya_qkv",
-            "laya_attention12",
-            "laya_attention16",
-            "laya_gather",
-            "laya_score",
-            "laya_act",
-            "qi_activation",
-            "qi_vision_patches",
-            "qi_vision_affine",
-            "qi_vision_position",
-            "qi_text_splice",
-            "qi_text_mrope",
-            "qi_round_bf",
-            "qi_attention",
-            "qi_attention_deep",
-            "qi_mlx_residual",
-            "qi_mlx_swiglu",
-            "qi_mlx_gate_up",
-            "qi_mlx_gated_add",
-            "qi_mlx_head_rope",
-            "qi_mlx_text_rope",
-            "qi_text_attention",
-            "qi_norm",
-            "qi_gated_add",
-            "qi_head_rope",
-            "qi_store_half",
-            "qi_prefix_copy",
-            "qi_affine",
-            "qi_bias",
-            "qi_guidance",
-            "qi_noise",
-            "qi_vae_norm",
-            "qi_im2row",
-            "qi_dupup",
-            "qi_avgdown",
-            "qi_pixels",
-            "qi_split3",
-            "qi_transpose",
-            "qi_softmax",
-            "qi_f32_mm",
-            "qi_swiglu",
-            "qasr_decode",
-            "gs_inject",
-            "gs_fmm",
-            "gs_attention",
-            "gs_attention_check",
-            "gs_qattention",
-            "gs_split",
-            "gs_residual",
-            "gs_silu",
-            "gs_glu",
-            "gs_depthwise",
-            "gs_softmax",
-            "gs_windows",
-            "gs_queries",
-            "qalign_widen",
-            "qalign_sinusoid",
-            "qalign_inject",
-            "qalign_argmax",
-            "qalign_round",
-            "qalign_project",
-            "qalign_rms",
-            "qalign_residual",
-            "qalign_swiglu",
-            "qalign_gelu",
-            "qalign_gelu_bf",
-            "qalign_conv_rows",
-            "qalign_flatten",
-            "qalign_ln",
-            "qalign_position",
-            "qalign_heads",
-            "qalign_head_rope",
-            "qalign_audio_attention",
-            "qalign_text_attention",
-            "qasr_extract",
-            "qasr_conv_rows",
-            "qasr_flatten",
-            "qasr_half_mm",
-            "wh_widen",
-            "wh_mv1",
-            "wh_mv2",
-            "wh_mv4",
-            "wh_mv8",
-            "wh_mv16",
-            "wh_mm",
-            "wh_conv_rows",
-            "wh_position",
-            "wh_embed",
-            "wh_split",
-            "wh_attention",
-            "wh_append",
-            "wh_cross_store",
-            "wh_decode",
-            "wh_merge",
-            "wh_align_probs",
-            "wh_rules",
-            "wh_pick",
-            "qasr_position",
-            "qasr_heads",
-            "qasr_attention",
-            "qasr_attention_check",
-            "uocr_dense",
-            "uocr_route",
-            "uocr_gu_decode",
-            "uocr_gu_grouped",
-            "uocr_down_grouped",
-            "uocr_fold",
-            "uocr_rope",
-            "uocr_store",
-            "uocr_decode",
-            "uov_patches",
-            "uov_mm",
-            "uov_mm_f32",
-            "uov_resize_pos",
-            "uov_add_pos",
-            "uov_partition",
-            "uov_unpartition",
-            "uov_heads",
-            "uov_relative",
-            "uov_sam_attention",
-            "uov_sam_check",
-            "uov_clip_attention",
-            "uov_activation",
-            "uov_conv_rows",
-            "uov_clip_embed",
-            "uov_concat",
-            "uov_assemble",
-            "uov_separators",
-            "uov_copy",
-            "pocr_rope",
-            "pocr_store",
-            "pocr_patches",
-            "pocr_patch_mm",
-            "pocr_position",
-            "pocr_heads",
-            "pocr_gelu",
-            "pocr_extract",
-            "pocr_attention",
-            "nemo_state_copy",
-            "nemo_mlx_a",
-            "nemo_mlx_project_exact",
-            "nemo_mlx_project_exact_wide",
-            "nemo_mlx_project",
-            "nemo_mlx_project_wide",
-            "nemo_mlx_project_reuse",
-            #[cfg(test)]
-            "nemo_mlx_project_reuse_baseline",
-            "nemo_mlx_project_reuse128",
-            "nemo_mlx_vector1_reuse",
-            "nemo_mlx_vector4_reuse",
-            "nemo_mlx_up_decode_reuse",
-            "nemo_mlx_down_decode_reuse",
-            "nemo_mlx_router4",
-            #[cfg(test)]
-            "nemo_mlx_route_order",
-            #[cfg(test)]
-            "nemo_mlx_up_decode_sorted",
-            #[cfg(test)]
-            "nemo_mlx_down_decode_sorted",
-            #[cfg(test)]
-            "nemo_mlx_up_decode_cols2",
-            #[cfg(test)]
-            "nemo_mlx_down_decode_cols2",
-            #[cfg(test)]
-            "nemo_mlx_up_decode_cols8",
-            #[cfg(test)]
-            "nemo_mlx_down_decode_cols8",
-            #[cfg(test)]
-            "nemo_mlx_up_decode_cols16",
-            #[cfg(test)]
-            "nemo_mlx_down_decode_cols16",
-            "nemo_mlx_up_vector_group4",
-            "nemo_mlx_down_vector_group4",
-            "nemo_mlx_up_vector_group8",
-            "nemo_mlx_down_vector_group8",
-            #[cfg(test)]
-            "nemo_mlx_project_cooperative",
-            "nemo_mlx_project_exact_mixed",
-            "nemo_mlx_project_exact_large",
-            "nemo_mlx_vector1",
-            "nemo_mlx_vector4",
-            "nemo_mlx_scan",
-            "nemo_mlx_ssd_states",
-            "nemo_mlx_embed",
-            "nemo_mlx_conv",
-            "nemo_mlx_ssd_prepare",
-            "nemo_mlx_ssd_matrix",
-            "nemo_mlx_ssd_output",
-            "nemo_mlx_gated_norm",
-            "nemo_mlx_store",
-            "nemo_mlx_attention_decode",
-            "nemo_mlx_prefill_tensor",
-            "nemo_mlx_up_decode",
-            "nemo_mlx_down_decode",
-            "nemo_mlx_up_grouped",
-            "nemo_mlx_down_grouped",
-            "nemo_mlx_up_grouped32",
-            "nemo_mlx_down_grouped32",
-            #[cfg(test)]
-            "nemo_mlx_up_cooperative",
-            #[cfg(test)]
-            "nemo_mlx_down_cooperative",
-            "nemo_mlx_up_bf16",
-            "nemo_mlx_down_bf16",
-            "nemo_mlx_expert_offsets",
-            "nemo_mlx_expert_pack",
-            "nemo_mlx_up_reuse",
-            "nemo_mlx_down_reuse",
-            "nemo_mlx_up_reuse64",
-            "nemo_mlx_down_reuse64",
-            #[cfg(test)]
-            "nemo_mlx_up_reuse128",
-            #[cfg(test)]
-            "nemo_mlx_down_reuse128",
-            "nemo_mlx_up_reuse64_k128",
-            "nemo_mlx_down_reuse64_k128",
-            "nemo_mlx_ssd_matrix_reference",
-            "nemo_mlx_ssd_output_reference",
-            "nemo_mlx_ssd_delta_reference",
-            "nemo_mlx_splitk_reference",
-            "nemo_mlx_project_split",
-            "nemo_mlx_project_split_sum",
-            #[cfg(test)]
-            "nemo_mlx_up_f32_reference",
-            #[cfg(test)]
-            "nemo_mlx_down_f32_reference",
-            "nemo_mlx_relu2",
-            "nemo_mlx_fold",
-            "nemo_mlx_rms_selected",
-            "nemo_conv",
-            "nemo_conv_commit",
-            "nemo_scan",
-            "nemo_dt_check",
-            "nemo_ssd_prepare",
-            "nemo_ssd_matrix",
-            "nemo_ssd_delta",
-            "nemo_ssd_states",
-            "nemo_ssd_output",
-            "nemo_gated_norm",
-            "nemo_store",
-            "nemo_attention_decode",
-            "nemo_route",
-            "nemo_up_decode",
-            "nemo_down_decode",
-            "nemo_up_grouped",
-            "nemo_down_grouped",
-            "nemo_relu2",
-            "nemo_fold",
-            "laguna_qnorm_rope",
-            "laguna_dense_f32",
-            "q4x_norm",
-            "q4x_status",
-            "q4x_select_rows",
-            "q4x_hc_init",
-            "q4x_scale_silu",
-            "q4x_hc_mix",
-            "q4x_hc_combine",
-            "q4x_f32_mv",
-            "q4x_inject_parallel",
-            "q4x_q8_mm",
-            "q4x_q8_mm64",
-            "q4x_hc_down_split",
-            "q4x_hc_down_reduce",
-            "q4x_ple_gate",
-            "q4x_ple_hash",
-            "q4x_ple_conv",
-            "q4x_ple_commit",
-            "q4x_ple_tokens_commit",
-            "q4x_ple_reset",
-            "q4x_dn_gated_norm",
-            "q4x_dn_reset",
-            "q4s_bf16_mm",
-            "q4s_norm_rope",
-            "q4s_store",
-            "q4s_pool",
-            "q4s_ring_commit",
-            "q4s_score",
-            "q4s_select",
-            "q4s_attention",
-            "q4s_join_gate",
-            "q4s_copy",
-            "iq_mv20_1",
-            "iq_mv20_4",
-            "iq_mv20_8",
-            "iq_mv21_1",
-            "iq_mv21_4",
-            "iq_mv21_8",
-            "iq_mv22_1",
-            "iq_mv22_4",
-            "iq_mv22_8",
-            "iq_mm20",
-            "iq_mm21",
-            "iq_mm22",
-            "iq_prepared20",
-            "iq_prepared21",
-            "iq_prepared22",
-            "iq_expert_mv20",
-            "iq_expert_mv21",
-            "iq_expert_mv22",
-            "iq_expert_mm20",
-            "iq_expert_mm21",
-            "iq_expert_mm22",
-            "iq_tiles512",
-            "iq_gather",
-            "iq_route512",
-            "q4m_router_mm",
-            "q4m_gu_mv21",
-            "q4m_gu_mv22",
-            "q4m_gu_mm21",
-            "q4m_gu_mm22",
-            "q4m_down_grouped",
-            "q4m_silu",
-            "q4m_fold",
-            "laguna_store",
-            "laguna_gate",
-            "laguna_decode6",
-            "laguna_decode8",
-            "laguna_decode9",
-            "laguna_prefill",
-            "laguna_route",
-            "laguna_gu_decode",
-            "laguna_down_decode",
-            "laguna_gu_grouped16",
-            "laguna_gu_grouped32",
-            "laguna_down_grouped16",
-            "laguna_down_grouped32",
-            "laguna_fold",
-            "laguna_route_top10",
-            "laguna_gu_decode_top10",
-            "laguna_gu_grouped16_top10",
-            "laguna_gu_grouped32_top10",
-            "laguna_down_grouped16_top10",
-            "laguna_down_grouped32_top10",
-            "laguna_fold_top10",
-            "qmoe_route",
-            "qmoe_gu_decode",
-            "qmoe_down_decode",
-            "qmoe_gu_grouped16",
-            "qmoe_gu_grouped32",
-            "qmoe_down_grouped16",
-            "qmoe_down_grouped32",
-            "qmoe_gu_strict16",
-            "qmoe_gu_strict32",
-            "qmoe_down_strict16",
-            "qmoe_down_strict32",
-            "qmoe_swiglu",
-            "qmoe_fold",
-            "gmoe_head",
-            "gmoe_route",
-            "gmoe_gu_decode",
-            "gmoe_gu_strict16",
-            "gmoe_gu_strict32",
-            "gmoe_geglu",
-            "gmoe_fold",
-            "gmoe_branches",
-            "gmoe_prefill256",
-            "gmoe_prefill512",
-            "gmoe_image_prefill256",
-            "gmoe_image_prefill512",
-            "qwen_attention_decode_gqa8",
-            "moe_route",
-            "moe_align",
-            "moe_tiles",
-            "moe_gu_decode",
-            "moe_down_decode",
-            "moe_gu_grouped",
-            "moe_down_grouped",
-            "moe_gu_grouped32",
-            "moe_down_grouped32",
-            "moe_swiglu",
-            "moe_fold",
-            "oss_rope_store",
-            "oss_bias_residual",
-            "oss_attention_prefill",
-            "oss_attention_decode",
-            "oss_attention_check",
-            "qwen3_head_rope",
-            "qwen3_attention",
-            "eg2_attention256",
-            "eg2_half_attention256",
-            "eg2_half_attention512",
-            "eg2_attention512",
-            "eg2_mlx_attention256",
-            "eg2_mlx_attention512",
-            "eg2_norm",
-            "eg2_heads",
-            "eg2_ple_gate",
-            "eg2_pool",
-            "eg2_embed",
-            "eg2_project_a8",
-            "eg2_project_a8_narrow",
-            "eg2_affine_vector",
-            "eg2_project_a8_partition",
-            "eg2_project_q8_narrow",
-            "eg2_project_a4",
-            "eg2_project_bf16",
-            "eg2_project_q8",
-            "eg2_project_q4",
-            "eg2_project_q6",
-            "eg2_project_gguf_bf16",
-            "eg2_global_qk",
-            "eg2_local_qk",
-            "eg2_global_softmax",
-            "eg2_block_softmax",
-            "eg2_global_pv",
-            "eg2_local_pv",
-            "eg2v_patches",
-            "eg2_media_mlx_cast",
-            "eg2v_mlx_patches",
-            "eg2v_mlx_position",
-            "eg2v_mlx_qkv",
-            "eg2v_mlx_attention",
-            "eg2v_mlx_pool",
-            "eg2_project_a8_f32",
-            "eg2v_bmm128",
-            "eg2v_gate_up",
-            "eg2a_mm128",
-            "eg2v_position",
-            "eg2v_qkv",
-            "eg2v_attention",
-            "eg2v_pool",
-            "eg2a_positions",
-            "eg2a_mel",
-            "eg2a_subsample",
-            "eg2a_seam",
-            "eg2a_act",
-            "eg2a_attention",
-            "eg2a_conv",
-            "eg2a_out",
-            "qwen3_pool",
-            "qwen3_score",
-            "mlx_small",
-            "mlx_rms",
-            "mlx_residual_rms",
-            "mlx_rms_selected",
-            "mlx_residual",
-            "mlx_swiglu",
-            "mlx_swiglu_precise",
-            "mlx_attn_gate_precise",
-            "mlx_dn_conv",
-            "mlx_dn_conv_precise",
-            "mlx_dn_qk_norm",
-            "mlx_dn_gates",
-            "mlx_dn_gates_precise",
-            "mlx_dn_recurrent",
-            "mlx_dn_recurrent_quad",
-            "mlx_dn_recurrent_packed",
-            "bonsai_dn_recurrent_packed",
-            "mlx_dn_verify",
-            "mlx_dn_verify_commit",
-            "mlx_dn_gated_norm",
-            "mlx_qnorm_rope",
-            "mlx_knorm_store",
-            "mlx_qnorm_rope_contiguous",
-            "mlx_knorm_store_contiguous",
-            "mlx_attn_gate",
-            "mlx_attention_query",
-            "mlx_attention_decode",
-            "mlx_attention_decode_gqa4",
-            "mlx_attention_stable_gqa4",
-            "mlx_attention_verify",
-            "mlx_attention_stable",
-            "mlx_attention_prefill",
-            "mlx_attention_prefill_direct",
-            "mlx_attention_prefill_indexed",
-            "mlx_attention_prefill_gqa",
-            "mlx_attention_query_grouped",
-            "mlx_attention_prefill_split",
-            "splash_attention_prefill",
-            "splash_attention_prefill64",
-            "splash_attention_prefill_grouped",
-            "splash_attention_query_grouped",
-            "splash_attention_query_decode",
-            "splash_attention_decode_grouped",
-            "splash_attention_decode_join",
-            "mlx_embed",
-            "bonsai_embed",
-            "ptq1_unpack",
-            "ptq1_gate",
-            "ptq1_embed",
-            "ptq1_rotate_grouped",
-            "ptq1_vectors1",
-            "ptq1_vectors2",
-            "ptq1_vectors3",
-            "ptq1_vectors4",
-            "ptq1_mm16",
-            "ptq1_mm32",
-            "ptq1_mm64",
-            "bonsai_add_1",
-            "bonsai_add_2",
-            "bonsai_add_3",
-            "bonsai_add_4",
-            "bonsai_add_8",
-            "ptq1_add_1",
-            "ptq1_add_2",
-            "ptq1_add_3",
-            "ptq1_add_4",
-            "ptq1_add_8",
-            "bonsai_add_full_1",
-            "bonsai_add_full_2",
-            "bonsai_add_full_3",
-            "bonsai_add_full_4",
-            "ptq1_add_full_1",
-            "ptq1_add_full_2",
-            "ptq1_add_full_3",
-            "ptq1_add_full_4",
-            "ptq1_unroll_1",
-            "ptq1_unroll_2",
-            "ptq1_unroll_3",
-            "ptq1_unroll_4",
-            "ptq1_swar_1",
-            "ptq1_triplet_check",
-            "bonsai_rotate",
-            "bonsai_a",
-            "bonsai_mv",
-            "bonsai_vectors1",
-            "bonsai_vectors4",
-            "bonsai_full1",
-            "bonsai_full2",
-            "bonsai_full3",
-            "bonsai_full4",
-            "bonsai_bits1",
-            "bonsai_bits2",
-            "bonsai_bits3",
-            "bonsai_bits4",
-            "bonsai_bits_multi1",
-            "bonsai_bits_multi2",
-            "bonsai_bits_multi3",
-            "bonsai_bits_multi4",
-            "bonsai_mixed1",
-            "bonsai_mixed2",
-            "bonsai_mixed3",
-            "bonsai_mixed4",
-            "bonsai_multi1",
-            "bonsai_multi2",
-            "bonsai_multi3",
-            "bonsai_multi4",
-            "bonsai_mm32",
-            "bonsai_mm64",
-            "bonsai_tile32x32x64",
-            "bonsai_tile64x32x64",
-            "bonsai_prefill32",
-            "bonsai_prefill64",
-            "bonsai_prefill16",
-            "bonsai_prefill128",
-            "bonsai_prehalf128x128",
-            "bonsai_prehalf128x256",
-            "bonsai_prehalf32x128",
-            "bonsai_prehalf64x128",
-            "bonsai_rms",
-            "bonsai_residual_rms",
-            "bonsai_rms_selected",
-            "bonsai_dn_qk_norm",
-            "bonsai_dn_gated_norm",
-            "bonsai_dn_recurrent",
-            "bonsai_attention_decode",
-            "bonsai_attention_value2",
-            "bonsai_knorm_store",
-            "bonsai_attention_prefill",
-            "q4a_gather",
-            "q4a_small",
-            "q4a_mv",
-            "q4a_mv4",
-            "q4a_mv4_fast",
-            "q4a_mv4_narrow",
-            "q4a_mv4_fast2",
-            "q4a_expert_gate_up_vector",
-            "q4a_expert_gate_up_pair2",
-            #[cfg(test)]
-            "q4a_expert_gate_up_pair4",
-            #[cfg(test)]
-            "q4a_expert_gate_up_ordered",
-            "q4a_expert_gate_up_ordered_pair2",
-            "q4a_expert_gate_up_ordered_pair4",
-            #[cfg(test)]
-            "q4a_expert_down_vector4",
-            #[cfg(test)]
-            "q4a_expert_down_vector8",
-            #[cfg(test)]
-            "q4a_expert_down_vector16",
-            "q4a_hc_down_vector",
-            "q4a_hc_up_mix_vector",
-            "q4a_mv8",
-            "q4a_mv8_fast",
-            "q4a_wide",
-            "q4a_wide4_packed",
-            "q4a_wide8_packed",
-            "q4a_wide4_rows2",
-            "q4a_wide4_rows4",
-            "q4a_wide8_rows2",
-            "q4a_wide8_rows4",
-            "q4a_mm",
-            "q4a_mm4_packed",
-            "q4a_input",
-            "q4a_mm4_device128",
-            "q4a_mm4_device128_group32",
-            "q4a_mm8_device128",
-            "q4a_mm4_device64",
-            "q4a_mm4_device64_group32",
-            "q4a_mm4_device128_pad8",
-            "q4a_mm4_device64_pad8",
-            "q4a_mm4_device128_wide",
-            "q4a_mm4_pair",
-            "q4a_mm4_pair_wide",
-            #[cfg(test)]
-            "q4a_weight_pair_slab",
-            #[cfg(test)]
-            "q4a_mm4_pair_slab",
-            "q4a_weight_slab",
-            "q4a_mm4_slab",
-            #[cfg(test)]
-            "q4a_mm4_device128_pad16",
-            #[cfg(test)]
-            "q4a_mm4_device64_pad16",
-            "q4a_mm8_device64",
-            "q4a_mm8_packed",
-            "q4a_mm4_reuse",
-            "q4a_mm8_reuse",
-            "q4a_mm_split",
-            "q4a_mm4_split_device128_group32",
-            "q4a_mm4_split_device64_group32",
-            "q4a_mm4_split_device32_group32",
-            "q4a_mm4_split_device128_pad8",
-            "q4a_mm4_split_device64_pad8",
-            "q4a_mm4_split_device32_pad8",
-            "q4a_mm8_split_device128",
-            "q4a_mm8_split_device64",
-            "q4a_mm8_split_device128_pad8",
-            "q4a_mm8_split_device64_pad8",
-            "q4a_mm_join",
-            "q4b_margin",
-            "q4a_expert_mv",
-            "q4a_expert_order",
-            "q4a_expert_ordered",
-            "q4a_expert4",
-            "q4a_expert4_fast",
-            "q4a_expert4_ordered",
-            "q4a_expert4_fast_ordered",
-            "q4a_expert4_pair",
-            "q4a_expert4_fast_pair",
-            "q4a_expert_mm",
-            "q4a_expert_mm_wide",
-            "q4a_expert_mm_tail",
-            "q4a_expert_mm_group32",
-            "q4a_expert_mm_group32_pad",
-            "q4a_expert_mm_group32_packed",
-            "q4a_expert_mm_hoisted",
-            #[cfg(test)]
-            "q4a_expert_mm_locality2",
-            #[cfg(test)]
-            "q4a_expert_mm_locality4",
-            #[cfg(test)]
-            "q4a_expert_mm_locality4_hoisted",
-            #[cfg(test)]
-            "q4a_expert_mm_k128_n32",
-            #[cfg(test)]
-            "q4a_expert_mm_k128_n64",
-            #[cfg(test)]
-            "q4a_expert_mm_load4",
-            #[cfg(test)]
-            "q4a_expert_mm_load8",
-            #[cfg(test)]
-            "q4a_expert_mm_sg1",
-            #[cfg(test)]
-            "q4a_expert_mm_sg2",
-            #[cfg(test)]
-            "q4a_expert_mm_pad4",
-            #[cfg(test)]
-            "q4a_expert_mm_pad16",
-            #[cfg(test)]
-            "q4a_expert_mm_register",
-            "q4b_hc_combine_norm",
-            #[cfg(test)]
-            "q4a_expert_mm_masked",
-            #[cfg(test)]
-            "q4a_expert_tiles64",
-            #[cfg(test)]
-            "q4a_expert_mm_rows64",
-            "q4a_expert_offsets",
-            #[cfg(test)]
-            "q4a_expert_plan64",
-            "q4a_expert_pack",
-            #[cfg(test)]
-            "q4a_expert_pack64",
-            "q4a_expert_mm_direct",
-            #[cfg(test)]
-            "q4a_expert_mm_direct64",
-            #[cfg(test)]
-            "q4a_expert_gate_up_packed",
-            #[cfg(test)]
-            "q4a_expert_gate_up_dispatch",
-            #[cfg(test)]
-            "q4a_expert_swiglu_masked",
-            "q4a_expert_vector_masked",
-            "q4b_norm",
-            "q4b_trace_pointwise",
-            "q4b_trace_qk",
-            "q4b_norm_rope",
-            "q4b_index_split",
-            "q4b_store",
-            "q4b_cache_finite",
-            "q4b_pool",
-            "q4b_attention",
-            "q4b_attention_contract",
-            "q4b_attention_compact",
-            "q4b_attention_local",
-            "q4b_attention_local_pad",
-            #[cfg(test)]
-            "q4b_attention_local_wide",
-            "q4b_attention_local_gather",
-            "q4b_attention_local_vpad1",
-            "q4b_attention_direct_runs",
-            #[cfg(test)]
-            "q4b_attention_direct_keys",
-            #[cfg(test)]
-            "q4b_attention_direct_values",
-            #[cfg(test)]
-            "q4b_attention_value_ahead1",
-            #[cfg(test)]
-            "q4b_attention_value_ahead8",
-            #[cfg(test)]
-            "q4b_attention_pair_pack",
-            #[cfg(test)]
-            "q4b_attention_pairs",
-            "q4b_join_gate_compact",
-            "q4a_ple_staged",
-            "q4b_join_gate",
-            "q4b_route",
-            "q4b_fold",
-            "q4b_dn_qk_norm",
-            "q4b_dn_gated_norm",
-            "q4b_scale_silu",
-            "q4b_hc_mix",
-            "q4b_hc_combine",
-            "q4b_injection",
-            "q4a_ple_gather",
-            "q4b_ple_gate",
-            "q4b_ple_conv",
-            "mlx_input",
-            "mlx_affine1",
-            "splash_input",
-            "splash_image_copy",
-            "splash_affine8_compact",
-            "splash_affine32_compact",
-            "splash_affine64_compact",
-            "splash_affine8_compactpipe",
-            "splash_affine16_compact4",
-            "splash_affine24_compact4",
-            "splash_affine32_compact4",
-            "splash_affine32_bf16",
-            "splash_pair32_bf16",
-            "splash_affine32_bf16_tail",
-            "splash_pair32_bf16_tail",
-            "splash_widen",
-            "splash_gateup_bf16",
-            "splash_pair8",
-            "splash_pair16",
-            "splash_pair24",
-            "splash_pair32",
-            "splash_pair64",
-            "splash_gateup_reduce",
-            "splash_affine_vector",
-            "splash_reduce",
-            "gmlx_centered_weights",
-            "dg_project",
-            "dg_project_f32",
-            "dg_project_q4",
-            "dg_project_q5",
-            "dg_project_q6",
-            "dg_project_q8",
-            "dg_project_a4",
-            "dg_project_a8",
-            "dg_attention256",
-            "dg_attention512",
-            "dg_gguf_attention256",
-            "dg_gguf_attention512",
-            "dg_affine_vector",
-            "dg_expert_vector",
-            "dg_embed",
-            "dg_soft_embed",
-            "dg_soft_embed_q6",
-            "dg_soft_embed_q8",
-            "dg_soft_embed_a8",
-            "dg_soft_fold",
-            "dg_add_norm",
-            "dg_zero",
-            "dg_experts",
-            "dg_experts_q4",
-            "dg_experts_q5",
-            "dg_experts_q8",
-            "dg_experts_a4",
-            "dg_experts_a8",
-            "dg_sample",
-            "dg_accept",
-            "dg_labels",
-            "dg_moe_head",
-            "dg_moe_route",
-            "dg_moe_geglu",
-            "dg_moe_fold",
-            "dg_moe_branches",
-            "gmlx_round",
-            "gmlx_embed",
-            "llama_mlx_rope",
-            "llama_mlx_prefill",
-            "llama_mlx_decode",
-            "llama_prefill_direct",
-            "llama_decode",
-            "gmlx_norm",
-            "gmlx_sandwich",
-            "gmlx_qnorm",
-            "gmlx_store",
-            "mmlx_qnorm",
-            "mmlx_store",
-            "gmlx_decode128",
-            "gmlx_decode256",
-            "gmlx_value2_256",
-            "gmlx_decode512",
-            "gmlx_prefill128",
-            "gmlx_prefill256",
-            "gmlx_prefill512",
-            "gmlx_image_prefill128",
-            "gmlx_image_prefill256",
-            "gmlx_image_prefill512",
-            "gmlx_gate",
-            "gmlx_geglu",
-            "gmlx_softcap",
-            "gmlx_bmm",
-            "gmlx_vmm64",
-            "gmlx_erfgelu",
-            "gmlx_layer_norm",
-            "gmlx_gv_patches",
-            "gmlx_gv_position",
-            "gmlx_gv_qkv",
-            "gmlx_gv_pool",
-            "gmlx_gv_attention",
-            "gmlx_mv_patches",
-            "gmlx_mv_position",
-            "gmlx_mv_qkv",
-            "gmlx_mv_attention",
-            "mlx_affine_single",
-            "mlx_affine_single_columns2",
-            "mlx_affine_single_columns1",
-            "mlx_affine_columns4",
-            "mlx_affine_columns1",
-            "mlx_affine_pipeline4",
-            "mlx_affine_pipeline_full4",
-            #[cfg(test)]
-            "mlx_affine_bias8",
-            #[cfg(test)]
-            "mlx_affine_canonical2",
-            #[cfg(test)]
-            "mlx_affine_canonical3",
-            #[cfg(test)]
-            "mlx_affine_canonical4",
-            "mlx_affine_verify_single4",
-            "mlx_affine_verify_single2",
-            "mlx_affine_verify_single3",
-            "mlx_affine_verify_narrow3",
-            "mlx_affine_verify_narrow2",
-            "mlx_affine_verify_narrow4",
-            "mlx_affine_verify_half2",
-            "mlx_affine_verify_half3",
-            "mlx_affine_bias",
-            "mlx_affine2",
-            "mlx_affine3",
-            "mlx_affine4",
-            "mlx_affine5",
-            "mlx_affine_stream2",
-            "mlx_affine_stream3",
-            "mlx_affine_stream4",
-            "mlx_affine_stream5",
-            "mlx_input_compact",
-            "mlx_affine_stable1",
-            "mlx_affine_stable2",
-            "mlx_affine_stable3",
-            "mlx_affine_stable4",
-            "mlx_affine_stable5",
-            "mlx_affine_direct1",
-            "mlx_affine_direct2",
-            "mlx_affine_direct3",
-            "mlx_affine_direct4",
-            "mlx_affine_direct5",
-            #[cfg(test)]
-            "mlx_few_r2c2",
-            #[cfg(test)]
-            "mlx_few_r3c2",
-            #[cfg(test)]
-            "mlx_few_r4c2",
-            #[cfg(test)]
-            "mlx_few_r5c2",
-            #[cfg(test)]
-            "mlx_few_r8c1",
-            #[cfg(test)]
-            "mlx_few_r8c2",
-            #[cfg(test)]
-            "mlx_few_mma",
-            #[cfg(test)]
-            "mlx_few_register",
-            #[cfg(test)]
-            "mlx_few_fold2l4",
-            #[cfg(test)]
-            "mlx_few_fold3l4",
-            #[cfg(test)]
-            "mlx_few_fold4l4",
-            #[cfg(test)]
-            "mlx_few_fold5l4",
-            #[cfg(test)]
-            "mlx_few_fold2l2",
-            #[cfg(test)]
-            "mlx_few_fold3l2",
-            #[cfg(test)]
-            "mlx_few_fold4l2",
-            #[cfg(test)]
-            "mlx_few_fold5l2",
-            #[cfg(test)]
-            "mlx_few_packed1",
-            #[cfg(test)]
-            "mlx_few_packed2",
-            #[cfg(test)]
-            "mlx_few_packed3",
-            #[cfg(test)]
-            "mlx_few_packed4",
-            #[cfg(test)]
-            "mlx_few_packed5",
-            #[cfg(test)]
-            "mlx_few_packed8",
-            #[cfg(test)]
-            "mlx_few_shared2",
-            #[cfg(test)]
-            "mlx_few_shared3",
-            #[cfg(test)]
-            "mlx_few_shared4",
-            #[cfg(test)]
-            "mlx_few_shared5",
-            #[cfg(test)]
-            "mlx_few_shape_r2c4k0",
-            #[cfg(test)]
-            "mlx_few_shape_r2c16k0",
-            #[cfg(test)]
-            "mlx_few_shape_r2c32k0",
-            #[cfg(test)]
-            "mlx_few_shape_r2c8k5120",
-            #[cfg(test)]
-            "mlx_few_shape_r2c8k6144",
-            #[cfg(test)]
-            "mlx_few_shape_r2c8k17408",
-            #[cfg(test)]
-            "mlx_few_shape_r3c4k0",
-            #[cfg(test)]
-            "mlx_few_shape_r3c16k0",
-            #[cfg(test)]
-            "mlx_few_shape_r3c32k0",
-            #[cfg(test)]
-            "mlx_few_shape_r3c8k5120",
-            #[cfg(test)]
-            "mlx_few_shape_r3c8k6144",
-            #[cfg(test)]
-            "mlx_few_shape_r3c8k17408",
-            #[cfg(test)]
-            "mlx_few_shape_r4c4k0",
-            #[cfg(test)]
-            "mlx_few_shape_r4c16k0",
-            #[cfg(test)]
-            "mlx_few_shape_r4c32k0",
-            #[cfg(test)]
-            "mlx_few_shape_r4c8k5120",
-            #[cfg(test)]
-            "mlx_few_shape_r4c8k6144",
-            #[cfg(test)]
-            "mlx_few_shape_r4c8k17408",
-            #[cfg(test)]
-            "mlx_few_shape_r5c4k0",
-            #[cfg(test)]
-            "mlx_few_shape_r5c16k0",
-            #[cfg(test)]
-            "mlx_few_shape_r5c32k0",
-            #[cfg(test)]
-            "mlx_few_shape_r5c8k5120",
-            #[cfg(test)]
-            "mlx_few_shape_r5c8k6144",
-            #[cfg(test)]
-            "mlx_few_shape_r5c8k17408",
-            "mlx_affine_packed3",
-            "mlx_affine_packed4",
-            "mlx_affine_packed5",
-            "mlx_affine_compact2",
-            "mlx_affine_compact3",
-            "mlx_affine_compact4",
-            "mlx_affine_compact5",
-            "mlx_affine_tile32",
-            "mlx_affine_tile64",
-            "mlx_affine_prefill64",
-            "mlx_affine_prefill_load32",
-            "mlx_affine_prefill_load32_m32",
-            "mlx_affine_prefill_rows256",
-            "mlx_affine_prefill_store256",
-            "mlx_affine_prefill_compact256",
-            "mlx_affine_prefill_wide128",
-            "mlx_affine_prefill_deep128",
-            "mlx_affine_prefill_compact128",
-            "mlx_affine_gemma_prefill128",
-            "mlx_swiglu_compact",
-            "mlx_affine_parts",
-            "mlx_affine_parts_padded",
-            "mlx_affine_join",
-            "grv_patches",
-            "grv_position",
-            "grv_half",
-            "grv_heads",
-            "grv_qattention",
-            "grv_qattention_check",
-            "grv_window",
-            "grv_unwindow",
-            "grv_pack",
-            "grv_add",
-            "mv_coeff",
-            "mv_patches",
-            "mv_position",
-            "mv_permute",
-            "mv_qkv",
-            "mv_gelu",
-            "mv_gelu_series_check",
-            "mv_bmm64",
-            "mv_attention",
-            "mv_attention_check",
-            "mv_shuffle",
-            "muse_qnorm",
-            "muse_q8_f32_16",
-            "muse_q8_expand",
-            "mv_bmm128",
-            "muse_df_ktile128",
-            "muse_df_ktile96",
-            "muse_df_ktile64",
-            "muse_q8_f32_32",
-            "muse_q8_f32_64",
-            "muse_kv_store",
-            "muse_embedding_norm",
-            "muse_sandwich",
-            "muse_gate",
-            "muse_swiglu",
-            "muse_softcap",
-            "muse_decode",
-            "muse_decode_vector",
-            "muse_decode_register",
-            "muse_merge",
-            "muse_prefill",
-            "embed",
-            "gv_coeff",
-            "gv_resize_h",
-            "gv_patches",
-            "gv_patch_project",
-            "gv_position",
-            "gv_rms",
-            "gv_qkv",
-            "gv_pool",
-            "gv_geglu_quick",
-            "gv_attention",
-            "gemma_image_prefill256",
-            "gemma_image_prefill512",
-            "gemma_qnorm",
-            "gemma_kv_store",
-            "gemma_sandwich",
-            "gemma_geglu",
-            "gemma_softcap",
-            "gemma_decode256",
-            "gemma_decode512",
-            "gemma_merge",
-            "gemma_merge_shared",
-            "gmlx_merge_rounded",
-            "gemma_draft_advance",
-            "gemma_verify8",
-            "gemma_full5",
-            "gemma_full6",
-            "gemma_full7",
-            "gemma_full8",
-            "gemma_verify16",
-            "gemma_f32_8",
-            "gemma_f32_16",
-            "gemma_f32_32",
-            "gemma_staged_f32_32",
-            "gemma_pair2",
-            "gemma_pair3",
-            "gemma_pair4",
-            "gemma_multi_pair3",
-            "gemma_multi_pair4",
-            "gemma_verify_attn256",
-            "gemma_prefill256",
-            "gemma_prefill512",
-            "vis_cast",
-            "vis_finite",
-            "vis_attention_check",
-            "vis_inject",
-            "vis_mm32",
-            "vis_mm64",
-            "vis_hmm32",
-            "vis_hmm64",
-            "vis_bmm32",
-            "vis_bmm64",
-            "vis_bmm_fast32",
-            "vis_bmm_fast64",
-            "vis_patches",
-            "vis_position",
-            "vis_ln",
-            "vis_qkv",
-            "vis_attention",
-            "vis_qkv64_12",
-            "vis_qkv64_16",
-            "vis_attention64_12",
-            "vis_attention64_16",
-            "qmlx_vis_mm",
-            "qmlx_vis_norm",
-            "qmlx_vis_patches",
-            "qmlx_vis_patch_mm",
-            "qmlx_vis_position",
-            "qmlx_vis_qkv_12",
-            "qmlx_vis_qkv_16",
-            "qmlx_vis_attention_12",
-            "qmlx_vis_attention_16",
-            #[cfg(test)]
-            "qmlx_vis_attention_candidate_12",
-            #[cfg(test)]
-            "qmlx_vis_attention_candidate_16",
-            #[cfg(test)]
-            "qmlx_vis_attention_candidate_bounded_12",
-            #[cfg(test)]
-            "qmlx_vis_attention_candidate_bounded_16",
-            #[cfg(test)]
-            "qmlx_vis_attention_bounded_12",
-            #[cfg(test)]
-            "qmlx_vis_attention_bounded_16",
-            "dn_verify",
-            "dn_verify_commit",
-            "dn_verify_conv_commit",
-            "spec_copy",
-            "spec_copy_words",
-            "spec_argmax",
-            "mtp_hidden",
-            "mtp_concat",
-            "mtp_publish",
-            "mtp_advance",
-            "df_tap",
-            "splash_df_rms",
-            "splash_df_qnorm",
-            "splash_df_kstore",
-            "splash_df_query",
-            "splash_df_attention_grouped",
-            "splash_df_attention_join",
-            "df_conv",
-            "df_qnorm",
-            "df_kstore",
-            "df_attention",
-            "df_attention_muse",
-            "df_top16",
-            "df_top16_merge",
-            "df_select",
-            "df_select_prefix",
-            "dn_conv",
-            "dn_qk_norm",
-            "dn_gates",
-            "dn_conv_commit",
-            "dn_recurrent",
-            "dn_chunk_dots",
-            "dn_chunk_prepare",
-            "dn_chunk_walk",
-            "dn_chunk_dots_strict",
-            "dn_chunk_prepare_strict",
-            "dn_chunk_walk_strict",
-            "dn_gated_norm",
-            "dn_checkpoint",
-            "qwen_qnorm_rope",
-            "qwen_knorm_store",
-            "qwen_attn_gate",
-            "qwen_attention_decode",
-            "qwen_attention_decode_gqa4",
-            "qwen_attention_merge",
-            "qwen_attention_prefill",
-            "qwen_attention_prefill_split",
-            "qwen_attention_prefill_strict",
-            "qwen_attention_prefill_split_strict",
-            "qwen_attention_prefill_join",
-            "rms",
-            "linear",
-            "linear_q8",
-            "linear_kquant1",
-            "linear_kquant2",
-            "linear_kquant3",
-            "linear_kquant4",
-            "linear_kquant_tail4",
-            "qwen_pair1",
-            "qwen_pair2",
-            "qwen_pair3",
-            "qwen_pair4",
-            "qwen_multi_pair1",
-            "qwen_multi_pair2",
-            "qwen_multi_pair3",
-            "qwen_multi_pair4",
-            "linear_multi_kquant1",
-            "linear_multi_kquant2",
-            "linear_multi_kquant3",
-            "linear_multi_kquant4",
-            "linear_ktile32",
-            "linear_ktile_split8",
-            "linear_ktile_split32",
-            "linear_ktile_split64",
-            "linear_ktile_join",
-            "linear_ktile8",
-            "linear_ktile64",
-            "linear_ktile96",
-            "linear_ktile128",
-            "linear_kexpand",
-            "linear_kexpanded128",
-            "linear_multi_ktile32",
-            "linear_multi_ktile8",
-            "linear_multi_ktile64",
-            "linear_multi_ktile96",
-            "linear_multi_ktile128",
-            "linear_q8_r1",
-            "linear_q8_r4",
-            "linear_q8_h4",
-            "linear_q8_h2",
-            "linear_q8_h3",
-            "linear_q8_full4",
-            "linear_multi_q8_r1",
-            "linear_multi_q8_r4",
-            "linear_multi_q8_r2",
-            "linear_multi_q8_r3",
-            "linear_q8_r8",
-            "linear_q8_r16",
-            "linear_quant_tile32",
-            "linear_quant_tile64",
-            "linear_quant_tile128",
-            "linear_quant_full32",
-            "linear_quant_full64",
-            "linear_quant_full128",
-            "linear_multi_quant32",
-            "linear_multi_quant64",
-            "linear_multi_quant128",
-            "linear_input",
-            "linear_input_padded",
-            "rms_selected",
-            "residual_rms",
-            "linear_mpp",
-            "linear_prepare",
-            "rope_store",
-            "attention",
-            "attention_merge",
-            "attention_gqa4",
-            "attention_gqa_merge",
-            "attention_gqa5_64",
-            "attention_gqa_merge64",
-            "attention_check64",
-            "attention_mpp",
-            "attention_prefill",
-            "attention_prefill_batched",
-            "attention_prefill_batched64",
-            "granite_attention_prefill128",
-            "attention_query",
-            "residual",
-            "swiglu",
-        ] {
+        for &name in kernels::KERNELS {
             if pack.is_some_and(|(_, names)| !names.contains(&name)) {
                 continue;
             }
@@ -1819,6 +522,7 @@ impl MetalDevice {
                     | "mlx_affine_prefill_compact128"
                     | "mlx_affine_gemma_prefill128"
                     | "mlx_dn_recurrent_packed"
+                    | "mlx_dn_recurrent_packed_bf"
                     | "bonsai_dn_recurrent_packed"
                     | "mlx_attention_prefill_gqa"
             ) && !raw.supportsFamily(MTLGPUFamily::Apple10)
@@ -1828,9 +532,8 @@ impl MetalDevice {
             let fun = lib
                 .newFunctionWithName(&NSString::from_str(name))
                 .ok_or_else(|| MetalError::Device(format!("missing kernel {name}")))?;
-            let pipeline = raw
-                .newComputePipelineStateWithFunction_error(&fun)
-                .map_err(|e| MetalError::Device(format!("{name}: {e}")))?;
+            let (pipeline, mask) = pipeline_with_writes(&raw, &fun, name)?;
+            writes.insert(name, mask);
             #[cfg(test)]
             if LIMIT_PIPELINE_THREADS_FOR_TEST.with(|v| v.get())
                 && matches!(
@@ -1878,9 +581,8 @@ impl MetalDevice {
                 let fun = lib
                     .newFunctionWithName(&NSString::from_str(name))
                     .ok_or_else(|| MetalError::Device(format!("missing kernel {name}")))?;
-                let pipeline = raw
-                    .newComputePipelineStateWithFunction_error(&fun)
-                    .map_err(|e| MetalError::Device(format!("{name}: {e}")))?;
+                let (pipeline, mask) = pipeline_with_writes(&raw, &fun, name)?;
+                writes.insert(name, mask);
                 kernels.insert(name, pipeline);
             }
         }
@@ -1892,10 +594,12 @@ impl MetalDevice {
         tracing::info!(device = %raw.name(), budget_gib = budget as f64 / (1u64 << 30) as f64,
             "native Metal backend initialized");
         Ok(Self {
+            qwen4,
             tensor_accelerated: raw.supportsFamily(MTLGPUFamily::Apple10),
             raw,
             queue,
             kernels,
+            writes,
             #[cfg(test)]
             limited_kernels,
             ledger: Arc::new(AtomicU64::new(0)),
@@ -1903,6 +607,7 @@ impl MetalDevice {
             healthy: AtomicBool::new(true),
             profile,
             residency,
+            upkeep: Default::default(),
         })
     }
 
@@ -1923,7 +628,7 @@ impl MetalDevice {
             return Err(MetalError::Memory(format!("invalid buffer size {size}")));
         }
         self.ledger
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 used.checked_add(size as u64)
                     .filter(|&next| next <= self.budget)
             })
@@ -1975,6 +680,21 @@ impl MetalDevice {
     }
 
     pub(crate) fn begin(&self) -> Result<Commands<'_>> {
+        self.begin_with(false)
+    }
+
+    /// A command whose compute encoder runs dispatches concurrently under
+    /// hazard tracking: a dispatch gets a buffer memory barrier only when it
+    /// reads or writes a buffer that a dispatch since the last barrier wrote,
+    /// or writes one such a dispatch read (write masks from Metal's binding
+    /// reflection, buffers by identity - every Buffer is its own MTLBuffer).
+    /// Same dispatches, same order, same arithmetic; independent neighbours
+    /// may overlap. Prompt passes only (see forward.rs).
+    pub(crate) fn begin_tracked(&self) -> Result<Commands<'_>> {
+        self.begin_with(true)
+    }
+
+    fn begin_with(&self, tracked: bool) -> Result<Commands<'_>> {
         if !self.healthy() {
             return Err(MetalError::Device(
                 "previous GPU submission failed; reload the model".into(),
@@ -2026,6 +746,7 @@ impl MetalDevice {
         let isolate = ISOLATE_ENCODERS_FOR_TEST.with(|v| v.get());
         #[cfg(not(test))]
         let isolate = false;
+
         let enc = if self.profile || isolate {
             None
         } else {
@@ -2033,17 +754,36 @@ impl MetalDevice {
                 // Dispatch ordering is part of every backend's graph contract.
                 // Concurrent encoding requires explicit dependency tracking;
                 // make the serial election explicit instead of relying on a default.
-                cmd.computeCommandEncoderWithDispatchType(MTLDispatchType::Serial)
-                    .ok_or_else(|| MetalError::Device("cannot create compute encoder".into()))?,
+                cmd.computeCommandEncoderWithDispatchType({
+                    #[cfg(test)]
+                    let concurrent = tracked || CONCURRENT_ENCODER_FOR_TEST.with(|v| v.get()) > 0;
+                    #[cfg(not(test))]
+                    let concurrent = tracked;
+                    if concurrent {
+                        MTLDispatchType::Concurrent
+                    } else {
+                        MTLDispatchType::Serial
+                    }
+                })
+                .ok_or_else(|| MetalError::Device("cannot create compute encoder".into()))?,
             )
         };
+        #[cfg(test)]
+        let tracked = enc.is_some()
+            && (tracked && !matches!(CONCURRENT_ENCODER_FOR_TEST.with(|v| v.get()), 1 | 2)
+                || CONCURRENT_ENCODER_FOR_TEST.with(|v| v.get()) == 3);
+        #[cfg(not(test))]
+        let tracked = tracked && enc.is_some();
         Ok(Commands {
             device: self,
             cmd,
             enc,
+            tracked,
+            hazards: std::cell::RefCell::new(Hazards::default()),
             profile_names: std::cell::RefCell::new(Vec::new()),
             projection_workspace: None,
             independent_rows: false,
+            bf16_residual: false,
             projection_rows: None,
             packed_spans: None,
             affine_prefill_rows: None,
@@ -2065,20 +805,35 @@ impl Backend for MetalDevice {
     }
 }
 
+/// Buffers bound since the last barrier of a hazard-tracked encoder.
+#[derive(Default)]
+struct Hazards {
+    read: Vec<usize>,
+    written: Vec<usize>,
+    #[cfg(test)]
+    who: Vec<(usize, String, usize, bool)>,
+}
+
 pub(crate) struct Commands<'a> {
     device: &'a MetalDevice,
     cmd: Obj<dyn MTLCommandBuffer>,
     enc: Option<Obj<dyn MTLComputeCommandEncoder>>,
+    tracked: bool,
+    hazards: std::cell::RefCell<Hazards>,
     profile_names: std::cell::RefCell<Vec<String>>,
     counters: Vec<Obj<dyn MTLCounterSampleBuffer>>,
     projection_workspace: Option<&'a Buffer>,
     independent_rows: bool,
+    bf16_residual: bool,
     projection_rows: Option<&'a [(usize, usize, usize)]>,
     packed_spans: Option<&'a [(usize, usize, crate::splash::Phase)]>,
     affine_prefill_rows: Option<usize>,
 }
 
 impl<'a> Commands<'a> {
+    pub(crate) fn qwen_geometry(&self) -> crate::qwen4exp::geometry::Geometry {
+        self.device.qwen_geometry()
+    }
     /// Fix affine prefill's BF16 partial tree independently of the physical
     /// admission slice. Only explicitly qualified model graphs opt in.
     pub(crate) fn with_affine_prefill_rows(mut self, rows: usize) -> Self {
@@ -2127,6 +882,18 @@ impl<'a> Commands<'a> {
         self.independent_rows
     }
 
+    /// Qwen4 prompt passes keep the hyper-connection residual streams in
+    /// BF16 storage (every value written there is BF16-rounded already).
+    /// A pass-wide layout choice: every kernel touching the streams follows.
+    pub(crate) fn with_bf16_residual(mut self, bf16: bool) -> Self {
+        self.bf16_residual = bf16;
+        self
+    }
+
+    pub(crate) fn bf16_residual(&self) -> bool {
+        self.bf16_residual
+    }
+
     /// Contiguous (start, count, logical_count) spans for an opt-in affine
     /// graph. Admission may slice a logical prompt chunk without changing
     /// its contraction. Decode is always logical_count=1.
@@ -2139,16 +906,22 @@ impl<'a> Commands<'a> {
         self.projection_rows
     }
 
+    /// Hazard-tracked concurrent encoding (begin_tracked).
+    pub(crate) fn tracked(&self) -> bool {
+        self.tracked
+    }
+
     #[cfg(test)]
     pub(crate) fn trace_row(self, label: &str, buffer: &Buffer, count: usize) -> Result<Self> {
         use std::hash::{Hash, Hasher};
-        let (device, workspace, independent, spans, packed, affine_rows) = (
+        let (device, workspace, independent, spans, packed, affine_rows, bf16_residual) = (
             self.device,
             self.projection_workspace,
             self.independent_rows,
             self.projection_rows,
             self.packed_spans,
             self.affine_prefill_rows,
+            self.bf16_residual,
         );
         self.finish()?;
         // Test-only serialization of completed GPU values, never an oracle
@@ -2164,6 +937,7 @@ impl<'a> Commands<'a> {
         next.projection_rows = spans;
         next.packed_spans = packed;
         next.affine_prefill_rows = affine_rows;
+        next.bf16_residual = bf16_residual;
         Ok(next)
     }
 }
@@ -2265,6 +1039,21 @@ impl Commands<'_> {
         groups: [usize; 3],
         threads: usize,
     ) {
+        #[cfg(test)]
+        TRACE_DISPATCH_FOR_TEST.with(|v| {
+            if let Some(t) = v.borrow_mut().as_mut() {
+                t.push(format!("{name} {groups:?} {threads}"));
+            }
+        });
+        #[cfg(test)]
+        if SKIP_DISPATCH_FOR_TEST.with(|v| {
+            v.borrow().iter().any(|p| {
+                p.strip_prefix('=')
+                    .map_or_else(|| name.starts_with(p.as_str()), |e| name == e)
+            })
+        }) {
+            return;
+        }
         let pipeline = &self.device.kernels[name];
         #[cfg(test)]
         let pipeline = if LIMIT_PIPELINE_THREADS_FOR_TEST.with(|v| v.get()) {
@@ -2304,6 +1093,7 @@ impl Commands<'_> {
                 || name.starts_with("nemo_mlx_down_")
                 || name.starts_with("q4a_mv")
                 || name.starts_with("q4a_mm")
+                || name == "q4a_input"
                 || name.starts_with("splash_affine")
                 || name.starts_with("bonsai_vectors")
                 || name.starts_with("bonsai_full")
@@ -2320,9 +1110,14 @@ impl Commands<'_> {
                 || (name.starts_with("q4a_expert")
                     && !matches!(
                         name,
-                        "q4a_expert_order" | "q4a_expert_offsets" | "q4a_expert_plan64"
+                        "q4a_expert_order"
+                            | "q4a_expert_offsets"
+                            | "q4a_expert_plan64"
+                            | "q4a_expert_tiles_rows"
                     )) {
-                format!("{name}[k={},n={},m={}]", params[0], params[1], params[2])
+                // Some q4a_mm helpers (the split-K join) carry fewer params.
+                let at = |i: usize| params.get(i).copied().unwrap_or(0);
+                format!("{name}[k={},n={},m={}]", at(0), at(1), at(2))
             } else if name.starts_with("mlx_affine_prefill")
                 || name.starts_with("mlx_affine_tile")
                 || name.starts_with("mlx_affine_columns")
@@ -2365,6 +1160,71 @@ impl Commands<'_> {
             .or(self.enc.as_ref())
             .expect("compute encoder");
         assert!(threads <= pipeline.maxTotalThreadsPerThreadgroup());
+        if self.tracked && measured.is_none() {
+            let mask = self.device.writes.get(name).copied().unwrap_or(u32::MAX);
+            let mut hazards = self.hazards.borrow_mut();
+            let bound = buffers
+                .iter()
+                .enumerate()
+                .map(|(i, b)| {
+                    (
+                        Retained::as_ptr(&b.raw) as *const () as usize,
+                        mask & (1 << i) != 0,
+                    )
+                })
+                .collect::<Vec<_>>();
+            let conflict = bound.iter().any(|&(id, write)| {
+                hazards.written.contains(&id) || (write && hazards.read.contains(&id))
+            });
+            #[cfg(test)]
+            if conflict {
+                let why = bound
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, &(id, write))| {
+                        let raw = hazards.written.contains(&id);
+                        let war = write && hazards.read.contains(&id);
+                        (raw || war).then(|| {
+                            let prev = hazards
+                                .who
+                                .iter()
+                                .rev()
+                                .find(|w| w.0 == id && (raw && w.3 || war && !w.3))
+                                .map(|w| format!("{}#{}", w.1, w.2))
+                                .unwrap_or_default();
+                            format!("{}{i}<-{prev}", if raw { "raw" } else { "war" })
+                        })
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                TRACE_DISPATCH_FOR_TEST.with(|v| {
+                    if let Some(t) = v.borrow_mut().as_mut() {
+                        t.push(format!("BARRIER before {name}: {why}"));
+                    }
+                });
+            }
+            if conflict {
+                enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+                hazards.read.clear();
+                hazards.written.clear();
+                #[cfg(test)]
+                hazards.who.clear();
+            }
+            for (_binding, (id, write)) in bound.into_iter().enumerate() {
+                if write {
+                    hazards.written.push(id);
+                } else {
+                    hazards.read.push(id);
+                }
+                #[cfg(test)]
+                hazards.who.push((id, name.to_owned(), _binding, write));
+            }
+            #[cfg(test)]
+            HAZARD_STATS_FOR_TEST.with(|v| {
+                let (d, b) = v.get();
+                v.set((d + 1, b + conflict as usize));
+            });
+        }
         enc.setComputePipelineState(pipeline);
         // SAFETY: call sites validate shapes and storage before encoding; parameter
         // blocks are copied by Metal, and buffers outlive command completion.
@@ -2398,6 +1258,10 @@ impl Commands<'_> {
         // Apple's memoryBarrier APIs are ignored on serial compute encoders.
         // Serial dispatch ordering provides the dependency contract above;
         // do not pay an Objective-C call for a no-op after every dispatch.
+        #[cfg(test)]
+        if measured.is_none() && CONCURRENT_ENCODER_FOR_TEST.with(|v| v.get()) == 1 {
+            enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+        }
         if measured.is_some() {
             enc.endEncoding();
         }
@@ -2465,7 +1329,21 @@ impl Commands<'_> {
                 entry.0 += timestamps[2 * i + 1].saturating_sub(timestamps[2 * i]);
                 entry.1 += 1;
             }
-            eprintln!("Metal dispatch counters (nanoseconds, count; instrumented): {totals:?}");
+            eprintln!("Metal dispatch counters (nanoseconds, count; instrumented): {totals:?}"); // Test-binary diagnostic: the dispatch sequence in encode order.
+            #[cfg(test)]
+            if std::env::var_os("PADDOCK_METAL_PROFILE_ORDER").is_some() {
+                let order = names
+                    .iter()
+                    .enumerate()
+                    .map(|(i, name)| {
+                        format!(
+                            "{name}:{}",
+                            timestamps[2 * i + 1].saturating_sub(timestamps[2 * i]) / 100
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                eprintln!("Metal dispatch order (name:0.1us): {}", order.join(" "));
+            }
         }
         Ok(self.cmd.GPUEndTime() - self.cmd.GPUStartTime())
     }
@@ -2990,14 +1868,30 @@ mod tests {
     fn flash_next_residual_pipelines_fit_threadgroup_memory() {
         let d = MetalDevice::new(Some(32 << 20)).unwrap();
         let mut count = 0;
+        // Test-only hardware probes (qwen4_tests' matmul/occupancy studies)
+        // share the prefix; they are checked for fit but not counted.
+        let probe = |name: &str| {
+            [
+                "q4x_peak_",
+                "q4x_occupancy_",
+                "q4x_kperm",
+                "q4x_ksplit",
+                "q4x_layout",
+                "q4x_touch",
+            ]
+            .iter()
+            .any(|p| name.starts_with(p))
+        };
         for (name, pipeline) in &d.kernels {
             if name.starts_with("q4x_") {
                 let used = pipeline.staticThreadgroupMemoryLength();
                 assert!(used <= d.raw.maxThreadgroupMemoryLength(), "{name}: {used}");
-                count += 1;
+                count += usize::from(!probe(name));
             }
         }
-        assert_eq!(count, 21);
+        // 21 + q4x_layer_status, q4x_sample_rows, q4x_pipe_ids, and the BF16
+        // residual stream's q4x_hc_init_bh, q4x_layer_status_bh.
+        assert_eq!(count, 26);
         for name in [
             "dn_conv",
             "dn_qk_norm",
@@ -3034,7 +1928,9 @@ mod tests {
                 count += 1;
             }
         }
-        assert_eq!(count, 10);
+        // 10 + q4s_select_radix (the reference schedule kept beside the
+        // serving q4s_select), q4s_score_rows8 and q4s_score_dec.
+        assert_eq!(count, 13);
     }
 
     #[test]

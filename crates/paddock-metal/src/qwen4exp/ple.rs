@@ -2,6 +2,7 @@
 //! A read/compute/commit split keeps row-parallel prefill free of ring races.
 //! Token history and convolution history are independent: EOS resets only
 //! n-gram segmentation, not the convolution. Slot reset clears both.
+use super::geometry::Geometry;
 use super::residual::{self, WIDE, WIDTH, load_weight};
 use super::{affine, mlx};
 use crate::{
@@ -157,7 +158,7 @@ pub(super) struct State {
     lengths: Vec<usize>,
     #[cfg(test)]
     poisoned: bool,
-    tokens: Buffer,
+    pub(super) tokens: Buffer,
     meta: Buffer,
     spans: Buffer,
     pub(super) history: Buffer,
@@ -171,16 +172,28 @@ pub(super) struct State {
     pub(super) norm: Buffer,
 }
 impl State {
+    #[cfg(test)]
     pub(super) fn bytes(capacity: usize, slots: usize, context: usize) -> Result<usize> {
+        Self::bytes_for(Geometry::FLASH, capacity, slots, context)
+    }
+
+    pub(super) fn bytes_for(
+        g: Geometry,
+        capacity: usize,
+        slots: usize,
+        context: usize,
+    ) -> Result<usize> {
         if !(1..=affine::MAX_ROWS).contains(&capacity)
             || !(1..=64).contains(&slots)
-            || !(1..=262144).contains(&context)
+            || !(1..=g.max_context).contains(&context)
         {
             return Err(MetalError::Model(
-                "Flash Next PLE bounds: rows 1..=2048, slots 1..=64, context 1..=262144".into(),
+                "Flash Next PLE bounds: rows 1..=2048, slots 1..=64, context 1..=g.max_context"
+                    .into(),
             ));
         }
-        Ok(4 * (capacity * (1 + 4 + 16 + WIDTH * 2 + WIDE * 4) + slots * (4 + 2 + 9 * WIDE)))
+        Ok(4 * (capacity * (1 + 4 + 16 + g.width * 2 + g.wide() * 4)
+            + slots * (4 + 2 + 9 * g.wide())))
     }
     pub(super) fn new(
         d: &MetalDevice,
@@ -188,7 +201,8 @@ impl State {
         slots: usize,
         context: usize,
     ) -> Result<Self> {
-        Self::bytes(capacity, slots, context)?;
+        let g = d.qwen_geometry();
+        Self::bytes_for(g, capacity, slots, context)?;
         let state = Self {
             #[cfg(test)]
             capacity,
@@ -202,14 +216,14 @@ impl State {
             meta: d.alloc(capacity * 4 * 4)?,
             spans: d.alloc(slots * 4 * 4)?,
             history: d.alloc(slots * 2 * 4)?,
-            ring: d.alloc(slots * 9 * WIDE * 4)?,
+            ring: d.alloc(slots * 9 * g.wide() * 4)?,
             ids: d.alloc(capacity * 16 * 4)?,
-            embedding: d.alloc(capacity * WIDTH * 4)?,
-            key: d.alloc(capacity * WIDE * 4)?,
-            query: d.alloc(capacity * WIDE * 4)?,
-            value: d.alloc(capacity * WIDTH * 4)?,
-            gated: d.alloc(capacity * WIDE * 4)?,
-            norm: d.alloc(capacity * WIDE * 4)?,
+            embedding: d.alloc(capacity * g.width * 4)?,
+            key: d.alloc(capacity * g.wide() * 4)?,
+            query: d.alloc(capacity * g.wide() * 4)?,
+            value: d.alloc(capacity * g.width * 4)?,
+            gated: d.alloc(capacity * g.wide() * 4)?,
+            norm: d.alloc(capacity * g.wide() * 4)?,
         };
         let cmd = d.begin()?;
         for slot in 0..slots {
@@ -218,24 +232,38 @@ impl State {
         cmd.finish()?;
         Ok(state)
     }
-    pub(super) fn cache_bytes(slots: usize) -> usize {
-        slots * (2 + 9 * WIDE) * 4
+
+    pub(super) fn cache_bytes_for(g: Geometry, slots: usize) -> usize {
+        slots * (2 + 9 * g.wide()) * 4
     }
     pub(super) fn encode_reset(&self, cmd: &Commands<'_>, slot: usize) {
+        let g = cmd.qwen_geometry();
         cmd.dispatch(
             "q4x_ple_reset",
             &[&self.ring, &self.history],
-            &[WIDE as u32, slot as u32],
-            [(9 * WIDE).div_ceil(256), 1, 1],
+            &[g.wide() as u32, slot as u32],
+            [(9 * g.wide()).div_ceil(256), 1, 1],
             256,
         );
     }
     pub(super) fn stage(&self, plan: &Plan) {
         unsafe {
             self.tokens.write_u32(&plan.tokens);
+        }
+        self.stage_positions(plan);
+    }
+    /// Pipelined decode ticks: the tokens were written on device by the
+    /// previous tick's sampler (q4x_sample_rows), only positions are staged.
+    pub(super) fn stage_positions(&self, plan: &Plan) {
+        unsafe {
             self.meta.write_u32(&plan.meta);
             self.spans.write_u32(&plan.spans);
         }
+    }
+    /// Host-written per-pass control buffers (see deltanet::Workspace).
+    /// `tokens` is not one of them: in a pipe the device writes it.
+    pub(super) fn control_mut(&mut self) -> [&mut Buffer; 2] {
+        [&mut self.meta, &mut self.spans]
     }
     pub(super) fn encode(
         &self,
@@ -256,6 +284,7 @@ impl State {
         hidden: &Buffer,
         paged: bool,
     ) {
+        let g = cmd.qwen_geometry();
         let n = plan.tokens.len();
         let mlx = affine::is_affine(table.ty);
         cmd.dispatch(
@@ -267,14 +296,16 @@ impl State {
         );
         if mlx {
             cmd.dispatch(
-                if paged {
+                if g.qwen4() {
+                    "qwen4_ple_gather"
+                } else if paged {
                     "q4a_ple_staged"
                 } else {
                     "q4a_ple_gather"
                 },
                 &[&table.buffer, &self.ids, &self.embedding],
                 &[(n * 16) as u32, mlx::SHARD_ROWS as u32, 128],
-                [(n * WIDTH).div_ceil(256), 1, 1],
+                [(n * g.width).div_ceil(256), 1, 1],
                 256,
             );
         } else {
@@ -282,24 +313,34 @@ impl State {
                 "iq_gather",
                 &[&table.buffer, &self.ids, &self.embedding],
                 &[20, 160, (n * 16) as u32, TABLE_ROWS as u32],
-                [(n * WIDTH / 4).div_ceil(256), 1, 1],
+                [(n * g.width / 4).div_ceil(256), 1, 1],
                 256,
             );
         }
         residual::project(cmd, &weights.key, &self.embedding, &self.key, n);
         residual::project(cmd, &weights.value, &self.embedding, &self.value, n);
         residual::norm(cmd, &self.key, &weights.key_norm, &self.key, n);
-        residual::norm(cmd, hidden, &weights.query_norm, &self.query, n);
+        residual::norm_residual(cmd, hidden, &weights.query_norm, &self.query, n);
         cmd.dispatch(
             if mlx { "q4b_ple_gate" } else { "q4x_ple_gate" },
             &[&self.key, &self.query, &self.value, &self.gated],
-            &[WIDTH as u32],
+            &[g.width as u32],
             [4, n, 1],
-            if mlx { 640 } else { 256 },
+            if mlx { g.width / 4 } else { 256 },
         );
         residual::norm(cmd, &self.gated, &weights.conv_norm, &self.norm, n);
+        assert!(
+            mlx || !cmd.bf16_residual(),
+            "BF16 residual streams need the MLX PLE"
+        );
         cmd.dispatch(
-            if mlx { "q4b_ple_conv" } else { "q4x_ple_conv" },
+            if cmd.bf16_residual() {
+                "q4b_ple_conv_bh"
+            } else if mlx {
+                "q4b_ple_conv"
+            } else {
+                "q4x_ple_conv"
+            },
             &[
                 &self.norm,
                 &weights.conv.buffer,
@@ -308,15 +349,15 @@ impl State {
                 &self.gated,
                 hidden,
             ],
-            &[WIDE as u32, n as u32],
-            [(n * WIDE).div_ceil(256), 1, 1],
+            &[g.wide() as u32, n as u32],
+            [(n * g.wide()).div_ceil(256), 1, 1],
             256,
         );
         cmd.dispatch(
             "q4x_ple_commit",
             &[&self.norm, &self.ring, &self.spans],
-            &[WIDE as u32, (plan.spans.len() / 4) as u32],
-            [((plan.spans.len() / 4) * 9 * WIDE).div_ceil(256), 1, 1],
+            &[g.wide() as u32, (plan.spans.len() / 4) as u32],
+            [((plan.spans.len() / 4) * 9 * g.wide()).div_ceil(256), 1, 1],
             256,
         );
         cmd.dispatch(

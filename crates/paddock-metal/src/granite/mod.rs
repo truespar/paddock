@@ -1106,6 +1106,10 @@ impl From<MetalError> for GenError {
 }
 
 impl Generator for Granite {
+    fn idle_upkeep(&mut self, quiet: std::time::Duration) {
+        // Keep the GPU from parking between requests (device/upkeep.rs).
+        self.device.idle_upkeep(quiet);
+    }
     fn tier_pump(&mut self) {
         if let Some(tier) = &mut self.cold {
             tier.pump(&mut self.pool, &mut self.radix);

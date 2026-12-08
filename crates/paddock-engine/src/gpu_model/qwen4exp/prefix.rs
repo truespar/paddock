@@ -54,9 +54,18 @@ pub(super) const MIN_SNAPSHOT_LEN: usize = 3 * BLOCK_TOKENS;
 /// A resume must skip at least this much, or the restore costs more than the
 /// rows it saves (two pages).
 const MIN_RESUME: usize = 2 * BLOCK_TOKENS;
-/// In-walk cuts a walk carries at most (a prompt's three: the trailing pair
-/// and the back-off boundary), so staging blobs.
+/// In-walk cuts a prompt takes in one walk at most (the trailing pair and the
+/// back-off boundary).
 pub(super) const STAGED_CUTS: usize = 3;
+/// Prompts one walk takes in-walk cuts for at most: a burst of short prompts
+/// finishes together in one walk (chunked.rs), and each brings its cuts.
+const PACKED_CUT_PROMPTS: usize = 4;
+
+/// Staging blobs for an instance of `slots` seats: a prompt's cuts for every
+/// prompt one walk can pack - one prompt's alone with a single seat.
+pub(super) fn staged_blobs(slots: usize) -> usize {
+    STAGED_CUTS * slots.clamp(1, PACKED_CUT_PROMPTS)
+}
 
 /// The checkpoint boundaries for a prompt: its last two full page boundaries,
 /// ascending ([0, 0] when the prompt is too short). Two, not one: a re-rendered
@@ -114,7 +123,7 @@ impl CkptGeometry {
 }
 
 /// The staging blobs as a prefill walk writes in-walk checkpoints into them
-/// - the checkpoint record's layout, `idx` a staging blob (`STAGED_CUTS`).
+/// - the checkpoint record's layout, `idx` a staging blob (`staged_blobs`).
 pub(super) struct CkptSink<'a> {
     pub(super) pool: &'a mut CudaSlice<f32>,
     pub(super) ckpt_f32: usize,
@@ -180,8 +189,9 @@ pub(super) struct PrefixCache {
     geo: CkptGeometry,
     /// a checkpoint's record over a page's slots in every pool plane
     layout: PageLayout,
-    /// `[STAGED_CUTS][ckpt_f32]`: in-walk cuts before they commit into pages
+    /// `[staged_blobs][ckpt_f32]`: in-walk cuts before they commit into pages
     stage: CudaSlice<f32>,
+    blobs: usize,
     /// batched-copy descriptors (src, dst, bytes) x max_descs
     descs: CudaSlice<u64>,
     max_descs: usize,
@@ -236,7 +246,8 @@ impl PrefixCache {
         // record part opens and closes
         let parts = 2 * geo.ckpt_f32.max(1) / (geo.st_elems + geo.win_elems).max(1) + 2;
         let max_descs = pages * layout.planes().len() + 2 * parts + 8;
-        let stage = exec.alloc(STAGED_CUTS * geo.ckpt_f32)?;
+        let blobs = staged_blobs(slots);
+        let stage = exec.alloc(blobs * geo.ckpt_f32)?;
         let descs = exec.alloc_u64(3 * max_descs)?;
         tracing::info!(
             "qwen4exp prefix cache: zero-copy radix over the KV pool; a checkpoint is {} MB \
@@ -247,6 +258,7 @@ impl PrefixCache {
             geo,
             layout,
             stage,
+            blobs,
             descs,
             max_descs,
             last_reused: vec![0; slots],
@@ -479,6 +491,11 @@ impl PrefixCache {
         }
     }
 
+    /// How many in-walk cuts one walk can stage.
+    pub(super) fn stage_blobs(&self) -> usize {
+        self.blobs
+    }
+
     /// The staging blobs as a prefill walk writes in-walk checkpoints.
     pub(super) fn ckpt_sink(&mut self) -> CkptSink<'_> {
         CkptSink {
@@ -546,6 +563,21 @@ impl PrefixCache {
             from: self.walk_from.get(slot).copied().flatten(),
         });
         self.attach_staged(tokens, cut, idx, pages, src, "in-walk cut")
+    }
+
+    /// Attach reserved checkpoint `idx` at `cut` of `tokens` - an in-walk
+    /// cut of a walk that packed several prompts. No walk of this prompt
+    /// alone repeats that one, so a re-send resumes from the checkpoint
+    /// itself (as from a walk-boundary checkpoint); on a miss the index and
+    /// its pages go back.
+    pub(super) fn attach_shared(
+        &mut self,
+        tokens: &[u32],
+        cut: usize,
+        idx: u32,
+        pages: &mut KvPages,
+    ) -> bool {
+        self.attach_staged(tokens, cut, idx, pages, None, "in-walk cut (packed walk)")
     }
 
     /// Attach reserved checkpoint `idx` - a reply checkpoint a speculative

@@ -6,16 +6,20 @@ use super::*;
 
 #[cfg(test)]
 thread_local! {
-    pub(super) static GROUPED_PROMPT_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static GROUPED_PROMPT_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
+/// Cold prompts fill the whole physical pass with consecutive logical chunks
+/// (exact: each chunk keeps its own contract). Needs capacity > chunk: the
+/// wide rows a multi-slot grant elects, or a c=1 grant's spare (the wide
+/// upgrade never evicts a snapshot, pages PLE or enlarges the grant).
+/// Long-cell prompt (4047 tokens, chat cut): six passes -> four,
+/// 1.167 -> 1.121 s (cooled first rounds, M5 Max).
 pub(super) fn grouping() -> bool {
     #[cfg(test)]
     return GROUPED_PROMPT_FOR_TEST.with(|v| v.get());
     #[cfg(not(test))]
-    // Exact in fixed work, but the repeated agent matrix did not improve.
-    // Retain the experiment without enlarging production c=1 scratch.
-    false
+    true
 }
 
 #[derive(Clone, Debug)]

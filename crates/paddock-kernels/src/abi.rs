@@ -10404,7 +10404,344 @@ pub struct KernelTableV1 {
     /// verify's exact arm, `(w, x, y, in_dim, out_dim, batch, stream)`, any
     /// batch, y `[batch, out_dim]`; `w` may be a row segment of a plane.
     pub bf16_gemv_mrow_exact_f32: Option<Bf16GemvMrowExactFn>,
+    /// Slot 1060: the GDN prefill input pass in one - causal conv1d + SiLU
+    /// over the walk's qkv rows (`win` = the k-1 pre-conv rows before a
+    /// continued span, or null), q / k widened to the value heads, v, and the
+    /// segment walk's `{exp(g), beta, rn_q / sqrt(D), rn_k}` record a
+    /// (token, value head); bit for bit the conv, split-widen and prep chain.
+    /// `(qkv, w, win, g, beta, q, k, v, gp, rows, taps, k_heads, v_heads,
+    /// k_dim, v_dim, tiled, stream)`, k_dim = v_dim = 128 (-1 otherwise).
+    pub q4x_gdn_inpass: Option<Q4xGdnInpassFn>,
+    /// Slot 1061: slot 604's segment walk over records slot 1060 wrote, no
+    /// prep pass - `(q, k, v, gp, state, out, n_tokens, n_heads, head_dim,
+    /// stream)`.
+    pub gated_delta_recurrent_seg_gp: Option<GatedDeltaRecurrentSegGpFn>,
+    /// Slots 1062-1072: the hyper-connection state passes over an f16 state
+    /// (a prompt walk keeps it so; the math stays f32, stores saturate) -
+    /// each its f32 slot's arguments with the state pointer at f16: 1062
+    /// `q4x_group_norm_1p`'s input, 1063 `q4x_hc_inject_rn`, 1064
+    /// `q4x_hc_combine`, 1067-1070 the four `q4x_combine_norm*`, 1071
+    /// `q8_0_gemm_mmq_pipe_hcmix_rn`; 1065 broadcasts `x [rows][hidden]` f32
+    /// into every stream `(x, h, rows, hc, hidden, stream)`; 1066 adds f32
+    /// into the state `(h, x, n, stream)`; 1072 widens `n` state values into
+    /// f32 `(h, out, n, stream)`.
+    pub q4x_group_norm_1p_h16: Option<Q4xGroupNorm1pFn>,
+    pub q4x_hc_inject_rn_h16: Option<Q4xHcInjectRnFn>,
+    pub q4x_hc_combine_h16: Option<Q4xHcCombineFn>,
+    pub q4x_hc_bcast_h16: Option<Q4xHcBcastH16Fn>,
+    pub q4x_hc_add_h16: Option<Q4xHcAddH16Fn>,
+    pub q4x_combine_norm_h16: Option<Q4xCombineNormFn>,
+    pub q4x_combine_norm_q8mmq_h16: Option<Q4xCombineNormQ8mmqFn>,
+    pub q4x_combine_norm_q8mmq_ns_h16: Option<Q4xCombineNormQ8mmqNsFn>,
+    pub q4x_combine_norm_q8mmq_nsi_h16: Option<Q4xCombineNormQ8mmqNsiFn>,
+    pub q8_0_gemm_mmq_pipe_hcmix_rn_h16: Option<Q8MmqPipeHcmixRnFn>,
+    pub q4x_hc_widen_h16: Option<Q4xHcWidenH16Fn>,
+    /// Slot 1073: `q8_0_moe_down_pm` storing f16 partials (rounded at the
+    /// store, saturated at +-65504), the same arguments.
+    pub q8_0_moe_down_pm_h16: Option<Q80MoeDownPmFn>,
+    /// Slot 1074: the MoE tail over slot 1073's partials in one pass - `out[t]
+    /// = sum of t's n_active partials (f32, fixed slot order) + x[t] *
+    /// sigmoid(s[t * srs])`, `(part, x, s, srs, out, embd, n_active, rows,
+    /// stream)`: `moe_slot_combine_init` over the widened partials then
+    /// `q4x_add_gated_row`, bit for bit.
+    pub moe_slot_combine_gated_h16: Option<MoeSlotCombineGatedH16Fn>,
+    /// Slot 1075: `q4x_gdn_gated_norm` (d = 128) straight into the out
+    /// projection's mmq rows - `(x, z, w, yq, n_tok, hv, d, eps, stream)`,
+    /// `yq` = `quantize_q8_mmq` of the f32 output, byte for byte.
+    pub q4x_gdn_gated_norm_q8mmq: Option<Q4xGdnGatedNormQ8mmqFn>,
+    /// Slot 1076: `mul_sigmoid` straight into the mmq rows - `(x, gate, yq,
+    /// in_dim, batch, stream)`, `quantize_q8_mmq` of `x * sigmoid(gate)`.
+    pub q4x_mul_sigmoid_q8mmq: Option<Q4xMulSigmoidQ8mmqFn>,
+    /// Slot 1077: slot 1060 over a runs walk's rows - `(qkv, w, win,
+    /// run_off, run_slot, run_cont, n_runs, g, beta, q, k, v, gp, rows, taps,
+    /// k_heads, v_heads, k_dim, v_dim, tiled, stream)`: a row's taps read its
+    /// run's rows and, where `run_cont[r]` is set, the run slot's window in
+    /// `win` (`[slots][k-1][qkv row]`) before them; bit for bit slot 1060
+    /// over each run alone. -1 off its shape, as slot 1060.
+    pub q4x_gdn_inpass_runs: Option<Q4xGdnInpassRunsFn>,
+    /// Slot 1078: slot 1061's walk over a runs walk - `(q, k, v, gp, state,
+    /// out, run_off, run_len, run_slot, n_runs, n_heads, head_dim, cut_row,
+    /// cut_blob, snap, snap_stride, snap_off, stream)`, run r from slot
+    /// `run_slot[r]`'s state (`[slots][heads][D][D]`), bit for bit slot 1061
+    /// over each run alone; `cut_row` `[runs][3]` local rows (ascending,
+    /// u32::MAX none) after which the run's state is also stored at `snap +
+    /// cut_blob * snap_stride + snap_off` (floats), or null for none.
+    pub gated_delta_recurrent_seg_gp_runs: Option<GatedDeltaRecurrentSegGpRunsFn>,
+    /// Slot 1079: `q8_0_gemm_mt_dp4a_wide`'s per-row arithmetic for 1..=8
+    /// rows, activations read from global - the same arguments; bit for bit
+    /// the wide kernel's rows. Declines (non-zero) past 8 rows or an in_dim
+    /// off the 32-column grid.
+    pub q8_0_gemv_dp4a_rows: Option<Q8_0GemmRepackedFn>,
+    /// Slot 1080: slot 599's walk with the state held - each thread loads
+    /// its state column once and carries it from token to token without
+    /// storing it, so the rows are slot 599's bit for bit and `states` is
+    /// left as it was. Slot 599's arguments and declines; a zero-run call is
+    /// a probe (0 = a walk of this geometry runs, -1 = declined).
+    pub gated_delta_recurrent_runs_slots_hold: Option<GatedDeltaRunsSlotsFn>,
+    /// Slot 1081: the int8 decode class for narrow planes - `(data, scale,
+    /// data_b, scale_b, xq, xs, y, y_b, part, cnt, in_dim, out_a, out_b, batch,
+    /// split, stream)`: each row's K in `split` spans of whole 512-column
+    /// chunks, a span reduced as `q8_0_gemm_mt_dp4a_wide` reduces a row, the
+    /// spans folded ascending by the row's last block - batch-invariant, the
+    /// split from the shape. `out_b` rows of a second plane (same K, may be 0
+    /// with nulls) land in `y_b`. `part` holds `batch * (out_a + out_b) *
+    /// split` floats, `cnt` `ceil((out_a + out_b) / 8) * ceil(batch / 16)`
+    /// zeroed counters (left zeroed).
+    pub q8_0_gemv_dp4a_sk: Option<Q8_0GemvDp4aSkFn>,
 }
+
+type CVoid = core::ffi::c_void;
+
+/// See [`KernelTableV1::q8_0_gemv_dp4a_sk`] (slot 1081).
+pub type Q8_0GemvDp4aSkFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::gated_delta_recurrent_runs_slots_hold`] (slot 1080;
+/// slot 599's shape).
+pub type GatedDeltaRunsSlotsFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    f32,
+    u32,
+    u32,
+    u32,
+    *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::q4x_hc_inject_rn_h16`] (slot 1063; slot 607's shape).
+pub type Q4xHcInjectRnFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    u32,
+    u32,
+    u32,
+    u32,
+    *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::q4x_hc_bcast_h16`] (slot 1065).
+pub type Q4xHcBcastH16Fn =
+    unsafe extern "C" fn(*const CVoid, *mut CVoid, u32, u32, u32, *mut CVoid) -> KernelStatus;
+
+/// See [`KernelTableV1::q4x_hc_add_h16`] (slot 1066).
+pub type Q4xHcAddH16Fn =
+    unsafe extern "C" fn(*mut CVoid, *const CVoid, u64, *mut CVoid) -> KernelStatus;
+
+/// See [`KernelTableV1::q4x_hc_widen_h16`] (slot 1072).
+pub type Q4xHcWidenH16Fn =
+    unsafe extern "C" fn(*const CVoid, *mut CVoid, u64, *mut CVoid) -> KernelStatus;
+
+/// See [`KernelTableV1::q4x_gdn_gated_norm_q8mmq`] (slot 1075).
+pub type Q4xGdnGatedNormQ8mmqFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    u32,
+    u32,
+    u32,
+    f32,
+    *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::q4x_mul_sigmoid_q8mmq`] (slot 1076).
+pub type Q4xMulSigmoidQ8mmqFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    u32,
+    u32,
+    *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::moe_slot_combine_gated_h16`] (slot 1074).
+pub type MoeSlotCombineGatedH16Fn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    u32,
+    *mut CVoid,
+    u32,
+    u32,
+    u32,
+    *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::q4x_combine_norm_q8mmq_h16`] (slot 1068; slot 602's shape).
+pub type Q4xCombineNormQ8mmqFn = unsafe extern "C" fn(
+    *mut CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    u32,
+    u32,
+    u32,
+    f32,
+    u32,
+    *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::q4x_combine_norm_q8mmq_ns_h16`] (slot 1069; slot 606's shape).
+pub type Q4xCombineNormQ8mmqNsFn = unsafe extern "C" fn(
+    *mut CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    u32,
+    u32,
+    u32,
+    f32,
+    u32,
+    *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::q4x_combine_norm_q8mmq_nsi_h16`] (slot 1070; slot 609's shape).
+pub type Q4xCombineNormQ8mmqNsiFn = unsafe extern "C" fn(
+    *mut CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    *const CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    u32,
+    u32,
+    u32,
+    f32,
+    u32,
+    *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::q8_0_gemm_mmq_pipe_hcmix_rn_h16`] (slot 1071; slot 608's shape).
+pub type Q8MmqPipeHcmixRnFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    u32,
+    u32,
+    u32,
+    *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::q4x_gdn_inpass`] (slot 1060).
+pub type Q4xGdnInpassFn = unsafe extern "C" fn(
+    qkv: *const core::ffi::c_void,
+    w: *const core::ffi::c_void,
+    win: *const core::ffi::c_void,
+    g: *const core::ffi::c_void,
+    beta: *const core::ffi::c_void,
+    q: *mut core::ffi::c_void,
+    k: *mut core::ffi::c_void,
+    v: *mut core::ffi::c_void,
+    gp: *mut core::ffi::c_void,
+    rows: u32,
+    taps: u32,
+    k_heads: u32,
+    v_heads: u32,
+    k_dim: u32,
+    v_dim: u32,
+    tiled: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::q4x_gdn_inpass_runs`] (slot 1077).
+pub type Q4xGdnInpassRunsFn = unsafe extern "C" fn(
+    qkv: *const core::ffi::c_void,
+    w: *const core::ffi::c_void,
+    win: *const core::ffi::c_void,
+    run_off: *const core::ffi::c_void,
+    run_slot: *const core::ffi::c_void,
+    run_cont: *const core::ffi::c_void,
+    n_runs: u32,
+    g: *const core::ffi::c_void,
+    beta: *const core::ffi::c_void,
+    q: *mut core::ffi::c_void,
+    k: *mut core::ffi::c_void,
+    v: *mut core::ffi::c_void,
+    gp: *mut core::ffi::c_void,
+    rows: u32,
+    taps: u32,
+    k_heads: u32,
+    v_heads: u32,
+    k_dim: u32,
+    v_dim: u32,
+    tiled: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::gated_delta_recurrent_seg_gp_runs`] (slot 1078).
+pub type GatedDeltaRecurrentSegGpRunsFn = unsafe extern "C" fn(
+    q: *const core::ffi::c_void,
+    k: *const core::ffi::c_void,
+    v: *const core::ffi::c_void,
+    gp: *const core::ffi::c_void,
+    state: *mut core::ffi::c_void,
+    out: *mut core::ffi::c_void,
+    run_off: *const core::ffi::c_void,
+    run_len: *const core::ffi::c_void,
+    run_slot: *const core::ffi::c_void,
+    n_runs: u32,
+    n_heads: u32,
+    head_dim: u32,
+    cut_row: *const core::ffi::c_void,
+    cut_blob: *const core::ffi::c_void,
+    snap: *mut core::ffi::c_void,
+    snap_stride: u64,
+    snap_off: u64,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::gated_delta_recurrent_seg_gp`] (slot 1061).
+pub type GatedDeltaRecurrentSegGpFn = unsafe extern "C" fn(
+    q: *const core::ffi::c_void,
+    k: *const core::ffi::c_void,
+    v: *const core::ffi::c_void,
+    gp: *const core::ffi::c_void,
+    state: *mut core::ffi::c_void,
+    out: *mut core::ffi::c_void,
+    n_tokens: u32,
+    n_heads: u32,
+    head_dim: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
 
 /// See [`KernelTableV1::bf16_gemv_mrow_exact_f32`] (slot 1059).
 pub type Bf16GemvMrowExactFn = unsafe extern "C" fn(
@@ -14779,7 +15116,7 @@ pub type AddRmsnormQ8XnFn = unsafe extern "C" fn(
 /// the copy to the smaller of declared and expected, so an old pack against a
 /// new engine (or the reverse) reads missing entries as None rather than a
 /// shifted slot.
-pub const KERNEL_TABLE_SLOTS: usize = 1045;
+pub const KERNEL_TABLE_SLOTS: usize = 1067;
 
 const _: () = assert!(
     core::mem::size_of::<KernelTableV1>() == 8 + KERNEL_TABLE_SLOTS * 8,

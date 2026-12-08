@@ -251,3 +251,9 @@ kernel void residual_rms(device float* x [[buffer(0)]], device const float* delt
     float inv=rsqrt(total/float(n)+as_type<float>(p[2]));
     for(uint i=tid;i<n;i+=256)out[ulong(row)*n+i]=x[ulong(row)*n+i]*inv*weight(w,p[1],i);
 }
+
+// Idle upkeep (crates/paddock-metal/src/device/upkeep.rs): one thread bumps a
+// counter so the GPU sees work between requests and does not park.
+kernel void paddock_touch(device atomic_uint* counter [[buffer(0)]]) {
+    atomic_fetch_add_explicit(counter,1,memory_order_relaxed);
+}

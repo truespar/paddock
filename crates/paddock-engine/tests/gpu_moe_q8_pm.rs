@@ -12,6 +12,8 @@
 //! 2100 tokens, and a 1024 / 256 one with 12 experts, top-3 (two K chunks of
 //! the down).
 //!
+//! Also the f16-partials tail (slots 1073-1074) against the f32 one.
+//!
 //! Gated on: CUDA device + built pack carrying the slots.
 
 // Test code: a failed assumption stops the test where it happened.
@@ -170,5 +172,94 @@ fn mmq_tile_pair_matches_the_mma_pair() {
             );
             eprintln!("pm [{h} x {ff}, {ne}e top-{k}] x {n}: bit-identical");
         }
+    }
+}
+
+/// The f16-partials tail (slots 1073-1074): the down's f16 partials are its
+/// f32 partials rounded at the store (saturating at +-65504), and the fused
+/// fold is the slot combine over the widened partials followed by the shared
+/// expert's gated add, bit for bit.
+#[test]
+fn f16_tail_is_the_f32_tail_rounded() {
+    let Some(e) = common::gpu() else { return };
+    if !e.has_q8_moe_pm() || !e.has_q8_moe_tail_h16() || !e.has_moe_slot_combine_init() {
+        common::missing("pack has no f16 Q8_0 MoE tail (slots 1073-1074)");
+        return;
+    }
+    let (h, ff, ne, k) = (2048usize, 512usize, 256usize, 8usize);
+    let gate = experts(&e, h, ff, ne, 11);
+    let up = experts(&e, h, ff, ne, 21);
+    let down = experts(&e, ff, h, ne, 31);
+    for n in [300usize, 2100] {
+        let idx = routing(n, k, ne, 100 + n as u64);
+        let d_idx = e.to_device_u32(&idx).unwrap();
+        let topw: Vec<f32> = det(n * k, 7).iter().map(|v| v + 0.6).collect();
+        let d_topw = e.to_device(&topw).unwrap();
+        let d_x = e.to_device(&det(n * h, 5 + n as u64)).unwrap();
+        let tok_pad = n.next_multiple_of(128);
+        let mut yq = e.alloc_u8(h / 128 * tok_pad * 144).unwrap();
+        e.quantize_q8_mmq(&d_x, &mut yq, h, n).unwrap();
+        let bm = 128usize;
+        let nb = (n * k + ne * (bm - 1)).div_ceil(bm);
+        let mut srow = e.alloc_u32(nb * bm).unwrap();
+        let mut sslot = e.alloc_u32(nb * bm).unwrap();
+        let mut bexp = e.alloc_u32(nb).unwrap();
+        e.moe_align_bm(&d_idx, &mut srow, &mut sslot, &mut bexp, n, k, ne, bm, nb)
+            .unwrap();
+        let mut yo = e.alloc_u8(ff / 128 * nb * bm * 144).unwrap();
+        e.q8_0_moe_gate_up_pm(&gate, &up, &srow, &bexp, &yq, &mut yo, tok_pad, nb, false)
+            .unwrap();
+        let mut p32 = e.to_device(&vec![f32::NAN; n * k * h]).unwrap();
+        e.q8_0_moe_down_pm(&down, &srow, &sslot, &bexp, &d_topw, &yo, &mut p32, k, nb)
+            .unwrap();
+        let mut p16 = e.to_device(&vec![f32::NAN; n * k * h]).unwrap();
+        e.q8_0_moe_down_pm_h16(&down, &srow, &sslot, &bexp, &d_topw, &yo, &mut p16, k, nb)
+            .unwrap();
+        // the f16 values sit packed in the first half of the plane's bytes
+        let raw: Vec<f16> = e
+            .to_host(&p16)
+            .unwrap()
+            .iter()
+            .flat_map(|v| {
+                let b = v.to_bits();
+                [f16::from_bits(b as u16), f16::from_bits((b >> 16) as u16)]
+            })
+            .take(n * k * h)
+            .collect();
+        let want: Vec<f16> = e
+            .to_host(&p32)
+            .unwrap()
+            .iter()
+            .map(|&v| f16::from_f32(v.clamp(-65504.0, 65504.0)))
+            .collect();
+        let bad = raw
+            .iter()
+            .zip(&want)
+            .filter(|(a, b)| a.to_bits() != b.to_bits())
+            .count();
+        assert_eq!(
+            bad, 0,
+            "{n} tokens: {bad} f16 partials are not the f32 ones rounded"
+        );
+
+        // the fold: init over the widened partials, then the gated add
+        let x = det(n * h, 41);
+        let s: Vec<f32> = det(n, 43).iter().map(|v| v * 6.0).collect();
+        let (d_xs, d_s) = (e.to_device(&x).unwrap(), e.to_device(&s).unwrap());
+        let wide: Vec<f32> = raw.iter().map(|v| v.to_f32()).collect();
+        let d_wide = e.to_device(&wide).unwrap();
+        let mut refo = e.to_device(&vec![f32::NAN; n * h]).unwrap();
+        e.moe_slot_combine_init(&d_wide, &mut refo, h, k, n)
+            .unwrap();
+        e.q4x_add_gated_row(&mut refo, &d_xs, &d_s, n, h).unwrap();
+        let mut got = e.to_device(&vec![f32::NAN; n * h]).unwrap();
+        e.moe_slot_combine_gated_h16(&p16, &d_xs, &d_s, 1, &mut got, h, k, n)
+            .unwrap();
+        assert_eq!(
+            bits(&e.to_host(&refo).unwrap()),
+            bits(&e.to_host(&got).unwrap()),
+            "{n} tokens: the fused tail parted from combine + gated add"
+        );
+        eprintln!("f16 tail x {n}: partials rounded, fold bit-identical");
     }
 }

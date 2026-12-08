@@ -1,5 +1,6 @@
 //! Whole-model ownership. Lengths and scheduler progress are committed only
 //! after one complete GPU walk and its accumulated validation status succeed.
+use super::geometry::Geometry;
 use super::{FlashNextPlan, deltanet, moe, ple, qsa, residual};
 use crate::{
     device::{Buffer, MetalDevice, MetalError, Result},
@@ -7,13 +8,18 @@ use crate::{
 };
 use paddock_engine::kv_pool::{BLOCK_TOKENS, BlockTable, KvPool};
 use paddock_models::mapped::MappedGguf;
-use residual::{HyperConnection, WIDE, WIDTH};
+#[cfg(test)]
+use residual::WIDE;
+use residual::{Ahead, HyperConnection, WIDTH};
 use std::{collections::VecDeque, path::Path};
 
 mod forward;
 mod mlx_load;
+mod pipe;
 mod prefix;
 mod prompt;
+#[cfg(test)]
+mod qwen4_tests;
 mod serving;
 #[cfg(test)]
 mod tests;
@@ -39,6 +45,19 @@ struct Scratch {
     delta: Buffer,
     selected_h: Buffer,
     logits: Buffer,
+    // Device sampling: one (mode, inv_t, u, next row) plan per output row and
+    // the picked ids. See q4x_sample_rows.
+    plans: Buffer,
+    sampled: Buffer,
+    // The decode pipe's slot-indexed token carry (q4x_sample_rows writes,
+    // q4x_pipe_ids reads). Never host-written while a tick is in flight.
+    pipe_ids: Buffer,
+    // The decode pipe's second control set, same sizes and order as
+    // `control_mut`. Swapped in on alternate pipelined ticks.
+    spare: Vec<Buffer>,
+    // Flips on every swap_control; a pipelined tick records it so its picks
+    // are read back from whichever set it ran with.
+    parity: bool,
     hc: residual::Workspace,
     moe: moe::Workspace,
     dn: deltanet::Workspace,
@@ -85,6 +104,9 @@ pub struct FlashNext {
     weight_bytes: u64,
     cache_bytes: u64,
     poisoned: bool,
+    // Pipelined decode in progress (see pipe.rs). Every other entry point
+    // refuses until it drains.
+    pipe: Option<pipe::Pipe>,
     pub last_gpu_seconds: f64,
 }
 
@@ -176,6 +198,7 @@ impl FlashNext {
             weight_bytes,
             cache_bytes,
             poisoned: false,
+            pipe: None,
             last_gpu_seconds: 0.,
         })
     }
@@ -185,35 +208,64 @@ impl FlashNext {
         Self::memory_rows(context, batch, CHUNK)
     }
     fn memory_rows(context: usize, batch: usize, rows: usize) -> Result<(u64, u64)> {
-        if !(1..=262144).contains(&context)
+        Self::memory_rows_for(Geometry::FLASH, context, batch, rows)
+    }
+
+    pub(super) fn memory_rows_for(
+        g: Geometry,
+        context: usize,
+        batch: usize,
+        rows: usize,
+    ) -> Result<(u64, u64)> {
+        if !(1..=g.max_context).contains(&context)
             || !(1..=64).contains(&batch)
             || !(1..=super::affine::MAX_ROWS).contains(&rows)
         {
-            return Err(MetalError::Model("Flash Next bounds: context 1..=262144, batch 1..=64, physical prefill rows 1..=2048 (implementation limits, not qualification)".into()));
+            return Err(MetalError::Model(format!(
+                "Qwen hybrid bounds: context 1..={}, batch 1..=64, physical prefill rows 1..=2048",
+                g.max_context
+            )));
         }
         let pages = context.div_ceil(BLOCK_TOKENS);
-        let pc = ple::State::cache_bytes(batch);
-        let cache = 36 * deltanet::Cache::bytes(batch) + 12 * qsa::Cache::bytes(batch, pages) + pc;
-        let scratch = deltanet::Workspace::bytes(rows, batch)
-            + qsa::Workspace::bytes(rows, batch, pages)
-            + ple::State::bytes(rows, batch, context)?
+        let pc = ple::State::cache_bytes_for(g, batch);
+        let cache = (g.layers * 3 / 4) * deltanet::Cache::bytes_for(g, batch)
+            + (g.layers / 4) * qsa::Cache::bytes(batch, pages)
+            + pc;
+        let scratch = deltanet::Workspace::bytes_for(g, rows, batch)
+            + qsa::Workspace::bytes_for(g, rows, batch, pages)
+            + ple::State::bytes_for(g, rows, batch, context)?
             - pc
-            + residual::Workspace::bytes(rows)?
-            + moe::Workspace::bytes(rows)?
-            + Scratch::own_bytes(batch, rows);
+            + residual::Workspace::bytes_for(g, rows)?
+            + moe::Workspace::bytes_for(g, rows)?
+            + Scratch::own_bytes_for(g, batch, rows)
+            + Scratch::spare_bytes_for(batch, rows, pages);
         Ok((cache as u64, scratch as u64))
     }
+    #[cfg(test)]
     fn mlx_memory_rows(context: usize, batch: usize, rows: usize) -> Result<(u64, u64)> {
-        let (cache, scratch) = Self::memory_rows(context, batch, rows)?;
+        Self::mlx_memory_rows_for(Geometry::FLASH, context, batch, rows)
+    }
+
+    pub(super) fn mlx_memory_rows_for(
+        g: Geometry,
+        context: usize,
+        batch: usize,
+        rows: usize,
+    ) -> Result<(u64, u64)> {
+        let (cache, scratch) = Self::memory_rows_for(g, context, batch, rows)?;
         let pages = context.div_ceil(BLOCK_TOKENS);
-        let saved = deltanet::Workspace::bytes(rows, batch)
-            - deltanet::Workspace::mlx_bytes(rows, batch)
-            + qsa::Workspace::bytes(rows, batch, pages)
-            - qsa::Workspace::mlx_bytes(rows, batch, pages);
+        let saved = deltanet::Workspace::bytes_for(g, rows, batch)
+            - deltanet::Workspace::mlx_bytes_for(g, rows, batch)
+            + qsa::Workspace::bytes_for(g, rows, batch, pages)
+            - qsa::Workspace::mlx_bytes_for(g, rows, batch, pages);
         Ok((cache, scratch - saved as u64))
     }
     fn healthy(&self) -> Result<()> {
-        if self.poisoned {
+        if self.pipe_active() {
+            Err(MetalError::Model(
+                "Flash Next decode pipe in flight; drain it first".into(),
+            ))
+        } else if self.poisoned {
             Err(MetalError::Device(
                 "Flash Next state poisoned; reload the model".into(),
             ))
@@ -283,20 +335,76 @@ impl FlashNext {
             } else {
                 Vec::new()
             };
+            #[cfg(test)]
+            let t0 = std::time::Instant::now();
             logits = if self.is_mlx() {
                 self.execute_planned(&rows, &outputs)?
             } else {
                 self.execute(&rows, &outputs)?
             };
+            #[cfg(test)]
+            let t1 = std::time::Instant::now();
             self.capture_prefix(slot, tokens)?;
+            #[cfg(test)]
+            if std::env::var("QWEN4_PASS_TRACE").is_ok() {
+                eprintln!(
+                    "QWEN4_PASS pos={pos} n={n} execute_ms={:.2} capture_ms={:.2}",
+                    (t1 - t0).as_secs_f64() * 1e3,
+                    t1.elapsed().as_secs_f64() * 1e3
+                );
+            }
             pos += n;
         }
         Ok(logits)
     }
 }
 impl Scratch {
-    fn own_bytes(batch: usize, rows: usize) -> usize {
-        4 * (rows + batch + 1 + rows * (WIDTH * 2 + WIDE) + batch * (WIDE + VOCAB))
+    /// The pipe's spare control set: DeltaNet meta/bounds/spans/chunks, QSA
+    /// pages/meta, PLE meta/spans, then plans/sampled/output_rows.
+    pub(super) fn spare_bytes_for(batch: usize, rows: usize, pages: usize) -> usize {
+        rows * (8 + 8 + 16 + 16)
+            + (rows / 16).max(1) * 16
+            + batch * (16 + 16 + 16 + 4 + 4 + pages * 4)
+    }
+    const SPARE_SAMPLED: usize = 9;
+    fn control_mut(&mut self) -> [&mut Buffer; 11] {
+        let [a, b, c, d] = self.dn.control_mut();
+        let [e, f] = self.qsa.control_mut();
+        let [g, h] = self.ple.control_mut();
+        [
+            a,
+            b,
+            c,
+            d,
+            e,
+            f,
+            g,
+            h,
+            &mut self.plans,
+            &mut self.sampled,
+            &mut self.output_rows,
+        ]
+    }
+    /// Exchange the live control set with the spare. Only the decode pipe
+    /// calls this, and only when the spare's previous tick has completed.
+    pub(super) fn swap_control(&mut self) {
+        let mut spare = std::mem::take(&mut self.spare);
+        for (live, other) in self.control_mut().into_iter().zip(&mut spare) {
+            std::mem::swap(live, other);
+        }
+        self.spare = spare;
+        self.parity = !self.parity;
+    }
+    /// The picks of a pipelined tick that ran with control-set `parity`.
+    pub(super) fn sampled_of(&self, parity: bool) -> &Buffer {
+        if parity == self.parity {
+            &self.sampled
+        } else {
+            &self.spare[Self::SPARE_SAMPLED]
+        }
+    }
+    pub(super) fn own_bytes_for(g: Geometry, batch: usize, rows: usize) -> usize {
+        4 * (rows + batch + 1 + rows * (g.width * 2 + g.wide()) + batch * (g.wide() + VOCAB + 6))
     }
     fn new(d: &MetalDevice, context: usize, batch: usize, rows: usize) -> Result<Self> {
         Self::new_inner(d, context, batch, rows, false)
@@ -311,16 +419,21 @@ impl Scratch {
         rows: usize,
         mlx: bool,
     ) -> Result<Self> {
+        let g = d.qwen_geometry();
         let b = |n| d.alloc(n * 4);
-        Ok(Self {
+        let mut scratch = Self {
             ids: b(rows)?,
             output_rows: b(batch)?,
             bad: b(1)?,
-            x: b(rows * WIDTH)?,
-            h: b(rows * WIDE)?,
-            delta: b(rows * WIDTH)?,
-            selected_h: b(batch * WIDE)?,
+            x: b(rows * g.width)?,
+            h: b(rows * g.wide())?,
+            delta: b(rows * g.width)?,
+            selected_h: b(batch * g.wide())?,
             logits: b(batch * VOCAB)?,
+            plans: b(batch * 4)?,
+            sampled: b(batch)?,
+            pipe_ids: b(batch)?,
+            parity: false,
             hc: residual::Workspace::new(d, rows)?,
             moe: moe::Workspace::new(d, rows)?,
             dn: if mlx {
@@ -334,6 +447,18 @@ impl Scratch {
                 qsa::Workspace::new(d, rows, batch, context.div_ceil(BLOCK_TOKENS))?
             },
             ple: ple::State::new(d, rows, batch, context)?,
-        })
+            spare: Vec::new(),
+        };
+        let spare = scratch
+            .control_mut()
+            .iter()
+            .map(|b| d.alloc(b.len()))
+            .collect::<Result<Vec<_>>>()?;
+        debug_assert_eq!(
+            spare.iter().map(Buffer::len).sum::<usize>(),
+            Self::spare_bytes_for(batch, rows, context.div_ceil(BLOCK_TOKENS))
+        );
+        scratch.spare = spare;
+        Ok(scratch)
     }
 }

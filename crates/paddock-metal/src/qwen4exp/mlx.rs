@@ -1,7 +1,9 @@
 //! Strict, read-only planning of the user-selected MLX checkpoint. Presence
 //! in this plan is not registry qualification. Reject unknown text tensors,
 //! quantization overrides and geometry before the first GPU allocation.
-use super::affine::{self, A4G32, A8G64};
+use super::affine::{self, A4G32, A4G64, A8G64};
+use super::geometry::Geometry;
+mod qwen4;
 use crate::{
     device::{MetalDevice, MetalError, Result},
     weights::Weight,
@@ -17,13 +19,19 @@ pub(super) const ROOT: &str = "language_model.model";
 pub(super) const PLE: &str = "language_model.model.layers.1.ple";
 pub(super) const SHARD_ROWS: usize = 2_500_012;
 pub(super) const FOLDED_NORM: u32 = 0x103;
+pub(super) const BF16_MATRIX: u32 = 0x105;
 
 /// Conservative equivalence classes for this strictly validated graph. Include
 /// every affine rank-two shape, even embedding/head planes that do not use
 /// prefill contractions. Missing an optimization is safe; omitting a numerical
 /// boundary is not. Expert and QSA elections are explicit additional fields.
+#[cfg(test)]
 pub(super) fn arithmetic_classes() -> Vec<u16> {
-    let shapes = specs()
+    arithmetic_classes_for(Geometry::FLASH)
+}
+
+pub(super) fn arithmetic_classes_for(g: Geometry) -> Vec<u16> {
+    let shapes = specs_for(g)
         .into_values()
         .filter(|s| affine::is_affine(s.ty) && s.shape.len() == 2)
         .map(|s| (s.shape[1], s.shape[0], s.ty))
@@ -36,7 +44,7 @@ pub(super) fn arithmetic_classes() -> Vec<u16> {
             .map(|&(k, n, ty)| affine::contraction(k, n, ty, rows))
             .collect::<Vec<_>>();
         signature.push((3, usize::from(rows <= 8)));
-        signature.push((4, usize::from(rows * 10 >= 512 * 4)));
+        signature.push((4, usize::from(rows * g.active >= g.experts * 4)));
         let next = (seen.len() + 1) as u16;
         classes.push(*seen.entry(signature).or_insert(next));
     }
@@ -57,6 +65,7 @@ struct Spec {
     ty: u32,
 }
 pub(super) struct Source {
+    pub(super) geometry: Geometry,
     pub(super) map: ShardedSafetensors,
     specs: BTreeMap<String, Spec>,
     pub(super) plan: FlashNextMlxPlan,
@@ -69,8 +78,16 @@ impl FlashNextMlxPlan {
 }
 
 fn config(v: &Value) -> Result<()> {
+    let g = if v["model_type"] == "qwen4_moe" {
+        Geometry::QWEN4
+    } else {
+        Geometry::FLASH
+    };
     for (key, expected) in [
-        ("model_type", json!("qwen4_exp")),
+        (
+            "model_type",
+            json!(if g.qwen4() { "qwen4_moe" } else { "qwen4_exp" }),
+        ),
         ("image_token_id", json!(248056)),
     ] {
         if v.get(key) != Some(&expected) {
@@ -80,7 +97,7 @@ fn config(v: &Value) -> Result<()> {
         }
     }
     let tc = &v["text_config"];
-    let expected: Value = serde_json::from_str(
+    let mut expected: Value = serde_json::from_str(
         r#"{
         "model_type":"qwen4_exp_text","dtype":"bfloat16","mamba_ssm_dtype":"float32",
         "hidden_size":2560,"num_hidden_layers":48,"vocab_size":248320,
@@ -103,6 +120,26 @@ fn config(v: &Value) -> Result<()> {
     }"#,
     )
     .expect("fixed Flash Next schema");
+    if g.qwen4() {
+        for (key, value) in [
+            ("model_type", json!("qwen4_moe_text")),
+            ("hidden_size", json!(g.width)),
+            ("num_hidden_layers", json!(g.layers)),
+            ("max_position_embeddings", json!(g.max_context)),
+            ("num_attention_heads", json!(g.heads)),
+            ("linear_num_value_heads", json!(g.value_heads)),
+            ("num_experts", json!(g.experts)),
+            ("num_experts_per_tok", json!(g.active)),
+            ("moe_intermediate_size", json!(g.ff)),
+            ("shared_expert_intermediate_size", json!(g.ff)),
+            ("hc_lowrank", json!(g.low)),
+            ("ple_embed_dim", json!(g.width)),
+            ("ngram_vocab_size_base", json!(10000000)),
+            ("make_ngram_vocab_size_divisible_by", json!(512)),
+        ] {
+            expected[key] = value;
+        }
+    }
     for (key, value) in expected.as_object().expect("fixed schema is a JSON object") {
         if tc.get(key) != Some(value) {
             return Err(MetalError::Model(format!(
@@ -110,7 +147,7 @@ fn config(v: &Value) -> Result<()> {
             )));
         }
     }
-    let blocks: Vec<_> = (0..48)
+    let blocks: Vec<_> = (0..g.layers)
         .map(|i| {
             if i % 4 == 3 {
                 "full_attention"
@@ -128,7 +165,12 @@ fn config(v: &Value) -> Result<()> {
 }
 
 fn specs() -> BTreeMap<String, Spec> {
+    specs_for(Geometry::FLASH)
+}
+
+fn specs_for(g: Geometry) -> BTreeMap<String, Spec> {
     let mut out = BTreeMap::new();
+    let affine = if g.qwen4() { A4G64 } else { A4G32 };
     let mut add = |name: String, shape: &[usize], ty| {
         out.insert(
             name,
@@ -138,22 +180,30 @@ fn specs() -> BTreeMap<String, Spec> {
             },
         );
     };
-    add(format!("{ROOT}.embed_tokens"), &[248320, 2560], A4G32);
-    add("language_model.lm_head".into(), &[248320, 2560], A4G32);
+    add(format!("{ROOT}.embed_tokens"), &[248320, g.width], affine);
+    add("language_model.lm_head".into(), &[248320, g.width], affine);
     let mut hc = |name: String, inject: bool| {
-        add(format!("{name}.hc_norm.weight"), &[10240], 0);
+        add(format!("{name}.hc_norm.weight"), &[g.wide()], 0);
         add(
             format!("{name}.input_mix_weight_down"),
-            &[320, 10240],
-            A4G32,
+            &[g.low, g.wide()],
+            affine,
         );
-        add(format!("{name}.input_mix_weight_up"), &[10240, 320], A4G32);
+        add(
+            format!("{name}.input_mix_weight_up"),
+            &[g.wide(), g.low],
+            affine,
+        );
         if inject {
-            add(format!("{name}.block_inject_weight"), &[4, 10240], A4G32);
+            add(
+                format!("{name}.block_inject_weight"),
+                &[4, g.wide()],
+                affine,
+            );
         }
     };
     hc(format!("{ROOT}.hyper_connection_mixer"), false);
-    for li in 0..48 {
+    for li in 0..g.layers {
         for domain in ["attn", "mlp"] {
             hc(
                 format!("{ROOT}.layers.{li}.{domain}_hyper_connection"),
@@ -161,31 +211,39 @@ fn specs() -> BTreeMap<String, Spec> {
             );
         }
     }
-    for li in 0..48 {
+    for li in 0..g.layers {
         let root = format!("{ROOT}.layers.{li}");
-        add(format!("{root}.mlp.gate"), &[512, 2560], A8G64);
-        add(format!("{root}.mlp.shared_expert_gate"), &[1, 2560], A8G64);
+        add(
+            format!("{root}.mlp.gate{}", if g.qwen4() { ".weight" } else { "" }),
+            &[g.experts, g.width],
+            if g.qwen4() { BF16_MATRIX } else { A8G64 },
+        );
+        add(
+            format!("{root}.mlp.shared_expert_gate"),
+            &[1, g.width],
+            if g.qwen4() { affine } else { A8G64 },
+        );
         for (suffix, shape) in [
-            ("gate_proj", [640, 2560]),
-            ("up_proj", [640, 2560]),
-            ("down_proj", [2560, 640]),
+            ("gate_proj", [g.ff, g.width]),
+            ("up_proj", [g.ff, g.width]),
+            ("down_proj", [g.width, g.ff]),
         ] {
-            add(format!("{root}.mlp.shared_expert.{suffix}"), &shape, A4G32);
+            add(format!("{root}.mlp.shared_expert.{suffix}"), &shape, affine);
             add(
                 format!("{root}.mlp.switch_mlp.{suffix}"),
-                &[512, shape[0], shape[1]],
-                A4G32,
+                &[g.experts, shape[0], shape[1]],
+                affine,
             );
         }
         if li % 4 == 3 {
             for (suffix, shape) in [
-                ("q_proj", [12288, 2560]),
-                ("k_proj", [512, 2560]),
-                ("v_proj", [512, 2560]),
-                ("o_proj", [2560, 6144]),
-                ("indexer.index_qk_proj", [640, 2560]),
+                ("q_proj", [2 * g.query(), g.width]),
+                ("k_proj", [512, g.width]),
+                ("v_proj", [512, g.width]),
+                ("o_proj", [g.width, g.query()]),
+                ("indexer.index_qk_proj", [640, g.width]),
             ] {
-                add(format!("{root}.self_attn.{suffix}"), &shape, A4G32);
+                add(format!("{root}.self_attn.{suffix}"), &shape, affine);
             }
             for (suffix, size) in [
                 ("q_norm", 256),
@@ -197,18 +255,18 @@ fn specs() -> BTreeMap<String, Spec> {
             }
         } else {
             for (suffix, shape) in [
-                ("in_proj_qkv", [10240, 2560]),
-                ("in_proj_z", [6144, 2560]),
-                ("in_proj_a", [48, 2560]),
-                ("in_proj_b", [48, 2560]),
-                ("out_proj", [2560, 6144]),
+                ("in_proj_qkv", [g.conv(), g.width]),
+                ("in_proj_z", [g.value(), g.width]),
+                ("in_proj_a", [g.value_heads, g.width]),
+                ("in_proj_b", [g.value_heads, g.width]),
+                ("out_proj", [g.width, g.value()]),
             ] {
-                add(format!("{root}.linear_attn.{suffix}"), &shape, A4G32);
+                add(format!("{root}.linear_attn.{suffix}"), &shape, affine);
             }
             for (suffix, shape) in [
-                ("conv1d.weight", vec![10240, 4, 1]),
-                ("A_log", vec![48]),
-                ("dt_bias", vec![48]),
+                ("conv1d.weight", vec![g.conv(), 4, 1]),
+                ("A_log", vec![g.value_heads]),
+                ("dt_bias", vec![g.value_heads]),
                 ("norm.weight", vec![128]),
             ] {
                 add(format!("{root}.linear_attn.{suffix}"), &shape, 0);
@@ -216,17 +274,27 @@ fn specs() -> BTreeMap<String, Spec> {
         }
     }
     for suffix in ["norm_key", "norm_query", "norm_conv"] {
-        add(format!("{PLE}.{suffix}.weight"), &[10240], 0);
+        add(format!("{PLE}.{suffix}.weight"), &[g.wide()], 0);
     }
-    add(format!("{PLE}.key_proj"), &[10240, 2560], A4G32);
-    add(format!("{PLE}.value_proj"), &[2560, 2560], A4G32);
-    add(format!("{PLE}.conv1d.weight"), &[10240, 4, 1], 0);
-    for shard in 0..128 {
-        add(
-            format!("{PLE}.ple_embedding.ngram_embedding.shards.{shard}"),
-            &[SHARD_ROWS, 160],
-            A4G32,
-        );
+    add(format!("{PLE}.key_proj"), &[g.wide(), g.width], affine);
+    add(format!("{PLE}.value_proj"), &[g.width, g.width], affine);
+    add(format!("{PLE}.conv1d.weight"), &[g.wide(), 4, 1], 0);
+    if g.qwen4() {
+        for (shard, &rows) in qwen4::PLE_ROWS.iter().enumerate() {
+            add(
+                format!("{PLE}.ple_embedding.ngram_embedding.shards.{shard}"),
+                &[rows, 128],
+                affine,
+            );
+        }
+    } else {
+        for shard in 0..128 {
+            add(
+                format!("{PLE}.ple_embedding.ngram_embedding.shards.{shard}"),
+                &[SHARD_ROWS, 160],
+                affine,
+            );
+        }
     }
     out
 }
@@ -239,6 +307,9 @@ impl Source {
         )
         .map_err(|e| MetalError::Model(e.to_string()))?;
         config(&cfg)?;
+        if cfg["model_type"] == "qwen4_moe" {
+            return qwen4::open(path, &cfg);
+        }
         let map =
             ShardedSafetensors::open_dir(path).map_err(|e| MetalError::Model(e.to_string()))?;
         let specs = specs();
@@ -383,7 +454,12 @@ impl Source {
             resident_weight_bytes: resident,
             ple_bytes: ple,
         };
-        Ok(Self { map, specs, plan })
+        Ok(Self {
+            map,
+            specs,
+            plan,
+            geometry: Geometry::FLASH,
+        })
     }
 
     pub(super) fn weight(&self, d: &MetalDevice, name: &str) -> Result<Weight> {
@@ -391,6 +467,9 @@ impl Source {
             .specs
             .get(name)
             .ok_or_else(|| MetalError::Model(format!("unplanned MLX tensor {name}")))?;
+        if self.geometry.qwen4() {
+            return qwen4::weight(self, d, name, spec);
+        }
         if affine::is_affine(spec.ty) {
             return affine::load(d, &self.map, name, &spec.shape, spec.ty);
         }
@@ -434,6 +513,9 @@ impl Source {
     }
 
     pub(super) fn table(&self, d: &MetalDevice) -> Result<Weight> {
+        if self.geometry.qwen4() {
+            return qwen4::table(self, d);
+        }
         let mut parts = Vec::with_capacity(384);
         for shard in 0..128 {
             let base = format!("{PLE}.ple_embedding.ngram_embedding.shards.{shard}");

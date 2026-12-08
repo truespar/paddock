@@ -44,8 +44,12 @@ use paddock_models::safetensors::ShardedSafetensors;
 
 use super::load::{dense_head, hc_weights, load_layer, load_ple_projections, load_ple_table};
 use super::{DensePlane, DenseStage, Embed, ExpertSeats, HcW, KqSeat, MixerW, PleW, Qwen4ExpLayer};
+use bi_q::{attn_gate_out, bi_matmul, bi_preq, gdn_norm_out};
+use hc::{combine, dump_inj, hc_mix_pass, hs};
+use moe_layer::moe_pass;
 pub(super) use ple::ple_row_bytes;
 use ple::{ple_device_table, warm_ple_table};
+use ple_layer::ple_pass;
 
 /// Attention KV element type: fp8-e4m3 (KV8) by default since 2026-10-04 -
 /// half the KV bytes, and the pool class the tcgen05 decode arm (slot 431)
@@ -201,6 +205,10 @@ pub struct Qwen4ExpGpu {
     ple_host: Vec<Option<ple::PleHostTable>>,
     /// the host lane's raw rows as staged, and their device plane (slot 697)
     ple_stage: Vec<u8>,
+    /// the next walk's host-lane rows, gathered while this walk ran
+    /// (`ple_prefetch`): (layer, what they are a function of - the runs and
+    /// a hash of their streams - and the rows)
+    ple_pre: Option<PlePrefetch>,
     ple_raw: CudaSlice<u8>,
     /// decode the staged rows on the host (`set_ple_host_decode`, a gate
     /// instrument; slot 697 serves)
@@ -400,6 +408,11 @@ struct Scratch {
     qsa_rb: usize,
     d_x: CudaSlice<f32>,
     d_h: CudaSlice<f32>,
+    /// the same state in f16, a prompt walk's (`h16`; hc.rs) - None where
+    /// the pack lacks the f16 hc passes
+    d_h16: Option<CudaSlice<half::f16>>,
+    /// the walk under way keeps its hc state in `d_h16`
+    h16: bool,
     d_xn: CudaSlice<f32>,
     d_m: CudaSlice<f32>,
     d_gate: CudaSlice<f32>,
@@ -531,6 +544,11 @@ struct Scratch {
     d_run_off: CudaSlice<u32>,
     d_run_len: CudaSlice<u32>,
     d_run_slot: CudaSlice<u32>,
+    /// per run: 1 where it continues a sequence (slot 1077 reads its window);
+    /// and its in-walk cuts, [runs][3] local rows / staging blobs (slot 1078)
+    d_run_cont: CudaSlice<u32>,
+    d_run_cut_row: CudaSlice<u32>,
+    d_run_cut_blob: CudaSlice<u32>,
     /// the same runs as a prefix table, [runs + 1] row offsets: the run table
     /// the tensor-core prefill's batched-runs arm reads (`pf_runs_register`)
     d_run_offs: CudaSlice<u32>,
@@ -558,6 +576,9 @@ struct Scratch {
     // head
     d_fin: CudaSlice<f32>,
     d_out: CudaSlice<f32>,
+    /// a mixed tick's decode logits, parked while its prompt walk takes
+    /// `d_out` (chunked.rs) - one row per slot, like `d_out`
+    d_band: CudaSlice<f32>,
 }
 
 impl Qwen4ExpGpu {
@@ -1050,9 +1071,9 @@ impl Qwen4ExpGpu {
         // the widest activation any dense plane reads is the 4-stream state
         let stage = DenseStage {
             row_exact: false,
-            // Qwen4's safetensors lanes (bf16 dense planes) under the exact
-            // verify; Flash-Next keeps its measured fused elections
+            // Qwen4's bf16-plane lanes under the exact verify (not Flash-Next)
             exact_band: cfg.qwen4 && !kq_lanes && spec::verify_exact_on(),
+            wide_decode: super::wide_decode_lane(cfg.qwen4),
             prefill: false,
             // every class takes a row-exact verify row by row (bf16 / MXFP8
             // planes too, `DensePlane::matmul`), so every lane stages one row
@@ -1162,6 +1183,7 @@ impl Qwen4ExpGpu {
             st,
             ple_host,
             ple_stage: Vec::new(),
+            ple_pre: None,
             ple_raw,
             ple_host_decode: false,
             layers,
@@ -1270,6 +1292,9 @@ impl Qwen4ExpGpu {
             self.capture_decode_tick()?;
         }
         let t_launch = std::time::Instant::now();
+        // a replayed tick is a decode walk: its hc state is the f32 plane
+        // (read by the drafter's row notes), whatever the last walk kept
+        self.sc.h16 = false;
         match self.decode_graph[mode].as_ref() {
             Some(g) => g
                 .launch()
@@ -1348,13 +1373,16 @@ impl Qwen4ExpGpu {
     ) -> Result<(), GpuModelError> {
         let n = to - from;
         self.back_rows([(slot, to)])?;
+        // the PLE rows first: their host gather overlaps whatever the device
+        // still runs (a mixed tick's decode band), which the first pageable
+        // upload below waits out
+        self.stage_ple(&[(slot, 2 + from, n)])?;
         let pos: Vec<u32> = (from as u32..to as u32).collect();
         let slots: Vec<u32> = vec![slot as u32; n];
         self.exec.upload_u32(&ids[from..to], &mut self.sc.d_tok)?;
         self.exec.upload_u32(&pos, &mut self.sc.d_pos)?;
         self.stage_rope((from..to).map(|p| (slot, p, 0)))?;
         self.exec.upload_u32(&slots, &mut self.sc.d_slots)?;
-        self.stage_ple(&[(slot, 2 + from, n)])?;
         self.cur_slots = vec![slot; n];
         self.walk_row0 = from;
         self.walk_qsa = self.qsa_for(to - 1);
@@ -1849,6 +1877,7 @@ impl Qwen4ExpGpu {
             self.capture_batch_tick(n)?;
         }
         let t_launch = std::time::Instant::now();
+        self.sc.h16 = false; // a replayed tick: the f32 plane, as above
         match self.batch_graphs[n][mode].as_ref() {
             Some(g) => g
                 .launch()
@@ -1934,6 +1963,7 @@ impl Qwen4ExpGpu {
         if self.graph_capture && self.batch_graphs[n][mode].is_none() {
             self.capture_batch_tick(n)?;
         }
+        self.sc.h16 = false; // a replayed tick: the f32 plane (see decode_step)
         match self.batch_graphs[n][mode].as_ref() {
             Some(g) => g
                 .launch()
@@ -2029,6 +2059,10 @@ impl Qwen4ExpGpu {
     ) -> Result<(), GpuModelError> {
         let n: usize = runs.iter().map(|r| r.len).sum();
         self.back_rows(runs.iter().map(|r| (r.slot, r.row0 + r.len)))?;
+        // the PLE rows first (see `walk_span_dev`)
+        let ple_runs: Vec<(usize, usize, usize)> =
+            runs.iter().map(|r| (r.slot, 2 + r.row0, r.len)).collect();
+        self.stage_ple(&ple_runs)?;
         let mut pos = Vec::with_capacity(n);
         let mut slots = Vec::with_capacity(n);
         for r in runs {
@@ -2063,6 +2097,8 @@ impl Qwen4ExpGpu {
         self.exec.upload_u32(&roff, &mut self.sc.d_run_off)?;
         self.exec.upload_u32(&rlen, &mut self.sc.d_run_len)?;
         self.exec.upload_u32(&rslot, &mut self.sc.d_run_slot)?;
+        let rcont: Vec<u32> = seq.iter().map(|r| u32::from(r.row0 > 0)).collect();
+        self.exec.upload_u32(&rcont, &mut self.sc.d_run_cont)?;
         // the runs are contiguous in walk rows, so the prefix table is each
         // run's first row and the last run's end
         if let Some(last) = seq.last() {
@@ -2070,9 +2106,6 @@ impl Qwen4ExpGpu {
             offs.push((last.off + last.len) as u32);
             self.exec.upload_u32(&offs, &mut self.sc.d_run_offs)?;
         }
-        let ple_runs: Vec<(usize, usize, usize)> =
-            runs.iter().map(|r| (r.slot, 2 + r.row0, r.len)).collect();
-        self.stage_ple(&ple_runs)?;
         Ok(())
     }
 
@@ -2477,6 +2510,14 @@ impl Qwen4ExpGpu {
         let dump = Dump::arm(n);
         let mut pm = PhaseMs::arm(phase);
         PHASE_MS.with(|p| *p.borrow_mut() = pm.on.then(|| PhaseMs::arm(phase)));
+        // a prompt walk keeps its hc state in f16 (hc.rs); a decode tick, a
+        // verify round and a mixed tick's leading decode rows keep f32 - each
+        // must stay the decode tick's class
+        sc.h16 = sc.d_h16.is_some()
+            && matches!(phase, Phase::Prefill | Phase::PrefillRuns)
+            && lead == 0
+            && !verify.as_ref().is_some_and(|v| v.active)
+            && !dump.on();
 
         // ---- embed -> the 4-stream hyper-connection state -----------------
         match embed {
@@ -2489,7 +2530,9 @@ impl Qwen4ExpGpu {
         }
         // the broadcast: one strided launch per stream (slot 999), not one
         // copy per row and stream - 16K copies on a 4096-row walk
-        if e.kernels().is_ok_and(|k| k.inkling2_copy2d.is_some()) {
+        if let Some(h16) = sc.d_h16.as_mut().filter(|_| sc.h16) {
+            e.q4x_hc_bcast_h16(&sc.d_x, h16, n, hc, h)?;
+        } else if e.kernels().is_ok_and(|k| k.inkling2_copy2d.is_some()) {
             for s in 0..hc {
                 e.inkling2_copy2d((&sc.d_x, 0, h), (&mut sc.d_h, s * h, hw), h, n)?;
             }
@@ -2736,8 +2779,8 @@ impl Qwen4ExpGpu {
             // mirror at the store across the whole low-M band, not just n==1:
             // the HC island reads xn as bf16, and an UNMIRRORED write here
             // would leave mir_xn aimed at this same buffer with stale bytes.
-            e.q4x_group_norm_1p(
-                &sc.d_h,
+            e.q4x_group_norm_1p_hc(
+                hs(&sc.d_h, &sc.d_h16, sc.h16),
                 &final_mix.norm.buf,
                 &mut sc.d_xn,
                 None,
@@ -2846,6 +2889,9 @@ pub(crate) struct Run {
     pub row0: usize,
 }
 
+/// See `Qwen4ExpGpu::ple_pre`.
+type PlePrefetch = (usize, (Vec<(usize, usize, usize)>, u64), Vec<u8>);
+
 /// Graph capture is on unless killed, and never while the triage dump is
 /// armed - the dump reads device memory back mid-walk, which is
 /// capture-illegal and would poison the whole tick.
@@ -2863,668 +2909,6 @@ fn argmax(v: &[f32]) -> usize {
     }
     best
 }
-
-/// Apply the combine against whichever place the mix left its inject, FUSING
-/// the grouped norm that consumes the result when there is one - which is
-/// every combine except the one whose output a PLE layer modifies before the
-/// next mix reads it. Returns whether `d_xn` now holds that mix's normalized
-/// state.
-#[allow(clippy::too_many_arguments)]
-fn combine(
-    e: &GpuExecutor,
-    sc: &mut Scratch,
-    inj: Inj,
-    next_norm: Option<&DeviceTensor>,
-    // the down plane that reads the normalized state next (None where nothing
-    // may take mmq rows): when it takes the pre-quantized pipe rung the norm
-    // pass emits them too (slot 602), and the second flag says it did
-    next_down: Option<&DensePlane>,
-    // the mix that reads the state next and its `d_hcaux` index: when its
-    // inject and up + mix both rebuild the state from h (slots 607 / 608) and
-    // the down takes the rows above, no state is stored at all (slot 606) and
-    // the third return names the aux plane the 1/rms went to
-    next_rn: Option<(&HcW, usize)>,
-    n: usize,
-    hc: usize,
-    hidden: usize,
-    eps: f32,
-    stage: &mut DenseStage,
-) -> Result<(bool, bool, Option<(usize, bool)>), GpuModelError> {
-    let preq = next_norm.is_some()
-        && next_down.is_some_and(|p| p.takes_preq_mmq(e, n, stage))
-        && sc.d_hcq.len() >= super::hc_preq_bytes(hc * hidden, n);
-    // REBUILD (slots 606 - 608): with the down on the pre-quantized rows, the
-    // next mix's inject and up + mix are the state's only readers; when both
-    // rebuild it from h the combine stores none - a [rows][hc*hidden] write a
-    // call (bench/combine_rn_gb10_bench.cu, 1024 rows: the chain 1223 -> 1022
-    // us, every output byte-identical)
-    // ...and when the pack folds the next mix's inject into this pass (slot
-    // 609), the second field says the logits are already in `d_inj`
-    let rn = next_rn
-        .filter(|(w, idx)| {
-            preq && *idx < sc.d_hcaux.len() && hc_takes_rn(e, w, n, hc, hidden, stage)
-        })
-        .map(|(w, idx)| {
-            let fold = hc_inj_fold_ok(e, w, n, hc, hidden, sc.d_injp.len());
-            (idx, fold)
-        });
-    // xn's bf16 MIRROR: this kernel is the only writer of d_xn on the decode
-    // path, so mirroring at the store retires the per-consumer cast (the hc
-    // down plane's TGV arm cast a [n, 10240] plane every layer). Any path
-    // below that does not mirror invalidates, since d_xn is one buffer.
-    // d_h, d_mix, d_m/d_inj and d_xn are disjoint fields, so the borrows below
-    // are all simultaneous without any shuffling.
-    match (inj, next_norm) {
-        (Inj::InM(off), Some(nw)) => {
-            if let (Some((idx, true)), Some((w, _))) = (rn, next_rn) {
-                let wi = w.inject.as_ref().expect("a folded inject has its weight");
-                e.q4x_combine_norm_q8mmq_nsi(
-                    &mut sc.d_h,
-                    &sc.d_mix,
-                    Some((&sc.d_m, off)),
-                    &nw.buf,
-                    &mut sc.d_hcaux[idx],
-                    hc * hidden,
-                    &mut sc.d_hcq,
-                    &wi.buf,
-                    &mut sc.d_injp,
-                    &mut sc.d_inj,
-                    n,
-                    hc,
-                    hidden,
-                    eps,
-                    n.next_multiple_of(128),
-                )?;
-            } else if let Some((idx, _)) = rn {
-                e.q4x_combine_norm_q8mmq_ns(
-                    &mut sc.d_h,
-                    &sc.d_mix,
-                    &sc.d_m,
-                    off,
-                    &nw.buf,
-                    &mut sc.d_hcaux[idx],
-                    hc * hidden,
-                    &mut sc.d_hcq,
-                    n,
-                    hc,
-                    hidden,
-                    eps,
-                    n.next_multiple_of(128),
-                )?;
-            } else if preq {
-                e.q4x_combine_norm_q8mmq(
-                    &mut sc.d_h,
-                    &sc.d_mix,
-                    &sc.d_m,
-                    off,
-                    &nw.buf,
-                    &mut sc.d_xn,
-                    &mut sc.d_hcq,
-                    n,
-                    hc,
-                    hidden,
-                    eps,
-                    n.next_multiple_of(128),
-                )?;
-            } else {
-                e.q4x_combine_norm(
-                    &mut sc.d_h,
-                    &sc.d_mix,
-                    &sc.d_m,
-                    off,
-                    &nw.buf,
-                    &mut sc.d_xn,
-                    None,
-                    n,
-                    hc,
-                    hidden,
-                    eps,
-                )?;
-            }
-            Ok((true, preq, rn))
-        }
-        (Inj::Separate, Some(nw)) => {
-            if let (Some((idx, true)), Some((w, _))) = (rn, next_rn) {
-                // this combine's logits are read from d_inj before the fold
-                // writes the next mix's there (one buffer, stream order)
-                let wi = w.inject.as_ref().expect("a folded inject has its weight");
-                e.q4x_combine_norm_q8mmq_nsi(
-                    &mut sc.d_h,
-                    &sc.d_mix,
-                    None,
-                    &nw.buf,
-                    &mut sc.d_hcaux[idx],
-                    hc * hidden,
-                    &mut sc.d_hcq,
-                    &wi.buf,
-                    &mut sc.d_injp,
-                    &mut sc.d_inj,
-                    n,
-                    hc,
-                    hidden,
-                    eps,
-                    n.next_multiple_of(128),
-                )?;
-            } else if let Some((idx, _)) = rn {
-                e.q4x_combine_norm_q8mmq_ns(
-                    &mut sc.d_h,
-                    &sc.d_mix,
-                    &sc.d_inj,
-                    0,
-                    &nw.buf,
-                    &mut sc.d_hcaux[idx],
-                    hc * hidden,
-                    &mut sc.d_hcq,
-                    n,
-                    hc,
-                    hidden,
-                    eps,
-                    n.next_multiple_of(128),
-                )?;
-            } else if preq {
-                e.q4x_combine_norm_q8mmq(
-                    &mut sc.d_h,
-                    &sc.d_mix,
-                    &sc.d_inj,
-                    0,
-                    &nw.buf,
-                    &mut sc.d_xn,
-                    &mut sc.d_hcq,
-                    n,
-                    hc,
-                    hidden,
-                    eps,
-                    n.next_multiple_of(128),
-                )?;
-            } else {
-                e.q4x_combine_norm(
-                    &mut sc.d_h,
-                    &sc.d_mix,
-                    &sc.d_inj,
-                    0,
-                    &nw.buf,
-                    &mut sc.d_xn,
-                    None,
-                    n,
-                    hc,
-                    hidden,
-                    eps,
-                )?;
-            }
-            Ok((true, preq, rn))
-        }
-        (Inj::InM(off), None) => {
-            e.q4x_hc_combine_at(&mut sc.d_h, &sc.d_mix, &sc.d_m, off, n, hc, hidden)?;
-            Ok((false, false, None))
-        }
-        (Inj::Separate, None) => {
-            e.q4x_hc_combine(&mut sc.d_h, &sc.d_mix, &sc.d_inj, n, hc, hidden)?;
-            Ok((false, false, None))
-        }
-    }
-}
-
-/// Triage dump of the inject logits, wherever the fold put them.
-#[allow(clippy::too_many_arguments)]
-fn dump_inj(
-    e: &GpuExecutor,
-    dump: &Dump,
-    li: usize,
-    tag: &str,
-    sc: &Scratch,
-    inj: Inj,
-    n: usize,
-    hc: usize,
-) -> Result<(), GpuModelError> {
-    match inj {
-        Inj::InM(off) => {
-            let v = e.to_host_len(&sc.d_m, off + n * hc)?;
-            dump.put_host(li, tag, &v[off..off + n * hc])
-        }
-        Inj::Separate => dump.put(e, li, tag, &sc.d_inj, n * hc),
-    }
-}
-
-/// One hyper-connection mix: grouped (1+w) norm -> low-rank down -> scale+silu
-/// -> up -> gated reduce, plus the raw inject logits. Leaves `d_bi` = block
-/// input and `d_inj` = inject logits.
-#[allow(clippy::too_many_arguments)]
-fn hc_mix_pass(
-    e: &GpuExecutor,
-    c: &Qwen4ExpConfig,
-    w: &HcW,
-    sc: &mut Scratch,
-    stage: &mut DenseStage,
-    n: usize,
-    pre_normed: bool,
-    // the preceding combine also left this pass's down plane its mmq rows in
-    // `d_hcq` (slot 602) - consumed here, never kept
-    preq: bool,
-    // ...and stored no normalized state (slot 606): the inject and the up +
-    // mix rebuild it from h off `d_hcaux[rn.0]` (slots 607 / 608) - or, with
-    // rn.1, the combine already folded the inject into `d_inj` (slot 609)
-    rn: Option<(usize, bool)>,
-) -> Result<Inj, GpuModelError> {
-    let (h, hc, lr) = (c.hidden, c.hc_count, c.hc_lowrank);
-    // `pre_normed`: the preceding combine already produced this mix's
-    // normalized state as part of its own single pass (slot 517).
-    if !pre_normed {
-        // mirror at the store across the whole low-M band, not just n==1:
-        // the HC island reads xn as bf16, and an UNMIRRORED write here
-        // would leave mir_xn aimed at this same buffer with stale bytes.
-        e.q4x_group_norm_1p(&sc.d_h, &w.norm.buf, &mut sc.d_xn, None, n, hc, h, c.eps)?;
-    }
-    pm_lap(e, "hc-norm");
-    let mut silu_done = false;
-    let inj = if w.inject_rows > 0 && n == 1 && !stage.exact_band {
-        // One launch for both projections: the inject logits come out as the
-        // tail of the low-rank output and are read there, so folding the
-        // launch does not cost a copy back. The scale+silu that follows is
-        // folded into the same launch's epilogue over the low-rank rows -
-        // the inject tail must pass through untouched, hence `lr`.
-        silu_done = {
-            let done =
-                w.down
-                    .matmul_silu(e, &sc.d_xn, &mut sc.d_m, None, 1, lr, 1.0 / hc as f32)?;
-            // record only when the silu path actually wrote the mirror
-            done
-        };
-        if !silu_done {
-            w.down.matmul(e, &sc.d_xn, &mut sc.d_m, 1, stage)?;
-        }
-        pm_lap(e, "hc-down");
-        Inj::InM(lr)
-    } else if w.inject_rows > 0 {
-        // One launch for both segments (the batch-1 arm above already fuses
-        // them; above batch 1 the inject tail is not contiguous, so this uses
-        // the segmented store instead of two row-range calls). Measured at
-        // c32: 2.02 + 2.00 launches/layer and 0.944 + 0.801 ms/step went to
-        // one launch - the hc chain was half our whole dense launch count.
-        if stage.exact_band
-            || !w
-                .down
-                .matmul_2seg(e, lr, hc, &sc.d_xn, &mut sc.d_m, &mut sc.d_inj, n)?
-        {
-            w.down
-                .matmul_rows(e, 0, lr, &sc.d_xn, &mut sc.d_m, n, stage)?;
-            w.down
-                .matmul_rows(e, lr, hc, &sc.d_xn, &mut sc.d_inj, n, stage)?;
-        }
-        pm_lap(e, "hc-down");
-        Inj::Separate
-    } else {
-        let taken = preq
-            && w.down
-                .matmul_preq_mmq(e, &sc.d_hcq, &mut sc.d_m, n, stage)?;
-        debug_assert!(
-            taken || !preq,
-            "a combine emitted mmq rows the hc down did not take"
-        );
-        if !taken {
-            if rn.is_some() {
-                return Err(GpuModelError::Unsupported(
-                    "hc down declined the mmq rows of a combine that stored no normalized state"
-                        .into(),
-                ));
-            }
-            w.down.matmul(e, &sc.d_xn, &mut sc.d_m, n, stage)?;
-        }
-        pm_lap(e, "hc-down");
-        let wi = w.inject.as_ref().expect("unfolded block hc carries inject");
-        match rn {
-            Some((_, true)) => {} // the combine folded it (slot 609)
-            Some((idx, false)) => e.q4x_hc_inject_rn(
-                &wi.buf,
-                &sc.d_h,
-                &sc.d_hcaux[idx],
-                &mut sc.d_inj,
-                h,
-                hc,
-                hc,
-                n,
-            )?,
-            None => e.matvec_f32_raw(&wi.buf, hc * h, hc, &sc.d_xn, &mut sc.d_inj, n)?,
-        }
-        pm_lap(e, "hc-inj");
-        Inj::Separate
-    };
-    if !silu_done {
-        e.q4x_scale_silu(&mut sc.d_m, n * lr, 1.0 / hc as f32)?;
-    }
-    // FUSED mix tail: the up GEMM emits the mixed output straight from its
-    // epilogue, so the [rows][hc*hidden] gate plane is never materialised and
-    // the separate q4x_hc_mix launch disappears. Bit-exact vs the two-launch
-    // path (verified at batch 16/32/64); 1.03 -> 0.79 ms/step at c32 and -96
-    // launches. The permute that makes it possible is done once at load.
-    // DECODE-BAND only (n <= 32): the fused-epilogue kernel is bf16-only, and
-    // at wave widths it was CAPTURING the up plane away from its tc5 twin --
-    // 22 ms of the c8 prefill burst ran a 144 us bf16 tile where the f16 lane
-    // does the same rows in ~20 us. Above the band the plain matmul below
-    // takes the Dual election and the separate q4x_hc_mix launch is noise.
-    let fused = rn.is_none()
-        && !stage.exact_band
-        && match (&w.up_hcmix, (2..=32).contains(&n)) {
-            (Some(wp), true) => {
-                e.bf16_hcmix_gemm(wp, &sc.d_m, &sc.d_xn, &mut sc.d_bi, lr, h, hc, n)?
-            }
-            _ => false,
-        };
-    if !fused {
-        let upmix = n == 1
-            && !stage.exact_band
-            && super::fuse_upmix_on()
-            && match super::plane_bytes(&w.up) {
-                Some(wp) => {
-                    e.bf16_gemv_up_hcmix(wp, &sc.d_m, &sc.d_xn, &mut sc.d_bi, None, h, hc)?
-                }
-                None => false,
-            };
-        // prefill widths: the up GEMM with the gated mix in its epilogue (slot
-        // 605) - the [rows][hc*hidden] gate plane never lands, byte-identical
-        // to the two launches below (bench/hcup_mix_gb10_bench.cu, 1024 rows:
-        // 613 -> 415 us a call)
-        if let Some((idx, _)) = rn {
-            // the rung the combine elected on (`hc_takes_rn`); declining now
-            // would leave a state nobody stored
-            if !w.up.matmul_hcmix_rn(
-                e,
-                &sc.d_m,
-                &sc.d_h,
-                &sc.d_hcaux[idx],
-                &mut sc.d_bi,
-                n,
-                hc,
-                h,
-                stage,
-            )? {
-                return Err(GpuModelError::Unsupported(
-                    "hc up + mix declined the rebuild rung its combine elected".into(),
-                ));
-            }
-        } else if !upmix
-            && (stage.exact_band
-                || !w
-                    .up
-                    .matmul_hcmix(e, &sc.d_m, &sc.d_xn, &mut sc.d_bi, n, hc, h, stage)?)
-        {
-            w.up.matmul(e, &sc.d_m, &mut sc.d_gate, n, stage)?;
-            e.q4x_hc_mix(&sc.d_xn, &sc.d_gate, &mut sc.d_bi, None, n, hc, h)?;
-        }
-    }
-    pm_lap(e, "hc-up");
-    Ok(inj)
-}
-
-/// Where a mix pass left its inject logits: folded into the tail of the
-/// low-rank output at an element offset, or in its own plane.
-#[derive(Clone, Copy)]
-enum Inj {
-    InM(usize),
-    Separate,
-}
-
-/// PLE n-gram layer: device projections off the host-gathered rows, per-stream
-/// gate, dilated conv, then `H += gv + conv`.
-#[allow(clippy::too_many_arguments)]
-fn ple_pass(
-    e: &GpuExecutor,
-    c: &Qwen4ExpConfig,
-    ple: &PleW,
-    sc: &mut Scratch,
-    stage: &mut DenseStage,
-    n: usize,
-    phase: Phase,
-    win: &mut CudaSlice<f32>,
-    slot_ids: &[usize],
-    runs: &[Run],
-    // a mixed walk's leading decode rows (see `walk_lead`); `runs` is then
-    // just the prompt runs behind them
-    lead: usize,
-    row0: usize,
-    // in-walk prefix-cache checkpoints (Prefill): (row in the span, pool
-    // index), where their blobs sit, and how many GDN layers precede the ring
-    cuts: &[(usize, u32)],
-    sink: Option<&mut super::prefix::CkptSink<'_>>,
-    n_gdn: usize,
-) -> Result<(), GpuModelError> {
-    let (h, hw, hc, eps) = (c.hidden, c.hc_width(), c.hc_count, c.eps);
-    let wrows = (c.ple_conv - 1) * PLE_DILATION;
-    ple.key.matmul(e, &sc.d_emb, &mut sc.d_pkey, n, stage)?;
-    ple.value.matmul(e, &sc.d_emb, &mut sc.d_pval, n, stage)?;
-    e.q4x_group_norm_1p(
-        &sc.d_pkey,
-        &ple.norm_key.buf,
-        &mut sc.d_pkn,
-        None,
-        n,
-        hc,
-        h,
-        eps,
-    )?;
-    e.q4x_group_norm_1p(
-        &sc.d_h,
-        &ple.norm_query.buf,
-        &mut sc.d_pqn,
-        None,
-        n,
-        hc,
-        h,
-        eps,
-    )?;
-    e.q4x_ple_gate(&sc.d_pkn, &sc.d_pqn, &sc.d_pval, &mut sc.d_pgv, n, hc, h)?;
-    // the conv rides norm_conv(gv); d_pkn is free again, reuse it as the source
-    e.q4x_group_norm_1p(
-        &sc.d_pgv,
-        &ple.norm_conv.buf,
-        &mut sc.d_pkn,
-        None,
-        n,
-        hc,
-        h,
-        eps,
-    )?;
-    match phase {
-        Phase::Prefill => {
-            e.q4x_conv_dil(
-                &sc.d_pkn,
-                &ple.conv.buf,
-                &mut sc.d_pconv,
-                n,
-                hw,
-                c.ple_conv,
-                PLE_DILATION,
-            )?;
-            // Seed the RING: the pre-conv row for token position q lives at
-            // ring row `q % wrows`, which is the same rule the decode step
-            // applies, so the two need no handshake. For n >= wrows the last
-            // `wrows` rows land rotated (two contiguous copies); for a prompt
-            // shorter than the window the rows land at 0..n and the rest keeps
-            // the zeros `reset` left - which under the ring's own indexing is
-            // the tail, i.e. the zero left-pad the sequence form applies.
-            let pbase = slot_ids.first().copied().unwrap_or(0) * wrows * hw;
-            if row0 > 0 {
-                // a continued sequence: the ring holds the pre-conv rows of
-                // positions row0-wrows..row0 at index (pos % wrows); stage them
-                // in order in front of the span's first rows and recompute
-                // those rows' conv (the fresh conv above zero-padded them)
-                let m = n.min(wrows);
-                let s0 = row0 % wrows; // ring index of position row0 - wrows
-                let Scratch {
-                    d_pkn,
-                    d_pconv,
-                    d_ple_ext_in,
-                    d_ple_ext_out,
-                    ..
-                } = sc;
-                e.copy_region(win, pbase + s0 * hw, d_ple_ext_in, 0, (wrows - s0) * hw)?;
-                if s0 > 0 {
-                    e.copy_region(win, pbase, d_ple_ext_in, (wrows - s0) * hw, s0 * hw)?;
-                }
-                e.copy_region(d_pkn, 0, d_ple_ext_in, wrows * hw, m * hw)?;
-                e.q4x_conv_dil(
-                    d_ple_ext_in,
-                    &ple.conv.buf,
-                    d_ple_ext_out,
-                    wrows + m,
-                    hw,
-                    c.ple_conv,
-                    PLE_DILATION,
-                )?;
-                e.copy_region(d_ple_ext_out, wrows * hw, d_pconv, 0, m * hw)?;
-            }
-            // commit the span's last min(n, wrows) rows at their ring index
-            // (pos % wrows); for a fresh sequence this is the two-copy
-            // wrap-around commit above exactly
-            let m = n.min(wrows);
-            let q0 = row0 + n - m; // position of the first committed row
-            let r = q0 % wrows;
-            let len1 = m.min(wrows - r);
-            e.copy_region(&sc.d_pkn, (n - m) * hw, win, pbase + r * hw, len1 * hw)?;
-            if len1 < m {
-                e.copy_region(&sc.d_pkn, (n - m + len1) * hw, win, pbase, (m - len1) * hw)?;
-            }
-            // in-walk checkpoints: the ring a walk ending at each cut row would
-            // have committed (a cut sits at least a page into the walk, so all
-            // `wrows` rows come from this span)
-            if let Some(sk) = sink {
-                for &(rc, idx) in cuts {
-                    debug_assert!(rc >= wrows && rc <= n, "cut row {rc} of a {n}-row walk");
-                    let base = sk.ple_off(idx, n_gdn);
-                    let r = (row0 + rc - wrows) % wrows;
-                    let len1 = wrows - r;
-                    e.copy_region(
-                        &sc.d_pkn,
-                        (rc - wrows) * hw,
-                        &mut *sk.pool,
-                        base + r * hw,
-                        len1 * hw,
-                    )?;
-                    if len1 < wrows {
-                        e.copy_region(
-                            &sc.d_pkn,
-                            (rc - wrows + len1) * hw,
-                            &mut *sk.pool,
-                            base,
-                            (wrows - len1) * hw,
-                        )?;
-                    }
-                }
-            }
-        }
-        Phase::PrefillRuns => {
-            // A mixed walk's decode rows: the decode tick's one-launch ring
-            // step over rows [0, lead), each at its own slot and position.
-            if lead > 0 {
-                e.q4x_conv_dil_step_ring(
-                    &sc.d_pkn,
-                    win,
-                    &ple.conv.buf,
-                    &mut sc.d_pconv,
-                    &sc.d_slots,
-                    &sc.d_pos,
-                    hw,
-                    c.ple_conv,
-                    PLE_DILATION,
-                    lead,
-                )?;
-            }
-            // Per run, the Prefill arm at a row offset: the dilated conv's own
-            // left-pad guard is relative to the offset base, so a run never
-            // reads the run before it - exactly a fresh sequence's zero pad.
-            for r in runs {
-                e.q4x_conv_dil_at(
-                    &sc.d_pkn,
-                    &ple.conv.buf,
-                    &mut sc.d_pconv,
-                    r.off,
-                    r.len,
-                    hw,
-                    c.ple_conv,
-                    PLE_DILATION,
-                )?;
-                let pbase = r.slot * wrows * hw;
-                if r.row0 > 0 {
-                    // a continuing run (see the Prefill arm): the ring's rows
-                    // in order in front of the run's first rows, recomputed
-                    let m = r.len.min(wrows);
-                    let s0 = r.row0 % wrows;
-                    let Scratch {
-                        d_pkn,
-                        d_pconv,
-                        d_ple_ext_in,
-                        d_ple_ext_out,
-                        ..
-                    } = sc;
-                    e.copy_region(win, pbase + s0 * hw, d_ple_ext_in, 0, (wrows - s0) * hw)?;
-                    if s0 > 0 {
-                        e.copy_region(win, pbase, d_ple_ext_in, (wrows - s0) * hw, s0 * hw)?;
-                    }
-                    e.copy_region(d_pkn, r.off * hw, d_ple_ext_in, wrows * hw, m * hw)?;
-                    e.q4x_conv_dil(
-                        d_ple_ext_in,
-                        &ple.conv.buf,
-                        d_ple_ext_out,
-                        wrows + m,
-                        hw,
-                        c.ple_conv,
-                        PLE_DILATION,
-                    )?;
-                    e.copy_region(d_ple_ext_out, wrows * hw, d_pconv, r.off * hw, m * hw)?;
-                }
-                // the run's last min(len, wrows) rows at their ring index
-                // (pos % wrows) - for a fresh run this is the old commit exactly
-                let m = r.len.min(wrows);
-                let q0 = r.row0 + r.len - m;
-                let ri = q0 % wrows;
-                let len1 = m.min(wrows - ri);
-                e.copy_region(
-                    &sc.d_pkn,
-                    (r.off + r.len - m) * hw,
-                    win,
-                    pbase + ri * hw,
-                    len1 * hw,
-                )?;
-                if len1 < m {
-                    e.copy_region(
-                        &sc.d_pkn,
-                        (r.off + r.len - m + len1) * hw,
-                        win,
-                        pbase,
-                        (m - len1) * hw,
-                    )?;
-                }
-            }
-        }
-        Phase::Decode | Phase::DecodeBatch => {
-            // One launch: the conv step reads the ring by position and stores
-            // this token's pre-conv row over the one it just evicted. The
-            // shifted form this replaces cost 1 + 3*rows launches per tick
-            // (96 dependent copies at c32, 10.5 MB through a shared scratch
-            // row) and computed its offsets on the host from the slot set,
-            // which is what pinned a captured decode graph to the slot set it
-            // was taken against.
-            e.q4x_conv_dil_step_ring(
-                &sc.d_pkn,
-                win,
-                &ple.conv.buf,
-                &mut sc.d_pconv,
-                &sc.d_slots,
-                &sc.d_pos,
-                hw,
-                c.ple_conv,
-                PLE_DILATION,
-                n,
-            )?;
-        }
-    }
-    e.add(&mut sc.d_h, &sc.d_pgv, n * hw)?;
-    e.add(&mut sc.d_h, &sc.d_pconv, n * hw)?;
-    Ok(())
-}
-
-/// Longest run the one-launch runs conv takes: its rows walk serially a
-/// thread, so a prompt-length run stays on the per-run kernels.
-const CONV_RUNS_MAX_LEN: usize = 16;
 
 /// Gated DeltaNet mixer. Writes `d_mix` `[n, hidden]` and advances `state`.
 #[allow(clippy::too_many_arguments)]
@@ -3560,7 +2944,7 @@ fn gdn_pass(
     gdn_ord: usize,
 ) -> Result<(), GpuModelError> {
     let (h, hv, kd, vd) = (c.hidden, c.gdn_v_heads, c.gdn_k_dim, c.gdn_v_dim);
-    let (qkv_rows, km1) = (c.gdn_qkv_rows(), c.gdn_conv - 1);
+    let qkv_rows = c.gdn_qkv_rows();
     // Two independent chains hang off `d_bi` and only meet at the recurrence:
     //   MAIN:  qkv -> conv -> split_widen -> (dq,dk,dv)
     //   SIDE:  z;  ab -> delta_gate_ab     -> (g,beta)
@@ -3594,9 +2978,18 @@ fn gdn_pass(
             None => false,
         };
     let forked = fork_ok && super::gdn_fork_enabled() && e.side_fork().is_ok();
+    let bq = !forked && !fused_zq && bi_preq(e, sc, &[&w.z, &w.qkv], h, n, stage)?;
     if !forked {
         if !fused_zq {
-            w.z.matmul(e, &sc.d_bi, &mut sc.d_zg, n, stage)?;
+            bi_matmul(
+                e,
+                &w.z,
+                &sc.d_bi,
+                bq.then_some(&sc.d_hcq),
+                &mut sc.d_zg,
+                n,
+                stage,
+            )?;
         }
         // This is the branch prefill actually takes (the fork is decode-side),
         // and the lap that follows covers the z matmul AND the ab matvec. Price
@@ -3680,81 +3073,29 @@ fn gdn_pass(
     // a layer at 1024 rows: z 0.408, ab 0.094, qkv 0.653.
     pm_lap(e, "gdn-ab");
     if !fused_zq {
-        w.qkv.matmul(e, &sc.d_bi, &mut sc.d_qkv, n, stage)?;
+        bi_matmul(
+            e,
+            &w.qkv,
+            &sc.d_bi,
+            bq.then_some(&sc.d_hcq),
+            &mut sc.d_qkv,
+            n,
+            stage,
+        )?;
     }
     let mut split_done = false;
+    // slot 1060 wrote the operands and the walk's records (gdn_in.rs)
+    let mut inpass = false;
+    // the runs walk's GDN on slots 1077 / 1078 (gdn_runs.rs)
+    let mut runs_in = false;
     pm_lap(e, "gdn-proj");
     match phase {
         Phase::Prefill => {
-            e.causal_conv1d_silu(
-                &sc.d_qkv,
-                &w.conv.buf,
-                &mut sc.d_conv,
-                n,
-                qkv_rows,
-                c.gdn_conv,
-            )?;
-            // window = the last k-1 PRE-conv rows, oldest first (conv_step's
-            // contract); a short prompt lands at the tail over the reset zeros
-            let wbase = slot * km1 * qkv_rows;
-            if row0 > 0 {
-                // a continued sequence: the fresh conv above zero-padded the
-                // span's first k-1 rows; recompute them over [window ; rows]
-                // (the whole-sequence conv bit for bit), then the window
-                // SHIFTS - a span shorter than the window keeps its tail
-                let m = n.min(km1);
-                let Scratch {
-                    d_qkv,
-                    d_conv,
-                    d_gdn_ext_in,
-                    d_gdn_ext_out,
-                    ..
-                } = sc;
-                e.copy_region(win, wbase, d_gdn_ext_in, 0, km1 * qkv_rows)?;
-                e.copy_region(d_qkv, 0, d_gdn_ext_in, km1 * qkv_rows, m * qkv_rows)?;
-                e.causal_conv1d_silu(
-                    d_gdn_ext_in,
-                    &w.conv.buf,
-                    d_gdn_ext_out,
-                    km1 + m,
-                    qkv_rows,
-                    c.gdn_conv,
-                )?;
-                e.copy_region(d_gdn_ext_out, km1 * qkv_rows, d_conv, 0, m * qkv_rows)?;
-                if n >= km1 {
-                    e.copy_region(d_qkv, (n - km1) * qkv_rows, win, wbase, km1 * qkv_rows)?;
-                } else {
-                    let keep = km1 - n;
-                    e.copy_region(win, wbase + n * qkv_rows, d_gdn_ext_in, 0, keep * qkv_rows)?;
-                    e.copy_region(d_qkv, 0, d_gdn_ext_in, keep * qkv_rows, n * qkv_rows)?;
-                    e.copy_region(d_gdn_ext_in, 0, win, wbase, km1 * qkv_rows)?;
-                }
-            } else if n >= km1 {
-                e.copy_region(&sc.d_qkv, (n - km1) * qkv_rows, win, wbase, km1 * qkv_rows)?;
-            } else {
-                e.copy_region(
-                    &sc.d_qkv,
-                    0,
-                    win,
-                    wbase + (km1 - n) * qkv_rows,
-                    n * qkv_rows,
-                )?;
-            }
-            // in-walk checkpoints: the window a walk ending at each cut row
-            // would leave (the last k-1 pre-conv rows before it)
-            if let Some(sk) = sink.as_mut() {
-                for &(rc, idx) in cuts {
-                    debug_assert!(rc >= km1 && rc <= n, "cut row {rc} of a {n}-row walk");
-                    let off = sk.win_off(idx, gdn_ord);
-                    e.copy_region(
-                        &sc.d_qkv,
-                        (rc - km1) * qkv_rows,
-                        &mut *sk.pool,
-                        off,
-                        km1 * qkv_rows,
-                    )?;
-                }
-            }
+            inpass = gdn_in::inpass_route(e, c, n, forked);
+            let sk = sink.as_deref_mut();
+            split_done =
+                gdn_in::prefill_inputs(e, c, w, sc, win, n, slot, row0, inpass, cuts, sk, gdn_ord)?;
+            inpass &= split_done;
         }
         Phase::PrefillRuns => {
             // A mixed walk's decode rows: the decode tick's per-slot conv step
@@ -3778,117 +3119,19 @@ fn gdn_pass(
                     c.gdn_conv,
                 )?;
             }
-            // Short continuing runs - a verify walk's, every round - take one
-            // launch for all of them (slot 1052, the loop's bits): the loop
-            // below is seven launches a run a layer.
-            let one_launch = !runs.is_empty()
-                && runs
-                    .iter()
-                    .all(|r| r.row0 > 0 && r.len <= CONV_RUNS_MAX_LEN)
-                && e.conv_runs_silu(
-                    win,
-                    &sc.d_qkv,
-                    &w.conv.buf,
-                    &mut sc.d_conv,
-                    &sc.d_run_off,
-                    &sc.d_run_len,
-                    &sc.d_run_slot,
-                    runs.len(),
-                    qkv_rows,
-                    c.gdn_conv,
-                )?;
-            // Same as the Prefill arm at a row offset - `causal_conv1d_silu_at`
-            // documents exactly this contract (rows before the offset base are
-            // never read, which is the fresh prompt's zero left-pad).
-            for r in runs.iter().filter(|_| !one_launch) {
-                e.causal_conv1d_silu_at(
-                    &sc.d_qkv,
-                    &w.conv.buf,
-                    &mut sc.d_conv,
-                    r.off,
-                    r.off,
-                    r.len,
-                    qkv_rows,
-                    c.gdn_conv,
-                )?;
-                let wbase = r.slot * km1 * qkv_rows;
-                if r.row0 > 0 {
-                    // a continuing run (see the Prefill arm): recompute the
-                    // run's first k-1 rows over [window ; rows], then shift
-                    let m = r.len.min(km1);
-                    let Scratch {
-                        d_qkv,
-                        d_conv,
-                        d_gdn_ext_in,
-                        d_gdn_ext_out,
-                        ..
-                    } = sc;
-                    e.copy_region(win, wbase, d_gdn_ext_in, 0, km1 * qkv_rows)?;
-                    e.copy_region(
-                        d_qkv,
-                        r.off * qkv_rows,
-                        d_gdn_ext_in,
-                        km1 * qkv_rows,
-                        m * qkv_rows,
-                    )?;
-                    e.causal_conv1d_silu(
-                        d_gdn_ext_in,
-                        &w.conv.buf,
-                        d_gdn_ext_out,
-                        km1 + m,
-                        qkv_rows,
-                        c.gdn_conv,
-                    )?;
-                    e.copy_region(
-                        d_gdn_ext_out,
-                        km1 * qkv_rows,
-                        d_conv,
-                        r.off * qkv_rows,
-                        m * qkv_rows,
-                    )?;
-                    if r.len >= km1 {
-                        e.copy_region(
-                            d_qkv,
-                            (r.off + r.len - km1) * qkv_rows,
-                            win,
-                            wbase,
-                            km1 * qkv_rows,
-                        )?;
-                    } else {
-                        let keep = km1 - r.len;
-                        e.copy_region(
-                            win,
-                            wbase + r.len * qkv_rows,
-                            d_gdn_ext_in,
-                            0,
-                            keep * qkv_rows,
-                        )?;
-                        e.copy_region(
-                            d_qkv,
-                            r.off * qkv_rows,
-                            d_gdn_ext_in,
-                            keep * qkv_rows,
-                            r.len * qkv_rows,
-                        )?;
-                        e.copy_region(d_gdn_ext_in, 0, win, wbase, km1 * qkv_rows)?;
-                    }
-                } else if r.len >= km1 {
-                    e.copy_region(
-                        &sc.d_qkv,
-                        (r.off + r.len - km1) * qkv_rows,
-                        win,
-                        wbase,
-                        km1 * qkv_rows,
-                    )?;
-                } else {
-                    e.copy_region(
-                        &sc.d_qkv,
-                        r.off * qkv_rows,
-                        win,
-                        wbase + (km1 - r.len) * qkv_rows,
-                        r.len * qkv_rows,
-                    )?;
-                }
+            // the prompt runs on the single-sequence lane a run where the
+            // pack has it (gdn_runs.rs), else the older per-run chain
+            let sk = sink.as_deref_mut();
+            runs_in = gdn_runs::route(e, c, n, lead, vrows.is_some(), runs)
+                && gdn_runs::inputs(e, c, w, sc, win, n, runs, cuts, sk, gdn_ord)?;
+            if runs_in {
+                (split_done, inpass) = (true, true);
+            } else if cuts.is_empty() {
+                gdn_runs::conv_legacy(e, c, w, sc, win, runs)?;
+            } else {
+                return Err(GpuModelError::Unsupported(
+                    "qwen4exp: in-walk cuts in a runs walk off slots 1077 / 1078".into(),
+                ));
             }
         }
         // conv_step shifts the window itself
@@ -3982,7 +3225,7 @@ fn gdn_pass(
     // Join before the recurrence: it is the first consumer of both branches.
     if forked {
         e.side_join()?;
-    } else {
+    } else if !inpass {
         // g = ssm_a * softplus(a + dt_bias) with ssm_a = -exp(A_log) folded at
         // load; beta = sigmoid(b). The same expressions as reference::gdn_gates.
         e.delta_gate_ab(
@@ -4018,45 +3261,11 @@ fn gdn_pass(
                 d_dq, d_dk, d_dv, d_g, d_beta, d_slots, state, d_dattn, lead, hv, kd,
             )?;
         }
-        // Every run's whole sequence in one launch, grid (n_heads, n_runs).
-        // The single-run entry grids 48 blocks at 255 registers - 32% of a
-        // 148-SM die - and a serially-prefilled wave pays 195.9 us per layer
-        // per prompt for it (7.05 ms of a 33.9 ms 128-token prefill).
-        let pn = !runs.is_empty()
-            && super::dn_prenorm_on()
-            && e.gated_delta_recurrent_runs_pn(
-                &sc.d_dq,
-                &sc.d_dk,
-                &sc.d_dv,
-                &sc.d_g,
-                &sc.d_beta,
-                state,
-                &mut sc.d_dattn,
-                &sc.d_run_off,
-                &sc.d_run_len,
-                &sc.d_run_slot,
-                runs.len(),
-                n,
-                hv,
-                kd,
-                &mut sc.d_dnrn,
-            )?;
-        if !pn && !runs.is_empty() {
-            e.gated_delta_recurrent_runs(
-                &sc.d_dq,
-                &sc.d_dk,
-                &sc.d_dv,
-                &sc.d_g,
-                &sc.d_beta,
-                state,
-                &mut sc.d_dattn,
-                &sc.d_run_off,
-                &sc.d_run_len,
-                &sc.d_run_slot,
-                runs.len(),
-                hv,
-                kd,
-            )?;
+        if runs_in {
+            let sk = sink.as_deref_mut();
+            gdn_runs::walk(e, sc, state, runs, hv, kd, cuts, sk, gdn_ord)?;
+        } else {
+            gdn_runs::recur_legacy(e, sc, state, runs, n, hv, kd)?;
         }
     } else if matches!(phase, Phase::DecodeBatch) {
         // one token per SLOT, each against its own carried state. slot 564
@@ -4123,20 +3332,40 @@ fn gdn_pass(
                 .as_mut()
                 .filter(|_| matches!(phase, Phase::Prefill) && !cuts.is_empty());
             match ck {
-                None => gdn_walk_rows(e, sc, state, st_off, 0, n, (hv, kd, vd), seg)?,
+                None => gdn_walk_rows(e, sc, state, st_off, 0, n, (hv, kd, vd), seg, inpass)?,
                 Some(sk) => {
                     // in-walk checkpoints: stop at each cut row, copy the slot's
                     // state into the checkpoint, go on - both walks are
                     // sequential token loops, so the rows land as one call's
                     let mut from = 0;
                     for &(rc, idx) in cuts {
-                        gdn_walk_rows(e, sc, state, st_off, from, rc - from, (hv, kd, vd), seg)?;
+                        gdn_walk_rows(
+                            e,
+                            sc,
+                            state,
+                            st_off,
+                            from,
+                            rc - from,
+                            (hv, kd, vd),
+                            seg,
+                            inpass,
+                        )?;
                         let (dst, len) = (sk.state_off(idx, gdn_ord), sk.st_elems);
                         e.copy_region(&*state, st_off, &mut *sk.pool, dst, len)?;
                         from = rc;
                     }
                     if from < n {
-                        gdn_walk_rows(e, sc, state, st_off, from, n - from, (hv, kd, vd), seg)?;
+                        gdn_walk_rows(
+                            e,
+                            sc,
+                            state,
+                            st_off,
+                            from,
+                            n - from,
+                            (hv, kd, vd),
+                            seg,
+                            inpass,
+                        )?;
                     }
                 }
             }
@@ -4158,19 +3387,20 @@ fn gdn_pass(
     }
     if !gn_done {
         pm_lap(e, "gdn-recur");
-        e.q4x_gdn_gated_norm(
-            &sc.d_dattn,
-            &sc.d_zg,
-            &w.norm.buf,
-            &mut sc.d_core,
-            None,
-            n * hv,
-            vd,
-            c.eps,
-        )?;
     }
-    pm_lap(e, "gdn-norm");
-    w.out.matmul(e, &sc.d_core, &mut sc.d_mix, n, stage)?;
+    // the gated norm lands as the out projection's rows (bi_q.rs)
+    gdn_norm_out(
+        e,
+        sc,
+        &w.norm.buf,
+        &w.out,
+        !gn_done,
+        n,
+        hv,
+        vd,
+        c.eps,
+        stage,
+    )?;
     pm_lap(e, "gdn-out");
     Ok(())
 }
@@ -4307,8 +3537,17 @@ fn attn_pass(
         // activation quantize `kq_matmul` runs inside it - and nothing else -
         // which is what the bench's 353 us for this plane compares against.
         pm_lap(e, "attn-pre");
+        let bq = !fused_qkv && bi_preq(e, sc, &[&w.q, &w.k, &w.v], c.hidden, n, stage)?;
         if !fused_qkv {
-            w.q.matmul(e, &sc.d_bi, &mut sc.d_qg, n, stage)?;
+            bi_matmul(
+                e,
+                &w.q,
+                &sc.d_bi,
+                bq.then_some(&sc.d_hcq),
+                &mut sc.d_qg,
+                n,
+                stage,
+            )?;
         }
         // The GEMM alone, then the split: split_qg is a full round trip of the
         // 25 MB q+gate plane (~0.23 ms at this die's copy rate) that exists
@@ -4318,8 +3557,24 @@ fn attn_pass(
         e.split_qg(&sc.d_qg, &mut sc.d_q, &mut sc.d_agate, n, nh, hd)?;
         pm_lap(e, "attn-q");
         if !fused_qkv {
-            w.k.matmul(e, &sc.d_bi, &mut sc.d_k, n, stage)?;
-            w.v.matmul(e, &sc.d_bi, &mut sc.d_v, n, stage)?;
+            bi_matmul(
+                e,
+                &w.k,
+                &sc.d_bi,
+                bq.then_some(&sc.d_hcq),
+                &mut sc.d_k,
+                n,
+                stage,
+            )?;
+            bi_matmul(
+                e,
+                &w.v,
+                &sc.d_bi,
+                bq.then_some(&sc.d_hcq),
+                &mut sc.d_v,
+                n,
+                stage,
+            )?;
         }
         // Split the projections from the passes that follow them: attn-qkv is
         // 1.62 ms a layer and holds three narrow GEMMs plus six full-plane
@@ -4461,14 +3716,9 @@ fn attn_pass(
         attn_core(e, c, sc, kc, vc, max_ctx, tab, bps, n, phase, runs, scale)?;
     }
     pm_lap(e, "attn-core");
-    e.mul_sigmoid(&mut sc.d_attn, &sc.d_agate, n * q_dim)?;
-    // The gate multiply is a full round trip of d_attn (~38 MB with the gate
-    // plane) and the o projection is a [q_dim -> hidden] Q8_0 GEMM (~31 MB).
-    // attn-out bills 0.813 ms a layer against a ~0.32 ms floor for the pair,
-    // so price them apart before deciding whether the lever is folding the
-    // gate into the GEMM's prologue or the GEMM itself.
-    pm_lap(e, "attn-gate");
-    w.o.matmul(e, &sc.d_attn, &mut sc.d_mix, n, stage)?;
+    // the gate lands as the o projection's rows (bi_q.rs): the multiply was a
+    // full round trip of d_attn and the quantize another read of it
+    attn_gate_out(e, sc, &w.o, n, q_dim, stage)?;
     pm_lap(e, "attn-out");
     Ok(())
 }
@@ -4952,8 +4202,24 @@ fn gdn_walk_rows(
     len: usize,
     (hv, kd, vd): (usize, usize, usize),
     seg: bool,
+    // slot 1060 wrote the walk's records into `d_dnrn` (gdn_in.rs)
+    gp_ready: bool,
 ) -> Result<(), GpuModelError> {
-    if seg {
+    if gp_ready {
+        e.gated_delta_recurrent_seg_gp_rows(
+            &sc.d_dq,
+            &sc.d_dk,
+            &sc.d_dv,
+            &sc.d_dnrn,
+            state,
+            st_off,
+            &mut sc.d_dattn,
+            from,
+            len,
+            hv,
+            kd,
+        )?;
+    } else if seg {
         e.gated_delta_recurrent_seg_rows(
             &sc.d_dq,
             &sc.d_dk,
@@ -5525,397 +4791,6 @@ fn kq_moe_routed_waves(
     Ok(())
 }
 
-/// 512-expert top-10 NVFP4 MoE + the bf16 sigmoid-gated shared expert.
-#[allow(clippy::too_many_arguments)]
-fn moe_pass(
-    e: &GpuExecutor,
-    c: &Qwen4ExpConfig,
-    w: &super::MoeW,
-    sc: &mut Scratch,
-    stage: &mut DenseStage,
-    n: usize,
-    fork_ok: bool,
-    // DECODE PHASE, not decode WIDTH. The c16 decomposition (2026-08-30)
-    // convicted the n<=32 bound: serve PREFILL CHUNKS of <=32 rows leaked
-    // into the fold (513-row alignment trap) and the sh 2seg - the lone
-    // RFOLD+SH leg ran -6.8% vs base while both arms win at decode widths.
-    decode: bool,
-    // sorted-expert scratch for a Q8_0 seat above token-batch widths (the MTP
-    // head seeding a prompt, a Q8_0 GGUF's trunk); None on other seats
-    wide: Option<&mut Q8Wide>,
-) -> Result<bool, GpuModelError> {
-    let (h, k, sff) = (c.hidden, c.n_active, c.shared_ff);
-    // Router: softmax over all experts, top-k, renormalized over the picks -
-    // which is exactly moe_topk_batch's local softmax over the selected logits
-    // (the global denominator cancels). Bias is zero for this family.
-    // one launch covers the router AND the shared expert's scalar gate (row
-    // n_expert). At batch 1 the topk reads logits[0..n_expert] in place; above
-    // it the two are row-segment reads of the same residency, because a fused
-    // output is only contiguous per projection at one row.
-    let fused_router = n == 1;
-    // row stride of the logits plane: the low-M GEMM arm below writes the
-    // PADDED width, every other arm the folded ne+1. `router_folded` says the
-    // plane carries the shared-expert gate as row n_expert (every batch arm
-    // here does; the plain 512-row arm does not).
-    let router_rs = c.n_expert + 1;
-    let mut router_folded = false;
-    if fused_router {
-        {
-            // TGV lane (slot 547) on the bf16 router twin, fed by the
-            // d_bi mirror (already fresh at n==1 - zero extra launches).
-            // block-per-row gemv first: TGV's 64-row tiles grid only 9 CTAs
-            // for a 513-row router (0.49 TB/s), and the gemv reads d_bi in
-            // f32 directly, so it needs no bf16 mirror either.
-            let gemv_done = match &w.router16 {
-                Some(r16) if super::router_gemv_on() => {
-                    e.bf16_gemv_bytes(r16, &sc.d_bi, &mut sc.d_logits, h, c.n_expert + 1)?
-                }
-                _ => false,
-            };
-            let tgv_done = gemv_done;
-            let sp = sk_split();
-            let done = tgv_done
-                || (sp >= 2
-                    && e.matvec_f32_sk(
-                        &w.router.buf,
-                        h,
-                        c.n_expert + 1,
-                        &sc.d_bi,
-                        &mut sc.d_logits,
-                        &mut sc.d_skp,
-                        &mut sc.d_skc,
-                        sp,
-                    )?);
-            if !done {
-                e.matvec_f32_raw(
-                    &w.router.buf,
-                    h,
-                    c.n_expert + 1,
-                    &sc.d_bi,
-                    &mut sc.d_logits,
-                    1,
-                )?;
-            }
-        }
-    } else if super::router_fold_on() && decode && n <= 32 {
-        // one launch covers router AND the shared gate row, exactly like the
-        // n==1 arm: logits land [n, ne+1]; the strided topk/gated-add below
-        // read the same values in the same order (bit-identical picks).
-        //
-        // DECODE-BAND only (n <= 32). The first board with this unbounded
-        // regressed every batched cell 3-24%, p50 +15% across the ladder:
-        // a PREFILL WAVE also routes here (n up to 512), and the folded
-        // 513-row plane fails the matvec launcher's `out_dim & 7` gate that
-        // sends the 512-row router to the tile kernel at batch >= 16 - the
-        // wave's router fell from the tile arm to the scalar BT walk. The
-        // example bench never runs the wave path, which is why b8/b32 legs
-        // measured clean ([[prefill-path-decides-prefix-reuse]] again).
-        e.matvec_f32_rows(
-            &w.router.buf,
-            0,
-            h,
-            c.n_expert + 1,
-            &sc.d_bi,
-            &mut sc.d_logits,
-            n,
-        )?;
-        router_folded = true;
-    } else if stage.row_exact {
-        // A verify walk: the router's logits are the decode tick's bit for
-        // bit only on the batch matvec's sub-16-row kernel. From 16 rows its
-        // tile kernel sums K in another order, and a near-tie top-k then picks
-        // other experts - measured: every row of a 16-row verify off the
-        // tick by up to 0.17 in the logits, 14 rows exact.
-        e.matvec_f32_rows_exact(
-            &w.router.buf,
-            0,
-            h,
-            c.n_expert,
-            &sc.d_bi,
-            &mut sc.d_logits,
-            n,
-        )?;
-    } else {
-        e.matvec_f32_rows(
-            &w.router.buf,
-            0,
-            h,
-            c.n_expert,
-            &sc.d_bi,
-            &mut sc.d_logits,
-            n,
-        )?;
-    }
-    // The router projection on its own: [h -> ne] at prefill width. Split out
-    // because "pre-route" bills whatever preceded it, and the fork block below
-    // is DECODE-ONLY (fork_ok gates on the phase), so at prefill that window
-    // is not the shared expert it looks like.
-    pm_lap(e, "router");
-    let folded_wide = !fused_router && router_folded;
-    // The shared expert reads `d_bi` and never touches the routed chain - the
-    // two only meet at the gated add below. The routed chain is ~64 us/layer
-    // (topk + gu_swiglu + down_acc) and the shared chain ~30 us, so running
-    // the shared expert on the side stream hides it entirely.
-    let moe_forked = fork_ok && super::gdn_fork_enabled() && e.side_fork().is_ok();
-    if moe_forked {
-        // shared expert: swiglu, then a per-token sigmoid scalar gate.
-        // gate|up ride one 2-segment launch when the fused plane is loaded
-        // (per-segment bit-identity is the export's contract).
-        // slot 546 (PADDOCK_Q38FN_SH2): at n=1 the gate|up pair + swiglu run
-        // as one dual-plane GEMV writing silu(g)*u into d_shg directly.
-        let sh2 = n == 1
-            && !stage.exact_band
-            && super::sh2_on()
-            && match (super::plane_bytes(&w.sh_gate), super::plane_bytes(&w.sh_up)) {
-                (Some(wg), Some(wu)) => {
-                    e.bf16_gemv2_swiglu(&wg.bytes, &wu.bytes, &sc.d_bi, &mut sc.d_shg, h, sff, n)?
-                }
-                _ => false,
-            };
-        let sh_fused = !sh2
-            && n >= 2
-            && decode
-            && !stage.exact_band
-            && match &w.sh_gu {
-                Some(f) => {
-                    e.bf16_gemm_2seg(f, &sc.d_bi, &mut sc.d_shg, &mut sc.d_shu, sff, sff, n)?
-                }
-                None => false,
-            };
-        if !sh2 && !sh_fused {
-            w.sh_gate.matmul(e, &sc.d_bi, &mut sc.d_shg, n, stage)?;
-            w.sh_up.matmul(e, &sc.d_bi, &mut sc.d_shu, n, stage)?;
-        }
-        if !sh2 {
-            e.swiglu(&mut sc.d_shg, &sc.d_shu, n * sff)?;
-        }
-        w.sh_down.matmul(e, &sc.d_shg, &mut sc.d_shd, n, stage)?;
-        e.side_end()?;
-    }
-    // The routed pair's laps used to open at whatever lapped last, so the
-    // router and the shared-expert side billed as "x-quant" - 1.07 ms a layer
-    // for two streaming kernels that move 17 MB. Split here.
-    pm_lap(e, "pre-route");
-    if !(folded_wide
-        && e.moe_topk_batch_s(
-            &sc.d_logits,
-            &sc.d_zero_bias,
-            c.n_expert,
-            router_rs,
-            k,
-            &mut sc.d_idx,
-            &mut sc.d_topw,
-            n,
-        )?)
-    {
-        e.moe_topk_batch(
-            &sc.d_logits,
-            &sc.d_zero_bias,
-            c.n_expert,
-            k,
-            &mut sc.d_idx,
-            &mut sc.d_topw,
-            n,
-        )?;
-    }
-    pm_lap(e, "route");
-    let fused = false;
-    match &w.seats {
-        ExpertSeats::Nvf4 { gate, up, down } => {
-            // W4A4 PREFILL arm (slot 631 + 408): the checkpoint quantizes the
-            // routed experts at `input_activations` 4-bit, and the GEMV below
-            // serves them W4A16 off f32 - GEMV cost for precision the export
-            // was never quantized at. The bs pair is BM=32 token columns, so
-            // it is the PREFILL geometry by construction: at decode routing a
-            // 32-wide block is ~7.5% live (measured for the _st arm), which is
-            // why the width gate is here and the decode tick keeps the GEMV
-            // until the BM=8 tiled twin exists.
-            // `nvf4_moe_down_bs` lands per-(token, slot) partials at
-            // part[(tok*np + slot)*embd], so a wave needs wave * (k+1) * hidden
-            // floats. `d_moe_part` is a DECODE-BAND buffer (64 rows x the
-            // z-split's halved slots) and a 128-token prefill overruns it 4x -
-            // measured as CUDA_ERROR_ILLEGAL_ADDRESS on the first serve where
-            // this arm actually ran - so the pair has its own plane, sized for
-            // a whole walk up to NVF4_BS_MAX_ROWS tokens.
-            //
-            // A wider walk runs the pair in SUB-WAVES of the plane's width
-            // (`moe_align_at` & co. read one token range, land its partials
-            // local, fold them into that range's residual rows). It used to
-            // fall to the W4A16 GEMV instead, which re-reads every expert per
-            // token: a 4096-row prefill walk spent 395 ms a MoE layer there
-            // against 3.6 ms at 264 rows on the pair (GB10, the MX export),
-            // and a 16K-token prompt took 85 s. Every op of the pair is per
-            // token (the nvfp4 quantize, each output row's K loop, the fold),
-            // so a sub-wave's rows are bit-identical to a full-width wave's.
-            let wave_max = sc.d_nvf4_part.len() / ((k + 1) * h);
-            let bs = n >= super::nvf4_bs_min_rows()
-                && e.has_nvf4_moe_gu_swiglu_bs()
-                && e.has_nvf4_moe_bs()
-                && c.hidden.is_multiple_of(32)
-                && c.moe_ff.is_multiple_of(16)
-                && wave_max >= super::nvf4_bs_min_rows();
-            if bs {
-                e.quantize_nvf4(&sc.d_bi, &mut sc.d_xq4, &mut sc.d_xs4, n * h)?;
-                let mut t0 = 0usize;
-                while t0 < n {
-                    let m = (n - t0).min(wave_max);
-                    let nb = grp_align_blocks(m * k, c.n_expert, 32);
-                    e.moe_align_at(
-                        &sc.d_idx,
-                        t0,
-                        &mut sc.d_srow32,
-                        &mut sc.d_sslot32,
-                        &mut sc.d_bexp32,
-                        m,
-                        k,
-                        c.n_expert,
-                        nb,
-                    )?;
-                    e.nvf4_moe_gu_swiglu_bs(
-                        gate,
-                        up,
-                        &sc.d_srow32,
-                        &sc.d_bexp32,
-                        &sc.d_xq4,
-                        &sc.d_xs4,
-                        &mut sc.d_nfq,
-                        &mut sc.d_nfs,
-                        nb,
-                        t0,
-                    )?;
-                    e.nvf4_moe_down_bs_at(
-                        down,
-                        &sc.d_srow32,
-                        &sc.d_sslot32,
-                        &sc.d_bexp32,
-                        Some(&sc.d_topw),
-                        &sc.d_nfq,
-                        &sc.d_nfs,
-                        &mut sc.d_nvf4_part,
-                        k,
-                        k + 1,
-                        0,
-                        nb,
-                        t0,
-                    )?;
-                    // the INIT twin: residual = sum. The plain
-                    // `moe_slot_combine` ACCUMULATES, so using it here added
-                    // every layer's MoE on top of the previous layer's stale
-                    // d_mix - coherent-looking text that drifts from the GEMV
-                    // arm on every prompt. The GEMV path beside this one has
-                    // always used _init.
-                    e.moe_slot_combine_init_at(&sc.d_nvf4_part, &mut sc.d_mix, t0, h, k + 1, m)?;
-                    t0 += m;
-                }
-            } else {
-                e.q4x_moe_gu_swiglu(gate, up, &sc.d_idx, &sc.d_bi, &mut sc.d_act, k, n)?;
-                // z-split + deterministic combine (ncu: warp-per-row is CTA-starved;
-                // ascending-z init-fold == the serial walk's exact order)
-                let zs = n <= 64;
-                if zs {
-                    e.nvf4_moe_down_acc(
-                        down,
-                        &sc.d_idx,
-                        &sc.d_topw,
-                        &sc.d_act,
-                        &mut sc.d_mix,
-                        Some(&mut sc.d_moe_part),
-                        k,
-                        n,
-                        false,
-                    )?;
-                    e.moe_slot_combine_init(&sc.d_moe_part, &mut sc.d_mix, h, k.div_ceil(2), n)?;
-                } else {
-                    e.nvf4_moe_down_acc(
-                        down,
-                        &sc.d_idx,
-                        &sc.d_topw,
-                        &sc.d_act,
-                        &mut sc.d_mix,
-                        None,
-                        k,
-                        n,
-                        false,
-                    )?;
-                }
-            }
-        }
-        ExpertSeats::Kq {
-            gate,
-            up,
-            down,
-            cache,
-        } => kq_moe_routed(e, c, gate, up, down, cache.as_deref(), sc, n)?,
-        ExpertSeats::Q8 { gate, up, down } => {
-            q8_moe_routed(e, c, gate, up, down, sc, n, wide, stage.row_exact)?
-        }
-        ExpertSeats::F8g { gate, up, down } => f8g_moe_routed(e, c, gate, up, down, sc, n, wide)?,
-    }
-    if moe_forked {
-        e.side_join()?;
-    } else {
-        // shared expert (unforked twin): same fused arm, same fallback
-        // slot 546 (PADDOCK_Q38FN_SH2): at n=1 the gate|up pair + swiglu run
-        // as one dual-plane GEMV writing silu(g)*u into d_shg directly.
-        let sh2 = n == 1
-            && !stage.exact_band
-            && super::sh2_on()
-            && match (super::plane_bytes(&w.sh_gate), super::plane_bytes(&w.sh_up)) {
-                (Some(wg), Some(wu)) => {
-                    e.bf16_gemv2_swiglu(&wg.bytes, &wu.bytes, &sc.d_bi, &mut sc.d_shg, h, sff, n)?
-                }
-                _ => false,
-            };
-        let sh_fused = !sh2
-            && n >= 2
-            && decode
-            && !stage.exact_band
-            && match &w.sh_gu {
-                Some(f) => {
-                    e.bf16_gemm_2seg(f, &sc.d_bi, &mut sc.d_shg, &mut sc.d_shu, sff, sff, n)?
-                }
-                None => false,
-            };
-        if !sh2 && !sh_fused {
-            w.sh_gate.matmul(e, &sc.d_bi, &mut sc.d_shg, n, stage)?;
-            w.sh_up.matmul(e, &sc.d_bi, &mut sc.d_shu, n, stage)?;
-        }
-        if !sh2 {
-            e.swiglu(&mut sc.d_shg, &sc.d_shu, n * sff)?;
-        }
-        w.sh_down.matmul(e, &sc.d_shg, &mut sc.d_shd, n, stage)?;
-    }
-    if fused {
-        // the shared row rides the fused combine_norm's gather instead
-    } else if fused_router {
-        e.q4x_add_gated_row_at(&mut sc.d_mix, &sc.d_shd, &sc.d_logits, c.n_expert, n, h)?;
-    } else if folded_wide
-        && e.q4x_add_gated_row_s(
-            &mut sc.d_mix,
-            &sc.d_shd,
-            &sc.d_logits,
-            c.n_expert,
-            router_rs,
-            n,
-            h,
-        )?
-    {
-        // gate came out of the folded router plane; nothing else to launch
-    } else {
-        e.matvec_f32_rows(
-            &w.router.buf,
-            c.n_expert,
-            h,
-            1,
-            &sc.d_bi,
-            &mut sc.d_shgate,
-            n,
-        )?;
-        e.q4x_add_gated_row(&mut sc.d_mix, &sc.d_shd, &sc.d_shgate, n, h)?;
-    }
-    Ok(fused)
-}
-
 /// YaRN parameters for this family: plain rope, theta 1e7, no scaling.
 /// `ext_factor = 0` makes the correction band inert - the pack kernel's way of
 /// saying "no YaRN", which is what a `rope_parameters` dict with no scaling
@@ -6046,6 +4921,12 @@ impl Scratch {
             qsa_rb,
             d_x: e.alloc(t * h)?,
             d_h: e.alloc(t * hw)?,
+            d_h16: if e.has_hc_h16() && hc::hc_h16_enabled() {
+                Some(e.alloc_f16(t * hw)?)
+            } else {
+                None
+            },
+            h16: false,
             d_xn: e.alloc(t * hw)?,
             // + hc: the folded inject rows land in this plane's tail at batch 1
             d_m: e.alloc(t * c.hc_lowrank + c.hc_count)?,
@@ -6221,6 +5102,9 @@ impl Scratch {
             d_run_off: e.alloc_u32(slots.max(1))?,
             d_run_len: e.alloc_u32(slots.max(1))?,
             d_run_slot: e.alloc_u32(slots.max(1))?,
+            d_run_cont: e.alloc_u32(slots.max(1))?,
+            d_run_cut_row: e.alloc_u32(3 * slots.max(1))?,
+            d_run_cut_blob: e.alloc_u32(3 * slots.max(1))?,
             d_run_offs: e.alloc_u32(slots.max(1) + 1)?,
             d_tile_row0: e.alloc_u32(t / PD_APF_TQ + slots.max(1) + 1)?,
             d_tile_slot: e.alloc_u32(t / PD_APF_TQ + slots.max(1) + 1)?,
@@ -6239,6 +5123,7 @@ impl Scratch {
             // 4096 rows would be 4 GB.
             d_fin: e.alloc(slots * h)?,
             d_out: e.alloc(slots * c.vocab)?,
+            d_band: e.alloc(slots * c.vocab)?,
         })
     }
 }
@@ -6258,11 +5143,17 @@ impl Scratch {
 // (n_heads, batch); `kv_append_batch` and the decode attention take slot
 // vectors), and `decode_step_batch` is gated by
 // `batched_slots_match_single_slot_runs`. So this is a seam, not a rewrite.
+mod bi_q;
 mod chunked;
+mod gdn_in;
+mod gdn_runs;
+mod hc;
+mod moe_layer;
 mod moe_q8;
 mod mtp;
 mod multimodal;
 mod ple;
+mod ple_layer;
 mod probes;
 mod qsa;
 mod sample;

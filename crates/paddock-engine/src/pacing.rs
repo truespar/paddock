@@ -366,10 +366,17 @@ impl TickPacer {
         self.knee.observe(full, rows, wall.as_secs_f64() * 1e3);
     }
 
-    /// Whether a tick against `full_rows` with this queue is a knee tick.
+    /// Whether a tick against `full_rows` with this queue is a knee tick:
+    /// a few streams wait on ONE ingest. With several prompts queued every
+    /// one of them pays the trimmed share's extra weight streams while the
+    /// streams gain the same - a burst of eight 8K prompts beside its own
+    /// first few streams lost ~17% of its prefill rate to the knee (Qwen4 on
+    /// GB10, 8.3K x 8: each prompt three ticks instead of two) - so a queue
+    /// takes full ticks.
     pub fn knee_tick(waiting: usize, full_rows: usize, queue: &PrefillQueue) -> bool {
         (1..=KNEE_STREAMS).contains(&waiting)
             && full_rows > ROW_ALIGN
+            && queue.len() == 1
             && queue.first().is_some_and(|&(_, _, rem)| rem >= full_rows)
     }
 
@@ -886,6 +893,9 @@ pub(crate) mod tests {
         // a remainder the tick would not fill is not a knee tick
         let tail = p.plan(1, 6, 1024, &[(0, 0, 700)]);
         assert!(tail.is_none_or(|t| !t.knee), "{tail:?}");
+        // nor is a queue: every prompt in it would pay the trimmed share
+        let burst = p.plan(1, 6, 1024, &[(0, 0, 50_000), (1, 0, 50_000)]);
+        assert!(burst.is_none_or(|t| !t.knee), "{burst:?}");
     }
 
     /// Deep, the knee and the depth pacing both apply: the tick takes the

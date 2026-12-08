@@ -7,28 +7,46 @@
 //! (Sarathi-Serve's stall-free batching; one weight stream per tick, which on
 //! a 512-routed-expert model is most of a tick's cost).
 //!
-//! The walk is the prefill wave's (`Phase::PrefillRuns`): every row-parallel
-//! op runs once over all rows. The decode rows lead - one token each for
-//! distinct slots, at their own positions - and `walk_lead` routes their
-//! three carried-state ops (GDN conv step, GDN recurrence, PLE ring step)
-//! and their attention to the batched DECODE entries, one launch for all of
-//! them and the class a decode tick runs; the prompt spans behind them keep
-//! the per-run arms, continuing each prompt's carried state from its cursor
-//! (the `row0` arms a prefix-cache resume already uses). The head gives one
-//! row per run, so decode logits sit at rows `[0, nd)`.
+//! The decode rows (one token each for distinct slots, at their own
+//! positions) run as their OWN decode tick - the batched decode walk, its
+//! captured graph and all - and the prompt spans then walk alone: the
+//! single-slot walk for one span, else the prefill wave's
+//! (`Phase::PrefillRuns`, each span a run continuing its prompt's carried
+//! state from its cursor, the `row0` arms a prefix-cache resume uses). So a
+//! stream's tokens are the decode tick's bits whether or not a prompt is
+//! being admitted beside it, and the prompt rows walk as on an idle tick
+//! (their hc state in f16). The price is the band's weights streaming a
+//! second time - one decode tick per mixed tick. In ONE walk (the decode
+//! rows leading, `walk_lead` sending their carried-state ops and attention
+//! to the decode entries; `PADDOCK_Q4X_BAND_FUSED=1`) the band's dense and
+//! MoE planes ran at the walk's width, another arithmetic class: up to ~3
+//! logits off the tick, and a rider's greedy stream parted from its own at a
+//! near-tie. Either way decode logits sit at `d_out` rows `[0, nd)`, then one
+//! row per span.
 //!
-//! Span geometry: FIFO over the queue under the tick's row budget. A span
-//! stops at its prompt's next checkpoint cut (`prefix::ckpt_cuts`, the last
-//! two page boundaries) so the carried state can be snapshotted there - the
-//! same chunk geometry the wave and the single-slot walks leave, which is
-//! what makes a later resume bit-identical to the cold run - and the next
-//! prompt takes the rows it leaves. A tick with no decode rows and one span
-//! is the single-slot walk (captured, fork-enabled, the fastest prefill
-//! shape), and when that span finishes its prompt the cuts inside it are
-//! taken IN the walk (`walk_cuts`), exactly as `prefill_from` does: an idle
-//! server's lone prompt runs the walk it always did. That walk starts where
-//! an exact re-send can start it again (`walk_origin`): the resume point, or
-//! a checkpoint filed at the walk boundary it starts on.
+//! Span geometry: FIFO over the queue under the tick's row budget, a span
+//! never crossing an absolute multiple of `walk_rows` (the single-slot walk
+//! splits there too). A span that starts on a page boundary takes its
+//! prompt's checkpoint cuts (`prefix::ckpt_cuts`: the last two page
+//! boundaries and the back-off one) IN the walk (`walk_cuts`): alone, the
+//! single-slot walk exactly as `prefill_from` takes them - an idle server's
+//! lone prompt runs the walk it always did, from where an exact re-send can
+//! start it again (`walk_origin`: the resume point, or a checkpoint filed at
+//! the walk boundary it starts on) - and beside other spans, a runs walk
+//! whose GDN layers walk each run on the single-sequence lane (gdn_runs.rs),
+//! while staging blobs last. No walk of one prompt repeats a packed walk, so
+//! a packed walk's cuts attach as resume points of their own. A span that
+//! cannot take its cuts inside stops at the next one, so the carried state
+//! can be snapshotted there.
+//!
+//! Which prompts share a walk: a head that finishes in it shares it only
+//! with prompts that finish in it too - a burst of short prompts streams its
+//! first tokens after one walk instead of one walk each - since another
+//! prompt's rows would hold the head's first token back a whole walk for no
+//! first token of their own; a head whose rest crosses a walk boundary walks
+//! to its end alone first (`head_finishes_alone`). A head that does not
+//! finish takes the walk to its boundary and the prompts behind it take the
+//! rows it leaves.
 //!
 //! The row budget comes from the scheduler, which is also where the
 //! long-context tick pacer (crate::pacing) sizes it; `prefill_queue` and
@@ -37,6 +55,16 @@
 use super::{Phase, Qwen4ExpGpu, Run};
 use crate::gpu_model::gpt_oss::GpuModelError;
 use crate::gpu_model::prefix_cache::BLOCK_TOKENS;
+
+/// Fewest rows a second prompt's span brings into a walk on a pack without
+/// the runs walk's own GDN lane (see `mixed_walk_rest`).
+const RUNS_MIN_ROWS: usize = 1024;
+
+/// A tick's fixed cost in prompt rows: the walk's weight stream, the decode
+/// tick beside it and the host's share, over a prompt row's own cost - about
+/// 0.2 s against 0.19 ms a row for Qwen4-35B-A3B Q8_0 on GB10. Sizes the
+/// walks a burst of short prompts finishes in (`finisher_rows`).
+const TICK_FIXED_ROWS: usize = 1024;
 
 /// One prompt queued for chunked prefill.
 pub(super) struct ChunkedPrefill {
@@ -60,6 +88,8 @@ pub(super) struct Span {
     finishes: bool,
     /// its end is a checkpoint cut (snapshot there)
     at_cut: bool,
+    /// it takes the cuts strictly inside it IN the walk (`span_end`)
+    inwalk: bool,
 }
 
 /// A walked mixed tick, between the walk and its commit: `d_out` rows
@@ -68,8 +98,15 @@ pub(super) struct Span {
 pub(super) struct MixedWalk {
     pub nd: usize,
     spans: Vec<Span>,
-    /// in-walk checkpoints reserved for a single-slot finishing span
-    reserved: Vec<(usize, u32)>,
+    /// in-walk checkpoints the walk wrote: (slot, cut, checkpoint index)
+    reserved: Vec<(usize, usize, u32)>,
+    /// several spans shared the walk: their cuts attach as a packed walk's
+    /// (`PrefixCache::attach_shared`), not as a walk a re-send repeats
+    packed: bool,
+    /// prompts this tick finished in a walk of their own ahead of the mixed
+    /// one (`head_through_cuts`), already committed: (slot, last logits,
+    /// prompt rows)
+    pub early: Vec<(usize, Vec<f32>, usize)>,
 }
 
 impl MixedWalk {
@@ -187,44 +224,94 @@ impl Qwen4ExpGpu {
     /// the wave and the single-slot walk always did.
     pub(super) fn prefill_tick_cap_impl(&self, decode_rows: usize) -> usize {
         // a walk carries at most walk_rows rows (the scratch's size); with
-        // a context longer than that, the riderless tick walks it in pieces
-        let room = self.walk_rows.saturating_sub(decode_rows);
+        // a context longer than that, the riderless tick walks it in pieces.
+        // The decode rows take walk rows only when they ride IN the walk -
+        // apart (the default), the prompt keeps the whole walk; taking theirs
+        // stopped every span a few rows short of its walk boundary, and the
+        // stub then made the next tick a runs walk
+        let band_rows = if super::super::mixed_band_fused() {
+            decode_rows
+        } else {
+            0
+        };
+        let room = self.walk_rows.saturating_sub(band_rows);
         if decode_rows == 0 {
             room
         } else {
-            room.min(super::super::chunk_rows())
+            room.min(super::super::chunk_rows(self.cfg.qwen4, self.walk_rows))
         }
     }
 
-    /// Where `slot`'s span may end this tick: at most `room` rows past its
-    /// cursor, and never past its next checkpoint cut - unless `inwalk`, when
-    /// a span that FINISHES the prompt takes the cuts inside itself. Only
-    /// from a page boundary: the walk's start is where a re-send starts it
-    /// again (`walk_origin`), which takes a checkpoint there; a cursor that
-    /// budgeted ticks beside decode rows left mid-page stops at the cuts.
-    fn span_end(&self, qi: usize, room: usize, inwalk: bool) -> (usize, bool) {
+    /// Which in-walk cuts this tick's walk can take: (a single-span walk's,
+    /// a runs walk's). Both need the cache and the recurrence lane that
+    /// stops at a cut row (`prefill_from`'s condition), with the decode rows
+    /// walking apart; a runs walk also needs its own GDN lane (slots 1077 /
+    /// 1078, gdn_runs.rs).
+    fn inwalk_caps(&self, nd: usize) -> (bool, bool) {
+        let one = self.prefix.is_some()
+            && super::super::inwalk_ckpt_enabled()
+            && self.exec.has_gated_delta_recurrent_pn()
+            && super::super::gdn_pn_enabled()
+            && (nd == 0 || !super::super::mixed_band_fused());
+        (one, one && super::gdn_runs::cuts_ok(&self.exec, &self.cfg))
+    }
+
+    /// Where `slot`'s span may end this tick, and whether it takes its cuts
+    /// in the walk: at most `room` rows past its cursor, never across an
+    /// absolute multiple of `walk_rows` (the single-slot walk splits there,
+    /// so both walk a long prompt in the same pieces), and - unless `inwalk`
+    /// lets it take the cuts strictly inside it in the walk (from a page
+    /// boundary, at most `blobs` of them: where a re-send starts the walk
+    /// again, `walk_origin`) - never past its next checkpoint cut. With the
+    /// cache on, a span the room ends early ends on a page boundary, so the
+    /// span after it can take its cuts in the walk too. Returns (end, the end
+    /// is a cut, cuts taken inside).
+    fn span_end(&self, qi: usize, room: usize, inwalk: bool, blobs: usize) -> (usize, bool, usize) {
         let c = &self.chunked[qi];
         let len = c.tokens.len();
-        let inwalk = inwalk && c.cursor.is_multiple_of(BLOCK_TOKENS);
-        // and never across an absolute multiple of walk_rows: the single-slot
-        // walk splits there, so both walk a long prompt in the same pieces
         let bound = (c.cursor / self.walk_rows + 1) * self.walk_rows;
-        let to = (c.cursor + room).min(len).min(bound);
-        if inwalk && to == len {
-            return (to, false);
+        let mut to = (c.cursor + room).min(len).min(bound);
+        if self.prefix.is_some() && to < len && to < bound {
+            let paged = to / BLOCK_TOKENS * BLOCK_TOKENS;
+            if paged > c.cursor {
+                to = paged;
+            }
         }
-        let cut = if self.prefix.is_some() {
+        let cuts: Vec<usize> = if self.prefix.is_some() {
             super::super::prefix::ckpt_cuts(len)
                 .into_iter()
                 .filter(|&x| x > c.cursor && x < len)
-                .min()
+                .collect()
         } else {
-            None
+            Vec::new()
         };
-        match cut {
-            Some(ct) if ct <= to => (ct, true),
-            _ => (to, false),
+        let inside = cuts.iter().filter(|&&x| x < to).count();
+        if inwalk && c.cursor.is_multiple_of(BLOCK_TOKENS) && inside <= blobs {
+            return (to, cuts.contains(&to), inside);
         }
+        match cuts.iter().copied().min() {
+            Some(ct) if ct <= to => (ct, true, 0),
+            _ => (to, false, 0),
+        }
+    }
+
+    /// Reserve a checkpoint for each of the `qi`th prompt's cuts strictly
+    /// inside `(from, to)`: (cut, index), ascending. A cut the pool has no
+    /// room for is not taken.
+    fn reserve_cuts(&mut self, qi: usize, from: usize, to: usize) -> Vec<(usize, u32)> {
+        let len = self.chunked[qi].tokens.len();
+        let mut out = Vec::new();
+        if let Some(pc) = self.prefix.as_mut() {
+            for c in super::super::prefix::ckpt_cuts(len) {
+                if c > from
+                    && c < to
+                    && let Some(idx) = pc.reserve_ckpt(&mut self.pages)
+                {
+                    out.push((c, idx));
+                }
+            }
+        }
+        out
     }
 
     /// Walk one mixed tick: `decodes` (slot, token, position) plus up to
@@ -264,15 +351,123 @@ impl Qwen4ExpGpu {
                 )));
             }
         }
-        let room = budget.min(self.prefill_tick_cap_impl(nd));
-        // a lone prompt on an idle tick walks alone, and may take its cuts in
-        // the walk; a burst walks together (the wave)
-        let inwalk = nd == 0
-            && self.chunked.len() == 1
-            && self.prefix.is_some()
-            && super::super::inwalk_ckpt_enabled()
-            && self.exec.has_gated_delta_recurrent_pn()
-            && super::super::gdn_pn_enabled();
+        let mut room = budget.min(self.prefill_tick_cap_impl(nd));
+        // the queue's head finishing inside this tick walks alone first when
+        // the runs walk would stop it short (see `head_finishes_alone`)
+        let mut early = Vec::new();
+        if self.head_finishes_alone(nd, room) {
+            let (slot, logits, _) = self.finish_head_alone()?;
+            early.push((slot, logits, self.pos[slot]));
+            // and the tick ends there: its first token streams now, not
+            // after a runs walk of the prompts behind it (or their own lone
+            // walks - a burst of short prompts each finishing alone in one
+            // tick all streamed at its end) - the riders take their decode
+            // rows (a decode tick), the queue its rows next tick
+            room = 0;
+        }
+        let mut w = self.mixed_walk_rest(decodes, room)?;
+        w.early = early;
+        Ok(w)
+    }
+
+    /// Whether the queue's head can finish inside this tick's `room` but not
+    /// in the tick's walk: its rest crosses an absolute multiple of
+    /// `walk_rows` (where its span ends), or - on a pack whose runs walk
+    /// takes no cuts in the walk - a checkpoint cut (each would end the span:
+    /// a prompt's tail cuts cost it a tick each, ~1.3 s of 1024-row ticks
+    /// before its first token). Alone, `walk_bounded` takes the cuts inside
+    /// its walks and splits at the multiples exactly as the single-slot lane
+    /// does, so the head's first token streams this tick for one or two more
+    /// weight streams. Not for a lone prompt on an idle tick, whose own walk
+    /// already takes its cuts.
+    fn head_finishes_alone(&self, nd: usize, room: usize) -> bool {
+        if nd == 0 && self.chunked.len() <= 1 {
+            return false;
+        }
+        // in-walk cuts ride the pn recurrence (prefill_from's condition)
+        if self.prefix.is_some()
+            && !(super::super::inwalk_ckpt_enabled()
+                && self.exec.has_gated_delta_recurrent_pn()
+                && super::super::gdn_pn_enabled())
+        {
+            return false;
+        }
+        let Some(c) = self.chunked.first() else {
+            return false;
+        };
+        let len = c.tokens.len();
+        // from a page boundary: where a re-send starts the walk again
+        if !c.cursor.is_multiple_of(BLOCK_TOKENS) || len - c.cursor > room {
+            return false;
+        }
+        let crosses_cut = self.prefix.is_some()
+            && !self.inwalk_caps(nd).1
+            && super::super::prefix::ckpt_cuts(len)
+                .iter()
+                .any(|&ct| ct > c.cursor && ct < len);
+        crosses_cut || c.cursor / self.walk_rows != (len - 1) / self.walk_rows
+    }
+
+    /// Walk the queue's head to its end alone (`walk_bounded`, the cuts taken
+    /// in its walks) and retire it: (slot, last logits, rows walked).
+    fn finish_head_alone(&mut self) -> Result<(usize, Vec<f32>, usize), GpuModelError> {
+        let (slot, from) = (self.chunked[0].slot, self.chunked[0].cursor);
+        self.ensure_pictures(slot, from)?;
+        let ids = std::mem::take(&mut self.chunked[0].tokens);
+        let n = ids.len();
+        let mut reserved: Vec<(usize, u32)> = Vec::new();
+        if let Some(pc) = self.prefix.as_mut() {
+            for c in super::super::prefix::ckpt_cuts(n) {
+                if c > from
+                    && c < n
+                    && let Some(idx) = pc.reserve_ckpt(&mut self.pages)
+                {
+                    reserved.push((c, idx));
+                }
+            }
+        }
+        let walked = self.walk_bounded(slot, &ids, from, n, &mut reserved);
+        let res = match walked {
+            Ok(logits) => (|| {
+                self.pos[slot] = n;
+                self.prefix_publish(slot, &ids, n, false)?;
+                self.attach_cuts(slot, &ids, &reserved);
+                self.reply_track_admit(slot);
+                self.drop_pictures(slot);
+                Ok::<_, GpuModelError>(logits)
+            })(),
+            Err(e) => {
+                self.recycle_reserved(&reserved);
+                Err(e)
+            }
+        };
+        self.chunked[0].tokens = ids;
+        let logits = res?;
+        self.chunked[0].cursor = n;
+        self.chunked.retain(|c| c.cursor < c.tokens.len());
+        self.mtp_flush()?;
+        Ok((slot, logits, n - from))
+    }
+
+    /// [`Self::mixed_walk`] after its early finishers: the decode rows and up
+    /// to `room` prompt rows, FIFO.
+    ///
+    /// A head that finishes here shares its walk only with prompts that
+    /// finish in it too (a burst of short prompts in one walk, each taking
+    /// its cuts inside it): another prompt's rows would hold the head's first
+    /// token back a walk's time for no first token of their own. A head that
+    /// does not finish takes the walk up to its boundary, and the rows it
+    /// leaves go to the prompts behind it.
+    fn mixed_walk_rest(
+        &mut self,
+        decodes: &[(usize, u32, u32)],
+        room: usize,
+    ) -> Result<MixedWalk, GpuModelError> {
+        let nd = decodes.len();
+        let (one, many) = self.inwalk_caps(nd);
+        let mut blobs = self.prefix.as_ref().map_or(0, |p| p.stage_blobs());
+        // rows a finishing head's walk packs at most (`finisher_rows`)
+        let mut finisher_rows: Option<usize> = None;
         let mut spans: Vec<Span> = Vec::new();
         let mut off = nd;
         let mut left = room;
@@ -280,8 +475,32 @@ impl Qwen4ExpGpu {
             if left == 0 {
                 break;
             }
-            let (to, at_cut) = self.span_end(qi, left, inwalk);
+            // without the runs walk's own GDN lane a second span made the
+            // walk a runs walk whose per-run GDN arms ran ~15% slower over
+            // the same rows (4095 rows: 986 vs 860 ms on GB10) and took no
+            // cuts inside: a sliver of the next prompt walks in its own
+            // ticks, and a head taking its cuts inside walks alone
+            if let Some(h) = spans.first()
+                && !many
+                && (h.inwalk || left < RUNS_MIN_ROWS)
+            {
+                break;
+            }
+            let may = if spans.is_empty() { one } else { many };
+            let (to, at_cut, inside) = self.span_end(qi, left, may, blobs);
             let c = &self.chunked[qi];
+            let finishes = to == c.tokens.len();
+            if let Some(h) = spans.first().filter(|h| h.finishes) {
+                if !finishes {
+                    break;
+                }
+                if finisher_rows.is_none() {
+                    finisher_rows = Some(self.finisher_rows(h.to - h.from));
+                }
+                if room - left + (to - c.cursor) > finisher_rows.unwrap_or(usize::MAX) {
+                    break;
+                }
+            }
             let len = to - c.cursor;
             spans.push(Span {
                 slot: c.slot,
@@ -289,17 +508,32 @@ impl Qwen4ExpGpu {
                 to,
                 off,
                 out_row: nd + spans.len(),
-                finishes: to == c.tokens.len(),
+                finishes,
                 at_cut,
+                inwalk: inside > 0,
             });
+            blobs -= inside;
             off += len;
             left -= len;
-            // a span that ran out of budget ends the tick's prompt rows; one
-            // that stopped at a cut or finished leaves the rest to the next
-            if !at_cut && to < c.tokens.len() {
-                break;
-            }
+            // a span that ran out of budget ends the tick's prompt rows (the
+            // loop's head check); one that stopped at a cut, at a walk_rows
+            // multiple or at its end leaves the rest to the next prompt - a
+            // stop at a multiple used to end the tick's prompt rows too, and
+            // an 8K prompt's 144 rows up to it walked alone as a whole tick
         }
+        // a queued picture prompt's tower runs ahead of its first span
+        for s in &spans {
+            self.ensure_pictures(s.slot, s.from)?;
+        }
+        tracing::debug!(
+            nd,
+            room,
+            spans = ?spans
+                .iter()
+                .map(|s| (s.slot, s.from, s.to, s.finishes, s.inwalk))
+                .collect::<Vec<_>>(),
+            "qwen4exp mixed tick"
+        );
         if spans.is_empty() {
             // no prompt rows this tick (the scheduler can park finished
             // prompts in its chunking set a tick longer): the decode tick,
@@ -312,12 +546,101 @@ impl Qwen4ExpGpu {
                 nd,
                 spans,
                 reserved: Vec::new(),
+                packed: false,
+                early: Vec::new(),
             });
         }
         if nd == 0 && spans.len() == 1 {
-            return self.mixed_walk_single(spans[0], inwalk);
+            return self.mixed_walk_single(spans[0]);
         }
+        if nd > 0 && !super::super::mixed_band_fused() {
+            return self.mixed_walk_band_apart(decodes, spans);
+        }
+        self.mixed_walk_runs(decodes, spans, off)
+    }
 
+    /// The decode rows as their own decode tick (exactly what this tick runs
+    /// without an admission beside it), their logits parked in `d_band`;
+    /// then the spans' walk; then `d_out` laid out as one walk leaves it -
+    /// decode rows, one row per span.
+    fn mixed_walk_band_apart(
+        &mut self,
+        decodes: &[(usize, u32, u32)],
+        mut spans: Vec<Span>,
+    ) -> Result<MixedWalk, GpuModelError> {
+        let (nd, ns, vocab) = (decodes.len(), spans.len(), self.cfg.vocab);
+        let rows: Vec<(usize, u32)> = decodes.iter().map(|&(s, t, _)| (s, t)).collect();
+        // positions advance here; a failure in the spans' walk below fails
+        // the tick's every slot (the service's mixed-tick error path)
+        let t0 = std::time::Instant::now();
+        self.decode_batch_walk(&rows)?;
+        tracing::debug!(
+            nd,
+            ms = t0.elapsed().as_secs_f64() * 1e3,
+            "qwen4exp mixed band"
+        );
+        self.exec
+            .copy_region(&self.sc.d_out, 0, &mut self.sc.d_band, 0, nd * vocab)?;
+        for s in &mut spans {
+            s.off -= nd;
+            s.out_row -= nd;
+        }
+        let mut w = if ns == 1 {
+            self.mixed_walk_single(spans[0])?
+        } else {
+            let rows = spans.iter().map(|s| s.to - s.from).sum();
+            self.mixed_walk_runs(&[], spans, rows)?
+        };
+        // [band | spans] through d_band and back: the spans' rows land after
+        // the band's, as the readers (`finishers`, the samplers) expect
+        self.exec.copy_region(
+            &self.sc.d_out,
+            0,
+            &mut self.sc.d_band,
+            nd * vocab,
+            ns * vocab,
+        )?;
+        self.exec
+            .copy_region(&self.sc.d_band, 0, &mut self.sc.d_out, 0, (nd + ns) * vocab)?;
+        for s in &mut w.spans {
+            s.out_row += nd;
+        }
+        w.nd = nd;
+        Ok(w)
+    }
+
+    /// The runs walk over `rows` rows: `decodes` first (length-1 runs at
+    /// their slots' positions), then the prompt spans at their offsets; the
+    /// spans that take their cuts inside the walk write them into staging
+    /// blobs (walk rows, `gdn_runs::stage_cuts`), committed into their
+    /// checkpoints' pages right after the walk.
+    fn mixed_walk_runs(
+        &mut self,
+        decodes: &[(usize, u32, u32)],
+        spans: Vec<Span>,
+        off: usize,
+    ) -> Result<MixedWalk, GpuModelError> {
+        let nd = decodes.len();
+        let mut reserved: Vec<(usize, usize, u32)> = Vec::new();
+        for s in spans.iter().filter(|s| s.inwalk) {
+            let qi = self.queue_index(s.slot);
+            for (c, idx) in self.reserve_cuts(qi, s.from, s.to) {
+                reserved.push((s.slot, c, idx));
+            }
+        }
+        // each cut at its walk row, into its staging blob (blob order)
+        self.walk_cuts = reserved
+            .iter()
+            .enumerate()
+            .map(|(blob, &(slot, c, _))| {
+                let s = spans
+                    .iter()
+                    .find(|s| s.slot == slot)
+                    .expect("span of the cut");
+                (s.off + (c - s.from), blob as u32)
+            })
+            .collect();
+        self.walk_ckpts = reserved.iter().map(|&(_, _, idx)| idx).collect();
         // the runs walk: decode rows first (length-1 runs at their slots'
         // positions), then the prompt spans
         let mut runs: Vec<Run> = Vec::with_capacity(nd + spans.len());
@@ -340,43 +663,51 @@ impl Qwen4ExpGpu {
                 len: s.to - s.from,
                 row0: s.from,
             });
-            let c = self
-                .chunked
-                .iter()
-                .find(|c| c.slot == s.slot)
-                .expect("span of a queued prompt");
+            let c = &self.chunked[self.queue_index(s.slot)];
             ids.extend_from_slice(&c.tokens[s.from..s.to]);
         }
         let rows = off;
-        let walked = self.stage_inputs_runs_ids(&ids, &runs, nd).and_then(|_| {
-            self.cur_slots = runs
-                .iter()
-                .flat_map(|r| std::iter::repeat_n(r.slot, r.len))
-                .collect();
-            self.walk_qsa = self.qsa_for_runs(&runs);
-            self.cur_runs = runs;
-            self.walk_lead = nd;
-            // each span's picture rows, at its offset
-            self.walk_splice = spans
-                .iter()
-                .flat_map(|s| {
-                    let mut sp =
-                        super::multimodal::splices(self.mm[s.slot].as_deref(), s.from, s.to);
-                    sp.iter_mut().for_each(|x| x.dst += s.off);
-                    sp
-                })
-                .collect();
-            let w = self.device_walk(rows, Phase::PrefillRuns);
-            self.walk_splice.clear();
-            self.walk_lead = 0;
-            self.cur_runs.clear();
-            w
-        });
+        let walked = self
+            .stage_inputs_runs_ids(&ids, &runs, nd)
+            .and_then(|_| {
+                if self.walk_cuts.is_empty() {
+                    return Ok(());
+                }
+                super::gdn_runs::stage_cuts(&self.exec, &mut self.sc, &runs[nd..], &self.walk_cuts)
+            })
+            .and_then(|_| {
+                self.cur_slots = runs
+                    .iter()
+                    .flat_map(|r| std::iter::repeat_n(r.slot, r.len))
+                    .collect();
+                self.walk_qsa = self.qsa_for_runs(&runs);
+                self.cur_runs = runs;
+                self.walk_lead = nd;
+                // each span's picture rows, at its offset
+                self.walk_splice = spans
+                    .iter()
+                    .flat_map(|s| {
+                        let mut sp =
+                            super::multimodal::splices(self.mm[s.slot].as_deref(), s.from, s.to);
+                        sp.iter_mut().for_each(|x| x.dst += s.off);
+                        sp
+                    })
+                    .collect();
+                let w = self.device_walk(rows, Phase::PrefillRuns);
+                self.walk_splice.clear();
+                self.walk_lead = 0;
+                self.cur_runs.clear();
+                w
+            });
+        self.walk_cuts.clear();
+        let walked = walked.and_then(|()| self.commit_walk_cuts());
         if let Err(e) = walked {
             // put the streams back: no position moved
             for &(sl, _, _) in decodes {
                 self.stream[sl].pop();
             }
+            self.walk_ckpts.clear();
+            self.recycle_reserved(&reserved.iter().map(|&(_, c, i)| (c, i)).collect::<Vec<_>>());
             return Err(e);
         }
         let rows_dec: Vec<(usize, u32)> = decodes.iter().map(|&(s, t, _)| (s, t)).collect();
@@ -390,36 +721,91 @@ impl Qwen4ExpGpu {
         Ok(MixedWalk {
             nd,
             spans,
-            reserved: Vec::new(),
+            reserved,
+            packed: true,
+            early: Vec::new(),
         })
     }
 
-    /// The single-slot walk (`Phase::Prefill`) over one span, continuing the
-    /// slot's carried state from the span's first row; a finishing span
-    /// takes its prompt's cuts in the walk when `inwalk`.
-    fn mixed_walk_single(&mut self, s: Span, inwalk: bool) -> Result<MixedWalk, GpuModelError> {
-        let qi = self
-            .chunked
-            .iter()
-            .position(|c| c.slot == s.slot)
-            .expect("span of a queued prompt");
-        let len = self.chunked[qi].tokens.len();
-        let mut reserved: Vec<(usize, u32)> = Vec::new();
-        // span_end's test: a span took its cuts inside only from a page
-        let inwalk = inwalk && s.from.is_multiple_of(BLOCK_TOKENS);
-        if inwalk
-            && s.finishes
-            && let Some(pc) = self.prefix.as_mut()
-        {
-            for c in super::super::prefix::ckpt_cuts(len) {
-                if c > s.from
-                    && c < len
-                    && let Some(idx) = pc.reserve_ckpt(&mut self.pages)
-                {
-                    reserved.push((c, idx));
-                }
-            }
+    /// Gather the next tick's PLE rows while this tick's walk runs - the
+    /// host waits on it next (`ple_prefetch`). The guess is the next tick's
+    /// likeliest walk: the head's next span alone and to its walk boundary,
+    /// from where this tick leaves it, or the first prompt this tick did not
+    /// touch when every span here finishes. A wrong guess costs host time
+    /// the wait holds anyway; the walk then gathers its own rows.
+    pub(super) fn prefetch_next_walk(&mut self, w: &MixedWalk) {
+        if paddock_models::dev_var_os!("PADDOCK_Q4X_NO_PLE_PREFETCH").is_some() {
+            return;
         }
+        let next = w
+            .spans
+            .iter()
+            .find(|s| !s.finishes)
+            .map(|s| (s.slot, s.to))
+            .or_else(|| {
+                self.chunked
+                    .iter()
+                    .find(|c| !w.spans.iter().any(|s| s.slot == c.slot))
+                    .map(|c| (c.slot, c.cursor))
+            });
+        let Some((slot, from)) = next else {
+            return;
+        };
+        let Some(c) = self.chunked.iter().find(|c| c.slot == slot) else {
+            return;
+        };
+        let bound = (from / self.walk_rows + 1) * self.walk_rows;
+        let to = (from + self.walk_rows).min(c.tokens.len()).min(bound);
+        if to > from
+            && let Err(e) = self.ple_prefetch(&[(slot, 2 + from, to - from)])
+        {
+            tracing::debug!("qwen4exp PLE prefetch: {e}");
+        }
+    }
+
+    /// Rows the walk a finishing head of `head` rows shares with the
+    /// prompts behind it that finish in it too. Every prompt in it streams
+    /// its first token when the walk ends, so a bigger walk saves the tick's
+    /// fixed cost once for each prompt behind it and holds its own prompts
+    /// back by its rows. With equal prompts and a fixed cost of D rows a walk,
+    /// the walks minimizing the summed first-token times shrink by about D
+    /// rows each down to one prompt (batch sizing on a single machine with a
+    /// setup cost), so a queue of Q finisher rows takes a first walk of about
+    /// sqrt(2 Q D): seven 870-row prompts walk as four, two and one, three as
+    /// two and one - every one of them in a walk of its own, or all three in
+    /// one, left the mean first-token time higher.
+    fn finisher_rows(&self, head: usize) -> usize {
+        let mut q = 0;
+        for c in &self.chunked {
+            let left = c.tokens.len() - c.cursor;
+            if left > self.walk_rows {
+                break;
+            }
+            q += left;
+        }
+        let first = ((2 * q.max(head) * TICK_FIXED_ROWS) as f64).sqrt() as usize;
+        first.max(head)
+    }
+
+    /// The queue index of `slot`'s prompt.
+    fn queue_index(&self, slot: usize) -> usize {
+        self.chunked
+            .iter()
+            .position(|c| c.slot == slot)
+            .expect("span of a queued prompt")
+    }
+
+    /// The single-slot walk (`Phase::Prefill`) over one span, continuing the
+    /// slot's carried state from the span's first row; a span that takes its
+    /// cuts inside (`span_end`) writes them in the walk, from where an exact
+    /// re-send can start the walk again (`walk_origin`).
+    fn mixed_walk_single(&mut self, s: Span) -> Result<MixedWalk, GpuModelError> {
+        let qi = self.queue_index(s.slot);
+        let reserved = if s.inwalk {
+            self.reserve_cuts(qi, s.from, s.to)
+        } else {
+            Vec::new()
+        };
         // each cut into its staging blob, committed into its checkpoint's
         // pages right after the walk
         self.walk_cuts = reserved
@@ -450,7 +836,9 @@ impl Qwen4ExpGpu {
                 out_row: 0,
                 ..s
             }],
-            reserved,
+            reserved: reserved.iter().map(|&(c, i)| (s.slot, c, i)).collect(),
+            packed: false,
+            early: Vec::new(),
         })
     }
 
@@ -460,22 +848,33 @@ impl Qwen4ExpGpu {
     /// drafter's stash (its head passes reuse the walk's scratch).
     pub(super) fn mixed_commit(&mut self, w: MixedWalk) -> Result<(), GpuModelError> {
         for s in &w.spans {
-            let qi = self
-                .chunked
+            let qi = self.queue_index(s.slot);
+            let mine: Vec<(usize, u32)> = w
+                .reserved
                 .iter()
-                .position(|c| c.slot == s.slot)
-                .expect("span of a queued prompt");
+                .filter(|r| r.0 == s.slot)
+                .map(|&(_, c, i)| (c, i))
+                .collect();
             let ids = std::mem::take(&mut self.chunked[qi].tokens);
             let res = (|| {
                 self.mtp_seed(s.slot, s.off, s.from, s.to, &ids)?;
                 self.pos[s.slot] = s.to;
                 if s.finishes {
                     self.prefix_publish(s.slot, &ids, s.to, false)?;
-                    self.attach_cuts(s.slot, &ids, &w.reserved);
-                    self.reply_track_admit(s.slot);
-                    self.drop_pictures(s.slot);
                 } else if s.at_cut {
                     self.prefix_cut(s.slot, &ids, s.to)?;
+                } else if !mine.is_empty() {
+                    // the pages up to the span's end, under its cuts
+                    self.prefix_publish(s.slot, &ids, s.to, false)?;
+                }
+                if w.packed {
+                    self.attach_packed_cuts(s.slot, &ids, &mine);
+                } else {
+                    self.attach_cuts(s.slot, &ids, &mine);
+                }
+                if s.finishes {
+                    self.reply_track_admit(s.slot);
+                    self.drop_pictures(s.slot);
                 }
                 Ok::<(), GpuModelError>(())
             })();
@@ -485,5 +884,17 @@ impl Qwen4ExpGpu {
         }
         self.chunked.retain(|c| c.cursor < c.tokens.len());
         self.mtp_flush()
+    }
+
+    /// [`Self::attach_cuts`] for a walk that packed several prompts: no
+    /// walk of the prompt alone repeats it, so its cuts attach as resume
+    /// points of their own (`PrefixCache::attach_shared`).
+    fn attach_packed_cuts(&mut self, slot: usize, ids: &[u32], reserved: &[(usize, u32)]) {
+        let ids = super::multimodal::keyed(self.mm[slot].as_deref(), ids);
+        if let Some(pc) = self.prefix.as_mut() {
+            for &(c, idx) in reserved {
+                pc.attach_shared(&ids, c, idx, &mut self.pages);
+            }
+        }
     }
 }
