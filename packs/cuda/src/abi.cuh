@@ -4825,6 +4825,33 @@ struct KernelTableV1 {
     int (*q8_0_gemv_dp4a_sk)(const void*, const void*, const void*, const void*, const void*,
                              const void*, void*, void*, void*, void*, uint32_t, uint32_t,
                              uint32_t, uint32_t, uint32_t, void*);
+    // 1082 the Q8_0 pipe GEMM over a joint [a | b] per-pair projection, landing split
+    int (*q8_0_gemm_mmq_pipe_2seg)(const void*, const void*, const void*, void*, void*, uint32_t,
+                                   uint32_t, uint32_t, uint32_t, void*);
+    // 1083 slot 1071 that also lands the output's mmq rows (the block input quantized)
+    int (*q8_0_gemm_mmq_pipe_hcmix_rn_h16_biq)(const void*, const void*, const void*, const void*,
+                                               const void*, void*, void*, uint32_t, uint32_t,
+                                               uint32_t, void*);
+    // 1084 slot 631 with the SwiGLU output quantized against calibrated per-expert globals
+    int (*nvf4_moe_gu_swiglu_bs_gs)(const void*, const void*, const void*, const void*,
+                                    const void*, const void*, const void*, const void*,
+                                    const void*, const void*, void*, void*, uint32_t, uint32_t,
+                                    uint32_t, const void*, void*);
+    // 1085 relu^2 up of the prefill tile over sorted 64-token blocks (tiled or row-major planes)
+    int (*nvf4_pf_moe_r2)(const void*, const void*, const void*, const void*, const void*,
+                          const void*, const void*, uint32_t, void*, uint32_t, uint32_t,
+                          uint32_t, uint32_t, uint32_t, uint32_t, void*);
+    // 1086 slot 923 with a partial stride, first slot, act column and optional weights
+    int (*nvf4_pf_moe_dn_np)(const void*, const void*, const void*, const void*, const void*,
+                             const void*, const void*, const void*, uint32_t, uint32_t, void*,
+                             uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                             uint32_t, void*);
+    // 1087 slot 1080's held walk with the previous round's commit folded in (carry rows first)
+    int (*gated_delta_recurrent_runs_slots_hold_carry)(
+        const void*, const void*, const void*, const void*, const void*, const void*,
+        const void*, const void*, const void*, const void*, void*, void*, const void*,
+        const void*, const void*, const void*, const void*, const void*, const void*, float,
+        uint32_t, uint32_t, uint32_t, void*);
 };
 
 } // extern "C"

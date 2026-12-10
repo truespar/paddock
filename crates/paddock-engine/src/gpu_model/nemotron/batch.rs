@@ -592,7 +592,9 @@ pub(super) const MOE_DEC2_MAX_ROWS: usize = 64;
 /// dynamic-e4m3 W8A8 / bf16-cast past it), so a verify row sat up to 1.5
 /// logits from the one-row tick it stands for and the DFlash spec loop parted
 /// from greedy (GB10 2026-09-26). Prefill keeps the block-scaled lanes; past
-/// this many rows a tick does too (the class's scratch is sized for it).
+/// this many rows a tick does too (the class's scratch is sized for it) -
+/// except on an export that declares its experts W4A16 (`moe_a16`), whose
+/// experts take the class at every row count, prompt rows included.
 pub(crate) const W16_ROWS: usize = 64;
 
 /// The W16 class's attention splits: fixed key ranges of `split` keys (a
@@ -608,9 +610,14 @@ pub(crate) fn w16_attn_splits(max_ctx: usize) -> (usize, usize) {
 /// The W16 decode class serves `rows` rows: the pack carries its kernels and
 /// `PADDOCK_NO_NEMO_W16` does not pin the old lanes back (dev: the A/B).
 pub(crate) fn w16_class(exec: &GpuExecutor, rows: usize, max: usize) -> bool {
+    (1..=max).contains(&rows) && w16_kernels(exec)
+}
+
+/// The pack carries the W16 class's kernels and `PADDOCK_NO_NEMO_W16` does
+/// not pin the old lanes back.
+pub(crate) fn w16_kernels(exec: &GpuExecutor) -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    (1..=max).contains(&rows)
-        && exec.has_nvf4_moe_w16()
+    exec.has_nvf4_moe_w16()
         && exec.has_dense_w16()
         && exec.has_nvf4_gemm_tc()
         && exec.has_attn_rows_partial_fixed()
@@ -776,7 +783,9 @@ impl GpuNemotron {
         };
         let kw_r = hp.n_active + ns_sh;
         let nb_r = cap * kw_r / 32 + hp.n_expert + ns_sh;
-        let nb_s = cap / 32 + 1;
+        // (+ 1 more on a W4A16 export: its prompt passes sort the shared
+        // expert's rows into 64-row blocks, `moe_pf16_rows`)
+        let nb_s = cap / 32 + if self.moe_a16 { 2 } else { 1 };
         // partial plane per row: the folded slots over the hidden, or a
         // latent mixer's routed [k][latent] then its shared [hidden]
         let part_row = match hp.latent {
@@ -822,6 +831,16 @@ impl GpuNemotron {
                 + nh * ns * (hd + 2) * 4;
             self.w16_max().min(cap).saturating_sub(W16_ROWS) * per_row
         };
+        // a W4A16 export's experts run the W16 class over every row of a
+        // pass (`moe_a16`): their bf16 activations and up outputs span the
+        // whole tick, not the decode band
+        let moe16_est = if self.moe_a16 {
+            cap.saturating_sub(self.w16_max().min(cap))
+                * 2
+                * (embd.max(q_dim) + hp.n_active * hp.moe_ff + hp.shared_ff)
+        } else {
+            0
+        };
         let scratch_est = cap
             * (4 * embd
                 + hp.in_proj_rows()
@@ -840,6 +859,7 @@ impl GpuNemotron {
             + max_batch * hp.vocab * 4
             + nh * attn_partial_rows(nh, n_kv, hd, self.exec.sm_count(), max_batch) * (hd + 2) * 4
             + w16_est
+            + moe16_est
             + (128 << 20);
         let px_on = !super::prefix::prefix_disabled();
         let retain = if px_on {
@@ -1000,6 +1020,9 @@ impl GpuNemotron {
             w16_split = 0x4000_0000 | kh_tile_budget(e.sm_count(), hp.n_kv_heads, w16_ns);
         }
         let w16_max = self.w16_max();
+        // the experts' bf16 planes: the decode band's rows, or every row of a
+        // pass on a W4A16 export (`moe_a16`)
+        let moe16_rows = if self.moe_a16 { cap } else { w16_max.min(cap) };
         let w16_rows = slots
             .clamp(super::spec::SPEC_ROWS_NEMO, W16_ROWS)
             .max(if self.hp.transcribe { w16_max } else { 0 })
@@ -1054,11 +1077,10 @@ impl GpuNemotron {
             d_fs_s: e.alloc_u8(nb_s * 32 * hp.shared_ff / 16)?,
             d_part: e.alloc(cap * part_row)?,
             d_act: e.alloc(hp.n_active * hp.moe_ff + hp.shared_ff)?,
-            d_x16b: e.stream_alloc_bf16(w16_max.min(cap) * embd.max(q_dim))?,
+            d_x16b: e.stream_alloc_bf16(moe16_rows * embd.max(q_dim))?,
             d_x16h: e.alloc_f16(w16_max.min(cap) * embd.max(d_inner))?,
-            d_act16: e
-                .stream_alloc_bf16(w16_max.min(cap) * (hp.n_active * hp.moe_ff + hp.shared_ff))?,
-            d_route_tickets: e.alloc_u32(GpuExecutor::moe_route_w16_tickets(w16_max.min(cap)))?,
+            d_act16: e.stream_alloc_bf16(moe16_rows * (hp.n_active * hp.moe_ff + hp.shared_ff))?,
+            d_route_tickets: e.alloc_u32(GpuExecutor::moe_route_w16_tickets(moe16_rows))?,
             d_band_x: e.alloc(w16_max.min(cap) * embd)?,
             w16_split,
             w16_ns,

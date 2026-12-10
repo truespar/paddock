@@ -38,7 +38,17 @@
 // held body pins the store form's sequence with rounding intrinsics. The
 // sequence was read off the PTX of every shipped arch (sm_86 .. sm_121a, all
 // alike) for D = 128 only; the held form declines D = 64.
-template <uint32_t D, bool HOLD>
+//
+// CARRY (slot 1087) is the held walk with the previous round's commit folded
+// in: before its own rows a run replays `c_len[r]` kept rows of the round
+// before (their q / k / v / g / beta in the `c*` planes at row `c_off[r]`)
+// through the same pinned body - which is the store form's arithmetic, so the
+// state after them is the commit's bit for bit - stores the column once, and
+// walks its own rows held. One read and one write of the state a round where
+// the separate commit (store form: a load and a store per kept row) and the
+// held walk's read were three or more. A run with no rows of its own is that
+// commit alone (the settle before any other reader of the state).
+template <uint32_t D, bool HOLD, bool CARRY = false>
 __global__ __launch_bounds__(D) void pd_gated_delta_recurrent_runs_slots_kernel_t(
         const float* __restrict__ q, const float* __restrict__ k,
         const float* __restrict__ v, const float* __restrict__ g,
@@ -46,14 +56,22 @@ __global__ __launch_bounds__(D) void pd_gated_delta_recurrent_runs_slots_kernel_
         float* __restrict__ out, const unsigned int* __restrict__ run_off,
         const unsigned int* __restrict__ run_len,
         const unsigned int* __restrict__ run_slot, uint32_t n_heads,
-        const float* __restrict__ gn_z, const float* __restrict__ gn_w, float gn_eps) {
+        const float* __restrict__ gn_z, const float* __restrict__ gn_w, float gn_eps,
+        const float* __restrict__ cq = nullptr, const float* __restrict__ ck = nullptr,
+        const float* __restrict__ cv = nullptr, const float* __restrict__ cg = nullptr,
+        const float* __restrict__ cb = nullptr,
+        const unsigned int* __restrict__ c_off = nullptr,
+        const unsigned int* __restrict__ c_len = nullptr) {
+    static_assert(!CARRY || HOLD, "the carry rides the held walk");
     const uint32_t h = blockIdx.x;
     const uint32_t r = blockIdx.y;
     const uint32_t j = threadIdx.x;
     if (h >= n_heads) return;
     const uint32_t off = run_off[r];
     const uint32_t len = run_len[r];
-    if (len == 0) return;
+    const uint32_t coff = CARRY ? c_off[r] : 0u;
+    const uint32_t clen = CARRY ? c_len[r] : 0u;
+    if (len + clen == 0) return;
 
     extern __shared__ float smem[];
     float* q_sh = smem;
@@ -67,12 +85,19 @@ __global__ __launch_bounds__(D) void pd_gated_delta_recurrent_runs_slots_kernel_
         #pragma unroll
         for (uint32_t i = 0; i < D; ++i) col[i] = pd_dns_ld(s_head + (size_t)i * D + j);
     }
-    for (uint32_t t = 0; t < len; ++t) {
-        const uint32_t b = off + t;
+    for (uint32_t tt = 0; tt < clen + len; ++tt) {
+        // a carried row (the round before's, from the c* planes), then the walk's own
+        const bool carried = CARRY && tt < clen;
+        const uint32_t b = carried ? coff + tt : off + (tt - clen);
+        const float* Q = carried ? cq : q;
+        const float* K = carried ? ck : k;
+        const float* V = carried ? cv : v;
+        const float* G = carried ? cg : g;
+        const float* B = carried ? cb : beta;
         const size_t base = ((size_t)b * n_heads + h) * (size_t)D;
-        const float qj = q[base + j];
-        const float kj = k[base + j];
-        const float vj = v[base + j];
+        const float qj = Q[base + j];
+        const float kj = K[base + j];
+        const float vj = V[base + j];
 
         q_sh[j] = qj * qj;
         k_sh[j] = kj * kj;
@@ -88,8 +113,8 @@ __global__ __launch_bounds__(D) void pd_gated_delta_recurrent_runs_slots_kernel_
         k_sh[j] = kj * red[1];
         __syncthreads();
 
-        const float g_t = expf(g[(size_t)b * n_heads + h]);
-        const float beta_t = beta[(size_t)b * n_heads + h];
+        const float g_t = expf(G[(size_t)b * n_heads + h]);
+        const float beta_t = B[(size_t)b * n_heads + h];
 
         float u = 0.0f;
         float o = 0.0f;
@@ -121,6 +146,15 @@ __global__ __launch_bounds__(D) void pd_gated_delta_recurrent_runs_slots_kernel_
                 pd_dns_st(s_head + (size_t)i * D + j, col[i]);
             }
         }
+        if (carried) {
+            // the commit: the state after the last kept row, stored once
+            if (tt + 1u == clen) {
+                #pragma unroll
+                for (uint32_t i = 0; i < D; ++i) pd_dns_st(s_head + (size_t)i * D + j, col[i]);
+            }
+            __syncthreads();
+            continue;
+        }
         if (gn_w == nullptr) {
             out[base + j] = o;
             __syncthreads();
@@ -144,12 +178,13 @@ __global__ __launch_bounds__(D) void pd_gated_delta_recurrent_runs_slots_kernel_
 
 // slot 599 / 1080's launcher: declines are checked before the empty-walk
 // return, so a zero-run call answers whether a walk of this geometry would run
-template <bool HOLD>
+template <bool HOLD, bool CARRY = false>
 static int pd_dn_runs_slots_go(const void* q, const void* k, const void* v, const void* g,
                                const void* beta, void* states, void* out, const void* run_off,
                                const void* run_len, const void* run_slot, const void* gn_z,
                                const void* gn_w, float gn_eps, uint32_t n_runs,
-                               uint32_t n_heads, uint32_t head_dim, void* stream) {
+                               uint32_t n_heads, uint32_t head_dim, void* stream,
+                               const void* const* carry = nullptr) {
     // decline wherever the decode tick would not have run the compile-time-D
     // f32 body this mirrors: a narrow state class, a runtime-D geometry, the
     // generic-kernel pin, or (with the norm) slot 564's own kill switch -
@@ -169,16 +204,24 @@ static int pd_dn_runs_slots_go(const void* q, const void* k, const void* v, cons
     const dim3 grid(n_heads, n_runs);
 #define PD_DN_RUNS_SLOTS_T(DD)                                                 \
     do {                                                                       \
-        pd_gated_delta_recurrent_runs_slots_kernel_t<DD, HOLD>                 \
+        pd_gated_delta_recurrent_runs_slots_kernel_t<DD, HOLD, CARRY>          \
             <<<grid, (DD), shmem, (cudaStream_t)stream>>>(                     \
                 (const float*)q, (const float*)k, (const float*)v,             \
                 (const float*)g, (const float*)beta, (float*)states,           \
                 (float*)out, (const unsigned int*)run_off,                     \
                 (const unsigned int*)run_len, (const unsigned int*)run_slot,   \
-                n_heads, (const float*)gn_z, (const float*)gn_w, gn_eps);      \
+                n_heads, (const float*)gn_z, (const float*)gn_w, gn_eps,       \
+                CARRY ? (const float*)carry[0] : nullptr,                      \
+                CARRY ? (const float*)carry[1] : nullptr,                      \
+                CARRY ? (const float*)carry[2] : nullptr,                      \
+                CARRY ? (const float*)carry[3] : nullptr,                      \
+                CARRY ? (const float*)carry[4] : nullptr,                      \
+                CARRY ? (const unsigned int*)carry[5] : nullptr,               \
+                CARRY ? (const unsigned int*)carry[6] : nullptr);              \
         return pd_launch_status();                                             \
     } while (0)
     if (head_dim == 128u) PD_DN_RUNS_SLOTS_T(128u);
+    if (CARRY) return -1;   // the held forms are D = 128's (declined above)
     PD_DN_RUNS_SLOTS_T(64u);
 #undef PD_DN_RUNS_SLOTS_T
 }
@@ -270,4 +313,22 @@ int pd_conv_runs_silu(void* wins, const void* x, const void* w, void* out, const
         (const unsigned int*)run_off, (const unsigned int*)run_len,
         (const unsigned int*)run_slot, conv_dim);
     return pd_launch_status();
+}
+
+// slot 1087: slot 1080's held walk with the previous round's commit folded in
+// (CARRY above): carry rows `c_len[r]` of the c* planes at row `c_off[r]`
+// replayed and stored before run r's own rows walk held; a run of length 0 is
+// that commit alone. Same declines as slot 1080 (held, D = 128); a zero-run
+// call is a probe.
+PD_EXPORT
+int pd_gated_delta_recurrent_runs_slots_hold_carry(
+    const void* q, const void* k, const void* v, const void* g, const void* beta,
+    const void* cq, const void* ck, const void* cv, const void* cg, const void* cb,
+    void* states, void* out, const void* run_off, const void* run_len, const void* run_slot,
+    const void* c_off, const void* c_len, const void* gn_z, const void* gn_w, float gn_eps,
+    uint32_t n_runs, uint32_t n_heads, uint32_t head_dim, void* stream) {
+    const void* carry[7] = {cq, ck, cv, cg, cb, c_off, c_len};
+    return pd_dn_runs_slots_go<true, true>(q, k, v, g, beta, states, out, run_off, run_len,
+                                           run_slot, gn_z, gn_w, gn_eps, n_runs, n_heads,
+                                           head_dim, stream, carry);
 }

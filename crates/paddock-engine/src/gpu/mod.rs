@@ -120,6 +120,7 @@ mod stop_mask;
 pub use stop_mask::StopMaskLane;
 mod nvf4_gs;
 mod nvpf;
+mod nvpf_r2;
 mod ternary;
 mod tier_xfer;
 mod transcribe;

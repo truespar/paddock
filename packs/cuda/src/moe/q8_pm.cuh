@@ -23,9 +23,24 @@
 // folded in ascending order through `acc += dA * dB * (float)d`, the
 // activation formulas and the per-32 quantize of q8_pf's gate|up - so the
 // partials are q8_pf's bit for bit (bench/qwen4_moe_pm_gb10_bench.cu).
+//
+// An expert's routed rows fill its blocks in order, so only its last block
+// carries padding, all of it at the end. Both kernels stop at the block's
+// first all-padding 16-column group: an expert averages one 128-row block of
+// rows at a 4096-row walk (8 of 256 picks), so about half of them spill a
+// second block of a few rows, and before this every padding column took the
+// whole MMA and scale fold - about a third of the pair's work. A padding
+// column's output is never stored, and each kept column's arithmetic is
+// unchanged, so the partials are the same bits.
 #pragma once
 
 #define PD_Q8PM_BM 128u   // routed rows a block (moe_align_bm's bm)
+// output tiles a down CTA walks (pd_q8pm_down_kernel's MPER): GB10 at Qwen4's
+// shape (2048 x 512 experts) 4096 tokens 3154 -> 2951 us, level from 512 to
+// 2048 tokens, the same bits (bench/qwen4_moe_pm_gb10_bench.cu)
+#ifndef PD_Q8PM_DN_MPER
+#define PD_Q8PM_DN_MPER 4u
+#endif
 
 // one 128-K chunk of the block's routed rows into a y-buffer: row c's 144 B
 // mmq record of token tok[c] (pd_quantize_q8_mmq's layout over tok_pad rows)
@@ -86,6 +101,8 @@ __global__ void __launch_bounds__(256, 1) pd_q8pm_gate_up_kernel(
 
     for (uint32_t i = tid; i < PD_Q8PM_BM; i += 256u) tok[i] = sorted_row[(size_t)blk * PD_Q8PM_BM + i];
     __syncthreads();
+    // the block's routed rows (a prefix), rounded to the 16-column groups
+    const uint32_t nv = __syncthreads_count(tid < PD_Q8PM_BM && tok[tid] != PD_MOE_PAD);
 
     float acc[16][4] = {};
     pd_mmqgu_issue_w(wbuf0, gde, gse, ude, use, f0, ff, n_k32, n_blocks, in_dim, 0u, tid);
@@ -125,6 +142,7 @@ __global__ void __launch_bounds__(256, 1) pd_q8pm_gate_up_kernel(
         }
         #pragma unroll
         for (uint32_t j0 = 0; j0 < 128u; j0 += 16u) {
+            if (j0 >= nv) break;   // padding columns from here on
             const uint32_t jc = j0 + joff;
             #pragma unroll
             for (uint32_t kk = 0; kk < 4u; ++kk) {
@@ -180,6 +198,7 @@ __global__ void __launch_bounds__(256, 1) pd_q8pm_gate_up_kernel(
     const uint32_t kco = fblk >> 7, bi = (fblk & 127u) >> 5;
     #pragma unroll
     for (uint32_t j0 = 0; j0 < 128u; j0 += 16u) {
+        if (j0 >= nv) break;   // the down reads no padding group past the last kept one
         #pragma unroll
         for (uint32_t c = 0; c < 2u; ++c) {
             const float v0 = acc[(j0 >> 3)][c], v1 = acc[(j0 >> 3)][2u + c];
@@ -209,12 +228,18 @@ __global__ void __launch_bounds__(256, 1) pd_q8pm_gate_up_kernel(
 #endif
 }
 
-// down, grid (ceil(embd / 128), blocks): mmq_pipe over the expert's plane and
-// the block's contiguous rows, routed-weight partials out. PT: the partials'
-// storage - f32, or f16 (slot 1073: half the bytes the down writes and the
-// fold reads back, the same value rounded at the store and saturated at
-// +-65504, as the hc state's f16 stores)
-template <typename PT>
+// down, grid (ceil(ceil(embd / 128) / MPER), blocks): mmq_pipe over the
+// expert's plane and the block's contiguous rows, routed-weight partials out.
+// PT: the partials' storage - f32, or f16 (slot 1073: half the bytes the down
+// writes and the fold reads back, the same value rounded at the store and
+// saturated at +-65504, as the hc state's f16 stores).
+// MPER: 128-row output tiles a CTA walks on ONE continuous chunk ring. The
+// down's K is the expert's ff (512 at Qwen4: four 128-K chunks), so a CTA
+// that paid its own prologue (the block's token / slot / weight gathers) and
+// first-chunk latency for one tile spent most of its time waiting
+// (long-scoreboard + barrier stalls 7.8 of 11.9 cycles an issue, one CTA an
+// SM). Each tile's K walk is unchanged - the same bits.
+template <typename PT, uint32_t MPER = 1u>
 __global__ void __launch_bounds__(256, 1) pd_q8pm_down_kernel(
         const int8_t* __restrict__ dd, const __half* __restrict__ ds,
         const unsigned int* __restrict__ sorted_row, const unsigned int* __restrict__ sorted_slot,
@@ -241,7 +266,10 @@ __global__ void __launch_bounds__(256, 1) pd_q8pm_down_kernel(
     const uint32_t n_k32 = ff >> 2;
     const uint32_t n_blocks = ff >> 5;
     const uint32_t n_chunks = ff >> 7;
-    const uint32_t row_base = blockIdx.x * 128u;
+    const uint32_t rt0 = blockIdx.x * MPER;
+    const uint32_t n_rt = (embd + 127u) / 128u;
+    const uint32_t mt = n_rt - rt0 < MPER ? n_rt - rt0 : MPER;
+    const uint32_t n_steps = mt * n_chunks;
     const int8_t* dde = dd + (size_t)e * embd * ff;
     const __half* dse = ds + (size_t)e * embd * n_blocks;
     const uint8_t* yb = yo + (size_t)blk * PD_Q8PM_BM * 144u;
@@ -253,26 +281,32 @@ __global__ void __launch_bounds__(256, 1) pd_q8pm_down_kernel(
         wk[i] = tok[i] != PD_MOE_PAD ? topk_w[(size_t)tok[i] * n_active + slt[i]] : 0.f;
     }
     __syncthreads();
+    const uint32_t nv = __syncthreads_count(tid < PD_Q8PM_BM && tok[tid] != PD_MOE_PAD);
+    // 9 segments of 16 B a row, for the 16-column groups the MMAs read
+    const uint32_t nseg = ((nv + 15u) & ~15u) * 9u;
 
     auto issue_y = [&](int* ybuf, uint32_t kc) {
         const uint8_t* src = yb + (size_t)kc * rows_pad * 144u;
         #pragma unroll
         for (uint32_t it = 0; it < 5u; ++it)
-            if (it * 256u + tid < 1152u)
+            if (it * 256u + tid < nseg)
                 pd_cpa16p(ybuf + (it * 256u + tid) * 4u, src + (size_t)(it * 256u + tid) * 16u, true);
     };
     float acc[16][4] = {};
-    pd_mmqp_issue_w(wbuf0, dde, dse, row_base, embd, n_k32, n_blocks, ff, 0u, tid);
+    // step st: chunk st % n_chunks of output tile rt0 + st / n_chunks
+    pd_mmqp_issue_w(wbuf0, dde, dse, rt0 * 128u, embd, n_k32, n_blocks, ff, 0u, tid);
     issue_y(ybuf0, 0u);
     asm volatile("cp.async.commit_group;");
 
-    for (uint32_t kc = 0; kc < n_chunks; ++kc) {
-        int* tw = (kc & 1u) ? wbuf1 : wbuf0;
-        int* ty = (kc & 1u) ? ybuf1 : ybuf0;
-        if (kc + 1u < n_chunks) {
-            pd_mmqp_issue_w((kc & 1u) ? wbuf0 : wbuf1, dde, dse, row_base, embd, n_k32,
-                            n_blocks, ff, kc + 1u, tid);
-            issue_y((kc & 1u) ? ybuf0 : ybuf1, kc + 1u);
+    for (uint32_t st = 0; st < n_steps; ++st) {
+        const uint32_t kc = st % n_chunks;
+        int* tw = (st & 1u) ? wbuf1 : wbuf0;
+        int* ty = (st & 1u) ? ybuf1 : ybuf0;
+        if (st + 1u < n_steps) {
+            const uint32_t nx = st + 1u;
+            pd_mmqp_issue_w((st & 1u) ? wbuf0 : wbuf1, dde, dse, (rt0 + nx / n_chunks) * 128u, embd,
+                            n_k32, n_blocks, ff, nx % n_chunks, tid);
+            issue_y((st & 1u) ? ybuf0 : ybuf1, nx % n_chunks);
             asm volatile("cp.async.commit_group;");
             asm volatile("cp.async.wait_group 1;");
         } else {
@@ -299,6 +333,7 @@ __global__ void __launch_bounds__(256, 1) pd_q8pm_down_kernel(
         }
         #pragma unroll
         for (uint32_t j0 = 0; j0 < 128u; j0 += 16u) {
+            if (j0 >= nv) break;   // padding columns from here on
             const uint32_t jc = j0 + joff;
             #pragma unroll
             for (uint32_t kk = 0; kk < 4u; ++kk) {
@@ -323,20 +358,24 @@ __global__ void __launch_bounds__(256, 1) pd_q8pm_down_kernel(
             }
         }
         __syncthreads();
-    }
-
-    #pragma unroll
-    for (uint32_t j0 = 0; j0 < 128u; j0 += 16u) {
+        if (kc + 1u < n_chunks) continue;
+        // the tile's last chunk: its partials out (the next tile's first
+        // chunk is already in flight), the accumulators cleared for it
+        const uint32_t row_base = (rt0 + st / n_chunks) * 128u;
         #pragma unroll
-        for (uint32_t n = 0; n < 2u; ++n) {
+        for (uint32_t j0 = 0; j0 < 128u; j0 += 16u) {
             #pragma unroll
-            for (uint32_t q = 0; q < 4u; ++q) {
-                const uint32_t r = row_base + i0 + n * 16u + g + ((q & 2u) ? 8u : 0u);
-                const uint32_t c = j0 + joff + 2u * t + (q & 1u);
-                const unsigned int token = tok[c];
-                if (r >= embd || token == PD_MOE_PAD) continue;
-                PdH<PT>::st(part, ((size_t)token * n_active + slt[c]) * embd + r,
-                            wk[c] * acc[(j0 >> 3) + n][q]);
+            for (uint32_t n = 0; n < 2u; ++n) {
+                #pragma unroll
+                for (uint32_t q = 0; q < 4u; ++q) {
+                    const uint32_t r = row_base + i0 + n * 16u + g + ((q & 2u) ? 8u : 0u);
+                    const uint32_t c = j0 + joff + 2u * t + (q & 1u);
+                    const unsigned int token = tok[c];
+                    if (r < embd && token != PD_MOE_PAD)
+                        PdH<PT>::st(part, ((size_t)token * n_active + slt[c]) * embd + r,
+                                    wk[c] * acc[(j0 >> 3) + n][q]);
+                    acc[(j0 >> 3) + n][q] = 0.0f;
+                }
             }
         }
     }
@@ -385,7 +424,7 @@ int pd_q8_0_moe_gate_up_pm(const void* gate_data, const void* gate_scale, const 
     return pd_launch_status();
 }
 
-template <typename PT>
+template <typename PT, uint32_t MPER = 1u>
 static int pd_q8_0_moe_down_pm_go(const void* down_data, const void* down_scale,
                                   const void* sorted_row, const void* sorted_slot,
                                   const void* block_expert, const void* topk_w, const void* yo,
@@ -394,11 +433,11 @@ static int pd_q8_0_moe_down_pm_go(const void* down_data, const void* down_scale,
     if (n_blocks == 0 || embd == 0) return 0;
     if (ff & 127u) return cudaErrorInvalidValue;
     static cudaError_t attr = cudaFuncSetAttribute(
-        (const void*)pd_q8pm_down_kernel<PT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        (const void*)pd_q8pm_down_kernel<PT, MPER>, cudaFuncAttributeMaxDynamicSharedMemorySize,
         (int)PD_MMQ_PIPE_SMEM);
     if (attr != cudaSuccess) return attr;
-    const dim3 grid((embd + 127u) / 128u, n_blocks);
-    pd_q8pm_down_kernel<PT><<<grid, 256, PD_MMQ_PIPE_SMEM, (cudaStream_t)stream>>>(
+    const dim3 grid(((embd + 127u) / 128u + MPER - 1u) / MPER, n_blocks);
+    pd_q8pm_down_kernel<PT, MPER><<<grid, 256, PD_MMQ_PIPE_SMEM, (cudaStream_t)stream>>>(
         (const int8_t*)down_data, (const __half*)down_scale, (const unsigned int*)sorted_row,
         (const unsigned int*)sorted_slot, (const unsigned int*)block_expert, (const float*)topk_w,
         (const uint8_t*)yo, (PT*)part, ff, embd, n_active, n_blocks * PD_Q8PM_BM);
@@ -412,9 +451,9 @@ int pd_q8_0_moe_down_pm(const void* down_data, const void* down_scale, const voi
                         const void* sorted_slot, const void* block_expert, const void* topk_w,
                         const void* yo, void* part, uint32_t ff, uint32_t embd, uint32_t n_active,
                         uint32_t n_blocks, void* stream) {
-    return pd_q8_0_moe_down_pm_go<float>(down_data, down_scale, sorted_row, sorted_slot,
-                                         block_expert, topk_w, yo, part, ff, embd, n_active,
-                                         n_blocks, stream);
+    return pd_q8_0_moe_down_pm_go<float, PD_Q8PM_DN_MPER>(
+        down_data, down_scale, sorted_row, sorted_slot, block_expert, topk_w, yo, part, ff, embd,
+        n_active, n_blocks, stream);
 }
 
 // slot 1073: the same down, f16 partials (fold with pd_moe_slot_combine_gated_h16)
@@ -424,9 +463,9 @@ int pd_q8_0_moe_down_pm_h16(const void* down_data, const void* down_scale,
                             const void* block_expert, const void* topk_w, const void* yo,
                             void* part, uint32_t ff, uint32_t embd, uint32_t n_active,
                             uint32_t n_blocks, void* stream) {
-    return pd_q8_0_moe_down_pm_go<__half>(down_data, down_scale, sorted_row, sorted_slot,
-                                          block_expert, topk_w, yo, part, ff, embd, n_active,
-                                          n_blocks, stream);
+    return pd_q8_0_moe_down_pm_go<__half, PD_Q8PM_DN_MPER>(
+        down_data, down_scale, sorted_row, sorted_slot, block_expert, topk_w, yo, part, ff, embd,
+        n_active, n_blocks, stream);
 }
 
 // slot 1074: the MoE layer's whole tail in one pass over f16 partials -

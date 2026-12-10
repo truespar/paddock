@@ -34,6 +34,7 @@ impl Qwen4ExpGpu {
         items: &[(usize, Vec<u32>)],
         plans: &[Option<Arc<multimodal::MmPlan>>],
     ) -> Result<Vec<Vec<f32>>, GpuModelError> {
+        self.gdn_settle()?; // the fold's pending commits (spec.rs) land before any read
         if items.is_empty() {
             return Ok(Vec::new());
         }

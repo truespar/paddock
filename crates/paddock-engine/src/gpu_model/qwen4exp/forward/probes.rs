@@ -59,7 +59,11 @@ impl PhaseMs {
         if !self.on {
             return;
         }
-        let _ = e.synchronize();
+        // `PADDOCK_Q4X_PHASE_MS=host`: no sync - the laps are the host's own
+        // launch clock, and the report's drain lap is the wait for the device
+        if std::env::var("PADDOCK_Q4X_PHASE_MS").as_deref() != Ok("host") {
+            let _ = e.synchronize();
+        }
         let ms = self.t.elapsed().as_secs_f64() * 1e3;
         match self.acc.iter_mut().find(|(k, _, _)| *k == tag) {
             Some(slot) => {
@@ -71,12 +75,41 @@ impl PhaseMs {
         self.t = std::time::Instant::now();
     }
 
-    pub(super) fn report(&self, n: usize) {
+    pub(super) fn report(&mut self, e: &GpuExecutor, n: usize) {
+        // host mode: the wait for the device is the last lap
+        if self.on && std::env::var("PADDOCK_Q4X_PHASE_MS").as_deref() == Ok("host") {
+            let _ = e.synchronize();
+            self.lap(e, "drain");
+        }
         self.report_as(n, "walk");
     }
 
     pub(super) fn report_as(&self, n: usize, what: &str) {
         if !self.on || self.acc.is_empty() {
+            return;
+        }
+        if std::env::var("PADDOCK_Q4X_PHASE_MS").as_deref() == Ok("host") {
+            let drain = self
+                .acc
+                .iter()
+                .find(|r| r.0 == "drain")
+                .map_or(0.0, |r| r.1);
+            let host: f64 = self
+                .acc
+                .iter()
+                .filter(|r| r.0 != "drain")
+                .map(|r| r.1)
+                .sum();
+            let mut rows: Vec<_> = self.acc.iter().filter(|r| r.0 != "drain").collect();
+            rows.sort_by(|a, b| b.1.total_cmp(&a.1));
+            let top: Vec<String> = rows
+                .iter()
+                .take(4)
+                .map(|r| format!("{} {:.1}/{}", r.0, r.1, r.2))
+                .collect();
+            eprintln!(
+                "[q4x-host] {what} n={n} launch {host:.1} ms, drain {drain:.1} ms; top {top:?}"
+            );
             return;
         }
         let tot: f64 = self.acc.iter().map(|(_, ms, _)| ms).sum();

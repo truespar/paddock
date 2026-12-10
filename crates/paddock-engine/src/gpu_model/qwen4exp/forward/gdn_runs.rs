@@ -192,7 +192,7 @@ pub(super) fn walk(
         ..
     } = sc;
     let snap = sink.filter(|_| !cuts.is_empty()).map(|sk| {
-        let (stride, off) = (sk.ckpt_f32, sk.state_off(0, gdn_ord));
+        let (stride, off) = (sk.cut_stride(), sk.state_off(0, gdn_ord));
         (
             &*d_run_cut_row,
             &*d_run_cut_blob,

@@ -720,6 +720,10 @@ extern "C" int pd_kumo_gemm_fused(const void*, const void*, const void*, void*, 
 extern "C" int pd_kumo_qgate(void*, const void*, const void*, const void*, const void*, const void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_kumo_rows_stats(void*, void*, void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_nvf4_moe_gu_swiglu_bs(const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, void*, void*, uint32_t, uint32_t, uint32_t, void*);
+extern "C" int pd_nvf4_moe_gu_swiglu_bs_gs(const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, void*, void*, uint32_t, uint32_t, uint32_t, const void*, void*);
+extern "C" int pd_nvf4_pf_moe_r2(const void*, const void*, const void*, const void*, const void*, const void*, const void*, uint32_t, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+extern "C" int pd_nvf4_pf_moe_dn_np(const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, uint32_t, uint32_t, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+extern "C" int pd_gated_delta_recurrent_runs_slots_hold_carry(const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, void*, void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, float, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_gated_delta_recurrent_runs_slots(const void*, const void*, const void*, const void*, const void*, void*, void*, const void*, const void*, const void*, const void*, const void*, float, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_gated_delta_recurrent_runs_slots_hold(const void*, const void*, const void*, const void*, const void*, void*, void*, const void*, const void*, const void*, const void*, const void*, float, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_bf16_hc_perm_pad(const void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
@@ -2229,6 +2233,12 @@ static const KernelTableV1 PD_KERNELS = {
     pd_q8_0_gemv_dp4a_rows,
     pd_gated_delta_recurrent_runs_slots_hold,
     pd_q8_0_gemv_dp4a_sk,
+    pd_q8_0_gemm_mmq_pipe_2seg,
+    pd_q8_0_gemm_mmq_pipe_hcmix_rn_h16_biq,
+    pd_nvf4_moe_gu_swiglu_bs_gs,
+    pd_nvf4_pf_moe_r2,
+    pd_nvf4_pf_moe_dn_np,
+    pd_gated_delta_recurrent_runs_slots_hold_carry,
 };
 
 PD_EXPORT const PackInfo* paddock_pack_info(void) {

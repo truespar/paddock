@@ -3138,6 +3138,7 @@ name = "paddock-models"
 version = "0.1.23"
 dependencies = [
  "half",
+ "libc",
  "memmap2",
  "serde",
  "serde_json",

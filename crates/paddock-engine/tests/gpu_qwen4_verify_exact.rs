@@ -4,8 +4,9 @@
 //! `slots` other slots walk the same prompt through draft + verify rounds and
 //! every verify row is compared with the tick's logits at its position (rows
 //! past the first rejected draft are not the plain stream's context and are
-//! skipped). Two widths: 1 slot at depth 3 (2..4-row walks) and 8 slots at
-//! depth 1 (16-row walks - the decode-band arms).
+//! skipped). Three widths: 1 slot at depth 3 (2..4-row walks), 8 slots at
+//! depth 1 (16-row walks - the decode-band arms) and 32 at depth 1 (64-row
+//! walks - the widest round the serve runs).
 //!
 //! The picture leg walks a prompt carrying a synthetic picture the same way: a
 //! picture slot's rows sit at multimodal rope positions and its head passes
@@ -59,10 +60,6 @@ fn gguf_verify_rows_carry_the_decode_logits() {
     let map = MappedGguf::open(&path).expect("open gguf");
     let tok = GgufTokenizer::from_gguf(map.gguf()).expect("tokenizer");
     drop(map);
-    let mut m = Qwen4ExpGpu::load_gguf_with_slots(&exec, &path, 8192, 9).expect("load gguf");
-    // the GGUF's own nextn block, attached off the file as the runner does
-    m.attach_mtp(std::path::Path::new(&path))
-        .expect("attach the file's MTP head");
     // a short prompt, and a ~2.3K-token one: past 2051 visible tokens the
     // attention walks QSA's selection (the indexer's scores, the top 512, the
     // split partials), where this gate's first two findings hid.
@@ -72,7 +69,8 @@ fn gguf_verify_rows_carry_the_decode_logits() {
         Ok("1") => vec![true],
         _ => vec![false, true],
     };
-    // `QWEN4_VERIFY_WIDTHS=slots:depth,..` narrows a failure (default 1:3,8:1)
+    // `QWEN4_VERIFY_WIDTHS=slots:depth,..` narrows a failure (default
+    // 1:3,8:1,32:1)
     let widths: Vec<(usize, usize)> = std::env::var("QWEN4_VERIFY_WIDTHS")
         .ok()
         .map(|v| {
@@ -83,7 +81,12 @@ fn gguf_verify_rows_carry_the_decode_logits() {
                 })
                 .collect()
         })
-        .unwrap_or_else(|| vec![(1, 3), (8, 1)]);
+        .unwrap_or_else(|| vec![(1, 3), (8, 1), (32, 1)]);
+    let n = slots_for(&widths);
+    let mut m = Qwen4ExpGpu::load_gguf_with_slots(&exec, &path, 8192, n).expect("load gguf");
+    // the GGUF's own nextn block, attached off the file as the runner does
+    m.attach_mtp(std::path::Path::new(&path))
+        .expect("attach the file's MTP head");
     let mut fails = Vec::new();
     for long in lengths {
         let text = if long {
@@ -92,11 +95,11 @@ fn gguf_verify_rows_carry_the_decode_logits() {
             TEXT.to_string()
         };
         let p: Vec<u32> = tok.encode(&text).expect("encode");
-        for (slots, depth, off) in text_gate(&mut m, &p, &widths) {
+        for (slots, depth, off) in text_gate(&mut m, n, &p, &widths) {
             fails.push((p.len(), slots, depth, off));
         }
         // every slot back for the next prompt
-        m.release_inactive_slots(&[false; 9]);
+        m.release_inactive_slots(&vec![false; n]);
     }
     assert!(
         fails.is_empty(),
@@ -117,8 +120,6 @@ fn fp8_checkpoint_verify_rows_carry_the_decode_logits() {
         return;
     };
     let tok = GgufTokenizer::from_hf_dir(&dir).expect("tokenizer");
-    let mut m = Qwen4ExpGpu::load_with_slots(&exec, &dir, 8192, 9).expect("load checkpoint");
-    m.attach_mtp_in_file().expect("attach the in-file MTP head");
     let widths: Vec<(usize, usize)> = std::env::var("QWEN4_VERIFY_WIDTHS")
         .ok()
         .map(|v| {
@@ -129,7 +130,10 @@ fn fp8_checkpoint_verify_rows_carry_the_decode_logits() {
                 })
                 .collect()
         })
-        .unwrap_or_else(|| vec![(1, 3), (8, 1)]);
+        .unwrap_or_else(|| vec![(1, 3), (8, 1), (32, 1)]);
+    let n = slots_for(&widths);
+    let mut m = Qwen4ExpGpu::load_with_slots(&exec, &dir, 8192, n).expect("load checkpoint");
+    m.attach_mtp_in_file().expect("attach the in-file MTP head");
     let mut fails = Vec::new();
     for long in [false, true] {
         let text = if long {
@@ -138,10 +142,10 @@ fn fp8_checkpoint_verify_rows_carry_the_decode_logits() {
             TEXT.to_string()
         };
         let p: Vec<u32> = tok.encode(&text).expect("encode");
-        for (slots, depth, off) in text_gate(&mut m, &p, &widths) {
+        for (slots, depth, off) in text_gate(&mut m, n, &p, &widths) {
             fails.push((p.len(), slots, depth, off));
         }
-        m.release_inactive_slots(&[false; 9]);
+        m.release_inactive_slots(&vec![false; n]);
     }
     assert!(
         fails.is_empty(),
@@ -149,11 +153,18 @@ fn fp8_checkpoint_verify_rows_carry_the_decode_logits() {
     );
 }
 
+/// Slots a load needs for `widths`: the plain stream's slot 0 beside the
+/// widest width (the cold reference prefill borrows the last one).
+fn slots_for(widths: &[(usize, usize)]) -> usize {
+    widths.iter().map(|w| w.0).max().unwrap_or(1).max(8) + 1
+}
+
 /// One prompt: the plain stream on slot 0, then each (slots, depth) width on
-/// slots 1.. - the widths whose verify rows parted from the tick, with how
-/// many did.
+/// slots 1.. of the `n` the model holds - the widths whose verify rows parted
+/// from the tick, with how many did.
 fn text_gate(
     m: &mut Qwen4ExpGpu,
+    n: usize,
     p: &[u32],
     widths: &[(usize, usize)],
 ) -> Vec<(usize, usize, usize)> {
@@ -186,8 +197,8 @@ fn text_gate(
     let reference1 = {
         let mut q = p.to_vec();
         q.push(plain[0]);
-        let l = prefill(m, 8, q);
-        let keep: Vec<bool> = (0..=8).map(|s| s == 0).collect();
+        let l = prefill(m, n - 1, q);
+        let keep: Vec<bool> = (0..n).map(|s| s == 0).collect();
         m.release_inactive_slots(&keep);
         l
     };
@@ -204,8 +215,9 @@ fn text_gate(
     let mut fails = Vec::new();
     for &(slots, depth) in widths {
         assert!(
-            slots <= 8,
-            "the model holds 8 spec slots beside the plain one"
+            slots < n,
+            "the model holds {} spec slots beside the plain one",
+            n - 1
         );
         let ss: Vec<usize> = (1..=slots).collect();
         for &s in &ss {
@@ -279,8 +291,24 @@ fn text_gate(
         if exact != rows {
             fails.push((slots, depth, rows - exact));
         }
+        // a plain decode tick on a slot the rounds just walked: its state is
+        // whatever they committed (with the GDN fold, the last round's kept rows
+        // land only when a reader settles them) - the tick must still be the
+        // plain stream's
+        let s0 = done[0];
+        let tick = m
+            .decode_step_batch(&[(ss[0], plain[s0 - 1])])
+            .expect("tick after the rounds")
+            .remove(0);
+        if tick != logits[s0] {
+            eprintln!(
+                "  {slots} slot(s): the decode tick after the rounds is {:.4} off at stream index {s0}",
+                maxd(&tick, &logits[s0])
+            );
+            fails.push((slots, depth, usize::MAX));
+        }
         // free the spec slots (slot 0 keeps the plain stream) for the next width
-        let keep: Vec<bool> = (0..=8).map(|s| s == 0).collect();
+        let keep: Vec<bool> = (0..n).map(|s| s == 0).collect();
         m.release_inactive_slots(&keep);
     }
     fails

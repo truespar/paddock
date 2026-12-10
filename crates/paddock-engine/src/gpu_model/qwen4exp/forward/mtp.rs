@@ -160,6 +160,26 @@ pub(crate) fn spec_rs_on() -> bool {
 }
 
 impl Qwen4ExpGpu {
+    /// The scheduler-side half of Qwen4's width cap (`spec_live_cap`), elected
+    /// at batch enable - after the head attached, before the serve loop reads
+    /// either value: a round budget of 64 rows (depth 1 at 32 live slots, two
+    /// rows a slot) and the device-plans gate at 32, which is also what lets
+    /// the prefill warm hint seed the head for every slot of a wide burst.
+    /// Without the second, slots admitted past 8 live never had their head fed
+    /// and rode every round cold. Explicit env always wins.
+    pub(super) fn elect_spec_width(&self) {
+        if !self.cfg.qwen4 || self.mtp.is_none() {
+            return;
+        }
+        let live = super::super::q4x_spec_live_max();
+        if std::env::var_os("PADDOCK_SPEC_MAX_ROWS").is_none() {
+            crate::envset::set_env("PADDOCK_SPEC_MAX_ROWS", &(2 * live).max(32).to_string());
+        }
+        if std::env::var_os("PADDOCK_QWEN35_SPEC_PLANS_LIVE_MAX").is_none() {
+            crate::envset::set_env("PADDOCK_QWEN35_SPEC_PLANS_LIVE_MAX", &live.to_string());
+        }
+    }
+
     /// Attach a MTP head off a GGUF (`--mtp`): a sideloaded head file
     /// (unsloth's Flash-Next UD exports strip the in-file block) or the
     /// model's own GGUF when it carries the head; a safetensors checkpoint
@@ -1293,11 +1313,19 @@ fn head_block(
         ));
     };
     let attn_inj = hc_mix_pass(e, c, &l.attn_hc, sc, stage, n, false, false, None)?;
+    // Fed rows (a prompt's seed, a stash drain) are written for their K / V
+    // alone: one block, so a row's cache entry is its own input's projection
+    // and nothing past the appends reads it. A 28K prompt's seed ran the
+    // whole block for nothing but those bytes - dense attention over every
+    // earlier row and the routed experts - 5.6% of its TTFT.
     attn_pass(
         e, c, aw, sc, stage, kv_k, kv_v,
         None, // the MTP head's attention is dense: it drafts, the model verifies
-        false, max_tokens, tab, *bps, n, phase, runs, 0, false,
+        false, max_tokens, tab, *bps, n, phase, runs, 0, false, !draft,
     )?;
+    if !draft {
+        return Ok(());
+    }
     let (mlp_pre, _, _) = combine(
         e,
         sc,

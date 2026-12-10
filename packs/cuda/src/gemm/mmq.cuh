@@ -928,11 +928,17 @@ __device__ __forceinline__ void pd_mmqp_issue_w(
 #endif
 }
 
+// SEG2 (slot 1082): the output rows are segment pairs [a(seg) | b(seg)] - a
+// per-head joint projection, attention's q | gate - and each pair lands split,
+// its a rows in `y`, its b rows in `y_b` ([batch][out_dim / 2] each): the same
+// values at other addresses, so the split pass after the GEMM goes.
+template <bool SEG2 = false>
 __global__ void __launch_bounds__(256, 1) pd_q8_0_gemm_mmq_pipe_kernel(
         const int8_t* __restrict__ data, const __half* __restrict__ scale,
         const uint8_t* __restrict__ yq, const float* __restrict__ bias,
         float* __restrict__ y,
-        uint32_t in_dim, uint32_t out_dim, uint32_t batch) {
+        uint32_t in_dim, uint32_t out_dim, uint32_t batch,
+        float* __restrict__ y_b = nullptr, uint32_t seg = 0u) {
 #if PD_MMA_OK
     extern __shared__ int pd_mmqp_sh[];
     int* wbuf0 = pd_mmqp_sh;
@@ -1033,6 +1039,39 @@ __global__ void __launch_bounds__(256, 1) pd_q8_0_gemm_mmq_pipe_kernel(
         __syncthreads();  // this buffer free before chunk kc+2 prefetches into it
     }
 
+    if constexpr (SEG2) {
+        // each row's place in its split plane, once: pair r / (2 seg), its a
+        // or b half, the row within it
+        float* rp[2][2];
+        #pragma unroll
+        for (uint32_t n = 0; n < 2u; ++n)
+            #pragma unroll
+            for (uint32_t h8 = 0; h8 < 2u; ++h8) {
+                const uint32_t r = row_base + i0 + n * 16u + g + 8u * h8;
+                const uint32_t pr = r / seg;
+                rp[n][h8] = ((pr & 1u) ? y_b : y) + (size_t)(pr >> 1) * seg + (r - pr * seg);
+            }
+        const size_t os = out_dim >> 1;
+        #pragma unroll
+        for (uint32_t j0 = 0; j0 < 128u; j0 += 16u) {
+            const uint32_t c0 = col_base + j0 + joff + 2u * t;
+            #pragma unroll
+            for (uint32_t n = 0; n < 2u; ++n) {
+                const uint32_t r0 = row_base + i0 + n * 16u + g;
+                const uint32_t r8 = r0 + 8u;
+                const float b0 = (bias && r0 < out_dim) ? bias[r0] : 0.0f;
+                const float b8 = (bias && r8 < out_dim) ? bias[r8] : 0.0f;
+                if (r0 < out_dim) {
+                    if (c0 < batch) rp[n][0][(size_t)c0 * os] = acc[(j0 >> 3) + n][0] + b0;
+                    if (c0 + 1u < batch) rp[n][0][(size_t)(c0 + 1u) * os] = acc[(j0 >> 3) + n][1] + b0;
+                }
+                if (r8 < out_dim) {
+                    if (c0 < batch) rp[n][1][(size_t)c0 * os] = acc[(j0 >> 3) + n][2] + b8;
+                    if (c0 + 1u < batch) rp[n][1][(size_t)(c0 + 1u) * os] = acc[(j0 >> 3) + n][3] + b8;
+                }
+            }
+        }
+    } else {
     #pragma unroll
     for (uint32_t j0 = 0; j0 < 128u; j0 += 16u) {
         const uint32_t c0 = col_base + j0 + joff + 2u * t;
@@ -1054,9 +1093,10 @@ __global__ void __launch_bounds__(256, 1) pd_q8_0_gemm_mmq_pipe_kernel(
             }
         }
     }
+    }
 #else
     (void)data; (void)scale; (void)yq; (void)bias; (void)y;
-    (void)in_dim; (void)out_dim; (void)batch;
+    (void)in_dim; (void)out_dim; (void)batch; (void)y_b; (void)seg;
 #endif
 }
 
@@ -1075,15 +1115,39 @@ int pd_q8_0_gemm_mmq_pipe(const void* data, const void* scale, const void* yq,
     // every row, staging zero-pads the rest).
     if (in_dim & 31u) return cudaErrorInvalidValue;
     static cudaError_t attr = cudaFuncSetAttribute(
-        (const void*)pd_q8_0_gemm_mmq_pipe_kernel,
+        (const void*)pd_q8_0_gemm_mmq_pipe_kernel<false>,
         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_MMQ_PIPE_SMEM);
     if (attr != cudaSuccess) return attr;
     const uint32_t batch_pad = (batch + 127u) & ~127u;
     const uint32_t nct = batch_pad >> 7;
     const uint32_t ntiles = ((out_dim + 127u) / 128u) * nct;
-    pd_q8_0_gemm_mmq_pipe_kernel<<<ntiles, 256, PD_MMQ_PIPE_SMEM, (cudaStream_t)stream>>>(
+    pd_q8_0_gemm_mmq_pipe_kernel<false><<<ntiles, 256, PD_MMQ_PIPE_SMEM, (cudaStream_t)stream>>>(
         (const int8_t*)data, (const __half*)scale, (const uint8_t*)yq,
         (const float*)bias, (float*)y, in_dim, out_dim, batch);
+    return pd_launch_status();
+}
+
+// slot 1082: the pipe over a joint [a | b] per-pair projection, landing split
+// (see the kernel's SEG2): `y` / `y_b` [batch][out_dim / 2]. `out_dim` a
+// multiple of 2 * seg.
+PD_EXPORT
+int pd_q8_0_gemm_mmq_pipe_2seg(const void* data, const void* scale, const void* yq,
+                               void* y, void* y_b, uint32_t in_dim, uint32_t out_dim,
+                               uint32_t seg, uint32_t batch, void* stream) {
+    if (out_dim == 0 || batch == 0) return 0;
+    if ((in_dim & 31u) || seg == 0u || out_dim % (2u * seg) != 0u || y == nullptr ||
+        y_b == nullptr)
+        return cudaErrorInvalidValue;
+    static cudaError_t attr = cudaFuncSetAttribute(
+        (const void*)pd_q8_0_gemm_mmq_pipe_kernel<true>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_MMQ_PIPE_SMEM);
+    if (attr != cudaSuccess) return attr;
+    const uint32_t batch_pad = (batch + 127u) & ~127u;
+    const uint32_t nct = batch_pad >> 7;
+    const uint32_t ntiles = ((out_dim + 127u) / 128u) * nct;
+    pd_q8_0_gemm_mmq_pipe_kernel<true><<<ntiles, 256, PD_MMQ_PIPE_SMEM, (cudaStream_t)stream>>>(
+        (const int8_t*)data, (const __half*)scale, (const uint8_t*)yq, (const float*)nullptr,
+        (float*)y, in_dim, out_dim, batch, (float*)y_b, seg);
     return pd_launch_status();
 }
 
@@ -1579,11 +1643,19 @@ __device__ __forceinline__ void pd_hcmix_rn_stage(uint8_t* ra, uint8_t* rb,
     asm volatile("cp.async.commit_group;");
 }
 
-template <uint32_t HC, typename HT = float>
+// BIQ (slot 1083): the epilogue also writes the output's mmq rows into
+// `yq_out` - pd_quantize_q8_mmq's layout and math, so the block input's
+// separate quantize pass goes. A tile's 32 d are one quantize block of each of
+// its tokens: |v| max over the block's 8 lanes a warp (shuffles), then its 4
+// warp pairs (shared) - a max, the same in any order - and each value scaled
+// and rounded as the quantize kernel does it; padded tokens get its zeros.
+// Needs 4 * hidden % 128 == 0 (every warp has rows: the epilogue syncs).
+template <uint32_t HC, typename HT = float, bool BIQ = false>
 __global__ void __launch_bounds__(256, 1) pd_q8_0_gemm_mmq_pipe_hcmix_rn_kernel(
         const int8_t* __restrict__ data, const __half* __restrict__ scale,
         const uint8_t* __restrict__ yq, const HT* __restrict__ h,
-        const float* __restrict__ aux, float* __restrict__ out, uint32_t dims, uint32_t batch) {
+        const float* __restrict__ aux, float* __restrict__ out, uint32_t dims, uint32_t batch,
+        uint8_t* __restrict__ yq_out = nullptr) {
 #if PD_MMA_OK
     extern __shared__ int pd_mmqp_sh[];
     int* wbuf0 = pd_mmqp_sh;
@@ -1745,10 +1817,12 @@ __global__ void __launch_bounds__(256, 1) pd_q8_0_gemm_mmq_pipe_hcmix_rn_kernel(
                 hs[j][s] = PdH<HT>::ld(h, (size_t)cs * out_dim + (size_t)s * hidden + d);
         }
     }
+    float mv[16];
     #pragma unroll
     for (uint32_t j = 0; j < 16u; ++j) {
         const uint32_t j0 = (j >> 1) * 16u, cc = j & 1u;
         const uint32_t c = col_base + j0 + joff + 2u * t + cc;
+        mv[j] = 0.0f;
         if (c >= batch) continue;
         const float gs[4] = {acc[(j0 >> 3)][cc] + 0.0f, acc[(j0 >> 3)][2u + cc] + 0.0f,
                              acc[(j0 >> 3) + 1u][cc] + 0.0f, acc[(j0 >> 3) + 1u][2u + cc] + 0.0f};
@@ -1759,10 +1833,39 @@ __global__ void __launch_bounds__(256, 1) pd_q8_0_gemm_mmq_pipe_hcmix_rn_kernel(
             const float xv = hv * inv + (hv * inv) * wvv;
             m += pd_q4x_sig(gs[s]) * xv;
         }
-        out[(size_t)c * hidden + d] = m / (float)HC;
+        mv[j] = m / (float)HC;
+        out[(size_t)c * hidden + d] = mv[j];
+    }
+    if constexpr (BIQ) {
+        __shared__ float biq_am[4][128];
+        const uint32_t D0 = row_base / HC;
+        #pragma unroll
+        for (uint32_t j = 0; j < 16u; ++j) {
+            float a = fabsf(mv[j]);
+            a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 4));
+            a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 8));
+            a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 16));
+            if (g == 0u) biq_am[warp >> 1][(j >> 1) * 16u + joff + 2u * t + (j & 1u)] = a;
+        }
+        __syncthreads();
+        const size_t kco = (size_t)(D0 >> 7) * batch_pad;
+        const uint32_t bo = 16u + ((D0 >> 5) & 3u) * 32u + (d - D0);
+        #pragma unroll
+        for (uint32_t j = 0; j < 16u; ++j) {
+            const uint32_t cl = (j >> 1) * 16u + joff + 2u * t + (j & 1u);
+            const float a = fmaxf(fmaxf(biq_am[0][cl], biq_am[1][cl]),
+                                  fmaxf(biq_am[2][cl], biq_am[3][cl]));
+            const float scl = a * (1.0f / 127.0f);
+            const float qinv = scl > 0.0f ? 1.0f / scl : 0.0f;
+            const int qi = __float2int_rn(mv[j] * qinv);
+            uint8_t* rec = yq_out + (kco + col_base + cl) * 144u;
+            rec[bo] = (uint8_t)(char)(qi < -127 ? -127 : (qi > 127 ? 127 : qi));
+            if (warp < 2u && g == 0u) ((float*)rec)[(D0 >> 5) & 3u] = scl;
+        }
     }
 #else
     (void)data; (void)scale; (void)yq; (void)h; (void)aux; (void)out; (void)dims; (void)batch;
+    (void)yq_out;
 #endif
 }
 
@@ -1803,6 +1906,30 @@ int pd_q8_0_gemm_mmq_pipe_hcmix_rn_h16(const void* data, const void* scale, cons
                                        uint32_t hidden, uint32_t batch, void* stream) {
     return pd_q8_0_gemm_mmq_pipe_hcmix_rn_go<__half>(data, scale, yq, h, aux, out, in_dim,
                                                            hidden, batch, stream);
+}
+
+// slot 1083: slot 1071 that also writes the output's mmq rows into `yq_out`
+// (pd_quantize_q8_mmq's layout over `batch` rows; see the kernel's BIQ)
+PD_EXPORT
+int pd_q8_0_gemm_mmq_pipe_hcmix_rn_h16_biq(const void* data, const void* scale, const void* yq,
+                                           const void* h, const void* aux, void* out, void* yq_out,
+                                           uint32_t in_dim, uint32_t hidden, uint32_t batch,
+                                           void* stream) {
+    if (hidden == 0 || batch == 0) return 0;
+    if ((in_dim & 31u) || in_dim > 0xFFFFu || (hidden & 31u) || hidden > 0xFFFFu || h == nullptr ||
+        aux == nullptr || yq_out == nullptr)
+        return cudaErrorInvalidValue;
+    static cudaError_t attr = cudaFuncSetAttribute(
+        (const void*)pd_q8_0_gemm_mmq_pipe_hcmix_rn_kernel<4u, __half, true>,
+        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_MMQ_PIPE_SMEM);
+    if (attr != cudaSuccess) return attr;
+    const uint32_t batch_pad = (batch + 127u) & ~127u;
+    const uint32_t ntiles = (4u * hidden / 128u) * (batch_pad >> 7);
+    pd_q8_0_gemm_mmq_pipe_hcmix_rn_kernel<4u, __half, true>
+        <<<ntiles, 256, PD_MMQ_PIPE_SMEM, (cudaStream_t)stream>>>(
+            (const int8_t*)data, (const __half*)scale, (const uint8_t*)yq, (const __half*)h,
+            (const float*)aux, (float*)out, in_dim | (hidden << 16), batch, (uint8_t*)yq_out);
+    return pd_launch_status();
 }
 
 // ---------------------------------------- mmq_pipe64 (small-grid variant)
@@ -2203,12 +2330,12 @@ int pd_q8_0_gemm_mmq_pipe_sk(const void* data, const void* scale, const void* yq
     // the full-wave part launches the PLAIN kernel directly - its smem
     // opt-in must be set here too (the plain launcher may not have run yet)
     static cudaError_t attr_full = cudaFuncSetAttribute(
-        (const void*)pd_q8_0_gemm_mmq_pipe_kernel,
+        (const void*)pd_q8_0_gemm_mmq_pipe_kernel<false>,
         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_MMQ_PIPE_SMEM);
     if (attr_full != cudaSuccess) return attr_full;
     if (full > 0) {
         // tiles [0, full) on the unchanged kernel - one bit-identical launch
-        pd_q8_0_gemm_mmq_pipe_kernel<<<full, 256, PD_MMQ_PIPE_SMEM, st>>>(
+        pd_q8_0_gemm_mmq_pipe_kernel<false><<<full, 256, PD_MMQ_PIPE_SMEM, st>>>(
             (const int8_t*)data, (const __half*)scale, (const uint8_t*)yq,
             (const float*)nullptr, (float*)y, in_dim, out_dim, batch);
     }

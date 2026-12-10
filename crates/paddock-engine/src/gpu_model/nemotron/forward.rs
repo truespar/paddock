@@ -113,6 +113,12 @@ pub(crate) fn prefill_chunk_rows(sm_count: usize) -> usize {
         })
 }
 
+/// A W4A16 export's W16 expert planes on the serial prefill (`moe_a16`).
+pub(crate) struct PrefillW16 {
+    pub x16b: CudaSlice<half::bf16>,
+    pub act16: CudaSlice<half::bf16>,
+}
+
 /// Chunk-wide scratch for the bulk serial prefill (rung): every
 /// buffer is the serial `Scratch` twin at [prefill_chunk, dim]. The mamba
 /// in/out projections ride the W8A8 f8row GEMM here (dynamic per-token
@@ -168,6 +174,9 @@ pub(crate) struct PrefillScratch {
     pub d_part: CudaSlice<f32>,
     /// LatentMoE scratch (None without a latent)
     pub lat: Option<super::LatentScratch>,
+    /// a W4A16 export's W16 expert planes (`moe_a16`): the rows' bf16
+    /// activations and the experts' up outputs
+    pub w16: Option<PrefillW16>,
     /// last-row staging for the final norm + lm_head tail
     pub d_last: CudaSlice<f32>,
     pub d_lastn: CudaSlice<f32>,
@@ -413,6 +422,14 @@ impl GpuNemotron {
             d_fs_s: e.alloc_u8(nb_s * 32 * hp.shared_ff / 16)?,
             d_part: e.alloc(part_elems)?,
             lat: super::LatentScratch::new(e, hp, c, if latent_mma { 1 } else { c })?,
+            w16: if self.moe_a16 && super::batch::w16_kernels(e) {
+                Some(PrefillW16 {
+                    x16b: e.stream_alloc_bf16(c * hp.hidden)?,
+                    act16: e.stream_alloc_bf16(c * (hp.n_active * hp.moe_ff + hp.shared_ff))?,
+                })
+            } else {
+                None
+            },
             d_last: e.alloc(hp.hidden)?,
             d_lastn: e.alloc(hp.hidden)?,
             d_logits: e.alloc(hp.vocab)?,
@@ -481,9 +498,13 @@ impl GpuNemotron {
         //  dispatch: sorted-tile MMA MoE when the pack carries it
         // (cc12-gated slots 407-408). PADDOCK_NO_NVF4_MOE_BS=1 is the A/B
         // kill switch (measurement precedent, not a serving regime knob).
-        let moe_bs = self.exec.has_nvf4_moe_bs()
-            && paddock_models::dev_var_os!("PADDOCK_NO_NVF4_MOE_BS").is_none();
         let px = self.prefill.as_mut().expect("prefill scratch");
+        // a W4A16 export's experts run the W16 class (see `moe_a16`), so the
+        // W4A4 pair - and its fused prologue's quantize - stays off
+        let moe_w16 = px.w16.is_some();
+        let moe_bs = !moe_w16
+            && self.exec.has_nvf4_moe_bs()
+            && paddock_models::dev_var_os!("PADDOCK_NO_NVF4_MOE_BS").is_none();
         let ds = self.decode.as_mut().expect("decode");
         debug_assert!(t >= 1 && t <= px.cap);
 
@@ -875,6 +896,53 @@ impl GpuNemotron {
                             sh_down,
                         } => {
                             let moe_tiled = up.layout == crate::gpu::Nvf4MoeLayout::Tiled64;
+                            if let Some(w16) = px.w16.as_mut().filter(|_| moe_tiled) {
+                                // the checkpoint's W4A16 class: bf16
+                                // activations on tensor cores, the shared
+                                // expert inside the pair (slot k of the
+                                // partials), folded once in slot order - as
+                                // the batch lane's moe_w16_rows
+                                let k = hp.n_active;
+                                exec.convert_f32_bf16(&px.d_xn, &mut w16.x16b, t * embd)?;
+                                let nbr = super::batch::moe_live_blocks(t, k, hp.n_expert, px.nb_r);
+                                exec.moe_align(
+                                    &px.d_idx,
+                                    &mut px.d_srow,
+                                    &mut px.d_sslot,
+                                    &mut px.d_bexp,
+                                    t,
+                                    k,
+                                    hp.n_expert,
+                                    nbr,
+                                )?;
+                                exec.nvf4_moe_up_relu2_w16(
+                                    up,
+                                    sh_up,
+                                    &px.d_srow,
+                                    &px.d_sslot,
+                                    &px.d_bexp,
+                                    &w16.x16b,
+                                    &mut w16.act16,
+                                    k,
+                                    nbr,
+                                    t,
+                                )?;
+                                exec.nvf4_moe_down_part_w16(
+                                    down,
+                                    sh_down,
+                                    &px.d_srow,
+                                    &px.d_sslot,
+                                    &px.d_bexp,
+                                    &px.d_w,
+                                    &w16.act16,
+                                    &mut px.d_part,
+                                    k,
+                                    nbr,
+                                    t,
+                                )?;
+                                exec.moe_slot_combine(&px.d_part, &mut px.d_x, embd, k + 1, t)?;
+                                continue;
+                            }
                             if moe_bs {
                                 // sorted-tile mxf4nvf4 MMA class (W4A4 acts).
                                 // Routed picks + the shared expert both scatter

@@ -274,6 +274,11 @@ pub struct DenseStage {
     /// `kq_matmul`). Set per walk; the MTP head's passes and every decode walk
     /// leave it off, so their measured elections do not move.
     pub prefill: bool,
+    /// The block input's mmq rows are in `d_hcq` already: the hyper-connection
+    /// up + mix wrote them from its epilogue (slot 1083) for the sublayer's
+    /// `bi_preq` to take instead of quantizing. Set by that launch, taken by
+    /// the next `bi_preq`.
+    pub bi_q_ready: bool,
     /// single-row staging for `row_exact` ([hc_width] in, [max(vocab,
     /// hc_width)] out), taken out of the stage while a row runs; None off the
     /// GGUF lane
@@ -732,8 +737,9 @@ pub(crate) fn mtp_multi_on() -> bool {
     })
 }
 
-/// Qwen4's speculation width cap (`spec_live_cap`): 8 live slots, or
-/// `PADDOCK_Q4X_SPEC_LIVE_MAX=<n>` for the A/Bs.
+/// Qwen4's speculation width cap (`spec_live_cap`): 32 live slots - the
+/// depth-1 round's two rows a slot inside the 64-row budget `elect_spec_width`
+/// sets - or `PADDOCK_Q4X_SPEC_LIVE_MAX=<n>` for the A/Bs.
 pub(crate) fn q4x_spec_live_max() -> usize {
     use std::sync::OnceLock;
     static V: OnceLock<usize> = OnceLock::new();
@@ -741,7 +747,7 @@ pub(crate) fn q4x_spec_live_max() -> usize {
         paddock_models::dev_var!("PADDOCK_Q4X_SPEC_LIVE_MAX")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(8)
+            .unwrap_or(32)
     })
 }
 
@@ -1346,6 +1352,43 @@ impl DensePlane {
         Ok(true)
     }
 
+    /// [`Self::matmul_preq_mmq`] for a joint per-pair projection (rows in
+    /// pairs of `seg`-row segments [a | b], attention's per-head q | gate)
+    /// landing split: the a rows in `ya`, the b rows in `yb` (slot 1082). The
+    /// same launch and values as the pipe, at the split's addresses -
+    /// `Ok(false)` when the rung does not apply.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_preq_mmq_2seg(
+        &self,
+        e: &GpuExecutor,
+        yq: &CudaSlice<u8>,
+        ya: &mut CudaSlice<f32>,
+        yb: &mut CudaSlice<f32>,
+        seg: usize,
+        batch: usize,
+        stage: &DenseStage,
+    ) -> Result<bool, GpuError> {
+        if !self.takes_preq_mmq(e, batch, stage) || !e.has_q8_0_gemm_mmq_pipe_2seg() {
+            return Ok(false);
+        }
+        let DensePlane::Kq {
+            w: QuantW::Q8(q),
+            in_dim,
+            ..
+        } = self
+        else {
+            return Ok(false);
+        };
+        if yq.len() < hc_preq_bytes(*in_dim, batch)
+            || seg == 0
+            || !q.dims[1].is_multiple_of(2 * seg)
+        {
+            return Ok(false);
+        }
+        e.q8_0_gemm_mmq_pipe_2seg(q, yq, ya, yb, seg, batch)?;
+        Ok(true)
+    }
+
     /// A hyper-connection up plane ([lowrank -> hc * hidden] Q8_0) and its
     /// gated mix in one launch a chunk (slot 605): `out[rows][hidden]` is what
     /// [`Self::matmul`] into a gate plane followed by `q4x_hc_mix(xn, gate)`
@@ -1451,6 +1494,7 @@ impl DensePlane {
         h: crate::gpu::HcPlane<'_>,
         aux: &CudaSlice<f32>,
         out: &mut CudaSlice<f32>,
+        bi_q: Option<&mut CudaSlice<u8>>,
         batch: usize,
         hc: usize,
         hidden: usize,
@@ -1468,6 +1512,18 @@ impl DensePlane {
             return Ok(false);
         };
         e.quantize_q8_mmq_rows(x, 0, &mut stage.yq, *in_dim, batch)?;
+        // the output's mmq rows too, when the sublayer will take them
+        stage.bi_q_ready = false;
+        if let (Some(bq), crate::gpu::HcPlane::F16(h16)) = (bi_q, &h)
+            && e.has_q8_0_gemm_mmq_pipe_hcmix_rn_biq()
+            && batch <= HC_PREQ_MAX_ROWS
+            && hidden.is_multiple_of(128)
+            && bq.len() >= hc_preq_bytes(hidden, batch)
+        {
+            e.q8_0_gemm_mmq_pipe_hcmix_rn_biq(q, &stage.yq, h16, aux, out, bq, batch, hidden)?;
+            stage.bi_q_ready = true;
+            return Ok(true);
+        }
         e.q8_0_gemm_mmq_pipe_hcmix_rn(q, &stage.yq, h, aux, out, batch, hidden)?;
         Ok(true)
     }
@@ -2497,6 +2553,26 @@ impl KqSeat {
     }
 }
 
+/// A W4A4 NVFP4 expert layer's activation calibration - the checkpoint's
+/// static `input_scale`s as the globals its activations are quantized
+/// against, folded into the weight globals so every accumulator comes out in
+/// real units (`scale2 * input_scale`):
+/// - the block input: ONE global, the max over the layer's experts' gate / up
+///   scales - one quantization of the block input feeds every expert;
+/// - the SwiGLU output: one global an expert, its down's own - its rows are
+///   grouped by expert, and a quantization-aware export's down scales spread
+///   12x within a layer (Flash-Next), where the layer max pushes most
+///   experts' blocks into e4m3's subnormals.
+pub struct Nvf4MoeCal {
+    /// 1 / max input_scale over the gate and up projections
+    pub gs_in: f32,
+    /// 1 / each expert's down input_scale
+    pub gs_mid: CudaSlice<f32>,
+    pub gate_s2: CudaSlice<f32>,
+    pub up_s2: CudaSlice<f32>,
+    pub down_s2: CudaSlice<f32>,
+}
+
 /// The routed experts of one layer, by residency class.
 pub enum ExpertSeats {
     /// NVFP4 safetensors planes, checkpoint nibbles unchanged (the parity
@@ -2505,6 +2581,10 @@ pub enum ExpertSeats {
         gate: Nvf4MoePlane,
         up: Nvf4MoePlane,
         down: Nvf4MoePlane,
+        /// The checkpoint's activation calibration (ModelOpt W4A4
+        /// `input_scale`s): the prompt walk's W4A4 pair quantizes its
+        /// activations against it. None is a W4A16 export, served W4A16.
+        cal: Option<Box<Nvf4MoeCal>>,
     },
     /// GGUF k-quant / i-quant expert seats on the repacked stream
     /// (`moe/kquant.cuh`, IQ1_S..IQ4_NL through `quant/iquant.cuh`), with
@@ -2517,7 +2597,8 @@ pub enum ExpertSeats {
         cache: Option<Box<ExpertCache>>,
     },
     /// All three planes Q8_0 - what the MTP head's block ships (the UD
-    /// trunk never elects it). Rides the qwen3.6-A3B Q8_0 SwiGLU streams:
+    /// trunk never elects it), or a BF16 MTP block requantized at load.
+    /// Rides the qwen3.6-A3B Q8_0 SwiGLU streams:
     /// token-batched at draft widths, expert-sorted above them. VRAM only.
     Q8 {
         gate: RepackedQ8,

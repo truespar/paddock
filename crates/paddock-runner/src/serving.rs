@@ -3413,6 +3413,7 @@ fn build_generator(
                 {
                     model.attach_vision_hf(path).map_err(|e| e.to_string())?;
                 }
+                model.settle_host_mapping();
                 Ok(Box::new(model) as Box<dyn Generator>)
             }
             other => Err(format!("{other}: no safetensors-primary lane")),
@@ -3474,6 +3475,7 @@ fn build_generator(
                         headroom as f64 / (1u64 << 30) as f64
                     );
                 }
+                model.settle_host_mapping();
                 Ok(Box::new(model) as Box<dyn Generator>)
             }
             other => Err(format!("qwen4exp needs cuda (got {other:?})")),

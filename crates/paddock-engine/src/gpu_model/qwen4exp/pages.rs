@@ -62,7 +62,8 @@ pub(super) struct PoolPlan {
 }
 
 /// Plan the pool against the grant: full context for every slot and, with
-/// the prefix cache on (`ckpt_bytes`: one checkpoint's size), the live turns'
+/// the prefix cache on (`ckpt`: one checkpoint's size, then the staging
+/// plane's - `CkptGeometry::staging_f32`), the live turns'
 /// checkpoint pages - refusing a config that cannot back those, with the
 /// arithmetic - plus the checkpoints it wants beyond them while the grant
 /// affords them, and one spare block.
@@ -73,7 +74,7 @@ pub(super) fn plan_pool(
     n_attn: usize,
     kv_row_bytes: usize,
     idx_row_bytes: usize,
-    ckpt_bytes: Option<u64>,
+    ckpt: Option<(u64, u64)>,
 ) -> Result<PoolPlan, GpuModelError> {
     let bps = blocks_per_slot(max_tokens);
     // one block across every attention layer: its K and V pages and its
@@ -87,14 +88,13 @@ pub(super) fn plan_pool(
         kv_plan::Reserve::new("the pool's spare block", block_bytes),
     ];
     let (mut ckpt_blocks, mut retention, mut ppc) = (0, 0, None);
-    if let Some(cb) = ckpt_bytes {
+    if let Some((cb, staging)) = ckpt {
         let p = cb.div_ceil(block_bytes.max(1)) as usize;
         let (must, want) = crate::ckpt_pages::page_demand(slots, p, CKPTS_PER_SLOT);
         (ckpt_blocks, retention, ppc) = (must, want, Some(p));
-        // a walk's in-walk cuts stage flat (`staged_blobs`) before they
-        // commit into pages
-        let staged = super::prefix::staged_blobs(slots) as u64;
-        reserves.push(kv_plan::Reserve::new("checkpoint staging", staged * cb));
+        // a walk's in-walk cuts stage one GDN layer at a time before they
+        // are filed into pages (`staged_blobs`)
+        reserves.push(kv_plan::Reserve::new("checkpoint staging", staging));
     }
     let demand = kv_plan::Demand {
         family: "qwen4exp",

@@ -4,7 +4,9 @@
 // 1081). One per-row reduction across all of them - a row lands the same bits
 // at any batch - which is what lets a decode tick and a speculative verify of
 // any width share these kernels. Split out of int8_mma.cuh; included right
-// after it (PD_MT_CHUNK and the PD_MT_* tile helpers above stay there).
+// after it (PD_MT_CHUNK and the PD_MT_* tile helpers above stay there). Past
+// 32 rows the wide GEMM's launcher hands GB10-class dies to its tensor-core
+// twin (int8_decode_mma.cuh), which lands the same per-row bits.
 
 // Planes of at most 256 columns (Qwen4's hyper-connection up [256 -> 8192]):
 // the wide dp4a GEMM's one warp a row leaves lanes 16..31 idle (one 512-column
@@ -146,6 +148,10 @@ int pd_q8_0_gemm_mt_dp4a_wide(const void* data, const void* scale, const void* x
             (float*)y, in_dim, out_dim, batch);
         return pd_launch_status();
     }
+    // 33+ rows: the tensor-core twin (gemm/int8_decode_mma.cuh), same bits,
+    // the plane read once per 64 rows instead of once per 32
+    if (pd_q8_wide_mma_ok(in_dim, batch, 32u))
+        return pd_q8_0_wide_mma(data, scale, xq, xs, y, in_dim, out_dim, batch, stream);
     dim3 grid((out_dim + PD_MTW_BM - 1) / PD_MTW_BM, 1,
               (batch + PD_MTW_ROWS - 1) / PD_MTW_ROWS);
     pd_q8_0_gemm_mt_dp4a_wide_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(
@@ -320,6 +326,10 @@ int pd_q8_0_gemv_dp4a_sk(const void* data, const void* scale, const void* data_b
         (out_b != 0 && (data_b == nullptr || scale_b == nullptr || y_b == nullptr))) {
         return cudaErrorInvalidValue;
     }
+    // 9+ rows: the tensor-core twin (int8_decode_mma.cuh), same partials and fold
+    if (pd_q8_wide_mma_ok(in_dim, batch, 8u))
+        return pd_q8_0_sk_mma(data, scale, data_b, scale_b, xq, xs, y, y_b, part, cnt, in_dim,
+                              out_a, out_b, batch, split, stream);
     const dim3 grid((out_a + out_b + 7u) / 8u, split,
                     (batch + PD_DP4A_SK_TOK - 1u) / PD_DP4A_SK_TOK);
     pd_q8_0_gemv_dp4a_sk_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(

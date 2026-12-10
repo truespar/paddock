@@ -2,6 +2,7 @@
 //! take per live width, the per-slot depth inside it, and the operator's
 //! speculation policy - the elected tiers and their dev pins.
 
+use super::Slot;
 use crate::generator::Generator;
 use crate::spec_policy::SpecPolicy;
 
@@ -265,4 +266,109 @@ pub(super) fn spec_live_slots(
                 .map(|_| k)
         })
         .collect()
+}
+
+/// Which live slots' drafters are warm for this round (the drafter's own
+/// answer where it owns the round's ring, else its per-slot sync).
+pub(super) fn spec_warm_vec(
+    generator: &mut dyn Generator,
+    slots: &[Option<Slot>],
+    ks: &[usize],
+) -> Vec<bool> {
+    let ring_owned = generator.spec_ring_owns_round(ks.len());
+    let want = |s: &Slot| s.pos.saturating_sub(1);
+    let mm_cold = |s: &Slot, g: &dyn Generator| {
+        // multimodal slots: image rows advance pos past the token history.
+        // KV-space drafters (gemma4's Q-only MTP) draft there natively;
+        // token-replay drafters can't sync the gap - report those cold.
+        s.pos as usize > s.history.len() && !g.spec_draft_kv_space()
+    };
+    if ring_owned {
+        let probe: Vec<bool> = ks
+            .iter()
+            .map(|&k| {
+                let s = slots[k].as_ref().expect("live");
+                if mm_cold(s, generator) {
+                    return false;
+                }
+                generator.spec_ring_warm(k, want(s)).unwrap_or(false)
+            })
+            .collect();
+        if probe.iter().any(|&w| w) {
+            // The ring drafter takes this round, and every text slot rides it:
+            // the drafter filters warmth per slot itself (a ring-cold slot
+            // gets an empty draft list and is verified for one token), and
+            // that verify's append is what re-warms it. Reporting the cold
+            // ones as cold here would drop them from the round's pendings -
+            // a slot outside the round is not stepped that tick, nothing
+            // appends its feature, and it stays cold (starved) for as long as
+            // the others keep rounding - the old always-true re-warm avoided
+            // that. Only multimodal slots the drafter cannot see stay
+            // excluded, exactly as before.
+            return ks
+                .iter()
+                .map(|&k| !mm_cold(slots[k].as_ref().expect("live"), generator))
+                .collect();
+        }
+    }
+    ks.iter()
+        .map(|&k| {
+            let s = slots[k].as_ref().expect("live");
+            if mm_cold(s, generator) {
+                return false;
+            }
+            let committed = &s.history[..s.history.len().min(s.pos as usize)];
+            generator
+                .spec_ensure_warm(k, committed, want(s))
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+/// `PADDOCK_SPEC_DEBUG`: why a decode cohort sat out every spec round - the
+/// first live slot's eligibility predicates (`[spec-gate]`).
+pub(super) fn trace_spec_gate(
+    generator: &dyn Generator,
+    slots: &[Option<Slot>],
+    live: &[usize],
+    eligible: bool,
+) {
+    if eligible || paddock_models::dev_var_os!("PADDOCK_SPEC_DEBUG").is_none() {
+        return;
+    }
+    let Some(s) = live.first().and_then(|&k| slots[k].as_ref()) else {
+        return;
+    };
+    tracing::info!(
+        "[spec-gate] live={} armed={} pure_greedy={} dev_plannable={} trunc_plannable={} \
+         constraint={} logprobs={} pos={} hist={}",
+        live.len(),
+        generator.spec_armed_rounds(),
+        s.sampler.is_pure_greedy(),
+        s.sampler.is_device_plannable(),
+        s.sampler.is_trunc_plannable(),
+        s.constraint.is_some(),
+        s.logprobs.is_some(),
+        s.pos,
+        s.history.len()
+    );
+}
+
+/// `PADDOCK_SPEC_DEBUG`: a mixed spec tick's host time before its round -
+/// the drafts, then the reqs and plans - when it passed 3 ms.
+pub(super) fn trace_mix_prep(
+    t0: std::time::Instant,
+    draft: std::time::Duration,
+    dec: usize,
+    chunks: u64,
+) {
+    if t0.elapsed().as_secs_f64() > 3e-3
+        && paddock_models::dev_var_os!("PADDOCK_SPEC_DEBUG").is_some()
+    {
+        tracing::info!(
+            "[mix] draft {:.2}ms prep {:.2}ms (dec {dec} chunks {chunks})",
+            draft.as_secs_f64() * 1e3,
+            (t0.elapsed() - draft).as_secs_f64() * 1e3,
+        );
+    }
 }

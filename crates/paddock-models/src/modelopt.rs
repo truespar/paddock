@@ -50,8 +50,12 @@ use crate::safetensors::{ShardedSafetensors, StDtype, StError};
 pub enum QuantAlgo {
     /// Static-scale FP8 W8A8 (weight_scale + input_scale, both per-tensor).
     Fp8,
-    /// NVFP4 weights, 16-bit activations (weight/weight_scale/weight_scale_2).
-    Nvfp4 { group: usize },
+    /// NVFP4 weights (weight/weight_scale/weight_scale_2). `act4`: the
+    /// export declares 4-bit activations (`NVFP4`, W4A4, with a static
+    /// `input_scale`); false is `W4A16_NVFP4`, whose activations stay 16-bit -
+    /// a serving lane may not quantize them to 4 bits, the weights were never
+    /// calibrated against that.
+    Nvfp4 { group: usize, act4: bool },
 }
 
 /// Parsed `quantization_config` of a modelopt export.
@@ -99,8 +103,8 @@ impl ModeloptQuantMap {
             let parsed = match algo {
                 "FP8" => QuantAlgo::Fp8,
                 // the weight bytes are the same NVFP4 triple either way;
-                // `NVFP4` (W4A4) adds a static activation scale the engine,
-                // which picks its own activation class, does not need
+                // `NVFP4` (W4A4) adds a static activation scale, and the
+                // declared activation class is what a lane may serve
                 "W4A16_NVFP4" | "NVFP4" => {
                     let group =
                         spec.get("group_size")
@@ -108,7 +112,10 @@ impl ModeloptQuantMap {
                             .ok_or_else(|| {
                                 StError::Header(format!("{module}: {algo} without group_size"))
                             })? as usize;
-                    QuantAlgo::Nvfp4 { group }
+                    QuantAlgo::Nvfp4 {
+                        group,
+                        act4: algo == "NVFP4",
+                    }
                 }
                 other => {
                     return Err(StError::Header(format!(
@@ -144,6 +151,14 @@ impl ModeloptQuantMap {
 
     pub fn modules(&self) -> impl Iterator<Item = (&String, QuantAlgo)> {
         self.algos.iter().map(|(m, a)| (m, *a))
+    }
+
+    /// Whether any NVFP4 module `pick` selects declares 16-bit activations
+    /// (`W4A16_NVFP4`) - such a module may not be served W4A4.
+    pub fn any_nvfp4_a16(&self, pick: impl Fn(&str) -> bool) -> bool {
+        self.algos
+            .iter()
+            .any(|(m, a)| matches!(a, QuantAlgo::Nvfp4 { act4: false, .. }) && pick(m))
     }
 }
 
@@ -495,8 +510,10 @@ mod tests {
         let (mut nv, mut f8) = (0usize, 0usize);
         for (_, a) in map.modules() {
             match a {
-                QuantAlgo::Nvfp4 { group } => {
+                QuantAlgo::Nvfp4 { group, act4 } => {
                     assert_eq!(group, 16);
+                    // every NVFP4 module of this export is W4A16_NVFP4
+                    assert!(!act4);
                     nv += 1;
                 }
                 QuantAlgo::Fp8 => f8 += 1,
@@ -506,7 +523,10 @@ mod tests {
         assert!(map.kv_cache_fp8);
         assert_eq!(
             map.algo_for("backbone.layers.1.mixer.experts.0.up_proj"),
-            Some(QuantAlgo::Nvfp4 { group: 16 })
+            Some(QuantAlgo::Nvfp4 {
+                group: 16,
+                act4: false
+            })
         );
         assert_eq!(
             map.algo_for("backbone.layers.0.mixer.in_proj"),

@@ -1436,6 +1436,61 @@ impl GpuExecutor {
         })
     }
 
+    /// True when the pack carries the pipe GEMM that lands a joint per-pair
+    /// projection split (slot 1082).
+    pub fn has_q8_0_gemm_mmq_pipe_2seg(&self) -> bool {
+        self.kernels.q8_0_gemm_mmq_pipe_2seg.is_some()
+    }
+
+    /// Slot 1082: [`Self::q8_0_gemm_mmq_pipe_rows`] over `batch` rows of `yq`
+    /// for a plane whose output rows are pairs of `seg`-row segments [a | b]
+    /// (attention's per-head q | gate): the a rows land in `ya`, the b rows in
+    /// `yb`, each `[batch][out_dim / 2]` - the pipe's values at the addresses
+    /// the split would move them to.
+    pub fn q8_0_gemm_mmq_pipe_2seg(
+        &self,
+        w: &RepackedQ8,
+        yq: &CudaSlice<u8>,
+        ya: &mut CudaSlice<f32>,
+        yb: &mut CudaSlice<f32>,
+        seg: usize,
+        batch: usize,
+    ) -> Result<(), GpuError> {
+        let f = self
+            .kernels
+            .q8_0_gemm_mmq_pipe_2seg
+            .ok_or(GpuError::MissingOp("q8_0_gemm_mmq_pipe_2seg"))?;
+        let (in_dim, out_dim) = (w.dims[0], w.dims[1]);
+        if seg == 0 || !out_dim.is_multiple_of(2 * seg) {
+            return Err(GpuError::Unsupported(format!(
+                "q8_0_gemm_mmq_pipe_2seg: {out_dim} rows are not pairs of {seg}"
+            )));
+        }
+        debug_assert!(ya.len() >= batch * out_dim / 2 && yb.len() >= batch * out_dim / 2);
+        debug_assert!(yq.len() >= in_dim.div_ceil(128) * batch.next_multiple_of(128) * 144);
+        let (dp, _g1) = w.data.device_ptr(&self.stream);
+        let (scp, _g2) = w.scale.device_ptr(&self.stream);
+        let (yqp, _g3) = yq.device_ptr(&self.stream);
+        let (yap, _g4) = ya.device_ptr_mut(&self.stream);
+        let (ybp, _g5) = yb.device_ptr_mut(&self.stream);
+        // SAFETY: pack ABI contract; the planes hold batch * out_dim / 2 each
+        // (asserted above), pointers + stream live across the call
+        check(unsafe {
+            f(
+                dp as *const _,
+                scp as *const _,
+                yqp as *const _,
+                yap as *mut _,
+                ybp as *mut _,
+                in_dim as u32,
+                out_dim as u32,
+                seg as u32,
+                batch as u32,
+                self.stream_ptr(),
+            )
+        })
+    }
+
     /// True when the pack carries the pipe tile with the hyper-connection mix
     /// in its epilogue (slot 605).
     pub fn has_q8_0_gemm_mmq_pipe_hcmix(&self) -> bool {
@@ -1540,6 +1595,67 @@ impl GpuExecutor {
                 hp as *const _,
                 ap as *const _,
                 op as *mut _,
+                in_dim as u32,
+                hidden as u32,
+                batch as u32,
+                self.stream_ptr(),
+            )
+        })
+    }
+
+    /// True when the pack carries slot 1083 (the f16 up + mix rebuild that
+    /// also lands its output's mmq rows).
+    pub fn has_q8_0_gemm_mmq_pipe_hcmix_rn_biq(&self) -> bool {
+        self.kernels.q8_0_gemm_mmq_pipe_hcmix_rn_h16_biq.is_some()
+    }
+
+    /// Slot 1083: [`Self::q8_0_gemm_mmq_pipe_hcmix_rn`] over an f16 state that
+    /// also writes `out`'s mmq rows into `yq_out` - the bytes
+    /// [`Self::quantize_q8_mmq`] would write from `out` over `batch` rows.
+    #[allow(clippy::too_many_arguments)]
+    pub fn q8_0_gemm_mmq_pipe_hcmix_rn_biq(
+        &self,
+        w: &RepackedQ8,
+        yq: &CudaSlice<u8>,
+        h: &CudaSlice<half::f16>,
+        aux: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        yq_out: &mut CudaSlice<u8>,
+        batch: usize,
+        hidden: usize,
+    ) -> Result<(), GpuError> {
+        let f = self
+            .kernels
+            .q8_0_gemm_mmq_pipe_hcmix_rn_h16_biq
+            .ok_or(GpuError::MissingOp("q8_0_gemm_mmq_pipe_hcmix_rn_h16_biq"))?;
+        let (in_dim, out_dim) = (w.dims[0], w.dims[1]);
+        if out_dim != 4 * hidden || !hidden.is_multiple_of(32) {
+            return Err(GpuError::Unsupported(format!(
+                "q8_0_gemm_mmq_pipe_hcmix_rn_biq: plane out {out_dim}, hidden {hidden}"
+            )));
+        }
+        debug_assert!(h.len() >= batch * out_dim && out.len() >= batch * hidden);
+        debug_assert!(aux.len() >= out_dim + batch * 4);
+        debug_assert!(yq.len() >= in_dim.div_ceil(128) * batch.next_multiple_of(128) * 144);
+        debug_assert!(yq_out.len() >= hidden.div_ceil(128) * batch.next_multiple_of(128) * 144);
+        let (dp, _g1) = w.data.device_ptr(&self.stream);
+        let (scp, _g2) = w.scale.device_ptr(&self.stream);
+        let (yqp, _g3) = yq.device_ptr(&self.stream);
+        let (hp, _g4) = h.device_ptr(&self.stream);
+        let (ap, _g5) = aux.device_ptr(&self.stream);
+        let (op, _g6) = out.device_ptr_mut(&self.stream);
+        let (qp, _g7) = yq_out.device_ptr_mut(&self.stream);
+        // SAFETY: pack ABI contract (slot 1083); planes sized as asserted,
+        // pointers + stream live across the call
+        check(unsafe {
+            f(
+                dp as *const _,
+                scp as *const _,
+                yqp as *const _,
+                hp as *const _,
+                ap as *const _,
+                op as *mut _,
+                qp as *mut _,
                 in_dim as u32,
                 hidden as u32,
                 batch as u32,

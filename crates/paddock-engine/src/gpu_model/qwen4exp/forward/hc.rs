@@ -438,15 +438,23 @@ pub(super) fn hc_mix_pass(
         // 605) - the [rows][hc*hidden] gate plane never lands, byte-identical
         // to the two launches below (bench/hcup_mix_gb10_bench.cu, 1024 rows:
         // 613 -> 415 us a call)
+        // only the launch below lands the block input's mmq rows
+        stage.bi_q_ready = false;
         if let Some((idx, _)) = rn {
             // the rung the combine elected on (`hc_takes_rn`); declining now
             // would leave a state nobody stored
+            // the block input's mmq rows land too, unless its quantize is off
+            // (`PADDOCK_Q4X_NO_BI_Q_FUSE` keeps the separate pass, an A/B)
+            let fuse = super::bi_q::bi_preq_enabled()
+                && paddock_models::dev_var_os!("PADDOCK_Q4X_NO_BI_Q_FUSE").is_none();
+            let bq = fuse.then_some(&mut sc.d_hcq);
             if !w.up.matmul_hcmix_rn(
                 e,
                 &sc.d_m,
                 hs(&sc.d_h, &sc.d_h16, sc.h16),
                 &sc.d_hcaux[idx],
                 &mut sc.d_bi,
+                bq,
                 n,
                 hc,
                 h,

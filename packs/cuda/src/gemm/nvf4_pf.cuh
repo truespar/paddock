@@ -27,7 +27,16 @@
 //            landing per-slot bf16 partials [rows][k][embd] with the top-k
 //            weight and the expert factor folded in; moe_slot_combine_bf16
 //            adds them onto the shared expert's f32 output in slot order (the
-//            f32 [k + 1] partials cost ~400 MB of writes a layer at 8K).
+//            f32 [k + 1] partials cost ~400 MB of writes a layer at 8K). A
+//            partial stride `np` and slot offset let a shared expert routed
+//            as one more "expert" land at slot k of [rows][k + 1][embd].
+//   MOE_R2 - relu^2(W x * s2) of ONE plane (Nemotron's up projection) over
+//            the same blocks, bf16 into act[t][aoff + slot * M + r].
+//
+// `tiled`: the planes are the nvf4_st 64 x 64 tile layout (per tile two 1 KB
+// pieces [row][16 B of 32 k], then [row][4 scales]) instead of row-major; a
+// stage's copy reads the same 32 code bytes and 4 scale bytes of a row from
+// there, so the staged tile - and everything after it - is the same.
 //
 // Row invariant: an output element is one weight row against one token
 // column, accumulated over K in ascending 64-wide tiles of four k16 MMAs - no
@@ -161,7 +170,9 @@ __device__ __forceinline__ uint32_t pd_nvpf_ldq(uint32_t w, uint32_t w4, uint32_
 }
 #endif
 
-enum PdNvPfMode : uint32_t { PD_NVPF_DENSE = 0, PD_NVPF_GU = 1, PD_NVPF_MOE_GU = 2, PD_NVPF_MOE_DN = 3 };
+enum PdNvPfMode : uint32_t {
+    PD_NVPF_DENSE = 0, PD_NVPF_GU = 1, PD_NVPF_MOE_GU = 2, PD_NVPF_MOE_DN = 3, PD_NVPF_MOE_R2 = 4
+};
 
 struct PdNvPfArgs {
     // plane A (gate for GU), plane B (up, GU modes only)
@@ -187,6 +198,12 @@ struct PdNvPfArgs {
     // GU: clamp the gate at gclamp and the up into [-gclamp, gclamp] before
     // the SwiGLU (Ripple's FFN, slot 970); 0 = none
     float gclamp;
+    // MOE_DN: partials a token (0 = k) and the slot the block's picks start
+    // at; topk_w NULL weighs every pick 1
+    uint32_t np, slot_off;
+    // planes in the nvf4_st 64 x 64 tile layout (MoE register-decode arms,
+    // one k-tile a copy)
+    uint32_t tiled;
 };
 
 
@@ -258,7 +275,8 @@ __device__ __forceinline__ void pd_nvpf_body(const PdNvPfArgs& p, uint32_t bx) {
     constexpr uint32_t RG = RD ? 1u : 4u, WR = RD ? 8u : 2u, WC = RD ? 1u : 4u, WN = BN / WC,
                        CG = WN / 8u;
     constexpr bool GU = MODE == PD_NVPF_GU || MODE == PD_NVPF_MOE_GU;
-    constexpr bool MOE = MODE == PD_NVPF_MOE_GU || MODE == PD_NVPF_MOE_DN;
+    constexpr bool R2 = MODE == PD_NVPF_MOE_R2;
+    constexpr bool MOE = MODE == PD_NVPF_MOE_GU || MODE == PD_NVPF_MOE_DN || R2;
     static_assert(CG >= 1u && WN % 8u == 0u, "warp tile");
     static_assert(MPER == 1u || (MOE && !OVL), "the multi-tile walk is the MoE serial arm's");
 
@@ -290,14 +308,17 @@ __device__ __forceinline__ void pd_nvpf_body(const PdNvPfArgs& p, uint32_t bx) {
             const bool live = tok != PD_MOE_PAD;
             const uint32_t slot = live ? p.sslot[s] : 0u;
             const uint32_t t0 = live ? tok : p.srow[blk * BN];
-            if constexpr (MODE == PD_NVPF_MOE_GU) {
+            if constexpr (MODE == PD_NVPF_MOE_GU || R2) {
                 xrow[tid] = p.x + (size_t)t0 * p.ldx + p.xoff;
                 orow[tid] = live ? tok : PD_MOE_PAD;
-                owt[tid] = (float)slot;   // GU: the slot rides here
+                owt[tid] = (float)slot;   // GU / R2: the slot rides here
             } else {
+                const uint32_t np = p.np ? p.np : p.k;
                 xrow[tid] = p.x + (size_t)t0 * p.ldx + p.xoff + (size_t)slot * p.K;
-                orow[tid] = live ? tok * p.k + slot : PD_MOE_PAD;
-                owt[tid] = live ? p.topk_w[(size_t)tok * p.k + slot] * p.fa[e] : 0.0f;
+                orow[tid] = live ? tok * np + p.slot_off + slot : PD_MOE_PAD;
+                const float w = !live ? 0.0f
+                                : p.topk_w ? p.topk_w[(size_t)tok * p.k + slot] : 1.0f;
+                owt[tid] = w * p.fa[e];
             }
         }
     } else {
@@ -367,12 +388,22 @@ __device__ __forceinline__ void pd_nvpf_body(const PdNvPfArgs& p, uint32_t bx) {
             plane_row(tm, rr, d, s, prow);
             const bool ok = GU || (tm * BM + rr) < p.M;
             uint8_t* dst = sh_c + (buf * BM + rr) * CB + h * PIECE;
-            const uint8_t* src = d + (size_t)prow * kb + (k0 >> 1) + h * PIECE;
+            const uint8_t* src;
+            const uint8_t* ssrc;
+            if (!GU && KT == 64u && p.tiled) {
+                // the tile of 64 rows holding the row, at k-tile k0 / 64:
+                // piece h (k 32h..32h + 31) is [row][16 B], the scales [row][4]
+                const uint32_t pr = ok ? prow : prow - rr;   // a row the plane has
+                const size_t tk = ((size_t)(pr >> 6) * (p.K >> 6) + (k0 >> 6));
+                src = d + tk * 2048u + h * 1024u + (pr & 63u) * 16u;
+                ssrc = s + tk * 256u + (pr & 63u) * 4u;
+            } else {
+                src = d + (size_t)prow * kb + (k0 >> 1) + h * PIECE;
+                ssrc = s + (size_t)prow * ks + ((k0 >> 4) & ~3u);
+            }
             if constexpr (PIECE == 16u) pd_nvpf_cpa16p(dst, src, ok);
             else pd_nvpf_cpa8(dst, src, ok);
-            if (h == 0u)
-                pd_nvpf_cpa4p(sh_s + (buf * BM + rr) * 4u,
-                              s + (size_t)prow * ks + ((k0 >> 4) & ~3u), ok);
+            if (h == 0u) pd_nvpf_cpa4p(sh_s + (buf * BM + rr) * 4u, ssrc, ok);
         }
     };
     // tokens: KT bf16 = KT / 8 16 B pieces a row
@@ -486,6 +517,16 @@ __device__ __forceinline__ void pd_nvpf_body(const PdNvPfArgs& p, uint32_t bx) {
                     const float v = gv * (1.0f / (1.0f + expf(-gv))) * uv;
                     const uint32_t slot = MOE ? (uint32_t)owt[col] : 0u;
                     p.act[(size_t)orw * p.ldy + p.yoff + slot * p.M + ch] = __float2bfloat16_rn(v);
+                } else if constexpr (R2) {
+                    // relu^2 of the expert's rows into the token's slot
+                    const uint32_t r0 = tm * BM + wr + rg * 16u + g;
+                    const float f = p.fa[e] * LIFT;
+                    __nv_bfloat16* ar = p.act + (size_t)orw * p.ldy + p.yoff +
+                                        (size_t)(uint32_t)owt[col] * p.M;
+                    const float v0 = fmaxf(acc[rg][cg][h] * f, 0.0f);
+                    const float v1 = fmaxf(acc[rg][cg][2u + h] * f, 0.0f);
+                    if (r0 < p.M) ar[r0] = __float2bfloat16_rn(v0 * v0);
+                    if (r0 + 8u < p.M) ar[r0 + 8u] = __float2bfloat16_rn(v1 * v1);
                 } else if constexpr (MOE) {
                     const uint32_t r0 = tm * BM + wr + rg * 16u + g;
                     const float f = owt[col] * LIFT;
@@ -1217,5 +1258,90 @@ int pd_nvf4_pf_moe_dn_sh(const void* data, const void* scale, const void* s2,
     const uint32_t nb = sff && ntok ? pd_nvpf_dense_grid(mt, ntok, PD_NVPF_BN_DENSE) : 0u;
     return pd_nvpf_launch_pair<PD_NVPF_MOE_DN, PD_NVPF_DN_MPER, 2u, PD_NVPF_DENSE, 1u, 1u>(
         a, na, b, nb, (cudaStream_t)stream);
+#endif
+}
+
+// ---- Nemotron's expert class at prompt widths (ABI 1085-1086) -------------
+// A W4A16 export (Lightning's experts: W4A16_NVFP4) serves its prompt rows at
+// 16-bit activations. The W16 pair (moe/nvf4_w16.cuh) is decode-shaped - a
+// 32-token block a CTA, each re-decoding its expert's weights from global -
+// and ran 1.3-1.55x the W4A4 pair from 1K rows on GB10; this is the prefill
+// tile over the same tiled planes. Its bits are this tile's (ascending k in
+// natural order), not the W16 pair's: a mixed tick's decode band keeps the
+// W16 class on its own call.
+
+// 1085: relu^2 up over moe_align_bm(64)'s blocks: act[t * aw + aoff + slot *
+// ff + r] = bf16(relu((W_e x_t)_r * s2[e])^2) - the W16 pair's act layout
+// (a shared expert routed as one expert lands at aoff = k * ff_routed).
+// `tiled`: the nvf4_st tile layout (ff % 64 == 0), else row-major.
+PD_EXPORT
+int pd_nvf4_pf_moe_r2(const void* data, const void* scale, const void* s2,
+                      const void* sorted_row, const void* sorted_slot, const void* block_expert,
+                      const void* x, uint32_t ldx, void* act, uint32_t aw, uint32_t aoff,
+                      uint32_t in_dim, uint32_t ff, uint32_t n_blocks, uint32_t tiled,
+                      void* stream) {
+#ifndef PD_BS_HOST
+    (void)data; (void)scale; (void)s2; (void)sorted_row; (void)sorted_slot;
+    (void)block_expert; (void)x; (void)ldx; (void)act; (void)aw; (void)aoff; (void)in_dim;
+    (void)ff; (void)n_blocks; (void)tiled; (void)stream;
+    return cudaErrorNotSupported;
+#else
+    if (ff == 0u || n_blocks == 0u) return 0;
+    if ((in_dim & 63u) != 0u || (ff & 63u) != 0u || (ldx & 7u) != 0u || (aw & 7u) != 0u ||
+        (aoff & 7u) != 0u)
+        return cudaErrorInvalidValue;
+    PdNvPfArgs a = {};
+    a.da = (const uint8_t*)data; a.sa = (const uint8_t*)scale; a.fa = (const float*)s2;
+    a.x = (const __nv_bfloat16*)x; a.ldx = ldx;
+    a.act = (__nv_bfloat16*)act; a.ldy = aw; a.yoff = aoff;
+    a.K = in_dim; a.M = ff;
+    a.srow = (const uint32_t*)sorted_row; a.sslot = (const uint32_t*)sorted_slot;
+    a.bexp = (const uint32_t*)block_expert; a.n_blocks = n_blocks;
+    a.tiled = tiled;
+    const uint32_t grid = n_blocks * ((ff + PD_NVPF_BM - 1u) / PD_NVPF_BM);
+    if (pd_nvpf_rd_ok())
+        return pd_nvpf_launch<PD_NVPF_MOE_R2, 64u, 2u, false, 1u, 64u, true>(
+            a, grid, (cudaStream_t)stream);
+    return pd_nvpf_launch<PD_NVPF_MOE_R2, 64u>(a, grid, (cudaStream_t)stream);
+#endif
+}
+
+// 1086: slot 923 with the partial stride `np` and first slot `slot_off`, the
+// down's input at act column `aoff` and topk_w optional (NULL = 1): bf16
+// part[(t * np + slot_off + slot) * embd + r] = (W_e act[t * aw + aoff + slot
+// * ff])_r * w * s2[e]. A shared expert routed as one expert (k = 1 picks)
+// lands at slot_off = k of [rows][k + 1][embd] beside the routed ones.
+PD_EXPORT
+int pd_nvf4_pf_moe_dn_np(const void* data, const void* scale, const void* s2,
+                         const void* sorted_row, const void* sorted_slot,
+                         const void* block_expert, const void* topk_w, const void* act,
+                         uint32_t aw, uint32_t aoff, void* part, uint32_t ff, uint32_t embd,
+                         uint32_t k, uint32_t np, uint32_t slot_off, uint32_t n_blocks,
+                         uint32_t tiled, void* stream) {
+#ifndef PD_BS_HOST
+    (void)data; (void)scale; (void)s2; (void)sorted_row; (void)sorted_slot;
+    (void)block_expert; (void)topk_w; (void)act; (void)aw; (void)aoff; (void)part; (void)ff;
+    (void)embd; (void)k; (void)np; (void)slot_off; (void)n_blocks; (void)tiled; (void)stream;
+    return cudaErrorNotSupported;
+#else
+    if (embd == 0u || n_blocks == 0u || k == 0u) return 0;
+    // the down's epilogue stores whole 128-row tiles
+    if ((ff & 63u) != 0u || (embd & 127u) != 0u || (aw & 7u) != 0u || (aoff & 7u) != 0u ||
+        np < slot_off + 1u)
+        return cudaErrorInvalidValue;
+    PdNvPfArgs a = {};
+    a.da = (const uint8_t*)data; a.sa = (const uint8_t*)scale; a.fa = (const float*)s2;
+    a.x = (const __nv_bfloat16*)act; a.ldx = aw; a.xoff = aoff;
+    a.act = (__nv_bfloat16*)part; a.ldy = embd;
+    a.K = ff; a.M = embd; a.k = k; a.np = np; a.slot_off = slot_off;
+    a.srow = (const uint32_t*)sorted_row; a.sslot = (const uint32_t*)sorted_slot;
+    a.bexp = (const uint32_t*)block_expert; a.topk_w = (const float*)topk_w;
+    a.n_blocks = n_blocks;
+    a.tiled = tiled;
+    const uint32_t grid = n_blocks * (embd / PD_NVPF_BM);
+    if (pd_nvpf_rd_ok())
+        return pd_nvpf_launch<PD_NVPF_MOE_DN, 64u, 2u, false, 1u, 64u, true>(
+            a, grid, (cudaStream_t)stream);
+    return pd_nvpf_launch<PD_NVPF_MOE_DN, 64u>(a, grid, (cudaStream_t)stream);
 #endif
 }

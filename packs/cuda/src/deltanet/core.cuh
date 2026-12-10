@@ -981,6 +981,182 @@ __device__ __forceinline__ void pd_gdn_seg_walk(
     store(s_head);
 }
 
+// The same walk with its inputs staged: one block a head (16 warps, all 128
+// columns - each thread the columns and rows it has in the 4-block form, so
+// the same expressions in the same order), the token planes copied through a
+// ring of PD_GDN_ST_NB chunks of PD_GDN_ST_CT tokens in shared memory with
+// cp.async, two chunks ahead. The direct walk waits a global round trip at
+// every token for its q / k rows, and its four column blocks each read the
+// head's q / k; here a head reads them once and the loads land ahead of the
+// token that needs them. The q / k norms are applied once a chunk in shared
+// memory (the products every thread formed for its own rows), not per thread.
+// Bit for bit the direct walk (gate tests/gpu_qwen4_gdn_seg_staged.rs).
+#define PD_GDN_ST_CT 8u
+#define PD_GDN_ST_NB 3u
+#define PD_GDN_ST_TOK 388u   // floats a staged token: q[128] k[128] v[128] gp[4]
+#define PD_GDN_ST_SMEM (PD_GDN_ST_NB * PD_GDN_ST_CT * PD_GDN_ST_TOK * 4u)
+
+__device__ __forceinline__ void pd_gdn_st_cp16(float* smem, const float* g, bool ok) {
+    const unsigned s = (unsigned)__cvta_generic_to_shared(smem);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(s), "l"(g), "r"(ok ? 16u : 0u));
+}
+
+template <bool CUTS, typename SnapAt>
+__device__ __forceinline__ void pd_gdn_seg_walk_st(
+        const float* __restrict__ q, const float* __restrict__ k,
+        const float* __restrict__ v, const float* __restrict__ gp,
+        float* __restrict__ s_head, float* __restrict__ out, size_t th0,
+        uint32_t n_tokens, uint32_t n_heads, const uint32_t* cut_row, SnapAt snap_at) {
+    constexpr uint32_t D = 128u, NTH = 512u, TOK = PD_GDN_ST_TOK, CT = PD_GDN_ST_CT;
+    extern __shared__ __align__(16) float pd_gdn_st_sh[];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t warp = tid >> 5u, lane = tid & 31u;
+    const uint32_t seg = lane >> 3u, jl = lane & 7u;
+    const uint32_t c0 = warp * 8u + seg * 2u;  // columns c0, c0 + 1
+    const uint32_t r0 = jl * 4u;               // rows r0 + 32m .. + 3
+
+    float4 hs[2][4];  // [column][quad]
+    #pragma unroll
+    for (uint32_t c = 0; c < 2u; ++c) {
+        #pragma unroll
+        for (uint32_t m = 0; m < 4u; ++m) {
+            const size_t rr = r0 + 32u * m;
+            hs[c][m] = make_float4(s_head[rr * D + c0 + c], s_head[(rr + 1u) * D + c0 + c],
+                                   s_head[(rr + 2u) * D + c0 + c], s_head[(rr + 3u) * D + c0 + c]);
+        }
+    }
+    auto store = [&](float* dst) {
+        #pragma unroll
+        for (uint32_t c = 0; c < 2u; ++c) {
+            #pragma unroll
+            for (uint32_t m = 0; m < 4u; ++m) {
+                const size_t rr = r0 + 32u * m;
+                dst[rr * D + c0 + c] = hs[c][m].x;
+                dst[(rr + 1u) * D + c0 + c] = hs[c][m].y;
+                dst[(rr + 2u) * D + c0 + c] = hs[c][m].z;
+                dst[(rr + 3u) * D + c0 + c] = hs[c][m].w;
+            }
+        }
+    };
+    const uint32_t n_chunks = (n_tokens + CT - 1u) / CT;
+    // chunk cc into its ring slot: q / k / v 32 pieces of 16 B each a token,
+    // then the token's {exp(g), beta, rn_q, rn_k}
+    auto issue = [&](uint32_t cc) {
+        if (cc < n_chunks) {
+            float* buf = pd_gdn_st_sh + (cc % PD_GDN_ST_NB) * (CT * TOK);
+            const uint32_t t0 = cc * CT;
+            #pragma unroll
+            for (uint32_t it = 0; it < 2u; ++it) {
+                const uint32_t p = it * NTH + tid, i = p >> 7, pl = (p >> 5) & 3u, sub = p & 31u;
+                const bool ok = t0 + i < n_tokens;
+                const size_t th = th0 + (size_t)(ok ? t0 + i : 0u) * n_heads;
+                const float* src = pl == 0u ? q : (pl == 1u ? k : v);
+                if (pl < 3u) pd_gdn_st_cp16(buf + i * TOK + pl * 128u + sub * 4u, src + th * D + sub * 4u, ok);
+            }
+            if (tid < CT) {
+                const bool ok = t0 + tid < n_tokens;
+                const size_t th = th0 + (size_t)(ok ? t0 + tid : 0u) * n_heads;
+                pd_gdn_st_cp16(buf + tid * TOK + 384u, gp + th * 4u, ok);
+            }
+        }
+        asm volatile("cp.async.commit_group;");
+    };
+    issue(0u);
+    issue(1u);
+    uint32_t ci = 0, next = CUTS ? cut_row[0] : 0xFFFFFFFFu;
+    size_t base = th0 * D;
+    for (uint32_t cc = 0; cc < n_chunks; ++cc) {
+        asm volatile("cp.async.wait_group 1;");
+        __syncthreads();
+        issue(cc + 2u);  // the slot chunk cc - 1 read: every thread is past it
+        float* buf = pd_gdn_st_sh + (cc % PD_GDN_ST_NB) * (CT * TOK);
+        const uint32_t nt = min(CT, n_tokens - cc * CT);
+        for (uint32_t p = tid; p < CT * 256u; p += NTH) {
+            const uint32_t i = p >> 8, j = p & 255u;
+            buf[i * TOK + j] = buf[i * TOK + j] * buf[i * TOK + 384u + (j < 128u ? 2u : 3u)];
+        }
+        __syncthreads();
+        for (uint32_t i = 0; i < nt; ++i) {
+            const float* tb = buf + i * TOK;
+            const float4 gv = *reinterpret_cast<const float4*>(tb + 384u);
+            const float gt = gv.x, bt = gv.y;
+            float4 qn[4], kn[4];
+            #pragma unroll
+            for (uint32_t m = 0; m < 4u; ++m) {
+                qn[m] = *reinterpret_cast<const float4*>(tb + r0 + 32u * m);
+                kn[m] = *reinterpret_cast<const float4*>(tb + 128u + r0 + 32u * m);
+            }
+            const float2 vv = *reinterpret_cast<const float2*>(tb + 256u + c0);
+            float u[2];
+            #pragma unroll
+            for (uint32_t c = 0; c < 2u; ++c) {
+                float p[4];
+                #pragma unroll
+                for (uint32_t m = 0; m < 4u; ++m) {
+                    hs[c][m].x = __fmul_rn(hs[c][m].x, gt);
+                    hs[c][m].y = __fmul_rn(hs[c][m].y, gt);
+                    hs[c][m].z = __fmul_rn(hs[c][m].z, gt);
+                    hs[c][m].w = __fmul_rn(hs[c][m].w, gt);
+                    p[m] = pd_gdn_seg_dot4(hs[c][m], kn[m]);
+                }
+                u[c] = __fadd_rn(__fadd_rn(p[0], p[2]), __fadd_rn(p[1], p[3]));
+            }
+            pd_gdn_seg_sum2(u[0], u[1]);
+            const float dl[2] = {__fmul_rn(__fsub_rn(vv.x, u[0]), bt),
+                                 __fmul_rn(__fsub_rn(vv.y, u[1]), bt)};
+            float o[2];
+            #pragma unroll
+            for (uint32_t c = 0; c < 2u; ++c) {
+                float p[4];
+                #pragma unroll
+                for (uint32_t m = 0; m < 4u; ++m) {
+                    hs[c][m].x = __fmaf_rn(kn[m].x, dl[c], hs[c][m].x);
+                    hs[c][m].y = __fmaf_rn(kn[m].y, dl[c], hs[c][m].y);
+                    hs[c][m].z = __fmaf_rn(kn[m].z, dl[c], hs[c][m].z);
+                    hs[c][m].w = __fmaf_rn(kn[m].w, dl[c], hs[c][m].w);
+                    p[m] = pd_gdn_seg_dot4(hs[c][m], qn[m]);
+                }
+                o[c] = __fadd_rn(__fadd_rn(p[0], p[2]), __fadd_rn(p[1], p[3]));
+            }
+            pd_gdn_seg_sum2(o[0], o[1]);
+            if (jl == 0u) {
+                out[base + c0] = o[0];
+                out[base + c0 + 1u] = o[1];
+            }
+            base += (size_t)n_heads * D;
+            if (CUTS && cc * CT + i + 1u == next) {
+                store(snap_at(ci));
+                ++ci;
+                next = ci < 3u ? cut_row[ci] : 0xFFFFFFFFu;
+            }
+        }
+    }
+    asm volatile("cp.async.wait_group 0;");
+    store(s_head);
+}
+
+// Rows at which the single-sequence launchers take the staged walk; below
+// it the direct walk's 128 blocks spread the few tokens wider.
+// PADDOCK_GDN_SEG_DIRECT=1 keeps the direct walk everywhere (the gate's
+// reference; read at every launch).
+#define PD_GDN_ST_MIN_ROWS 256u
+static bool pd_gdn_seg_direct_env() {
+    const char* e = getenv("PADDOCK_GDN_SEG_DIRECT");
+    return e != nullptr && *e != '\0' && *e != '0';
+}
+
+__global__ __launch_bounds__(512, 1) void pd_gated_delta_recurrent_seg_st_kernel(
+        const float* __restrict__ q, const float* __restrict__ k,
+        const float* __restrict__ v, const float* __restrict__ gp,
+        float* __restrict__ state, float* __restrict__ out,
+        uint32_t n_tokens, uint32_t n_heads) {
+    constexpr uint32_t D = 128u;
+    const uint32_t h = blockIdx.x;
+    if (h >= n_heads) return;
+    pd_gdn_seg_walk_st<false>(q, k, v, gp, state + (size_t)h * D * D, out, h, n_tokens, n_heads,
+                              nullptr, [](uint32_t) { return (float*)nullptr; });
+}
+
 __global__ __launch_bounds__(128, 4) void pd_gated_delta_recurrent_seg_kernel(
         const float* __restrict__ q, const float* __restrict__ k,
         const float* __restrict__ v, const float* __restrict__ gp,
@@ -1027,6 +1203,32 @@ __global__ __launch_bounds__(128, 4) void pd_gated_delta_recurrent_seg_gp_runs_k
     }
 }
 
+// slot 1078 on the staged walk: grid (heads, 1, runs), 512 threads
+__global__ __launch_bounds__(512, 1) void pd_gated_delta_recurrent_seg_gp_runs_st_kernel(
+        const float* __restrict__ q, const float* __restrict__ k,
+        const float* __restrict__ v, const float* __restrict__ gp,
+        float* __restrict__ state, float* __restrict__ out,
+        const uint32_t* __restrict__ run_off, const uint32_t* __restrict__ run_len,
+        const uint32_t* __restrict__ run_slot, uint32_t n_heads,
+        const uint32_t* __restrict__ cut_row, const uint32_t* __restrict__ cut_blob,
+        float* __restrict__ snap, size_t snap_stride, size_t snap_off) {
+    constexpr uint32_t D = 128u;
+    const uint32_t h = blockIdx.x, r = blockIdx.z;
+    if (h >= n_heads) return;
+    const size_t hoff = (size_t)h * D * D;
+    float* s_head = state + (size_t)run_slot[r] * n_heads * D * D + hoff;
+    const size_t th0 = (size_t)run_off[r] * n_heads + h;
+    if (cut_row != nullptr) {
+        const uint32_t* cr = cut_row + 3u * r;
+        const uint32_t* cb = cut_blob + 3u * r;
+        pd_gdn_seg_walk_st<true>(q, k, v, gp, s_head, out, th0, run_len[r], n_heads, cr,
+                                 [&](uint32_t i) { return snap + cb[i] * snap_stride + snap_off + hoff; });
+    } else {
+        pd_gdn_seg_walk_st<false>(q, k, v, gp, s_head, out, th0, run_len[r], n_heads, nullptr,
+                                  [](uint32_t) { return (float*)nullptr; });
+    }
+}
+
 // Slot 596's arguments with `gp` in place of `rn`: caller scratch of
 // n_tokens * n_heads * 4 floats. head_dim 128 (the v columns are the state's).
 PD_EXPORT
@@ -1040,9 +1242,14 @@ int pd_gated_delta_recurrent_seg(const void* q, const void* k, const void* v,
     cudaStream_t st = (cudaStream_t)stream;
     pd_gdn_prep4_kernel<<<dim3(n_tokens, n_heads), 128u, (size_t)2 * 128u * sizeof(float), st>>>(
         (const float*)q, (const float*)k, (const float*)g, (const float*)beta, (float*)gp, n_heads);
-    pd_gated_delta_recurrent_seg_kernel<<<dim3(n_heads, 4u), 128u, 0u, st>>>(
-        (const float*)q, (const float*)k, (const float*)v, (const float*)gp, (float*)state,
-        (float*)out, n_tokens, n_heads);
+    if (n_tokens >= PD_GDN_ST_MIN_ROWS && !pd_gdn_seg_direct_env())
+        pd_gated_delta_recurrent_seg_st_kernel<<<dim3(n_heads, 1u), 512u, PD_GDN_ST_SMEM, st>>>(
+            (const float*)q, (const float*)k, (const float*)v, (const float*)gp, (float*)state,
+            (float*)out, n_tokens, n_heads);
+    else
+        pd_gated_delta_recurrent_seg_kernel<<<dim3(n_heads, 4u), 128u, 0u, st>>>(
+            (const float*)q, (const float*)k, (const float*)v, (const float*)gp, (float*)state,
+            (float*)out, n_tokens, n_heads);
     return pd_launch_status();
 }
 
@@ -1057,9 +1264,15 @@ int pd_gated_delta_recurrent_seg_gp(const void* q, const void* k, const void* v,
     if (pd_dns_nonf32_env()) return cudaErrorInvalidValue;
     if (n_tokens == 0 || n_heads == 0) return 0;
     if (head_dim != 128u || gp == nullptr) return cudaErrorInvalidValue;
-    pd_gated_delta_recurrent_seg_kernel<<<dim3(n_heads, 4u), 128u, 0u, (cudaStream_t)stream>>>(
-        (const float*)q, (const float*)k, (const float*)v, (const float*)gp, (float*)state,
-        (float*)out, n_tokens, n_heads);
+    if (n_tokens >= PD_GDN_ST_MIN_ROWS && !pd_gdn_seg_direct_env())
+        pd_gated_delta_recurrent_seg_st_kernel<<<dim3(n_heads, 1u), 512u, PD_GDN_ST_SMEM,
+                                                 (cudaStream_t)stream>>>(
+            (const float*)q, (const float*)k, (const float*)v, (const float*)gp, (float*)state,
+            (float*)out, n_tokens, n_heads);
+    else
+        pd_gated_delta_recurrent_seg_kernel<<<dim3(n_heads, 4u), 128u, 0u, (cudaStream_t)stream>>>(
+            (const float*)q, (const float*)k, (const float*)v, (const float*)gp, (float*)state,
+            (float*)out, n_tokens, n_heads);
     return pd_launch_status();
 }
 
@@ -1077,12 +1290,22 @@ int pd_gated_delta_recurrent_seg_gp_runs(const void* q, const void* k, const voi
     if (n_runs == 0 || n_heads == 0) return 0;
     if (head_dim != 128u || gp == nullptr) return cudaErrorInvalidValue;
     if (cut_row != nullptr && (cut_blob == nullptr || snap == nullptr)) return cudaErrorInvalidValue;
-    pd_gated_delta_recurrent_seg_gp_runs_kernel<<<dim3(n_heads, 4u, n_runs), 128u, 0u,
-                                                  (cudaStream_t)stream>>>(
-        (const float*)q, (const float*)k, (const float*)v, (const float*)gp, (float*)state,
-        (float*)out, (const uint32_t*)run_off, (const uint32_t*)run_len,
-        (const uint32_t*)run_slot, n_heads, (const uint32_t*)cut_row,
-        (const uint32_t*)cut_blob, (float*)snap, (size_t)snap_stride, (size_t)snap_off);
+    // the runs walk packs prompt spans: the staged walk (its run lengths are
+    // on the device; a short run costs it one chunk)
+    if (!pd_gdn_seg_direct_env())
+        pd_gated_delta_recurrent_seg_gp_runs_st_kernel<<<dim3(n_heads, 1u, n_runs), 512u,
+                                                         PD_GDN_ST_SMEM, (cudaStream_t)stream>>>(
+            (const float*)q, (const float*)k, (const float*)v, (const float*)gp, (float*)state,
+            (float*)out, (const uint32_t*)run_off, (const uint32_t*)run_len,
+            (const uint32_t*)run_slot, n_heads, (const uint32_t*)cut_row,
+            (const uint32_t*)cut_blob, (float*)snap, (size_t)snap_stride, (size_t)snap_off);
+    else
+        pd_gated_delta_recurrent_seg_gp_runs_kernel<<<dim3(n_heads, 4u, n_runs), 128u, 0u,
+                                                      (cudaStream_t)stream>>>(
+            (const float*)q, (const float*)k, (const float*)v, (const float*)gp, (float*)state,
+            (float*)out, (const uint32_t*)run_off, (const uint32_t*)run_len,
+            (const uint32_t*)run_slot, n_heads, (const uint32_t*)cut_row,
+            (const uint32_t*)cut_blob, (float*)snap, (size_t)snap_stride, (size_t)snap_off);
     return pd_launch_status();
 }
 

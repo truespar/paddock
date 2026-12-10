@@ -362,8 +362,14 @@ const PM_BM: usize = 128;
 /// their rows at 128 pairs an expert, so the bigger tile only paid once the
 /// blocks filled (64). Re-elected at 32 once the pair's f16 tail landed
 /// (slots 1073-1074, which only the pair has): whole prompts, TTFT at 1.5K
-/// tokens 0.42 -> 0.38 s, 1.9K 0.49 -> 0.45; 16 and 24 measured no better.
-const PM_FILL: usize = 32;
+/// tokens 0.42 -> 0.38 s, 1.9K 0.49 -> 0.45. Then 16 (2026-12-10): that sweep
+/// never reached the walks the floor actually moves - at 1.5K tokens every
+/// expert already holds ~48 pairs - and in the 512..1023-row band the pair
+/// wins outright, padding and all, because the walk is a weight stream there
+/// and the f16 tail drops the f32 partials' round trip. One prompt, TTFT
+/// median of 5-6: 635 tokens 265 -> 245 ms, 880 tokens 311 -> 294 (24 and 16
+/// alike there), 405 tokens untouched (below the floor either way).
+const PM_FILL: usize = 16;
 
 /// [`PM_FILL`], or `PADDOCK_Q4X_PM_FILL` (sweeps).
 fn pm_fill() -> usize {

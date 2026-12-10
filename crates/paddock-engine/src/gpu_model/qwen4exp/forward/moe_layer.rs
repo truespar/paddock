@@ -208,7 +208,12 @@ pub(super) fn moe_pass(
     // pair (bi_q.rs)
     let bq = !moe_forked && bi_preq(e, sc, &[&w.sh_gate, &w.sh_up], h, n, stage)?;
     match &w.seats {
-        ExpertSeats::Nvf4 { gate, up, down } => {
+        ExpertSeats::Nvf4 {
+            gate,
+            up,
+            down,
+            cal,
+        } => {
             // W4A4 PREFILL arm (slot 631 + 408): the checkpoint quantizes the
             // routed experts at `input_activations` 4-bit, and the GEMV below
             // serves them W4A16 off f32 - GEMV cost for precision the export
@@ -234,15 +239,41 @@ pub(super) fn moe_pass(
             // and a 16K-token prompt took 85 s. Every op of the pair is per
             // token (the nvfp4 quantize, each output row's K loop, the fold),
             // so a sub-wave's rows are bit-identical to a full-width wave's.
+            //
+            // And only where the checkpoint declares W4A4: a ModelOpt W4A4
+            // export ships every expert's `input_scale` (`cal`), a W4A16 one
+            // (Flash-Next's MTP experts) ships none, and its activations stay
+            // f32 on the GEMV at every width - 4-bit activations are a
+            // precision class the weights were never calibrated against.
             let wave_max = sc.d_nvf4_part.len() / ((k + 1) * h);
-            let bs = n >= super::super::nvf4_bs_min_rows()
+            let bs = cal.is_some()
+                && n >= super::super::nvf4_bs_min_rows()
                 && e.has_nvf4_moe_gu_swiglu_bs()
                 && e.has_nvf4_moe_bs()
                 && c.hidden.is_multiple_of(32)
                 && c.moe_ff.is_multiple_of(16)
                 && wave_max >= super::super::nvf4_bs_min_rows();
             if bs {
-                e.quantize_nvf4(&sc.d_bi, &mut sc.d_xq4, &mut sc.d_xs4, n * h)?;
+                // the checkpoint's activation calibration (its static
+                // `input_scale`s, see `Nvf4MoeCal`). Block scales alone only
+                // on a pack without slot 1084, or under
+                // `PADDOCK_Q4X_NVF4_NO_CAL` (an A/B)
+                let cal = cal.as_deref().filter(|_| {
+                    e.has_nvf4_moe_gu_swiglu_bs_gs()
+                        && paddock_models::dev_var_os!("PADDOCK_Q4X_NVF4_NO_CAL").is_none()
+                });
+                match cal {
+                    Some(cal) => {
+                        e.quantize_nvf4_gs(
+                            &sc.d_bi,
+                            &mut sc.d_xq4,
+                            &mut sc.d_xs4,
+                            n * h,
+                            cal.gs_in,
+                        )?;
+                    }
+                    None => e.quantize_nvf4(&sc.d_bi, &mut sc.d_xq4, &mut sc.d_xs4, n * h)?,
+                }
                 let mut t0 = 0usize;
                 while t0 < n {
                     let m = (n - t0).min(wave_max);
@@ -258,33 +289,59 @@ pub(super) fn moe_pass(
                         c.n_expert,
                         nb,
                     )?;
-                    e.nvf4_moe_gu_swiglu_bs(
-                        gate,
-                        up,
-                        &sc.d_srow32,
-                        &sc.d_bexp32,
-                        &sc.d_xq4,
-                        &sc.d_xs4,
-                        &mut sc.d_nfq,
-                        &mut sc.d_nfs,
-                        nb,
-                        t0,
-                    )?;
-                    e.nvf4_moe_down_bs_at(
-                        down,
-                        &sc.d_srow32,
-                        &sc.d_sslot32,
-                        &sc.d_bexp32,
-                        Some(&sc.d_topw),
-                        &sc.d_nfq,
-                        &sc.d_nfs,
-                        &mut sc.d_nvf4_part,
-                        k,
-                        k + 1,
-                        0,
-                        nb,
-                        t0,
-                    )?;
+                    match cal {
+                        Some(cal) => e.nvf4_moe_gu_swiglu_bs_gs(
+                            gate,
+                            up,
+                            (&cal.gate_s2, &cal.up_s2, &cal.gs_mid),
+                            &sc.d_srow32,
+                            &sc.d_bexp32,
+                            (&sc.d_xq4, &sc.d_xs4),
+                            (&mut sc.d_nfq, &mut sc.d_nfs),
+                            nb,
+                            t0,
+                        )?,
+                        None => e.nvf4_moe_gu_swiglu_bs(
+                            gate,
+                            up,
+                            &sc.d_srow32,
+                            &sc.d_bexp32,
+                            &sc.d_xq4,
+                            &sc.d_xs4,
+                            &mut sc.d_nfq,
+                            &mut sc.d_nfs,
+                            nb,
+                            t0,
+                        )?,
+                    }
+                    match cal {
+                        Some(cal) => e.nvf4_moe_down_bs_cal_at(
+                            down,
+                            &cal.down_s2,
+                            (&sc.d_srow32, &sc.d_sslot32, &sc.d_bexp32),
+                            &sc.d_topw,
+                            (&sc.d_nfq, &sc.d_nfs),
+                            &mut sc.d_nvf4_part,
+                            (k, k + 1, 0),
+                            nb,
+                            t0,
+                        )?,
+                        None => e.nvf4_moe_down_bs_at(
+                            down,
+                            &sc.d_srow32,
+                            &sc.d_sslot32,
+                            &sc.d_bexp32,
+                            Some(&sc.d_topw),
+                            &sc.d_nfq,
+                            &sc.d_nfs,
+                            &mut sc.d_nvf4_part,
+                            k,
+                            k + 1,
+                            0,
+                            nb,
+                            t0,
+                        )?,
+                    }
                     // the INIT twin: residual = sum. The plain
                     // `moe_slot_combine` ACCUMULATES, so using it here added
                     // every layer's MoE on top of the previous layer's stale

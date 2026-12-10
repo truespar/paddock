@@ -70,6 +70,12 @@ impl GpuNemotron {
         let w16_lane = self.w16_lane();
         let w16_max = self.w16_max();
         let w16 = (!pf || verify) && w16_lane && w16_class(&exec, r, w16_max);
+        // a W4A16 export's experts take the W16 class wherever it does not
+        // already serve - prompt rows, decode ticks past its ceiling (see
+        // `moe_a16`): the W4A4 pair would quantize activations the checkpoint
+        // declares 16-bit. Only the experts change class; the projections and
+        // attention keep the pass's own.
+        let moe_a16 = !w16 && !dec1 && self.moe_a16 && w16_lane && w16_kernels(&exec);
         // KV splits for the batched decode attention - see
         // attn_split_election (the head-packed arm, both KV classes, one
         // live CTA per SM; the scratch is sized from the same function).
@@ -1721,8 +1727,30 @@ impl GpuNemotron {
                     // the W16 class's experts: plain k-wide topk rows through
                     // the routing front, the shared expert on its own planes
                     // (as one-row decode ran it)
-                    if w16 && moe_tiled {
-                        moe_w16_rows(&exec, &hp, w, sc, r)?;
+                    if (w16 || moe_a16) && moe_tiled {
+                        // a W4A16 export's prompt pass wide enough for the
+                        // prefill tile (moe_pf16_rows): the same class at
+                        // prompt widths, in its own k order
+                        let pf16 = moe_a16 && r >= pf16_min_rows() && exec.has_nvf4_pf_moe_r2();
+                        // A mixed tick's decode band rides the pass, and the
+                        // W16 class is batch-invariant - except on the
+                        // prefill tile, and for routing past the routing
+                        // front's width, whose unfused router sums in another
+                        // order. There the band's residual rows sit the pass
+                        // out and take their own call, the one a decode tick
+                        // makes.
+                        let band_re =
+                            moe_a16 && band > 0 && (pf16 || r > GpuExecutor::MOE_ROUTE_W16_ROWS);
+                        if band_re {
+                            exec.copy_region(&sc.d_x, 0, &mut sc.d_band_x, 0, band * embd)?;
+                        }
+                        if !(pf16 && moe_pf16_rows(&exec, &hp, w, sc, r)?) {
+                            moe_w16_rows(&exec, &hp, w, sc, r)?;
+                        }
+                        if band_re {
+                            exec.copy_region(&sc.d_band_x, 0, &mut sc.d_x, 0, band * embd)?;
+                            moe_w16_rows(&exec, &hp, w, sc, band)?;
+                        }
                         continue;
                     }
                     // skinny-tile decode election: tiled
@@ -2409,6 +2437,7 @@ impl GpuNemotron {
             // an nvf4 MoE on the bs arm - the shape the fused kernel serves,
             // and the one every non-MoE layer in this checkpoint precedes.
             let next_bs_moe = glue_fuse
+                && !moe_a16
                 && matches!(
                     self.layers.get(li + 1).map(|l| &l.mixer),
                     Some(Mixer::Moe(w))
@@ -2452,7 +2481,9 @@ impl GpuNemotron {
 /// on a pack without it, the four launches it replaces), the W4A16 expert
 /// pair with the shared expert over every row, and the [rows][k + 1]
 /// partials folded in slot order into the residual. A decode tick's rows and
-/// a mixed tick's decode band both come here.
+/// a mixed tick's decode band both come here, and a W4A16 export's prompt
+/// passes (`moe_a16`) - past the routing front's width on the unfused four
+/// launches.
 fn moe_w16_rows(
     exec: &GpuExecutor,
     hp: &NemotronConfig,
@@ -2471,7 +2502,7 @@ fn moe_w16_rows(
     };
     let (embd, k) = (hp.hidden, hp.n_active);
     let nbr = moe_live_blocks(rows, k, hp.n_expert, sc.nb_r);
-    if exec.has_moe_route_w16() {
+    if exec.has_moe_route_w16() && rows <= GpuExecutor::MOE_ROUTE_W16_ROWS {
         exec.moe_route_w16(
             &w.router,
             &sc.d_xn,
@@ -2545,6 +2576,138 @@ fn moe_w16_rows(
     )?;
     exec.moe_slot_combine(&sc.d_part, &mut sc.d_x, embd, k + 1, rows)?;
     Ok(())
+}
+
+/// A W4A16 export's experts over a prompt pass's rows [0, rows) on the
+/// prefill tile (slots 1085-1086) - the W16 class's bf16 activations and
+/// exact weights, shaped for prompt widths: the W16 pair re-decodes its
+/// expert's weights for every 32 tokens and ran 1.3-1.55x the W4A4 pair from
+/// 1K rows (GB10), the tile streams them once a 64-token block at the bf16
+/// roof (8K rows: 20.3 ms a layer, 64 TF/s). The router and sigmoid top-k,
+/// the rows' bf16 cast, the picks sorted into 64-token blocks and the shared
+/// expert routed as one expert over every row (slot k); relu^2 ups into the
+/// W16 class's act rows, downs into bf16 [rows][k + 1] partials folded in
+/// slot order onto the residual. Its bits are the tile's, not the W16 pair's
+/// (ascending k in natural order). False when the pass outgrows the scratch:
+/// the caller takes the W16 pair.
+fn moe_pf16_rows(
+    exec: &GpuExecutor,
+    hp: &NemotronConfig,
+    w: &MoeWeights,
+    sc: &mut NemoBatchScratch,
+    rows: usize,
+) -> Result<bool, GpuModelError> {
+    let MoePlanes::Nvf4 {
+        up,
+        down,
+        sh_up,
+        sh_down,
+    } = &w.planes
+    else {
+        return Ok(false);
+    };
+    let (embd, k) = (hp.hidden, hp.n_active);
+    let bm = crate::gpu::NVPF_MOE_BLOCK;
+    let nb = (rows * k).div_ceil(bm) + hp.n_expert;
+    let nbs = rows.div_ceil(bm);
+    let aw = k * hp.moe_ff + hp.shared_ff;
+    if nb * bm > sc.d_srow.len()
+        || nb > sc.d_bexp.len()
+        || nbs * bm > sc.d_srow_s.len()
+        || nbs > sc.d_bexp_s.len()
+        || rows > sc.d_sh_idx.len()
+        || rows * aw > sc.d_act16.len()
+        || rows * embd > sc.d_x16b.len()
+        || rows * (k + 1) * embd > 2 * sc.d_part.len()
+    {
+        return Ok(false);
+    }
+    exec.matvec_f32_batch(&w.router, &sc.d_xn, &mut sc.d_logits_r, rows)?;
+    exec.moe_topk_sigmoid_batch(
+        &sc.d_logits_r,
+        &w.bias.buf,
+        hp.routed_scale,
+        hp.n_expert,
+        k,
+        &mut sc.d_idx,
+        &mut sc.d_w,
+        rows,
+    )?;
+    if sc.moe_uniq_dev != 0 {
+        exec.moe_uniq_hist(&sc.d_idx, rows * k, hp.n_expert, sc.moe_uniq_dev)?;
+    }
+    exec.convert_f32_bf16(&sc.d_xn, &mut sc.d_x16b, rows * embd)?;
+    exec.moe_align_bm(
+        &sc.d_idx,
+        &mut sc.d_srow,
+        &mut sc.d_sslot,
+        &mut sc.d_bexp,
+        rows,
+        k,
+        hp.n_expert,
+        bm,
+        nb,
+    )?;
+    exec.moe_align_bm(
+        &sc.d_sh_idx,
+        &mut sc.d_srow_s,
+        &mut sc.d_sslot_s,
+        &mut sc.d_bexp_s,
+        rows,
+        1,
+        1,
+        bm,
+        nbs,
+    )?;
+    let routed = (&sc.d_srow, &sc.d_sslot, &sc.d_bexp);
+    let shared = (&sc.d_srow_s, &sc.d_sslot_s, &sc.d_bexp_s);
+    exec.nvf4_pf_moe_r2(up, routed, (&sc.d_x16b, embd), &mut sc.d_act16, (aw, 0), nb)?;
+    exec.nvf4_pf_moe_r2(
+        sh_up,
+        shared,
+        (&sc.d_x16b, embd),
+        &mut sc.d_act16,
+        (aw, k * hp.moe_ff),
+        nbs,
+    )?;
+    exec.nvf4_pf_moe_dn_np(
+        down,
+        routed,
+        Some(&sc.d_w),
+        (&sc.d_act16, aw, 0),
+        &mut sc.d_part,
+        (k, k + 1, 0),
+        nb,
+    )?;
+    exec.nvf4_pf_moe_dn_np(
+        sh_down,
+        shared,
+        None,
+        (&sc.d_act16, aw, k * hp.moe_ff),
+        &mut sc.d_part,
+        (1, k + 1, k),
+        nbs,
+    )?;
+    exec.moe_slot_combine_split(&sc.d_part, &mut sc.d_x, embd, k + 1, rows, 0)?;
+    Ok(true)
+}
+
+/// Rows from which a W4A16 export's prompt pass takes the prefill tile: below
+/// ~1K the tile streams each expert for a block or two at about half DRAM
+/// rate and the W16 pair keeps up (GB10: 512 rows 5.2 vs ~4.8 ms a layer).
+/// `PADDOCK_NEMO_PF16_MIN` moves it (dev; 0 = never).
+fn pf16_min_rows() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        match paddock_models::dev_var!("PADDOCK_NEMO_PF16_MIN")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+        {
+            Some(0) => usize::MAX,
+            Some(n) => n,
+            None => 1024,
+        }
+    })
 }
 
 /// The GGUF lane's sorted MoE arm on the int8 MMA (slot 743's relu^2 up +

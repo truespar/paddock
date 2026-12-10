@@ -35,8 +35,16 @@ fn load(
     exec: &std::sync::Arc<paddock_engine::gpu::GpuExecutor>,
     path: &std::path::Path,
 ) -> Qwen4ExpGpu {
+    load_seats(exec, path, 3)
+}
+
+fn load_seats(
+    exec: &std::sync::Arc<paddock_engine::gpu::GpuExecutor>,
+    path: &std::path::Path,
+    seats: usize,
+) -> Qwen4ExpGpu {
     common::qwen4exp_exact_kv();
-    let mut m = Qwen4ExpGpu::load_gguf_with_slots(exec, path, 4096, 3).expect("load gguf");
+    let mut m = Qwen4ExpGpu::load_gguf_with_slots(exec, path, 4096, seats).expect("load gguf");
     let headroom = exec.vram_headroom().unwrap_or(0);
     m.enable_moe_cache(headroom.saturating_sub(512 << 20))
         .expect("cache");
@@ -387,6 +395,38 @@ fn gguf_burst_finishes_in_one_walk_with_its_cuts() {
              form of each species found above the tree line. ",
             333,
         ),
+        // short ones: a burst of eight brings ~20 cuts into the walk, past
+        // what staging whole records used to hold (12, four prompts' cuts)
+        prompt(
+            &tok,
+            "A maintenance log for a fleet of regional turboprops records each \
+             inspection, the part replaced and the hours since overhaul. ",
+            160,
+        ),
+        prompt(
+            &tok,
+            "The cookbook's chapter on fermentation explains brine strength, \
+             temperature and timing for cabbage, cucumbers and peppers. ",
+            175,
+        ),
+        prompt(
+            &tok,
+            "An introductory course on graph algorithms covers breadth-first \
+             search, shortest paths and spanning trees with worked examples. ",
+            150,
+        ),
+        prompt(
+            &tok,
+            "The museum's catalogue of bronze-age tools describes each axe head, \
+             its alloy and the site where it was excavated. ",
+            190,
+        ),
+        prompt(
+            &tok,
+            "Municipal water reports summarise turbidity, chlorine residual and \
+             lead sampling results for every district each quarter. ",
+            168,
+        ),
     ];
     let tail = tok
         .encode(" The next section turns to the exceptions.")
@@ -428,7 +468,7 @@ fn gguf_burst_finishes_in_one_walk_with_its_cuts() {
         .collect();
     drop(r);
 
-    let mut m = load(&exec, &path);
+    let mut m = load_seats(&exec, &path, ps.len());
     for (i, p) in ps.iter().enumerate() {
         m.prefill_begin(i, p.clone()).expect("prefill_begin");
     }

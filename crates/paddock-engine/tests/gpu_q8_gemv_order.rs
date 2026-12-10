@@ -260,10 +260,71 @@ fn q8_0_dp4a_rows_match_the_wide_kernel_row_for_row() {
     }
 }
 
+/// The wide export past 32 rows - a speculative verify's 64-row walk at 32
+/// slots - where its launcher hands GB10-class dies to the tensor-core twin:
+/// every row of a 33 / 48 / 64 / 96-row call against the same row in
+/// 8-row narrow calls (slot 1079, the decode tick's class), bit for bit. The
+/// ragged plane (a chunk the lanes only part fill) stays on the dp4a body and
+/// must agree the same way.
+#[test]
+fn q8_0_wide_rows_past_32_match_the_narrow_rows() {
+    let Some(exec) = common::gpu() else {
+        return;
+    };
+    if !exec.has_q8_0_gemv_dp4a_rows() || !exec.has_q8_0_gemm_mt_dp4a_wide() {
+        common::missing("pack has no q8_0_gemv_dp4a_rows (slot 1079; rebuild packs/cuda)");
+        return;
+    }
+    const MAXB: usize = 96;
+    for (in_dim, out_dim) in [
+        (2048usize, 8192usize),
+        (4096, 2048),
+        (512, 2048),
+        (2048, 520),
+        (2080, 300),
+    ] {
+        let w = plane(&exec, in_dim, out_dim);
+        let xh = det(MAXB * in_dim, 91 + in_dim as u64);
+        let x = exec.to_device(&xh).expect("x");
+        let mut xq = exec.alloc_i8(MAXB * in_dim).expect("xq");
+        let mut xs = exec.alloc(MAXB * in_dim / 32).expect("xs");
+        exec.quantize_q8(&x, &mut xq, &mut xs, MAXB * in_dim)
+            .expect("quantize");
+        // the decode class's rows, 8 at a time
+        let mut narrow = Vec::with_capacity(MAXB * out_dim);
+        for r0 in (0..MAXB).step_by(8) {
+            let xr = exec
+                .to_device(&xh[r0 * in_dim..(r0 + 8) * in_dim])
+                .expect("x rows");
+            let mut q2 = exec.alloc_i8(8 * in_dim).expect("xq rows");
+            let mut s2 = exec.alloc(8 * in_dim / 32).expect("xs rows");
+            exec.quantize_q8(&xr, &mut q2, &mut s2, 8 * in_dim)
+                .expect("quantize rows");
+            let mut yn = exec.alloc(8 * out_dim).expect("y narrow");
+            exec.q8_0_gemv_dp4a_rows(&w, &q2, &s2, &mut yn, 8)
+                .expect("narrow");
+            narrow.extend(exec.to_host(&yn).expect("h"));
+        }
+        for batch in [33usize, 48, 64, 96] {
+            let mut yw = exec.alloc(batch * out_dim).expect("y wide");
+            exec.q8_0_gemm_mt_dp4a_wide(&w, &xq, &xs, &mut yw, batch)
+                .expect("wide");
+            let wide = exec.to_host(&yw).expect("host");
+            assert_eq!(
+                bit_diffs(&wide, &narrow[..batch * out_dim]),
+                0,
+                "[{in_dim} -> {out_dim}] {batch} rows: wide vs the narrow rows"
+            );
+        }
+        eprintln!("[{in_dim} -> {out_dim}]: 33..96-row wide calls bit-identical to 8-row calls");
+    }
+}
+
 /// The int8 decode class's narrow form (slot 1081): each row's K in spans
 /// folded in a fixed order, the split from the shape - so a row's output is
-/// the same bits at any batch (one row alone, inside 5 / 11 / 16 / 32-row
-/// calls) and with a second plane riding the launch (the inject rows) as
+/// the same bits at any batch (one row alone, inside 5 / 11 / 16 / 33 / 48 /
+/// 64 / 96-row calls - the dp4a body at 1..8 rows, the tensor-core twin past
+/// them) and with a second plane riding the launch (the inject rows) as
 /// without it. Planes: the hyper-connection down + inject [8192 -> 256 + 4]
 /// at its elected split, the shared-expert gate [2048 -> 512], a ragged one.
 /// A host f64 sum over the same int8 operands bounds the arithmetic.
@@ -276,7 +337,9 @@ fn q8_0_dp4a_sk_rows_are_batch_invariant() {
         common::missing("pack has no q8_0_gemv_dp4a_sk (slot 1081; rebuild packs/cuda)");
         return;
     }
-    const ALL: usize = 32;
+    // 96: past 8 rows the launcher takes the tensor-core twin (two 64-row
+    // tiles at 96), at 1..8 the dp4a body - every cut below crosses the two
+    const ALL: usize = 96;
     for (in_dim, out_a, out_b) in [
         (8192usize, 256usize, 4usize),
         (2048, 512, 0),
@@ -325,7 +388,14 @@ fn q8_0_dp4a_sk_rows_are_batch_invariant() {
             (exec.to_host(&ya).expect("h"), exec.to_host(&yb).expect("h"))
         };
         let (ra, rb) = run(0..ALL, &mut part, &mut cnt);
-        for cuts in [&[1usize; 32][..], &[5, 11, 16], &[16, 16], &[3, 29]] {
+        for cuts in [
+            &[1usize; 96][..],
+            &[5, 11, 16, 64],
+            &[16, 16, 64],
+            &[3, 29, 64],
+            &[48, 48],
+            &[33, 63],
+        ] {
             let mut r0 = 0;
             for &n in cuts {
                 let (ya, yb) = run(r0..r0 + n, &mut part, &mut cnt);

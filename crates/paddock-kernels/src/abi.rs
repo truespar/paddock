@@ -10488,9 +10488,166 @@ pub struct KernelTableV1 {
     /// split` floats, `cnt` `ceil((out_a + out_b) / 8) * ceil(batch / 16)`
     /// zeroed counters (left zeroed).
     pub q8_0_gemv_dp4a_sk: Option<Q8_0GemvDp4aSkFn>,
+    /// Slot 1082: the Q8_0 pipe GEMM over a joint per-pair projection - `(data,
+    /// scale, yq, y, y_b, in_dim, out_dim, seg, batch, stream)`: output rows
+    /// are pairs of `seg`-row segments [a | b] (attention's per-head q | gate),
+    /// the a rows landing in `y`, the b rows in `y_b`, each [batch][out_dim /
+    /// 2] - the pipe's values at the split's addresses.
+    pub q8_0_gemm_mmq_pipe_2seg: Option<Q8_0GemmMmqPipe2SegFn>,
+    /// Slot 1083: slot 1071 (the hyper-connection up + mix rebuild over an f16
+    /// state) that also writes its output's mmq rows - `(data, scale, yq, h,
+    /// aux, out, yq_out, in_dim, hidden, batch, stream)`: `yq_out` gets what
+    /// `quantize_q8_mmq(out)` would write over `batch` rows (padded to 128).
+    pub q8_0_gemm_mmq_pipe_hcmix_rn_h16_biq: Option<Q8_0GemmMmqPipeHcmixRnBiqFn>,
+    /// Slot 1084: slot 631 (`nvf4_moe_gu_swiglu_bs`) plus a trailing `const
+    /// f32* gs_out` before the stream, one global per expert: the SwiGLU
+    /// output's nvf4 block scales are taken against the block's expert's
+    /// (ModelOpt's 1 / input_scale of its down projection) instead of alone -
+    /// the checkpoint's own W4A4 recipe.
+    pub nvf4_moe_gu_swiglu_bs_gs: Option<Nvf4MoeGuSwigluBsGsFn>,
+    /// Slot 1085: `pd_nvf4_pf_moe_r2` - the W4A16 prefill tile's relu^2 up
+    /// over moe_align_bm(64)'s blocks: (data, scale, s2, sorted_row,
+    /// sorted_slot, block_expert, x, ldx, act, aw, aoff, in_dim, ff, n_blocks,
+    /// tiled, stream); act[t * aw + aoff + slot * ff + r] =
+    /// bf16(relu((W_e x_t)_r * s2[e])^2). `tiled` 1 = the nvf4_st tile layout.
+    pub nvf4_pf_moe_r2: Option<NvPfMoeR2Fn>,
+    /// Slot 1086: `pd_nvf4_pf_moe_dn_np` - slot 923 with (.., topk_w | NULL,
+    /// act, aw, aoff, part, ff, embd, k, np, slot_off, n_blocks, tiled,
+    /// stream): bf16 part[(t * np + slot_off + slot) * embd + r].
+    pub nvf4_pf_moe_dn_np: Option<NvPfMoeDnNpFn>,
+    /// Slot 1087: `pd_gated_delta_recurrent_runs_slots_hold_carry` - slot
+    /// 1080's held walk with the previous round's commit folded in: (q, k, v,
+    /// g, beta, cq, ck, cv, cg, cb, states, out, run_off, run_len, run_slot,
+    /// c_off, c_len, gn_z, gn_w, gn_eps, n_runs, n_heads, head_dim, stream).
+    /// Run r first replays `c_len[r]` kept rows of the c* planes from row
+    /// `c_off[r]` (the store form's state bit for bit) and stores the state
+    /// once, then walks its own `run_len[r]` rows held; 0 rows = the commit
+    /// alone. Same declines as slot 1080; a zero-run call is a probe.
+    pub gated_delta_recurrent_runs_slots_hold_carry: Option<GatedDeltaRunsSlotsCarryFn>,
 }
 
 type CVoid = core::ffi::c_void;
+
+/// See [`KernelTableV1::gated_delta_recurrent_runs_slots_hold_carry`] (slot 1087).
+pub type GatedDeltaRunsSlotsCarryFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    f32,
+    u32,
+    u32,
+    u32,
+    *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::nvf4_pf_moe_r2`] (slot 1085).
+pub type NvPfMoeR2Fn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    u32,
+    *mut CVoid,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::nvf4_pf_moe_dn_np`] (slot 1086).
+pub type NvPfMoeDnNpFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    u32,
+    u32,
+    *mut CVoid,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::nvf4_moe_gu_swiglu_bs_gs`] (slot 1084).
+pub type Nvf4MoeGuSwigluBsGsFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    u32,
+    u32,
+    u32,
+    *const CVoid,
+    *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::q8_0_gemm_mmq_pipe_hcmix_rn_h16_biq`] (slot 1083).
+pub type Q8_0GemmMmqPipeHcmixRnBiqFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    u32,
+    u32,
+    u32,
+    *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::q8_0_gemm_mmq_pipe_2seg`] (slot 1082).
+pub type Q8_0GemmMmqPipe2SegFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    u32,
+    u32,
+    u32,
+    u32,
+    *mut CVoid,
+) -> KernelStatus;
 
 /// See [`KernelTableV1::q8_0_gemv_dp4a_sk`] (slot 1081).
 pub type Q8_0GemvDp4aSkFn = unsafe extern "C" fn(
@@ -15116,7 +15273,7 @@ pub type AddRmsnormQ8XnFn = unsafe extern "C" fn(
 /// the copy to the smaller of declared and expected, so an old pack against a
 /// new engine (or the reverse) reads missing entries as None rather than a
 /// shifted slot.
-pub const KERNEL_TABLE_SLOTS: usize = 1067;
+pub const KERNEL_TABLE_SLOTS: usize = 1073;
 
 const _: () = assert!(
     core::mem::size_of::<KernelTableV1>() == 8 + KERNEL_TABLE_SLOTS * 8,

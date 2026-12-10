@@ -16,8 +16,9 @@
 #include "src/attn/decode_fp8.cuh"   // fp8-native decode lane v8q/v9q/v9q2 + vdim sync + laguna sigmoid router (split from decode.cuh)
 #include "src/attn/lagd.cuh"        // hd128 v5-class decode partial (needs decode's ldm/mma/cpa helpers; f32_qkv launches it)
 #include "src/attn/dash.cuh"        // Unlimited-OCR-2 SR-SWA: page-2D rope, router summaries + route/select, sparse attention, page guard
-#include "src/gemm/f32_mv_staged.cuh"  // the f32 tile matvec with K staged in smem (cc 10, bit-identical); f32_qkv's batch launcher tries it first
+#include "src/gemm/f32_mv_staged.cuh"  // the f32 tile matvec with K staged in smem (cc 10, bit-identical); f32_mv_batch's launcher tries it first
 #include "src/gemm/f32_qkv.cuh"
+#include "src/gemm/f32_mv_batch.cuh"  // pd_matvec_f32_batch: the batch matvec launcher over f32_qkv.cuh's kernels
 #include "src/gemm/f32_gemm.cuh"     // the f32 GEMM entries over f32_qkv.cuh's tiled kernel (pd_gemm_f32, slot 928)
 #include "src/sandwich_norm.cuh"  // sandwich post-norm + next norm (slot 777; elementwise + abi helpers)
 #include "src/attn/rows.cuh"        // split-K decode attention over runs of one slot's rows (spec verify + block drafter); needs decode's cpa/ldm/mma helpers + f32_qkv's pd_launch_status
@@ -35,6 +36,7 @@
 #include "src/vision.cuh"
 #include "src/attn/varlen.cuh"     // packed variable-length bidirectional attention (text encoders: ModernBERT / Laya); needs decode_spec's pd_fa_mma16 + f32_qkv's launch helpers
 #include "src/gemm/int8_mma.cuh"
+#include "src/gemm/int8_decode_mma.cuh"  // the int8 decode class's wide GEMM on tensor cores at 33+ rows, bit for bit (needs int8_mma's PD_MMA_OK; int8_decode's launcher elects it)
 #include "src/gemm/int8_decode.cuh"   // int8 dp4a decode class: wide GEMM, slot 1079 rows, K <= 256 half-warp rows, slot 1081 split-K
 #include"src/gemm/f16_dense.cuh"   // in-house f16xf16->f32 wmma GEMM (PADDOCK_INHOUSE_F16 cuBLAS-removal); needs int8_mma's PD_MMA_OK
 #include "src/gemm/f16_tower.cuh"  // tower FFN-up landings, exact / quick GELU with a scratch fallback (needs f16_dense's tile election)

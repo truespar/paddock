@@ -114,6 +114,40 @@ fn access_hints_never_change_bytes_or_fail_on_ranges() {
     ));
 }
 
+/// Releasing is timing only too: the released tensors read back the same
+/// bytes (their pages fault in again from the file), the kept one is
+/// untouched, and a warm reads exactly the tensor's bytes.
+#[test]
+fn released_pages_read_back_and_warm_counts_the_tensor() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let first = write_family(
+        dir.path(),
+        "m",
+        &[
+            shard_bytes(0, 2, 2, "blk.0.w"),
+            shard_bytes(1, 2, 2, "ple.table"),
+        ],
+    );
+    let m = MappedGguf::open(&first).expect("split model opens");
+    let released = m.release_except(&["ple.table"]);
+    #[cfg(unix)]
+    assert!(released > 0, "shard 0 has bytes to release");
+    #[cfg(not(unix))]
+    assert_eq!(released, 0);
+    for (shard, name) in [(0u8, "blk.0.w"), (1, "ple.table")] {
+        let (_, bytes) = m.tensor_bytes(name).expect(name);
+        assert!(
+            bytes.iter().all(|&b| b == shard + 1),
+            "{name}: release changed the bytes"
+        );
+        assert_eq!(m.warm_tensor(name).expect(name), bytes.len());
+    }
+    assert!(matches!(
+        m.warm_tensor("nope"),
+        Err(MapError::NoSuchTensor(_))
+    ));
+}
+
 #[test]
 fn opening_a_later_shard_names_the_first() {
     let dir = tempfile::tempdir().expect("tempdir");

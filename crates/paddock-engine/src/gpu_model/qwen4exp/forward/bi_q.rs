@@ -10,7 +10,7 @@
 use super::*;
 
 /// `PADDOCK_Q4X_NO_BI_PREQ` quantizes per plane again (A/B).
-fn bi_preq_enabled() -> bool {
+pub(super) fn bi_preq_enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_Q4X_NO_BI_PREQ").is_none())
@@ -24,8 +24,10 @@ pub(super) fn bi_preq(
     planes: &[&DensePlane],
     hidden: usize,
     n: usize,
-    stage: &DenseStage,
+    stage: &mut DenseStage,
 ) -> Result<bool, GpuModelError> {
+    // rows the up + mix already landed (slot 1083) are taken once
+    let ready = std::mem::take(&mut stage.bi_q_ready);
     if !bi_preq_enabled()
         || planes.is_empty()
         || !planes.iter().all(|p| p.takes_preq_mmq(e, n, stage))
@@ -33,7 +35,9 @@ pub(super) fn bi_preq(
     {
         return Ok(false);
     }
-    e.quantize_q8_mmq(&sc.d_bi, &mut sc.d_hcq, hidden, n)?;
+    if !ready {
+        e.quantize_q8_mmq(&sc.d_bi, &mut sc.d_hcq, hidden, n)?;
+    }
     Ok(true)
 }
 
@@ -56,6 +60,38 @@ pub(super) fn bi_matmul(
         return Ok(());
     }
     p.matmul(e, bi, out, n, stage)?;
+    Ok(())
+}
+
+/// The attention's joint q | gate projection, split per head into `q` and
+/// `gate`: off the pre-quantized rung the GEMM's epilogue lands the two planes
+/// itself (slot 1082 - the same values, and the split's full round trip of
+/// the plane goes); otherwise `p`'s GEMM into `qg` and the split. `p` None:
+/// a fused projection already wrote `qg`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn qg_split(
+    e: &GpuExecutor,
+    p: Option<&DensePlane>,
+    bi: &CudaSlice<f32>,
+    bi_q: Option<&CudaSlice<u8>>,
+    (qg, q, gate): (
+        &mut CudaSlice<f32>,
+        &mut CudaSlice<f32>,
+        &mut CudaSlice<f32>,
+    ),
+    n: usize,
+    (nh, hd): (usize, usize),
+    stage: &mut DenseStage,
+) -> Result<(), GpuModelError> {
+    if let Some(p) = p {
+        if let Some(yq) = bi_q
+            && p.matmul_preq_mmq_2seg(e, yq, q, gate, hd, n, stage)?
+        {
+            return Ok(());
+        }
+        bi_matmul(e, p, bi, bi_q, qg, n, stage)?;
+    }
+    e.split_qg(qg, q, gate, n, nh, hd)?;
     Ok(())
 }
 

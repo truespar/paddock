@@ -362,6 +362,111 @@ impl MappedGguf {
         }
         Ok((info, &shard.mmap[start as usize..end as usize]))
     }
+
+    /// Read tensor `name` into the page cache: sequential reads of its range
+    /// through the file, not touches through the mapping - a table that is
+    /// read row by row carries `MapAccess::Random`, under which a touch per
+    /// page is a 4 KB disk read per page (21.8 GB took over 9 minutes on
+    /// GB10; the file read takes ~15 s). The mapping's later faults find the
+    /// pages cached. Returns the bytes read.
+    pub fn warm_tensor(&self, name: &str) -> Result<usize, MapError> {
+        use std::io::{Read, Seek, SeekFrom};
+        let (info, bytes) = self.tensor_bytes(name)?;
+        let &(si, _) = self
+            .by_name
+            .get(name)
+            .ok_or_else(|| MapError::NoSuchTensor(name.to_owned()))?;
+        let shard = &self.shards[si];
+        let io = |e| MapError::Io(shard.path.clone(), e);
+        let mut f = std::fs::File::open(&shard.path).map_err(io)?;
+        f.seek(SeekFrom::Start(shard.gguf.data_offset + info.offset))
+            .map_err(io)?;
+        let mut buf = vec![0u8; 16 << 20];
+        let mut left = bytes.len();
+        while left > 0 {
+            let n = f.read(&mut buf[..left.min(16 << 20)]).map_err(io)?;
+            if n == 0 {
+                break;
+            }
+            left -= n;
+        }
+        Ok(bytes.len() - left)
+    }
+
+    /// Drop every page of the mapping except the tensors named in `keep` -
+    /// from this process's page tables and, where no other process maps
+    /// them, from the page cache. For a loader that has copied its weights to
+    /// the device: a mapping keeps those bytes resident though they are never
+    /// read again, and they crowd out what still is (a table of scattered
+    /// rows then refaults from the disk on every request). A released byte
+    /// stays readable - its page faults back in from the file. Best effort,
+    /// Unix only; returns the bytes released.
+    pub fn release_except(&self, keep: &[&str]) -> u64 {
+        #[cfg(unix)]
+        {
+            // SAFETY: sysconf has no preconditions
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
+            let mut total = 0u64;
+            for (si, shard) in self.shards.iter().enumerate() {
+                let len = shard.mmap.len();
+                // the kept tensors' bytes in this shard, widened to whole pages
+                let mut kept: Vec<(usize, usize)> = keep
+                    .iter()
+                    .filter_map(|n| {
+                        let &(s, ti) = self.by_name.get(*n)?;
+                        let info = &shard.gguf.tensors[ti];
+                        let start = (shard.gguf.data_offset + info.offset) as usize;
+                        let end = start + info.byte_size()? as usize;
+                        (s == si).then_some((start / page * page, end.div_ceil(page) * page))
+                    })
+                    .collect();
+                kept.sort_unstable();
+                kept.push((len, len));
+                let file = std::fs::File::open(&shard.path).ok();
+                let mut at = 0usize;
+                for (ks, ke) in kept {
+                    let ks = ks.min(len);
+                    if ks > at {
+                        release_range(&shard.mmap, file.as_ref(), at, ks - at);
+                        total += (ks - at) as u64;
+                    }
+                    at = at.max(ke);
+                }
+            }
+            total
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = keep;
+            0
+        }
+    }
+}
+
+/// Unmap `len` bytes at `off` of `map` and drop them from the page cache.
+#[cfg(unix)]
+pub(crate) fn release_range(
+    map: &memmap2::Mmap,
+    file: Option<&std::fs::File>,
+    off: usize,
+    len: usize,
+) {
+    // SAFETY: a shared read-only mapping of a file this process never
+    // writes - dropping its pages only means the next read faults them back
+    // in from the file, with the same bytes
+    let _ = unsafe { map.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, off, len) };
+    if let Some(f) = file {
+        use std::os::fd::AsRawFd;
+        // SAFETY: an advisory call on an open descriptor
+        unsafe {
+            libc::posix_fadvise(
+                f.as_raw_fd(),
+                off as libc::off_t,
+                len as libc::off_t,
+                libc::POSIX_FADV_DONTNEED,
+            )
+        };
+    }
 }
 
 #[cfg(test)]

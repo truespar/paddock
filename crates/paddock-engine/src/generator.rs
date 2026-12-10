@@ -1107,6 +1107,15 @@ pub trait Generator: Send {
         Err(GenError::Backend("no mixed spec round in flight".into()))
     }
 
+    /// The mixed spec round's decode rows are the backend's own verify
+    /// round, stop masks and all (`set_stop_masks` before it, the pressure
+    /// after), so a row inside an open reasoning block may ride it. Default
+    /// false: a mixed round that dropped the masks would let a masked stop
+    /// through, so those rows take the plain mixed tick there.
+    fn mixed_spec_stop_masks(&self) -> bool {
+        false
+    }
+
     /// True unified prefill+decode tick: decode rows + one queued prompt fused
     /// into a single weight-amortized forward (vs `forward_mixed_sampled`'s two
     /// forwards). Same contract. Backends without it fall back to the mixed tick,

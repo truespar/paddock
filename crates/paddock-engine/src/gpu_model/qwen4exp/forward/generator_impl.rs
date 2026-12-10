@@ -59,6 +59,7 @@ impl crate::generator::Generator for Qwen4ExpGpu {
     /// instance already carries rather than allocating. `serving.rs` passes the
     /// serve width into `load_with_slots` for exactly this reason.
     fn enable_batch(&mut self, max_batch: usize) -> Result<usize, crate::generator::GenError> {
+        self.elect_spec_width();
         Ok(self.slots.min(max_batch.max(1)).max(1))
     }
 
@@ -404,6 +405,38 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         Ok((SampledStep { ids, host_rows }, finished))
     }
 
+    /// The speculative mixed tick: the decode rows' verify round - the pure
+    /// round, row for row, so their tokens are its bits and its stop masks
+    /// ride - then the prompt spans as a walk of their own (no decode rows,
+    /// so no band). Without it every tick that admitted a prompt drafted for
+    /// nothing and advanced its decode rows one token each through the band:
+    /// under trickling arrivals at c32 that was most ticks with a prompt in
+    /// flight. A declined round leaves the queued spans untouched, the
+    /// service's fallback contract.
+    fn forward_mixed_spec_plans(
+        &mut self,
+        reqs: &[(usize, usize, Vec<u32>)],
+        budget: usize,
+        plans: &[crate::sampler::DevicePlan],
+        fin_plans: &[(usize, RowSample)],
+    ) -> Result<
+        (
+            Option<Vec<u32>>,
+            Vec<(usize, crate::generator::FinishSample, usize)>,
+        ),
+        crate::generator::GenError,
+    > {
+        let Some(picks) = self.verify_round_plans(reqs, plans).map_err(q4x_gen_err)? else {
+            return Ok((None, Vec::new()));
+        };
+        let (_, finished) = self.forward_mixed_sampled(&[], budget, &[], fin_plans)?;
+        Ok((Some(picks), finished))
+    }
+
+    fn mixed_spec_stop_masks(&self) -> bool {
+        self.supports_stop_mask()
+    }
+
     /// A drafter exists once a head GGUF is attached (`attach_mtp`); the
     /// service's policy resolution handles --spec / --no-spec on top.
     fn spec_capable(&self) -> bool {
@@ -547,14 +580,16 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         Some(super::super::spec_depth_override().unwrap_or(elected))
     }
 
-    /// Widths Qwen4 speculates at. Its depth-1 round verifies two rows a
-    /// slot and moves every live slot's recurrent state through the round,
-    /// which past a handful of live slots costs more than the drafts land.
-    /// GB10, Q8_0, greedy, tok/s per stream, spec / no spec: c4 30.3 / 26.6,
-    /// c8 19.0 / 18.7, c16 10.3 / 13.2 (the f32 decode class); with the int8
-    /// class, capped at 8 / 16: c12 15.1 / 12.9, c16 12.9 / 10.5 - so the
-    /// lane stops speculating above `PADDOCK_Q4X_SPEC_LIVE_MAX` (default 8)
-    /// live slots. Flash-Next keeps no cap of its own.
+    /// Widths Qwen4 speculates at: every width its 64-row depth-1 round holds
+    /// (`PADDOCK_Q4X_SPEC_LIVE_MAX`, default 32). The cap used to be 8, on
+    /// measurements that never had the head warm past it - the prefill warm
+    /// hint stopped at 8 live slots, so a wider burst verified cold slots as
+    /// one-row chunks and paid the round for no drafts (c16 10.5 spec against
+    /// 13.2 without). Warm at every width (`elect_spec_width`), GB10, Q8_0,
+    /// 100-word prompts, tok/s a stream, spec / no spec: greedy c12 19.0 /
+    /// 17.0, c16 15.8 / 14.3, c24 11.8 / 11.5, c32 9.8 / 9.3; sampled at the
+    /// model's own settings c16 15.0 / 14.2, c32 9.4 / 9.1; c8 unchanged.
+    /// Flash-Next keeps no cap of its own.
     fn spec_live_cap(&self) -> usize {
         if self.cfg.qwen4 {
             super::super::q4x_spec_live_max()

@@ -418,6 +418,49 @@ impl TensorSource for ShardedSafetensors {
 }
 
 impl ShardedSafetensors {
+    /// [`crate::mapped::MappedGguf::release_except`] over every shard: drop
+    /// each mapped page but those of the tensors `keep` accepts, from this
+    /// process's page tables and (where no other process maps them) the page
+    /// cache. A released byte stays readable - its page faults back in from
+    /// the file. Best effort, Unix only; returns the bytes released.
+    pub fn release_except(&self, keep: impl Fn(&str) -> bool) -> u64 {
+        #[cfg(unix)]
+        {
+            // SAFETY: sysconf has no preconditions
+            let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
+            let mut total = 0u64;
+            for f in &self.shards {
+                let len = f.map.len();
+                let mut kept: Vec<(usize, usize)> = f
+                    .tensors
+                    .iter()
+                    .filter(|(n, _)| keep(n))
+                    .map(|(_, t)| {
+                        let (a, b) = (f.data_off + t.begin, f.data_off + t.end);
+                        (a / page * page, b.div_ceil(page) * page)
+                    })
+                    .collect();
+                kept.sort_unstable();
+                kept.push((len, len));
+                let mut at = 0usize;
+                for (ks, ke) in kept {
+                    let ks = ks.min(len);
+                    if ks > at {
+                        crate::mapped::release_range(&f.map, Some(&f.file), at, ks - at);
+                        total += (ks - at) as u64;
+                    }
+                    at = at.max(ke);
+                }
+            }
+            total
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = keep;
+            0
+        }
+    }
+
     /// Hint how `ranges` (byte offset, length inside tensor `name`) are about
     /// to be read - see [`crate::mapped::MapAccess`]. Best effort; `None`
     /// only when the tensor is absent.

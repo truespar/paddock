@@ -550,11 +550,16 @@ impl GpuExecutor {
         self.kernels.moe_route_w16.is_some()
     }
 
+    /// Rows one [`Self::moe_route_w16`] launch takes (the pack's
+    /// PD_W16_ROUTE_ROWS: its last CTA sorts every row's picks in shared
+    /// memory). Wider passes route through the unfused four launches.
+    pub const MOE_ROUTE_W16_ROWS: usize = 128;
+
     /// Tickets [`Self::moe_route_w16`] needs for `rows` rows (1 + one per
     /// two-row group), zeroed once at allocation - the kernel leaves them
     /// zero.
     pub fn moe_route_w16_tickets(rows: usize) -> usize {
-        1 + rows.div_ceil(2)
+        1 + rows.min(Self::MOE_ROUTE_W16_ROWS).div_ceil(2)
     }
 
     /// The W16 class's routing front in one launch: the router matvec over

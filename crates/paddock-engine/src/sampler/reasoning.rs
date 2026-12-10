@@ -305,10 +305,15 @@ impl Sampler {
 
     /// The backend applies stop masks on device (pack slot 850): device plans
     /// stay open inside the block, each riding [`Self::stop_mask`]. Stops
-    /// that do not fit one kernel row keep the slot on the host.
+    /// that do not fit one kernel row keep the slot on the host. No stops at
+    /// all (an `ignore_eos` request) is the easy case, not the host's: there
+    /// is nothing to mask and no stop to press with, so device picks are the
+    /// block's picks as they are - it used to read as "no mask", which sent
+    /// every such reply inside a thinking block to host picks and dense
+    /// ticks (no speculation for a fixed-length load generator at all).
     pub fn arm_stop_mask(&mut self, stops: &[u32]) {
         let leave = self.params.reasoning.as_ref().map_or(0, |p| p.leave.len());
-        self.mask_device = !stops.is_empty() && stops.len() <= MASK_STOPS && leave <= MASK_LEAVE;
+        self.mask_device = stops.len() <= MASK_STOPS && leave <= MASK_LEAVE;
         if let Some(r) = self.reasoning.as_mut() {
             r.device = self.mask_device;
         }
@@ -347,7 +352,8 @@ impl Sampler {
         let (Some(p), Some(r)) = (self.params.reasoning.as_ref(), self.reasoning.as_ref()) else {
             return None;
         };
-        if self.host_reasoning() {
+        // no stops: nothing to mask, no pressure to count (`arm_stop_mask`)
+        if self.host_reasoning() || stops.is_empty() {
             return None;
         }
         let t = self.params.temperature;
@@ -920,6 +926,18 @@ mod tests {
         let mut s = policy(0.0, 1);
         s.arm_stop_mask(&[0, 1, 2, 3, 4]);
         assert!(!s.is_device_plannable() && s.stop_mask(&[0, 1, 2, 3, 4], 0).is_none());
+    }
+
+    /// No stops (`ignore_eos`): the block's picks stay on device and no mask
+    /// row is staged - nothing to mask, nothing to press with.
+    #[test]
+    fn no_stops_keeps_device_plans_open_without_a_mask() {
+        let mut s = policy(0.0, 1);
+        s.arm_stop_mask(&[]);
+        assert!(s.is_device_plannable() && s.is_pure_greedy());
+        s.note_drawn(1, false);
+        assert!(s.in_reasoning() && s.device_plan().is_some());
+        assert!(s.stop_mask(&[], 0).is_none());
     }
 
     /// A device spec round's accepted run ends where the mask stops holding:

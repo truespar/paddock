@@ -79,6 +79,12 @@ impl GpuNemotron {
                 "nemotron: checkpoint has no modelopt quantization_config".into(),
             ));
         }
+        // the experts' declared activation class (see `moe_a16`);
+        // PADDOCK_NEMO_MOE_A4 serves a W4A16 export's prompt rows on the W4A4
+        // pair anyway (dev: the A/B)
+        let moe_a16 = quant
+            .any_nvfp4_a16(|m| m.contains(".experts.") || m.contains(".shared_experts."))
+            && paddock_models::dev_var_os!("PADDOCK_NEMO_MOE_A4").is_none();
 
         let up = |exec: &GpuExecutor, v: Vec<f32>| -> Result<CudaSlice<f32>, GpuError> {
             exec.to_device(&v)
@@ -585,6 +591,7 @@ impl GpuNemotron {
             prefill_chunk,
             max_ctx,
             weights_bytes,
+            moe_a16,
             content_id: (
                 crate::kv_tier::fingerprint::weights_safetensors(&st),
                 crate::kv_tier::fingerprint::tokenizer_dir(dir),
@@ -1004,6 +1011,7 @@ impl GpuNemotron {
             prefill_chunk,
             max_ctx,
             weights_bytes,
+            moe_a16: false,
             content_id: (
                 crate::kv_tier::fingerprint::weights(map),
                 crate::kv_tier::fingerprint::tokenizer(map),

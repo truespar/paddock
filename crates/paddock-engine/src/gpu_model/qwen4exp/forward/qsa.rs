@@ -321,3 +321,60 @@ pub(super) fn kv_append(
     }
     Ok(())
 }
+
+/// The walk's attention-mode election and its guard.
+impl Qwen4ExpGpu {
+    /// The dense attention walk is the model only while a row sees at most
+    /// `QSA_DENSE_EXACT` tokens: past that, QSA attends to its indexer's 512
+    /// selected blocks of 4 plus the tail, and dense attends to everything - a
+    /// different model (the Flash-Next QSA design note). When dense serves
+    /// past it anyway - a pack without the QSA kernels, or `QsaMode::Dense`
+    /// pinned - say so the first time a sequence crosses it, rather than
+    /// serve the difference silently. Once per process: the condition is the
+    /// lane's, not the request's.
+    pub(super) fn qsa_dense_guard(&self, slot: usize) {
+        static WARNED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let dense = !self.qsa_ready || self.qsa_mode == QsaMode::Dense;
+        if dense
+            && self.pos[slot] > QSA_DENSE_EXACT
+            && !WARNED.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            tracing::warn!(
+                slot,
+                visible = self.pos[slot],
+                "qwen4exp: a sequence passed {QSA_DENSE_EXACT} visible tokens on the DENSE attention \
+                 path - the model attends through QSA (512 selected blocks of 4) there, which this \
+                 lane does not implement yet, so outputs past this point are not the reference \
+                 model's"
+            );
+        }
+    }
+
+    /// Whether a walk whose deepest row sits at position `max_pos` takes QSA
+    /// (see `QsaMode`): a row there sees `max_pos + 1` tokens.
+    pub(super) fn qsa_for(&self, max_pos: usize) -> bool {
+        self.qsa_ready
+            && match self.qsa_mode {
+                QsaMode::Auto => max_pos + 1 > QSA_DENSE_EXACT,
+                QsaMode::Sparse => true,
+                QsaMode::Dense => false,
+            }
+    }
+
+    /// `qsa_for` over a runs walk: its deepest row ends one of the runs.
+    pub(super) fn qsa_for_runs(&self, runs: &[Run]) -> bool {
+        let deepest = runs.iter().map(|r| r.row0 + r.len.max(1) - 1).max();
+        deepest.is_some_and(|p| self.qsa_for(p))
+    }
+
+    /// Pin the attention mode (a gate instrument; `QsaMode::Auto` serves).
+    /// Returns false when the lane cannot run QSA at all (an older pack).
+    pub fn set_qsa_mode(&mut self, mode: QsaMode) -> bool {
+        if KV4() && mode != QsaMode::Sparse {
+            // the dense kernels cannot read an NVFP4 pool
+            return false;
+        }
+        self.qsa_mode = mode;
+        self.qsa_ready
+    }
+}

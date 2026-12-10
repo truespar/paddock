@@ -330,7 +330,8 @@ template <uint32_t MODE, uint32_t WN>
 __device__ __forceinline__ void pd_nv4m_gu_epilogue(
     const float (&accg)[WN / 4u][4], const float (&accu)[WN / 4u][4],
     const uint32_t* tok, float s2g, float s2u, uint8_t* __restrict__ fq,
-    uint8_t* __restrict__ fs, size_t srow0, uint32_t row0, uint32_t col0, uint32_t ff) {
+    uint8_t* __restrict__ fs, size_t srow0, uint32_t row0, uint32_t col0, uint32_t ff,
+    float gs_out = 0.0f) {
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t g = lane >> 2, tq = lane & 3u;
     const uint32_t tmask = 0x11111111u << tq;
@@ -369,7 +370,11 @@ __device__ __forceinline__ void pd_nv4m_gu_epilogue(
                 a = fmaxf(a, __shfl_xor_sync(tmask, a, 8));
                 a = fmaxf(a, __shfl_xor_sync(tmask, a, 16));
                 float inv;
-                const unsigned sbyte = pd_nvf4_scale(a, &inv);
+                // gs_out > 0: the block scale against the down's calibrated
+                // per-tensor global (the checkpoint's input scale) - the
+                // ModelOpt W4A4 recipe; 0 keeps the block-only scale
+                const unsigned sbyte = gs_out > 0.0f ? pd_nvf4_scale_gs(a, gs_out, &inv)
+                                                     : pd_nvf4_scale(a, &inv);
                 const uint32_t n0 = pd_e2m1_rn(v0 * inv);
                 const uint32_t n1 = pd_e2m1_rn(v1 * inv);
                 const uint32_t m = (g & 3u) * 2u;
@@ -405,7 +410,8 @@ __global__ void __launch_bounds__(256, 2) pd_nvf4_moe_gu_swiglu_bs_kernel(
     const uint32_t* __restrict__ sorted_row,
     const uint32_t* __restrict__ block_expert, const uint8_t* __restrict__ xq,
     const uint8_t* __restrict__ xs, uint8_t* __restrict__ fq,
-    uint8_t* __restrict__ fs, uint32_t in_dim, uint32_t ff) {
+    uint8_t* __restrict__ fs, uint32_t in_dim, uint32_t ff,
+    const float* __restrict__ gs_out = nullptr) {
 #if PD_BS_OK
     constexpr uint32_t WROW = PD_NV4M_WROW(KB);
     constexpr uint32_t YROW = PD_NV4M_YROW(KB);
@@ -542,11 +548,12 @@ __global__ void __launch_bounds__(256, 2) pd_nvf4_moe_gu_swiglu_bs_kernel(
     #undef PD_GU_ISSUE_Y
 
     pd_nv4m_gu_epilogue<MODE, 16u>(accg, accu, tok, gscale2[e], uscale2[e], fq, fs,
-                                   (size_t)blk * PD_NV4M_BM, row_base + i0, joff, ff);
+                                   (size_t)blk * PD_NV4M_BM, row_base + i0, joff, ff,
+                                   gs_out != nullptr ? gs_out[e] : 0.0f);
 #else
     (void)gdata; (void)gscale; (void)gscale2; (void)udata; (void)uscale;
     (void)uscale2; (void)sorted_row; (void)block_expert; (void)xq; (void)xs;
-    (void)fq; (void)fs; (void)in_dim; (void)ff;
+    (void)fq; (void)fs; (void)in_dim; (void)ff; (void)gs_out;
 #endif
 }
 
@@ -790,14 +797,13 @@ pd_nvf4_moe_gu_swiglu_ms_kernel(
 static bool pd_nv4t_arm();
 #endif
 
-PD_EXPORT
-int pd_nvf4_moe_gu_swiglu_bs(const void* gdata, const void* gscale,
-                             const void* gscale2, const void* udata,
-                             const void* uscale, const void* uscale2,
-                             const void* sorted_row, const void* block_expert,
-                             const void* xq, const void* xs, void* fq, void* fs,
-                             uint32_t in_dim, uint32_t ff, uint32_t nblocks,
-                             void* stream) {
+static int pd_nvf4_moe_gu_swiglu_bs_go(const void* gdata, const void* gscale,
+                                       const void* gscale2, const void* udata,
+                                       const void* uscale, const void* uscale2,
+                                       const void* sorted_row, const void* block_expert,
+                                       const void* xq, const void* xs, void* fq, void* fs,
+                                       uint32_t in_dim, uint32_t ff, uint32_t nblocks,
+                                       const float* gs_out, void* stream) {
 // PD_BS_HOST, not PD_BS_OK: the latter is the DEVICE arch guard and is false
 // while the host half of this TU compiles, so guarding the launcher with it
 // makes every call return cudaErrorNotSupported on a die that supports the
@@ -806,7 +812,7 @@ int pd_nvf4_moe_gu_swiglu_bs(const void* gdata, const void* gscale,
 #ifndef PD_BS_HOST
     (void)gdata; (void)gscale; (void)gscale2; (void)udata; (void)uscale;
     (void)uscale2; (void)sorted_row; (void)block_expert; (void)xq; (void)xs;
-    (void)fq; (void)fs; (void)in_dim; (void)ff; (void)nblocks; (void)stream;
+    (void)fq; (void)fs; (void)in_dim; (void)ff; (void)nblocks; (void)gs_out; (void)stream;
     return cudaErrorNotSupported;
 #else
     if (nblocks == 0 || ff == 0) return 0;
@@ -830,9 +836,43 @@ int pd_nvf4_moe_gu_swiglu_bs(const void* gdata, const void* gscale,
         (const uint8_t*)udata, (const uint8_t*)uscale, (const float*)uscale2,
         (const uint32_t*)sorted_row, (const uint32_t*)block_expert,
         (const uint8_t*)xq, (const uint8_t*)xs, (uint8_t*)fq, (uint8_t*)fs,
-        in_dim, ff);
+        in_dim, ff, gs_out);
     return pd_launch_status();
 #endif
+}
+
+PD_EXPORT
+int pd_nvf4_moe_gu_swiglu_bs(const void* gdata, const void* gscale,
+                             const void* gscale2, const void* udata,
+                             const void* uscale, const void* uscale2,
+                             const void* sorted_row, const void* block_expert,
+                             const void* xq, const void* xs, void* fq, void* fs,
+                             uint32_t in_dim, uint32_t ff, uint32_t nblocks,
+                             void* stream) {
+    return pd_nvf4_moe_gu_swiglu_bs_go(gdata, gscale, gscale2, udata, uscale, uscale2,
+                                       sorted_row, block_expert, xq, xs, fq, fs, in_dim, ff,
+                                       nblocks, nullptr, stream);
+}
+
+// slot 1084: slot 631 whose SwiGLU output is quantized against the down's
+// calibrated global - `gs_out[e]`, the block's expert's (ModelOpt's 1 /
+// input_scale, one per expert: a QAD export's spread up to 12x within a
+// layer) - the W4A4 recipe the checkpoint's scales were made for. The gate /
+// up `*scale2` planes the caller passes carry the input side's global
+// (scale2 * input_scale), so the accumulators come out in real units; the
+// down's carry its own the same way.
+PD_EXPORT
+int pd_nvf4_moe_gu_swiglu_bs_gs(const void* gdata, const void* gscale,
+                                const void* gscale2, const void* udata,
+                                const void* uscale, const void* uscale2,
+                                const void* sorted_row, const void* block_expert,
+                                const void* xq, const void* xs, void* fq, void* fs,
+                                uint32_t in_dim, uint32_t ff, uint32_t nblocks,
+                                const void* gs_out, void* stream) {
+    if (gs_out == nullptr) return cudaErrorInvalidValue;
+    return pd_nvf4_moe_gu_swiglu_bs_go(gdata, gscale, gscale2, udata, uscale, uscale2,
+                                       sorted_row, block_expert, xq, xs, fq, fs, in_dim, ff,
+                                       nblocks, (const float*)gs_out, stream);
 }
 
 // ---- sm_100 sorted-tile MoE: WEIGHT-ONLY bf16 tensor cores ----------------

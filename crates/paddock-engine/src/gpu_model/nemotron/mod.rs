@@ -11,8 +11,11 @@
 //! lm_head (untied).
 //!
 //! Weight residencies (byte-exact to the checkpoint everywhere):
-//!   - experts + shared expert + lm_head: NVFP4 triples served packed
-//!     (W4A16-class; the dequant kernel is oracle-only)
+//!   - experts + shared expert + lm_head: NVFP4 triples served packed (the
+//!     dequant kernel is oracle-only), in the activation class the export
+//!     declares: Lightning's are W4A16 (bf16 / f32 activations at every
+//!     width, `moe_a16`); a W4A4 export's (Super VL, Transcribe) take the
+//!     block-scaled W4A4 pair on prompt rows
 //!   - mamba in/out_proj: checkpoint e4m3 bytes as F8RowPlanes, the
 //!     per-tensor weight_scale broadcast into the row-scale array
 //!   - attention q/k/v/o: f32 planes (exact widening) for prefill + checkpoint
@@ -389,7 +392,8 @@ pub(crate) fn latent_tiled(w: &MoeWeights) -> bool {
 ///
 /// Three classes, one graph:
 /// - `Mma`, prompt rows: the sorted W4A4 pair - activations to e2m1 with
-///   dynamic e4m3 block scales, the checkpoint's own NVFP4 recipe and the
+///   e4m3 block scales, the class the export declares (NVFP4 W4A4; its
+///   static `input_scale`s are not applied yet - block scales alone) and the
 ///   reference's serving class - streaming each touched expert once per pass
 ///   (the row-major bs pair, or its bit-exact tiled twin).
 /// - `W16`, the batch lane's decode and verify rows on tiled planes: bf16
@@ -763,6 +767,12 @@ pub struct GpuNemotron {
     pub(crate) prefill_chunk: usize,
     pub(crate) max_ctx: usize,
     pub(crate) weights_bytes: u64,
+    /// The export declares its experts W4A16 (`W4A16_NVFP4`: no activation
+    /// scale, 16-bit activations - Lightning's). Every multi-row pass then
+    /// serves them in the W16 class, prompt rows included, never the W4A4
+    /// pair: 4-bit activations are a precision class the weights were not
+    /// calibrated for. False on a W4A4 export and the GGUF lane.
+    pub(crate) moe_a16: bool,
     /// Content identity of the loaded weights and tokenizer, captured at
     /// load - the cache namespace's answer to "are these the same bytes?".
     /// Geometry alone stopped being a sufficient key when the tier gained a

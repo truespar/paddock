@@ -1,6 +1,6 @@
 // f32_mv_staged.cuh - pd_matvec_f32_batch's tile arm with K staged through shared memory.
 // Textually-included segment of the single pack translation unit (needs abi.cuh's pd_env only);
-// f32_qkv.cuh's launcher tries pd_mv_staged_go first.
+// f32_mv_batch.cuh's launcher tries pd_mv_staged_go first.
 //
 // Why. The tile kernel (pd_matvec_f32_tile_kernel) walks K one L2/DRAM round trip per step: a
 // lane loads w[o][i] and x[t][i], FMAs, then loads i + 32. At the qwen3.8 decode decay plane (in

@@ -337,6 +337,59 @@ fn gather_threads(rows: usize) -> usize {
 }
 
 impl Qwen4ExpGpu {
+    /// The GGUF host lane, once the last load has read the file (MTP head,
+    /// tower, expert cache): release everything mapped but the n-gram table,
+    /// then fault the table in.
+    ///
+    /// Every other tensor was copied to the device, yet the mapping kept it
+    /// resident: on GB10 the 38 GB first shard held the page cache while the
+    /// 21.8 GB table the walks read rows from stayed 2-9% resident, so each
+    /// 8K prompt refaulted ~300 MB of 4 KB pages from the disk, and the
+    /// reclaim and compaction behind that made random prompts 5-27% slower.
+    /// Host-mapped experts keep the mapping (their ranges are read at run
+    /// time); `PADDOCK_Q4X_KEEP_MAP` keeps it for A/Bs.
+    pub fn settle_host_mapping(&self) {
+        if self.expert_host_bytes() > 0
+            || std::env::var("PADDOCK_Q4X_KEEP_MAP").is_ok_and(|v| v != "0")
+        {
+            return;
+        }
+        let (map, name) = match &self.st {
+            PleSource::Gguf { map, name, .. } => (map, name),
+            PleSource::St(st) => {
+                // the safetensors lane warmed its table at load; keep its
+                // shards (none when the table went to the device)
+                let host = self.ple_host.iter().any(Option::is_some);
+                let released =
+                    st.release_except(|n| host && n.contains("ple_embedding.ngram_embedding"));
+                eprintln!(
+                    "[q4x-ple] released {:.1} GiB of the load-time mapping",
+                    released as f64 / (1u64 << 30) as f64
+                );
+                return;
+            }
+        };
+        let t0 = std::time::Instant::now();
+        let released = map.release_except(&[name.as_str()]);
+        let table = map.tensor_bytes(name).map_or(0, |(_, b)| b.len() as u64);
+        // warm only a table the box can keep: one that cannot stay cached
+        // would cycle through the cache at load for nothing
+        let room = crate::host_memory::sample().is_some_and(|m| m.available > table + (4 << 30));
+        let warmed = if room {
+            map.warm_tensor(name).unwrap_or(0)
+        } else {
+            0
+        };
+        let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+        eprintln!(
+            "[q4x-ple] released {:.1} GiB of the load-time mapping; warmed {:.1} of {:.1} GiB of n-gram table in {:.1}s",
+            gib(released),
+            gib(warmed as u64),
+            gib(table),
+            t0.elapsed().as_secs_f64()
+        );
+    }
+
     /// Decode the host lane's staged PLE rows on the host instead of on the
     /// device (a gate instrument: the device decode must give the same bits).
     /// Returns whether any layer reads its table on the host lane.

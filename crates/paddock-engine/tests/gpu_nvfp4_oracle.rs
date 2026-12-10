@@ -201,15 +201,19 @@ fn nvf4_gemv_bandwidth_spot() {
     // is a named lever for nemotron on that die, not a defect to hide, so the
     // floor is set just under the measured value to catch a REGRESSION while
     // the headroom stays visible in the printed line above.
-    let floor = if exec.compute_capability().0 >= 12 {
-        1300.0
-    } else {
-        1150.0
+    //
+    // GB10 (sm_121, DGX Spark) shares GB202's major but streams ~273 GB/s of
+    // LPDDR5X: 243 GB/s measured (2026-12-08), 89% of its roof - the floor
+    // sits just under that, as GB202's does under its 1442.
+    let floor = match exec.compute_capability() {
+        (12, 1) => 220.0,
+        (12, _) => 1300.0,
+        _ => 1150.0,
     };
     assert!(
         gbs > floor,
         "nvf4 gemv regressed: {gbs:.0} GB/s, floor {floor:.0} \
-         (sm_{}{} - GB202 measured 1442, B200 bootstrap 1229)",
+         (sm_{}{} - GB202 measured 1442, B200 bootstrap 1229, GB10 243)",
         exec.compute_capability().0,
         exec.compute_capability().1,
     );
