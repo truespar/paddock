@@ -455,6 +455,11 @@ pub(crate) fn release_range(
     // writes - dropping its pages only means the next read faults them back
     // in from the file, with the same bytes
     let _ = unsafe { map.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, off, len) };
+    // posix_fadvise is Linux/Android only - Darwin has no page-cache advice
+    // call, so there the madvise above is the whole release
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    let _ = file;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     if let Some(f) = file {
         use std::os::fd::AsRawFd;
         // SAFETY: an advisory call on an open descriptor
