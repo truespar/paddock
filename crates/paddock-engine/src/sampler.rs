@@ -21,7 +21,9 @@ use rand_core::SeedableRng;
 mod reasoning;
 #[cfg(test)]
 pub(crate) use reasoning::{MASK_LEAVE, MASK_STOPS};
-pub use reasoning::{ReasoningStop, StopMask, pick_next, pick_verify_row, run_cut};
+pub use reasoning::{
+    ReasoningStop, StopMask, pick_next, pick_verify_head, pick_verify_row, run_cut,
+};
 
 #[derive(Debug, Clone)]
 pub struct SamplingParams {
@@ -735,61 +737,135 @@ impl Sampler {
             logits.iter().map(|&l| (l * inv_t - m).exp()).sum()
         };
         loop {
-            let cand = &mut self.scratch;
-            select_head(logits, inv_t, width, cand);
-
-            let mut head_sum = 0.0f32;
-            for c in cand.iter_mut() {
-                c.1 = (c.1 - m).exp();
-                head_sum += c.1;
+            select_head(logits, inv_t, width, &mut self.scratch);
+            match nucleus(&mut self.scratch, m, full_sum, &self.params, width < n) {
+                Some(keep) => return keep,
+                // the boundary may lie beyond the head: widen and retry
+                None => width = (width * 4).min(n),
             }
-            let denom = if p.top_k > 0 { head_sum } else { full_sum };
-            // `!(x > 0.0)` deliberately: a NaN denominator must land here too,
-            // and `x <= 0.0` would let it through
-            #[allow(clippy::neg_cmp_op_on_partial_ord)]
-            if !(denom > 0.0) {
-                // degenerate distribution (all mass underflowed): argmax head
-                self.scratch.truncate(1);
-                return self.scratch.len();
-            }
-            for c in cand.iter_mut() {
-                c.1 /= denom;
-            }
-
-            let mut keep = cand.len();
-            if p.min_p > 0.0 {
-                let thresh = p.min_p * cand[0].1;
-                let surviving = cand.iter().take_while(|c| c.1 >= thresh).count();
-                // head fully above threshold with vocab left outside -> the
-                // boundary may lie beyond the head; widen and retry
-                if p.top_k == 0 && surviving == cand.len() && width < n {
-                    width = (width * 4).min(n);
-                    continue;
-                }
-                keep = surviving;
-            }
-            if p.top_p < 1.0 {
-                let mut cum = 0.0f32;
-                let mut kp = keep;
-                let mut reached = false;
-                for (i, c) in cand[..keep].iter().enumerate() {
-                    cum += c.1;
-                    if cum >= p.top_p {
-                        kp = i + 1;
-                        reached = true;
-                        break;
-                    }
-                }
-                // nucleus mass not reached inside the head -> widen and retry
-                if p.top_k == 0 && !reached && width < n {
-                    width = (width * 4).min(n);
-                    continue;
-                }
-                keep = kp;
-            }
-            return keep.max(1);
         }
     }
+
+    /// The head-sampled round's draw eligibility (`pick_verify_head`):
+    /// temperature > 0 with a top-k the device head covers, and nothing
+    /// that reads the row beyond its head (bias, penalties, the n-gram ban
+    /// - `is_spec_safe`, which every sampled round already demands).
+    pub fn head_ok(&self) -> bool {
+        let p = &self.params;
+        p.temperature > 0.0 && (1..=SPEC_HEAD_K).contains(&p.top_k) && self.is_spec_safe()
+    }
+
+    /// [`Self::draw_row`] over the row's best entries instead of the row:
+    /// `head` holds them as (id, raw logit) - the row's best by [`by_rank`],
+    /// at least `top_k` of them outside `struck` (the stops a block masks),
+    /// which the draw skips as the row's draw skips their masked logits. The
+    /// row's best top_k are then the head's, ranked and then scaled as the
+    /// row's are, and so is its max - the same nucleus, built by the same
+    /// `nucleus`, and the same uniform at the same point of the stream: the
+    /// same pick. A head is the row's best as far as its maker keeps it:
+    /// `pd_topk_rows`' is, but for its documented ties-class (a boundary of
+    /// more than 512 logits that agree in their top 22 key bits, of which it
+    /// keeps any 512; 256 where its one-block kernel runs, `PD_TOPK_MB_ECAP`
+    /// and `PD_TOPK_ECAP`). None, with the stream untouched, where the
+    /// constraint leaves no legal token in the nucleus: the row's own draw
+    /// walks the whole row for the best legal one (`highest_legal`).
+    fn draw_head(
+        &mut self,
+        head: &[(u32, f32)],
+        struck: &dyn Fn(u32) -> bool,
+        legal: Option<&mut dyn FnMut(u32) -> bool>,
+    ) -> Option<u32> {
+        let inv_t = 1.0 / self.params.temperature;
+        let m = head
+            .iter()
+            .filter(|e| !struck(e.0))
+            .fold(f32::NEG_INFINITY, |m, e| m.max(e.1))
+            * inv_t;
+        self.scratch.clear();
+        self.scratch
+            .extend(head.iter().filter(|e| !struck(e.0)).copied());
+        self.scratch.sort_unstable_by(by_rank);
+        self.scratch.truncate(self.params.top_k);
+        for c in self.scratch.iter_mut() {
+            c.1 *= inv_t;
+        }
+        let n = nucleus(&mut self.scratch, m, 0.0, &self.params, false)
+            .expect("a top-k nucleus never widens");
+        self.scratch.truncate(n);
+        if let Some(legal) = legal {
+            self.scratch.retain(|c| legal(c.0));
+            if self.scratch.is_empty() {
+                return None;
+            }
+        }
+        let u = self.next_uniform();
+        Some(draw(&self.scratch, u))
+    }
+}
+
+/// Entries of a verify row's device head (`pd_topk_rows`, pack slot 434)
+/// the head-sampled round reads back: the most a top_k it serves can be.
+pub const SPEC_HEAD_K: usize = 64;
+
+/// The nucleus over a candidate head held in [`by_rank`] order as scaled
+/// logits, `m` the row's scaled max: probabilities in place, normalized over
+/// the head under top-k and by `full_sum` (the row's) without it, then
+/// min-p and top-p - Some(survivors, a prefix of `cand`), or None where the
+/// boundary may lie past the head (`more`: vocabulary outside it; top_k == 0
+/// only, a top-k head is the whole candidate set).
+fn nucleus(
+    cand: &mut Vec<(u32, f32)>,
+    m: f32,
+    full_sum: f32,
+    p: &SamplingParams,
+    more: bool,
+) -> Option<usize> {
+    let mut head_sum = 0.0f32;
+    for c in cand.iter_mut() {
+        c.1 = (c.1 - m).exp();
+        head_sum += c.1;
+    }
+    let denom = if p.top_k > 0 { head_sum } else { full_sum };
+    // `!(x > 0.0)` deliberately: a NaN denominator must land here too,
+    // and `x <= 0.0` would let it through
+    #[allow(clippy::neg_cmp_op_on_partial_ord)]
+    if !(denom > 0.0) {
+        // degenerate distribution (all mass underflowed): argmax head
+        cand.truncate(1);
+        return Some(cand.len());
+    }
+    for c in cand.iter_mut() {
+        c.1 /= denom;
+    }
+    let mut keep = cand.len();
+    if p.min_p > 0.0 {
+        let thresh = p.min_p * cand[0].1;
+        let surviving = cand.iter().take_while(|c| c.1 >= thresh).count();
+        // head fully above threshold with vocab left outside
+        if p.top_k == 0 && surviving == cand.len() && more {
+            return None;
+        }
+        keep = surviving;
+    }
+    if p.top_p < 1.0 {
+        let mut cum = 0.0f32;
+        let mut kp = keep;
+        let mut reached = false;
+        for (i, c) in cand[..keep].iter().enumerate() {
+            cum += c.1;
+            if cum >= p.top_p {
+                kp = i + 1;
+                reached = true;
+                break;
+            }
+        }
+        // nucleus mass not reached inside the head
+        if p.top_k == 0 && !reached && more {
+            return None;
+        }
+        keep = kp;
+    }
+    Some(keep.max(1))
 }
 
 /// Sort-free categorical draw over the full distribution: one O(V) pass for
@@ -910,6 +986,22 @@ fn draw(cand: &[(u32, f32)], u: f32) -> u32 {
 /// row's own hold the same ids in the same slots.
 fn by_rank(a: &(u32, f32), b: &(u32, f32)) -> std::cmp::Ordering {
     b.1.total_cmp(&a.1).then(a.0.cmp(&b.0))
+}
+
+/// The first two neighbouring f32 at or above `from` (> 0) that `inv_t`
+/// scales to one value, lower first: the pair whose order a head keeps by its
+/// raw logits ([`by_rank`]).
+#[cfg(test)]
+pub(crate) fn scaled_tie(from: f32, inv_t: f32) -> (f32, f32) {
+    let mut lo = from;
+    for _ in 0..1024 {
+        let hi = lo.next_up();
+        if lo * inv_t == hi * inv_t {
+            return (lo, hi);
+        }
+        lo = hi;
+    }
+    panic!("no two neighbours from {from} scale to one value by {inv_t}");
 }
 
 /// `f32::total_cmp` as a key: two keys compare as i32 exactly as their floats
@@ -1516,21 +1608,6 @@ mod tests {
             assert_eq!(plannable, planned, "corner {i}: plannable != plan");
             assert_eq!(peeked, planned, "corner {i}: peek != plan");
         }
-    }
-
-    /// The first two neighbouring f32 at or above `from` (> 0) that `inv_t`
-    /// scales to one value, lower first: the pair whose order a head keeps by
-    /// its raw logits ([`by_rank`]).
-    fn scaled_tie(from: f32, inv_t: f32) -> (f32, f32) {
-        let mut lo = from;
-        for _ in 0..1024 {
-            let hi = lo.next_up();
-            if lo * inv_t == hi * inv_t {
-                return (lo, hi);
-            }
-            lo = hi;
-        }
-        panic!("no two neighbours from {from} scale to one value by {inv_t}");
     }
 
     /// Two neighbouring logits that 1/T rounds to one value keep their raw

@@ -504,6 +504,31 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         self.verify_open(reqs, rows).map_err(q4x_gen_err)
     }
 
+    /// The same round with each row's device head in place of the row (see
+    /// `verify_open_heads`), on packs that ship the top-K select.
+    fn supports_spec_heads(&self) -> bool {
+        self.exec.has_topk_rows()
+    }
+
+    fn forward_spec_verify_heads(
+        &mut self,
+        reqs: &[(usize, usize, Vec<u32>)],
+        heads: &mut Vec<(u32, f32)>,
+    ) -> Result<bool, crate::generator::GenError> {
+        self.verify_open_heads(reqs, heads).map_err(q4x_gen_err)
+    }
+
+    fn spec_verify_row(
+        &mut self,
+        row: usize,
+        out: &mut Vec<f32>,
+    ) -> Result<(), crate::generator::GenError> {
+        // (the service commits nothing of a round that it could not read)
+        self.verify_row(row, out)
+            .inspect_err(|_| self.spec_open = None)
+            .map_err(q4x_gen_err)
+    }
+
     fn spec_commit(&mut self, committed: &[u32]) -> Result<(), crate::generator::GenError> {
         self.verify_close(committed).map_err(q4x_gen_err)
     }
