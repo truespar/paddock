@@ -5104,6 +5104,15 @@ struct KernelTableV1 {
     // in_dim, stream) - the draft's pick among each row's slot's seen ids past the prefix
     int (*bf16_draft_seen)(const void*, const void*, const void*, uint32_t, const void*, const void*,
                            uint32_t, const void*, void*, void*, uint32_t, uint32_t, uint32_t, void*);
+    // 1173 b12_pack: (w, rows, in_dim, tb, cnt, rx, lo, cd, exc, phase, stream) - a bf16 plane
+    // into the lossless 12-bit layout (gemm/bf16_b12.cuh), phase 0 tb + cnt, phase 1 lo/cd/exc
+    int (*b12_pack)(const void*, uint32_t, uint32_t, void*, void*, const void*, void*, void*, void*,
+                    uint32_t, void*);
+    // 1174 b12_gemv_nk_mr_f32: (lo, cd, tb, rx, exc, x, y, in_dim, out_dim, batch, stream) - slot
+    // 522's staged arm over a slot-1173 plane, bit for bit, at 2 to 16 rows; 801 at any other
+    // width and for planes that arm does not take
+    int (*b12_gemv_nk_mr_f32)(const void*, const void*, const void*, const void*, const void*,
+                              const void*, void*, uint32_t, uint32_t, uint32_t, void*);
 };
 
 } // extern "C"

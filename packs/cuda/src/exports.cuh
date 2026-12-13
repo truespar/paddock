@@ -2334,6 +2334,8 @@ static const KernelTableV1 PD_KERNELS = {
     pd_ca_rms_q,
     pd_ca_gemv,
     pd_bf16_draft_seen,
+    pd_b12_pack,
+    pd_b12_gemv_nk_mr_f32,
 };
 
 PD_EXPORT const PackInfo* paddock_pack_info(void) {

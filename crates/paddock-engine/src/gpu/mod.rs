@@ -22,6 +22,8 @@ mod attn_gate16;
 mod attn_paged;
 mod attn_rows;
 mod attn_verify;
+mod b12;
+pub use b12::B12Plane;
 mod basic_ops;
 mod batch_ops;
 mod bf16;

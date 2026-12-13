@@ -10814,6 +10814,20 @@ pub struct KernelTableV1 {
     /// the best beats `logits` row r's at `pick[r]` strictly, `pick[r]`
     /// becomes `prefix + j`.
     pub bf16_draft_seen: Option<Bf16DraftSeenFn>,
+    /// Slot 1173: `pd_b12_pack` - a bf16 plane `[rows, in_dim]` (in_dim a
+    /// multiple of 64) into the lossless 12-bit layout slot 1174 reads, in
+    /// two phases around the host's prefix sum: (w, rows, in_dim, tb, cnt,
+    /// rx, lo, cd, exc, phase, stream). Phase 0 lands `tb` (a u16 a
+    /// 64-weight tile: its base exponent, or 0x8000 | its rank among the
+    /// row's raw tiles) and `cnt` (raw tiles a row); phase 1 lands `lo`,
+    /// `cd` and `exc` given `rx`, the exclusive prefix sum of `cnt`.
+    pub b12_pack: Option<B12PackFn>,
+    /// Slot 1174: `pd_b12_gemv_nk_mr_f32` - slot 522's staged multi-row arm
+    /// over a slot-1173 plane: (lo, cd, tb, rx, exc, x, y, in_dim, out_dim,
+    /// batch, stream), no bias. Every row bit-identical to slot 522's (and so
+    /// to the one-row narrow-K GEMV's). Serves 2 to 16 rows of the deep, wide
+    /// planes that arm takes; 801 for anything else.
+    pub b12_gemv_nk_mr_f32: Option<B12GemvNkMrFn>,
 }
 
 /// See [`KernelTableV1::qkv_norm_rope_batch_q16i`] (slot 1122).
@@ -15318,6 +15332,37 @@ pub type Q4xQsaTopkFn = unsafe extern "C" fn(
     *mut core::ffi::c_void,
 ) -> i32;
 
+/// The 12-bit plane packer (see `KernelTableV1::b12_pack`).
+pub type B12PackFn = unsafe extern "C" fn(
+    *const core::ffi::c_void,
+    u32,
+    u32,
+    *mut core::ffi::c_void,
+    *mut core::ffi::c_void,
+    *const core::ffi::c_void,
+    *mut core::ffi::c_void,
+    *mut core::ffi::c_void,
+    *mut core::ffi::c_void,
+    u32,
+    *mut core::ffi::c_void,
+) -> i32;
+
+/// The multi-row GEMV over a 12-bit plane (see
+/// `KernelTableV1::b12_gemv_nk_mr_f32`).
+pub type B12GemvNkMrFn = unsafe extern "C" fn(
+    *const core::ffi::c_void,
+    *const core::ffi::c_void,
+    *const core::ffi::c_void,
+    *const core::ffi::c_void,
+    *const core::ffi::c_void,
+    *const core::ffi::c_void,
+    *mut core::ffi::c_void,
+    u32,
+    u32,
+    u32,
+    *mut core::ffi::c_void,
+) -> i32;
+
 /// The draft's seen-id pick (see `KernelTableV1::bf16_draft_seen`).
 pub type Bf16DraftSeenFn = unsafe extern "C" fn(
     *const core::ffi::c_void,
@@ -16001,7 +16046,7 @@ pub type AddRmsnormQ8XnFn = unsafe extern "C" fn(
 /// the copy to the smaller of declared and expected, so an old pack against a
 /// new engine (or the reverse) reads missing entries as None rather than a
 /// shifted slot.
-pub const KERNEL_TABLE_SLOTS: usize = 1158;
+pub const KERNEL_TABLE_SLOTS: usize = 1160;
 
 const _: () = assert!(
     core::mem::size_of::<KernelTableV1>() == 8 + KERNEL_TABLE_SLOTS * 8,
