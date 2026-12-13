@@ -864,16 +864,26 @@ impl Qwen4ExpGpu {
         Ok(())
     }
 
-    /// The 12-bit copies of the trunk's planes (`load::seat_b12`). They are
-    /// there for the verify, so they come with the head; `spec = "off"` (the
-    /// runner's `PADDOCK_NO_SPEC`) leaves them out.
+    /// The 12-bit copies of the trunk's planes and the head's own
+    /// (`load::seat_b12`). They are there for the verify and the drafts, so
+    /// they come with the head; `spec = "off"` (the runner's
+    /// `PADDOCK_NO_SPEC`) leaves them out.
     fn seat_b12(&mut self) {
         if std::env::var_os("PADDOCK_NO_SPEC").is_some() {
             return;
         }
         let trunk = self.layers.iter_mut().flat_map(|l| l.dense_mut());
         let out = self.final_mix.dense_mut().into_iter();
-        super::super::load::seat_b12(&self.exec, trunk.chain(out).chain([&mut self.lm_head]));
+        let head = self.mtp.iter_mut().flat_map(|m| {
+            let w = &mut m.w;
+            let glue = [&mut w.eh_e, &mut w.eh_h];
+            let mix = w.head_mix.dense_mut();
+            w.layer.dense_mut().into_iter().chain(glue).chain(mix)
+        });
+        super::super::load::seat_b12(
+            &self.exec,
+            trunk.chain(out).chain([&mut self.lm_head]).chain(head),
+        );
     }
 
     /// A prompt is about to walk into `slot` from `start` (0 = fresh); `ids`
@@ -1930,6 +1940,18 @@ fn head_block(
         wide,
         ..
     } = m;
+    // The stage flags are per walk, and the head's planes read them: the
+    // pass's own, set before its first plane, so that it takes the same
+    // kernels whatever walk ran last (a verify round leaves the row-exact
+    // twins elected, a prompt walk its tiles of one association and its
+    // attention's split at the QSA line, and a replayed tick sets none).
+    stage.f16_ok = false;
+    stage.lowm_ok = false;
+    stage.f16_max = usize::MAX;
+    stage.row_exact = false;
+    stage.prefill = false;
+    stage.inv = false;
+    stage.draft_b12 = super::super::b12_draft_on();
     // e = fc_embedding(enorm(embed(tok))), one row per token -> d_mix
     match embed {
         Embed::Bf16(t) => e.embed_gather_bf16(t, &sc.d_tok, &mut sc.d_x, h, n, 1.0)?,
@@ -1973,18 +1995,7 @@ fn head_block(
         h,
     )?;
 
-    // the block - the trunk's own sub-passes, on the head's weights and KV.
-    // The stage flags are per walk, and these are the pass's own, whatever
-    // walk ran last. `inv` matters to the attention too: a prompt walk
-    // splits its rows at the QSA line, counted from the walk's first row,
-    // and a pass of several rows would go to the dense kernel whole, at
-    // any depth.
-    stage.f16_ok = false;
-    stage.lowm_ok = false;
-    stage.f16_max = usize::MAX;
-    stage.row_exact = false;
-    stage.prefill = false;
-    stage.inv = false;
+    // the block - the trunk's own sub-passes, on the head's weights and KV
     let l = &w.layer;
     let MixerW::Attn(aw) = &l.mixer else {
         return Err(GpuModelError::Unsupported(
@@ -2142,7 +2153,17 @@ fn draft_picks(
                 _ => false,
             } =>
         {
-            lm_head.matmul_rows(e, 0, prefix, x, logits, rows, stage)?;
+            // the lm_head's 12-bit copy where the verify keeps one: the
+            // prefix is its leading rows, read by the verify's own kernel
+            let b12 = match lm_head {
+                DensePlane::Dual { b12: Some(p), .. } if stage.draft_b12 => {
+                    e.b12_gemv_nk_mr_rows(p, prefix, x, logits, rows)?
+                }
+                _ => false,
+            };
+            if !b12 {
+                lm_head.matmul_rows(e, 0, prefix, x, logits, rows, stage)?;
+            }
             e.argmax_rows(logits, pick, rows, prefix)?;
             if let (Some(s), DensePlane::Bf16(w) | DensePlane::Dual { w, .. }) = (seen, lm_head) {
                 let n_max = s.stage(e, streams, &slots[..rows], prefix, c.vocab)?;

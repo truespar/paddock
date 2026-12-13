@@ -2415,6 +2415,8 @@ impl Qwen4ExpGpu {
         // them on the batched GEMMs (A/B).
         stage.row_exact = verify.as_ref().is_some_and(|v| v.active) && spec::verify_exact_on();
         stage.inv = inv::walk(phase, lead, verify.as_ref().is_some_and(|v| v.active));
+        // the trunk's planes keep their own election (an MTP head pass sets it)
+        stage.draft_b12 = false;
         // A verify walk forks its MoE layers' shared expert as a decode tick
         // does (`moe_pass`): the shared rows and their scalar gate read only
         // the block input, so on the side stream they run beside the routed

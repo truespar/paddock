@@ -183,19 +183,34 @@ impl GpuExecutor {
         y: &mut CudaSlice<f32>,
         batch: usize,
     ) -> Result<bool, GpuError> {
+        self.b12_gemv_nk_mr_rows(p, p.out_dim, x, y, batch)
+    }
+
+    /// [`Self::b12_gemv_nk_mr`] over the plane's first `out_rows` output rows
+    /// only, landed `[batch, out_rows]`. Every array of the layout is
+    /// row-major and `rx` holds absolute indices into `exc`, so a leading row
+    /// range is the same pointers with a shorter `out_dim`.
+    pub fn b12_gemv_nk_mr_rows(
+        &self,
+        p: &B12Plane,
+        out_rows: usize,
+        x: &CudaSlice<f32>,
+        y: &mut CudaSlice<f32>,
+        batch: usize,
+    ) -> Result<bool, GpuError> {
         let Some(f) = self.kernels.b12_gemv_nk_mr_f32 else {
             return Ok(false);
         };
-        if !(2..=16).contains(&batch) {
+        if !(2..=16).contains(&batch) || out_rows == 0 {
             return Ok(false);
         }
-        if x.len() < batch * p.in_dim || y.len() < batch * p.out_dim {
+        if out_rows > p.out_dim || x.len() < batch * p.in_dim || y.len() < batch * out_rows {
             return Err(GpuError::Unsupported(format!(
-                "b12_gemv_nk_mr: x {} / y {} for {batch} rows of [{} -> {}]",
+                "b12_gemv_nk_mr: rows ..{out_rows} of {} / x {} / y {} for {batch} rows of {}",
+                p.out_dim,
                 x.len(),
                 y.len(),
-                p.in_dim,
-                p.out_dim
+                p.in_dim
             )));
         }
         let (lp, _g0) = p.lo.device_ptr(&self.stream);
@@ -205,8 +220,8 @@ impl GpuExecutor {
         let (ep, _g4) = p.exc.device_ptr(&self.stream);
         let (xp, _g5) = x.device_ptr(&self.stream);
         let (yp, _g6) = y.device_ptr_mut(&self.stream);
-        // SAFETY: ABI contract (slot 1174); the plane carries its own dims
-        // and x / y were checked against them above
+        // SAFETY: ABI contract (slot 1174); the plane carries its own dims,
+        // out_rows is within them, and x / y were checked above
         let rc = unsafe {
             f(
                 lp as *const _,
@@ -217,7 +232,7 @@ impl GpuExecutor {
                 xp as *const _,
                 yp as *mut _,
                 p.in_dim as u32,
-                p.out_dim as u32,
+                out_rows as u32,
                 batch as u32,
                 self.stream_ptr(),
             )

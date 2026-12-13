@@ -127,6 +127,28 @@ fn b12_planes_are_lossless_and_their_rows_the_bf16_planes() {
         };
         let p = e.b12_pack(&w).unwrap().unwrap();
         assert!(p.raw_tiles >= in_dim / 64, "row 1's raw tiles went missing");
+        // a call its buffers or its plane cannot hold is the caller's error,
+        // not a decline the caller would cover with the bf16 plane's launch
+        let (x4, short_x) = (
+            e.to_device(&vec![0.0f32; 4 * in_dim]).unwrap(),
+            e.to_device(&vec![0.0f32; 4 * in_dim - 1]).unwrap(),
+        );
+        let (mut y4, mut short_y) = (
+            e.to_device(&vec![0.0f32; 4 * out]).unwrap(),
+            e.to_device(&vec![0.0f32; 4 * out - 1]).unwrap(),
+        );
+        assert!(
+            e.b12_gemv_nk_mr(&p, &short_x, &mut y4, 4).is_err(),
+            "[{in_dim} -> {out}]: a short x"
+        );
+        assert!(
+            e.b12_gemv_nk_mr(&p, &x4, &mut short_y, 4).is_err(),
+            "[{in_dim} -> {out}]: a short y"
+        );
+        assert!(
+            e.b12_gemv_nk_mr_rows(&p, out + 1, &x4, &mut y4, 4).is_err(),
+            "[{in_dim} -> {out}]: rows past the plane"
+        );
         let back = p.unpack_host(&e).unwrap();
         if let Some(i) = (0..host.len()).find(|&i| back[i] != host[i]) {
             panic!(
@@ -158,10 +180,33 @@ fn b12_planes_are_lossless_and_their_rows_the_bf16_planes() {
                 "[{in_dim} -> {out}] x {batch}: no bf16 arm to hold it to"
             );
             held += 1;
+            let full = bits(&e.to_host(&got).unwrap());
             assert_eq!(
-                bits(&e.to_host(&got).unwrap()),
+                full,
                 bits(&e.to_host(&want).unwrap()),
                 "[{in_dim} -> {out}] x {batch}: the 12-bit GEMV parted from bf16_gemv_nk_mr"
+            );
+            // a leading row range (the MTP draft reads the lm_head's first
+            // rows this way): the full call's rows, landed at their own stride,
+            // wherever the range is still wide enough to be served
+            let lead = out - out / 5 - 1;
+            let mut part = e.to_device(&vec![f32::NAN; batch * lead]).unwrap();
+            let led = e
+                .b12_gemv_nk_mr_rows(&p, lead, &d_x, &mut part, batch)
+                .unwrap();
+            assert_eq!(
+                led,
+                serves(batch, lead),
+                "[{in_dim} -> {out}] x {batch}: whether the 12-bit GEMV serves rows 0..{lead}"
+            );
+            if !led {
+                continue;
+            }
+            let lead_rows: Vec<u32> = full.chunks(out).flat_map(|r| r[..lead].to_vec()).collect();
+            assert_eq!(
+                bits(&e.to_host(&part).unwrap()),
+                lead_rows,
+                "[{in_dim} -> {out}] x {batch}: rows 0..{lead} parted from the whole plane's"
             );
         }
         eprintln!(
