@@ -5122,6 +5122,14 @@ struct KernelTableV1 {
     // f32 batch matvec's decode-row kernel's bits (gemm/f32_mv_batch.cuh), any batch, one launch
     int (*matvec_f32_rows_exact)(const void*, const void*, void*, uint32_t, uint32_t, uint32_t,
                                  void*);
+    // 1177 q4x_moe_gu_swiglu_grp: (gdata, gscale, gscale2, udata, uscale, uscale2, idx, x, y,
+    // cols, in_dim, ff, k, batch, stream) - q4x_moe_gu_swiglu's output with an expert's slots
+    // walked by one CTA column off rows staged once (moe/nvf4_expert.cuh), each (slot, row) the
+    // staged twin's bits; cols is scratch, 1 + batch * k uint2. 801 where that twin does not
+    // serve or batch * k > 256
+    int (*q4x_moe_gu_swiglu_grp)(const void*, const void*, const void*, const void*,
+                                 const void*, const void*, const void*, const void*, void*,
+                                 void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
 };
 
 } // extern "C"

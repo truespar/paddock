@@ -450,6 +450,9 @@ struct Scratch {
     d_skp: CudaSlice<f32>,
     d_skc: CudaSlice<u32>,
     d_idx: CudaSlice<u32>,
+    /// the grouped gate|up's routing columns (slot 1177): 1 + rows * k
+    /// u32 pairs, address-stable for graph capture
+    d_gu_cols: CudaSlice<u32>,
     d_topw: CudaSlice<f32>,
     d_act: CudaSlice<f32>,
     /// GGUF expert seats: the int8 block input + per-32 scales, the per-16
@@ -3761,6 +3764,7 @@ impl Scratch {
             d_skp: e.alloc((c.n_expert + 1) * (sk_split().max(2) as usize))?,
             d_skc: e.alloc_u32(c.n_expert + 1)?,
             d_idx: e.alloc_u32(t * c.n_active)?,
+            d_gu_cols: e.alloc_u32(2 * (1 + t * c.n_active))?,
             d_xq: e.alloc_i8(if q8_experts { t * h } else { 1 })?,
             d_xs: e.alloc(if q8_experts { t * h / 32 } else { 1 })?,
             d_ssums: e.alloc(if q8_experts {

@@ -2776,6 +2776,59 @@ __global__ void pd_q4x_moe_gu_swiglu_lut_kernel(
 #endif
 }
 
+// One warp's row of the staged gate|up pair: pd_nvf4_dot16's partition on
+// the staged row (codes + scales out of smem, x out of the lane-interleaved
+// panel) and the warp reduce, which leaves the row's two sums in lane 0. Both
+// staged kernels below run their rows through this one expression. It holds
+// the walk alone: with the epilogue in it, and the staging of x shared too, the
+// pair kernel compiled to other code, up to 3 % slower on GB10 and 10 % where
+// every slot picks one expert.
+template <uint32_t ST>
+__device__ __forceinline__ void pd_q4x_gu_staged_row(const uint8_t* sg, const uint8_t* su,
+                                                     const uint8_t* ssg, const uint8_t* ssu,
+                                                     const float4* xs, uint32_t warp,
+                                                     uint32_t lane, float& ga, float& ua) {
+    ga = 0.0f;
+    ua = 0.0f;
+#if PD_NV4_OK
+    constexpr uint32_t IN = ST * 512u, CB = IN / 2u, SB = IN / 16u;
+    const uint8_t* grow = sg + warp * CB;
+    const uint8_t* urow = su + warp * CB;
+    const uint8_t* gsrow = ssg + warp * SB;
+    const uint8_t* usrow = ssu + warp * SB;
+    #pragma unroll
+    for (uint32_t s = 0; s < ST; ++s) {
+        float xb[16];
+        #pragma unroll
+        for (uint32_t j = 0; j < 4u; ++j) {
+            const float4 v = xs[(s * 4u + j) * 32u + lane];
+            xb[4 * j] = v.x; xb[4 * j + 1] = v.y; xb[4 * j + 2] = v.z; xb[4 * j + 3] = v.w;
+        }
+        const uint32_t el = s * 512u + lane * 16u;
+        // pd_nvf4_dot16 on the staged row, x out of the panel
+        const uint2 gw = *reinterpret_cast<const uint2*>(grow + (el >> 1));
+        const uint2 uw = *reinterpret_cast<const uint2*>(urow + (el >> 1));
+        const uint32_t gsb = gsrow[el >> 4], usb = usrow[el >> 4];
+        float a = pd_nvf4_dot4w(gw.x & 0xFFFFu, gsb, xb, 0u);
+        a += pd_nvf4_dot4w(gw.x >> 16, gsb, xb, 4u);
+        a += pd_nvf4_dot4w(gw.y & 0xFFFFu, gsb, xb, 8u);
+        a += pd_nvf4_dot4w(gw.y >> 16, gsb, xb, 12u);
+        ga += a;
+        float b = pd_nvf4_dot4w(uw.x & 0xFFFFu, usb, xb, 0u);
+        b += pd_nvf4_dot4w(uw.x >> 16, usb, xb, 4u);
+        b += pd_nvf4_dot4w(uw.y & 0xFFFFu, usb, xb, 8u);
+        b += pd_nvf4_dot4w(uw.y >> 16, usb, xb, 12u);
+        ua += b;
+    }
+    for (uint32_t sh = 16; sh > 0; sh >>= 1) {
+        ga += __shfl_down_sync(0xffffffffu, ga, sh);
+        ua += __shfl_down_sync(0xffffffffu, ua, sh);
+    }
+#else
+    (void)sg; (void)su; (void)ssg; (void)ssu; (void)xs; (void)warp; (void)lane;
+#endif
+}
+
 // Staged twin of pd_q4x_moe_gu_swiglu_kernel (in_dim = ST * 512): the CTA's
 // 8 rows of both planes (codes + scales, contiguous) stream into smem 16 B a
 // thread with cp.async, and x lands beside them lane-interleaved per 512-step
@@ -2825,39 +2878,8 @@ __global__ void __launch_bounds__(256) pd_q4x_moe_gu_swiglu_st_kernel(
     asm volatile("cp.async.wait_all;" ::: "memory");
     __syncthreads();
     PD_PDL_RELEASE_GB10();  // late release: the experts' rows and x are staged
-    const uint8_t* grow = sg + warp * CB;
-    const uint8_t* urow = su + warp * CB;
-    const uint8_t* gsrow = ssg + warp * SB;
-    const uint8_t* usrow = ssu + warp * SB;
-    float ga = 0.0f, ua = 0.0f;
-    #pragma unroll
-    for (uint32_t s = 0; s < ST; ++s) {
-        float xb[16];
-        #pragma unroll
-        for (uint32_t j = 0; j < 4u; ++j) {
-            const float4 v = xs[(s * 4u + j) * 32u + lane];
-            xb[4 * j] = v.x; xb[4 * j + 1] = v.y; xb[4 * j + 2] = v.z; xb[4 * j + 3] = v.w;
-        }
-        const uint32_t el = s * 512u + lane * 16u;
-        // pd_nvf4_dot16 on the staged row, x out of the panel
-        const uint2 gw = *reinterpret_cast<const uint2*>(grow + (el >> 1));
-        const uint2 uw = *reinterpret_cast<const uint2*>(urow + (el >> 1));
-        const uint32_t gsb = gsrow[el >> 4], usb = usrow[el >> 4];
-        float a = pd_nvf4_dot4w(gw.x & 0xFFFFu, gsb, xb, 0u);
-        a += pd_nvf4_dot4w(gw.x >> 16, gsb, xb, 4u);
-        a += pd_nvf4_dot4w(gw.y & 0xFFFFu, gsb, xb, 8u);
-        a += pd_nvf4_dot4w(gw.y >> 16, gsb, xb, 12u);
-        ga += a;
-        float b = pd_nvf4_dot4w(uw.x & 0xFFFFu, usb, xb, 0u);
-        b += pd_nvf4_dot4w(uw.x >> 16, usb, xb, 4u);
-        b += pd_nvf4_dot4w(uw.y & 0xFFFFu, usb, xb, 8u);
-        b += pd_nvf4_dot4w(uw.y >> 16, usb, xb, 12u);
-        ua += b;
-    }
-    for (uint32_t sh = 16; sh > 0; sh >>= 1) {
-        ga += __shfl_down_sync(0xffffffffu, ga, sh);
-        ua += __shfl_down_sync(0xffffffffu, ua, sh);
-    }
+    float ga, ua;
+    pd_q4x_gu_staged_row<ST>(sg, su, ssg, ssu, xs, warp, lane, ga, ua);
     if (lane == 0) {
         const float g = ga * gscale2[e];
         const float u = ua * uscale2[e];
@@ -2868,6 +2890,133 @@ __global__ void __launch_bounds__(256) pd_q4x_moe_gu_swiglu_st_kernel(
     (void)uscale2; (void)idx; (void)x; (void)y; (void)ff; (void)k;
 #endif
 }
+
+// A routing's slots as columns of one expert each, for the grouped gate|up
+// below: slot s leads a column when its rank among the slots that picked
+// its expert is a multiple of CAP, and the column holds it and the next
+// CAP - 1 of them in ascending slot order. cols[0] = (columns, 0); column c
+// at cols[1 + c] = (expert | slots << 24, the slots a byte each, first in
+// the low byte), columns numbered in their leaders' slot order. One CTA, a
+// thread a slot (nk <= 256); the routing is the router's device plane, so
+// nothing waits on the host and the launch is fixed under graph capture.
+template <uint32_t CAP>
+__global__ void __launch_bounds__(256) pd_moe_slot_columns_kernel(
+    const uint32_t* __restrict__ idx_in, uint32_t nk, uint2* __restrict__ cols) {
+    PD_PDL_ARM();
+    static_assert(CAP >= 1u && CAP <= 4u, "a column's slots are four bytes");
+    __shared__ uint32_t se[256];
+    __shared__ uint32_t leads[8];
+    const uint32_t t = threadIdx.x, lane = t & 31u, warp = t >> 5;
+    const uint32_t* idx = pd_pdl_after(idx_in);
+    const uint32_t e = t < nk ? idx[t] : 0xFFFFFFFFu;
+    se[t] = e;
+    __syncthreads();
+    uint32_t rank = 0;
+    for (uint32_t s = 0; s < t; ++s) rank += se[s] == e ? 1u : 0u;
+    const bool lead = t < nk && rank % CAP == 0u;
+    const uint32_t b = __ballot_sync(0xffffffffu, lead);
+    if (lane == 0) leads[warp] = __popc(b);
+    __syncthreads();
+    uint32_t c = __popc(b & ((1u << lane) - 1u));
+    for (uint32_t i = 0; i < warp; ++i) c += leads[i];
+    if (lead) {
+        uint32_t slots = t, n = 1;
+        for (uint32_t s = t + 1; s < nk && n < CAP; ++s)
+            if (se[s] == e) slots |= s << (8u * n++);
+        cols[1 + c] = make_uint2(e | (n << 24), slots);
+    }
+    if (t == 0) {
+        uint32_t nd = 0;
+        for (uint32_t i = 0; i < 8u; ++i) nd += leads[i];
+        cols[0] = make_uint2(nd, 0u);
+    }
+}
+
+// Expert-grouped twin of the staged kernel, for a verify walk's rows. The
+// staged kernel gives every (token, pick) slot its own CTA column, so an
+// expert that several slots pick streams its gate|up rows once per slot:
+// out of the L2 when the picks sit close in the grid, from DRAM when they do
+// not. Here a column of pd_moe_slot_columns_kernel's is one expert's: its
+// CTA stages the 8 rows of both planes once and runs the staged kernel's
+// walk for each of the column's slots off them, restaging only x - the same
+// smem layout, the same pd_q4x_gu_staged_row and epilogue, so every (slot,
+// row) is the staged kernel's bits. The grid is the staged kernel's (a column
+// a slot at most); columns past the routing's count exit at once.
+template <uint32_t ST>
+__global__ void __launch_bounds__(256) pd_q4x_moe_gu_swiglu_grp_kernel(
+    const uint8_t* __restrict__ gdata, const uint8_t* __restrict__ gscale,
+    const float* __restrict__ gscale2, const uint8_t* __restrict__ udata,
+    const uint8_t* __restrict__ uscale, const float* __restrict__ uscale2,
+    const uint2* __restrict__ cols_in, const float* __restrict__ x_in,
+    float* __restrict__ y, uint32_t ff, uint32_t k) {
+    PD_PDL_ARM();
+#if PD_NV4_OK
+    constexpr uint32_t IN = ST * 512u, CB = IN / 2u, SB = IN / 16u, R = 8u;
+    extern __shared__ __align__(16) unsigned char pd_q4x_sm[];
+    uint8_t* sg = pd_q4x_sm;
+    uint8_t* su = sg + R * CB;
+    uint8_t* ssg = su + R * CB;
+    uint8_t* ssu = ssg + R * SB;
+    float4* xs = reinterpret_cast<float4*>(ssu + R * SB);
+    const uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    // the columns and the rows are the predecessors' planes (pd_pdl_after)
+    const uint2* cols = pd_pdl_after(cols_in);
+    const float* x = pd_pdl_after(x_in);
+    const uint2 head = cols[0], col = cols[1 + blockIdx.y];
+    if (blockIdx.y >= head.x) return;
+    const uint32_t e = col.x & 0xFFFFFFu, n = col.x >> 24;
+    const uint32_t rb = blockIdx.x * R;
+    const size_t wo = ((size_t)e * ff + rb) * CB, so = ((size_t)e * ff + rb) * SB;
+    for (uint32_t i = threadIdx.x; i < R * CB / 16u; i += 256u) {
+        pd_cp_async16(sg + i * 16u, gdata + wo + i * 16u, true);
+        pd_cp_async16(su + i * 16u, udata + wo + i * 16u, true);
+    }
+    for (uint32_t i = threadIdx.x; i < R * SB / 16u; i += 256u) {
+        pd_cp_async16(ssg + i * 16u, gscale + so + i * 16u, true);
+        pd_cp_async16(ssu + i * 16u, uscale + so + i * 16u, true);
+    }
+    for (uint32_t c = 0; c < n; ++c) {
+        const uint32_t slot = (col.y >> (8u * c)) & 0xFFu;
+        if (c != 0u) __syncthreads();  // the last slot's walk is done with xs
+        const float* xrow = x + (size_t)(slot / k) * IN;
+        for (uint32_t i = threadIdx.x; i < IN / 4u; i += 256u) {
+            const uint32_t el = 4u * i, st = el / 512u, ln = (el % 512u) / 16u, j = (el % 16u) / 4u;
+            xs[(st * 4u + j) * 32u + ln] = *reinterpret_cast<const float4*>(xrow + el);
+        }
+        if (c == 0u) asm volatile("cp.async.wait_all;" ::: "memory");
+        __syncthreads();
+        float ga, ua;
+        pd_q4x_gu_staged_row<ST>(sg, su, ssg, ssu, xs, warp, lane, ga, ua);
+        if (lane == 0) {
+            const float g = ga * gscale2[e];
+            const float u = ua * uscale2[e];
+            y[(size_t)slot * ff + rb + warp] = g * (1.0f / (1.0f + expf(-g))) * u;
+        }
+    }
+#else
+    (void)gdata; (void)gscale; (void)gscale2; (void)udata; (void)uscale;
+    (void)uscale2; (void)cols_in; (void)x_in; (void)y; (void)ff; (void)k;
+#endif
+}
+
+#ifdef PD_BS_HOST
+// The staged twins' election, both launchers': the walk has no tail and a
+// CTA's 8 rows tile ff (smem 2 x 8 rows + x: 26 KB at in_dim 2048, 39 KB at
+// 3072), and neither kill is set (PADDOCK_NO_Q4X_STAGE, or the LUT walk
+// PADDOCK_Q4X_MOE_LUT). The step count ST, or 0 where they do not serve.
+static inline uint32_t pd_q4x_gu_staged_st(uint32_t in_dim, uint32_t ff) {
+    static const bool killed = [] {
+        const char* le = pd_env("PADDOCK_Q4X_MOE_LUT");
+        return pd_env("PADDOCK_NO_Q4X_STAGE") != nullptr || (le && *le && le[0] != '0');
+    }();
+    const uint32_t st = in_dim / 512u;
+    return !killed && in_dim % 512u == 0u && ff % 8u == 0u && st >= 4u && st <= 6u ? st : 0u;
+}
+
+static inline uint32_t pd_q4x_gu_staged_smem(uint32_t in_dim) {
+    return 2u * 8u * (in_dim / 2u + in_dim / 16u) + in_dim * 4u;
+}
+#endif
 
 PD_EXPORT
 int pd_q4x_moe_gu_swiglu(const void* gdata, const void* gscale,
@@ -2891,20 +3040,16 @@ int pd_q4x_moe_gu_swiglu(const void* gdata, const void* gscale,
         const char* le = getenv("PADDOCK_Q4X_MOE_LUT");
         lut_env = (le && *le && le[0] != '0') ? 1 : 0;
     }
-    // the staged twin where the walk has no tail and a CTA's 8 rows tile ff
-    // (smem 2 x 8 rows + x: 26 KB at in_dim 2048, 39 KB at 3072). Kill:
-    // PADDOCK_NO_Q4X_STAGE.
-    static const bool no_stage = getenv("PADDOCK_NO_Q4X_STAGE") != nullptr;
-    const uint32_t st = in_dim / 512u;
-    if (!lut_env && !no_stage && in_dim % 512u == 0u && ff % 8u == 0u && st >= 4u && st <= 6u) {
-        const size_t sm = 2u * 8u * (in_dim / 2u + in_dim / 16u) + (size_t)in_dim * 4u;
+    // the staged twin wherever it serves (pd_q4x_gu_staged_st)
+    if (const uint32_t st = pd_q4x_gu_staged_st(in_dim, ff)) {
+        const uint32_t sm = pd_q4x_gu_staged_smem(in_dim);
         auto kfn = st == 4u ? pd_q4x_moe_gu_swiglu_st_kernel<4u>
                  : st == 5u ? pd_q4x_moe_gu_swiglu_st_kernel<5u>
                             : pd_q4x_moe_gu_swiglu_st_kernel<6u>;
         // on GB10 a programmatic dependent of its stream predecessor (its
         // arm waits for it): plainly launched, the die idled ~2 us before
         // every MoE layer's experts there. Other dies launch it plainly.
-        pd_pdl_go_gb10(kfn, dim3(ff / 8u, batch * k), dim3(256), (uint32_t)sm,
+        pd_pdl_go_gb10(kfn, dim3(ff / 8u, batch * k), dim3(256), sm,
                        (cudaStream_t)stream, (const uint8_t*)gdata, (const uint8_t*)gscale,
                        (const float*)gscale2, (const uint8_t*)udata, (const uint8_t*)uscale,
                        (const float*)uscale2, (const uint32_t*)idx, (const float*)x, (float*)y,
@@ -2924,6 +3069,50 @@ int pd_q4x_moe_gu_swiglu(const void* gdata, const void* gscale,
         (const uint8_t*)gdata, (const uint8_t*)gscale, (const float*)gscale2,
         (const uint8_t*)udata, (const uint8_t*)uscale, (const float*)uscale2,
         (const uint32_t*)idx, (const float*)x, (float*)y, in_dim, ff, k);
+    return pd_launch_status();
+#endif
+}
+
+// The expert-grouped gate|up: the routing's columns (pd_moe_slot_columns_
+// kernel, into `cols`, 1 + batch * k uint2) and then the grouped walk over
+// them, as programmatic dependents - the pair launcher's arguments and output,
+// each (slot, row) its staged twin's bits. GB10, both arms alone over 16 rows
+// of 8 picks, the weights not in L2 (the lower of two runs' medians): 519 us ->
+// 430 where pairs of rows share half their experts (79 distinct), 642 -> 424
+// over 80 distinct experts spread through the grid, 657 -> 632 when no pick
+// repeats; the column launch is in each. cudaErrorNotSupported (801) where the
+// staged twin does not serve or the routing outgrows one CTA (batch * k > 256):
+// the caller runs the pair launcher there.
+PD_EXPORT
+int pd_q4x_moe_gu_swiglu_grp(const void* gdata, const void* gscale,
+                             const void* gscale2, const void* udata,
+                             const void* uscale, const void* uscale2,
+                             const void* idx, const void* x, void* y, void* cols,
+                             uint32_t in_dim, uint32_t ff, uint32_t k,
+                             uint32_t batch, void* stream) {
+#ifndef PD_BS_HOST
+    (void)gdata; (void)gscale; (void)gscale2; (void)udata; (void)uscale;
+    (void)uscale2; (void)idx; (void)x; (void)y; (void)cols; (void)in_dim; (void)ff;
+    (void)k; (void)batch; (void)stream;
+    return cudaErrorNotSupported;
+#else
+    if (ff == 0 || batch == 0 || k == 0) return 0;
+    const uint32_t st = pd_q4x_gu_staged_st(in_dim, ff);
+    if (st == 0u || k > 256u || batch > 256u / k) return cudaErrorNotSupported;
+    const uint32_t nk = batch * k;
+    // CAP 4: a hot expert's column walks 4 slots and not every row's. One
+    // expert under all 128 slots of 16 rows would be one CTA's serial walk
+    // of 128 at every row block; 4 slots a column already share the read.
+    pd_pdl_go(pd_moe_slot_columns_kernel<4u>, dim3(1), dim3(256), 0u, (cudaStream_t)stream,
+              (const uint32_t*)idx, nk, (uint2*)cols);
+    if (const int rc = pd_launch_status()) return rc;
+    auto kfn = st == 4u ? pd_q4x_moe_gu_swiglu_grp_kernel<4u>
+             : st == 5u ? pd_q4x_moe_gu_swiglu_grp_kernel<5u>
+                        : pd_q4x_moe_gu_swiglu_grp_kernel<6u>;
+    pd_pdl_go(kfn, dim3(ff / 8u, nk), dim3(256), pd_q4x_gu_staged_smem(in_dim),
+              (cudaStream_t)stream, (const uint8_t*)gdata, (const uint8_t*)gscale,
+              (const float*)gscale2, (const uint8_t*)udata, (const uint8_t*)uscale,
+              (const float*)uscale2, (const uint2*)cols, (const float*)x, (float*)y, ff, k);
     return pd_launch_status();
 #endif
 }

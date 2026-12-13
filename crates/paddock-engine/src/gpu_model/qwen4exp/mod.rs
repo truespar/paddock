@@ -539,6 +539,26 @@ pub(crate) fn b12_wants(e: &GpuExecutor, in_dim: usize, out_dim: usize) -> bool 
         && out_dim >= nk_gemv_min_out().max(32 * e.sm_count())
 }
 
+/// Whether a routed gate|up of three rows or more on the GEMV band - a
+/// verify walk, a batched tick, an MTP head's pass - walks each expert's
+/// slots in one CTA column off its rows staged once
+/// ([`GpuExecutor::q4x_moe_gu_swiglu_grp`], slot 1177) instead of a column
+/// per (token, pick) slot: several rows that pick one expert then stream its
+/// rows once. Each slot is the same bits either way. Default on, on GB10
+/// alone, where it was measured: other boards keep the column a slot until
+/// measured. In a development build PADDOCK_Q38FN_GU_GROUP=0 is the A/B arm.
+pub(crate) fn gu_group_on(e: &GpuExecutor) -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    e.compute_capability() == (12, 1)
+        && *ON.get_or_init(|| {
+            !matches!(
+                paddock_models::dev_var!("PADDOCK_Q38FN_GU_GROUP").as_deref(),
+                Ok("0") | Ok("off")
+            )
+        })
+}
+
 /// Whether an exact walk runs the hyper-connection down's two segments (the
 /// low-rank rows and the inject rows) and the low-rank rows' scale + silu as
 /// one launch (slot 1175) instead of three; each row is the same bits either

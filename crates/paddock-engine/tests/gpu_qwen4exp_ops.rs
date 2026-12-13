@@ -542,6 +542,132 @@ fn moe_gu_swiglu_matches_host_dequant() {
     );
 }
 
+/// The expert-grouped gate|up (slot 1177) lands every (slot, row) of the
+/// pair launcher bit for bit: the routing goes into columns of one expert
+/// each, and a CTA column walks its slots off the expert's rows staged once,
+/// through the staged kernel's own expression. Routings that repeat experts
+/// across rows (a verify walk's), one expert under every slot (columns of
+/// four), and rows of distinct picks, from one row to the 256 slots it
+/// serves, over Qwen4's experts (in_dim 2048, 512 rows, 8 picks), Flash-Next's
+/// (2560, 640, 10) and the widest plane the staged walk serves (3072): four,
+/// five and six 512-steps, 26 to 39 KB of shared memory a block. The declines
+/// are a routing past 256 slots and an in_dim the staged walk does not serve.
+#[test]
+fn moe_gu_grouped_lands_the_pair_bits() {
+    let Some(exec) = exec_with_family() else {
+        return;
+    };
+    if !exec.has_q4x_moe_gu_swiglu_grp() {
+        common::missing("pack has no q4x_moe_gu_swiglu_grp (slot 1177; rebuild packs/cuda)");
+        return;
+    }
+    let n_expert = 24usize;
+    let bytes = |seed: u64, len: usize| -> Vec<u8> {
+        let mut s = seed;
+        (0..len)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (s >> 40) as u8
+            })
+            .collect()
+    };
+    let plane = |seed: u64, in_dim: usize, ff: usize| {
+        let rows = n_expert * ff;
+        let codes = bytes(seed, rows * in_dim / 2);
+        let scales: Vec<u8> = bytes(seed + 1, rows * in_dim / 16)
+            .iter()
+            .map(|b| 0x30 | (b & 0x07))
+            .collect();
+        let s2: Vec<f32> = (0..n_expert).map(|e| 0.5 + 0.02 * e as f32).collect();
+        exec.nvf4_moe_upload(&codes, &scales, &s2, n_expert, ff, in_dim)
+            .expect("plane")
+    };
+    let mut d_cols = exec
+        .to_device_u32(&vec![0u32; 2 * (1 + 33 * 8)])
+        .expect("cols");
+
+    // token t's pick j
+    let routings: [(&str, fn(usize, usize) -> u32); 3] = [
+        ("repeating", |t, j| {
+            ((t / 2 * 5 + j * 3 + (t % 2) * (j / 4)) % 24) as u32
+        }),
+        ("one expert", |_, _| 7),
+        ("distinct", |t, j| ((t * 8 + j) % 24) as u32),
+    ];
+    for (in_dim, ff, k) in [
+        (2048usize, 512usize, 8usize),
+        (2560, 640, 10),
+        (3072, 512, 8),
+    ] {
+        let (gate, up) = (plane(301, in_dim, ff), plane(303, in_dim, ff));
+        let d_x = exec.to_device(&det(33 * in_dim, 305)).expect("x");
+        let most = 256 / k;
+        for (name, pick) in routings {
+            for batch in [1usize, 2, 3, 4, 5, 8, 12, 16, 24, most, most + 1] {
+                let idx: Vec<u32> = (0..batch * k).map(|s| pick(s / k, s % k)).collect();
+                let d_idx = exec.to_device_u32(&idx).expect("idx");
+                let poison = |bits: u32| vec![f32::from_bits(bits); batch * k * ff];
+                let mut d_pair = exec.to_device(&poison(0x7fc0_0001)).expect("y");
+                let mut d_grp = exec.to_device(&poison(0x7fc0_0002)).expect("y");
+                exec.q4x_moe_gu_swiglu(&gate, &up, &d_idx, &d_x, &mut d_pair, k, batch)
+                    .expect("pair launch");
+                let served = exec
+                    .q4x_moe_gu_swiglu_grp(
+                        &gate,
+                        &up,
+                        &d_idx,
+                        &d_x,
+                        &mut d_grp,
+                        &mut d_cols,
+                        k,
+                        batch,
+                    )
+                    .expect("grouped launch");
+                assert_eq!(
+                    served,
+                    batch <= most,
+                    "{name}, in_dim {in_dim}: {batch} rows of {k} picks"
+                );
+                if !served {
+                    continue;
+                }
+                let want = exec.to_host(&d_pair).expect("dtoh");
+                let got = exec.to_host(&d_grp).expect("dtoh");
+                let same = |i: usize| want[i].to_bits() == got[i].to_bits();
+                if let Some(i) = (0..want.len()).find(|&i| !same(i)) {
+                    panic!(
+                        "{name}, in_dim {in_dim}, {batch} rows: slot {} row {}: grouped {:e} vs pair {:e}",
+                        i / ff,
+                        i % ff,
+                        got[i],
+                        want[i]
+                    );
+                }
+            }
+            eprintln!(
+                "q4x gate|up grouped, {name}, in_dim {in_dim}: 1..={most} rows bit-identical, {} declined",
+                most + 1
+            );
+        }
+    }
+
+    // no staged walk at in_dim 1536 (three 512-steps): the pair launcher's
+    let (ff, k) = (512usize, 8usize);
+    let (gate, up) = (plane(307, 1536, ff), plane(309, 1536, ff));
+    let d_x = exec.to_device(&det(4 * 1536, 305)).expect("x");
+    let d_idx = exec.to_device_u32(&[3u32; 32]).expect("idx");
+    let mut d_y = exec.to_device(&vec![0f32; 32 * ff]).expect("y");
+    let served = exec
+        .q4x_moe_gu_swiglu_grp(&gate, &up, &d_idx, &d_x, &mut d_y, &mut d_cols, k, 4)
+        .expect("grouped launch");
+    assert!(
+        !served,
+        "the grouped launch took an in_dim with no staged walk"
+    );
+}
+
 /// The router must consider every expert. `pd_moe_topk_warp` held each lane's
 /// logits in `float v[8]` = 8 x 32 = 256 experts, so on this family's 512 the
 /// second half of the expert set was never eligible - silently, because the

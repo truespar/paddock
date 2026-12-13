@@ -366,7 +366,24 @@ pub(super) fn moe_pass(
                     t0 += m;
                 }
             } else {
-                e.q4x_moe_gu_swiglu(gate, up, &sc.d_idx, &sc.d_bi, &mut sc.d_act, k, n)?;
+                // from 3 rows enough picks share an expert that walking its
+                // slots in one column wins; at 2 the column launch costs more
+                // than it saves (GB10). The same bits either way.
+                let grouped = n >= 3
+                    && super::super::gu_group_on(e)
+                    && e.q4x_moe_gu_swiglu_grp(
+                        gate,
+                        up,
+                        &sc.d_idx,
+                        &sc.d_bi,
+                        &mut sc.d_act,
+                        &mut sc.d_gu_cols,
+                        k,
+                        n,
+                    )?;
+                if !grouped {
+                    e.q4x_moe_gu_swiglu(gate, up, &sc.d_idx, &sc.d_bi, &mut sc.d_act, k, n)?;
+                }
                 // z-split + deterministic combine (ncu: warp-per-row is CTA-starved;
                 // ascending-z init-fold == the serial walk's exact order)
                 let zs = n <= 64;
