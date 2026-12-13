@@ -25,7 +25,7 @@ pub(super) fn attn_pass(
     kv4: bool,
     max_ctx: usize,
     // the block table `kc` / `vc` / the index are read through, and its
-    // stride: the pool's (the trunk) or an identity table (the MTP head)
+    // stride: the pool's (the trunk) or the MTP head's own
     tab: &CudaSlice<u32>,
     bps: usize,
     n: usize,
@@ -424,7 +424,7 @@ fn dense_below_qsa(
 /// prefill tile walks the run table staged for `runs`). K/V for every row
 /// is appended before this runs. Output rows land in `d_attn`. Every arm is
 /// a paged kernel reading `kc` / `vc` through `tab` - the pool's table, or
-/// the MTP head's identity table over its own dense planes - each the
+/// the MTP head's own over its dense planes - each the
 /// bit-identical twin of the dense-strip kernel this lane took before its KV
 /// was paged (gate: tests/gpu_paged_attn_modes.rs).
 #[allow(clippy::too_many_arguments)]

@@ -304,9 +304,10 @@ impl KvPages {
     }
 }
 
-/// An identity table for a dense `[slots * bps * 16, width]` plane - the MTP
-/// head's own KV, which the same paged kernels read: page `j` of slot `s` is
-/// block `s * bps + j`, i.e. row `s * bps * 16 + pos`.
+/// An identity table for a dense `[slots * bps * 16, width]` plane: page `j`
+/// of slot `s` is block `s * bps + j`, i.e. row `s * bps * 16 + pos`. The MTP
+/// head's own KV, which the same paged kernels read, starts with it;
+/// `Mtp::bind` then gives a slot another region's blocks.
 pub(super) fn identity_table(
     e: &GpuExecutor,
     slots: usize,

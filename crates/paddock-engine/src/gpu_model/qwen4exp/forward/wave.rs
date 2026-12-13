@@ -87,7 +87,7 @@ impl Qwen4ExpGpu {
             if start == 0 {
                 self.reset_slot(*slot)?;
             }
-            self.mtp_begin(*slot, start);
+            self.mtp_begin(*slot, start, plan.is_none().then_some(&toks[..]))?;
             self.mm[*slot] = plan.clone();
             self.stream[*slot] = vec![self.cfg.bos_id as i64; 2];
             self.stream[*slot].extend(toks.iter().map(|&i| i as i64));
