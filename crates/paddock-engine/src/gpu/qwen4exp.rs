@@ -733,11 +733,20 @@ impl GpuExecutor {
         })
     }
 
+    /// True when the pack carries the exact walk's one-launch f32 matvec
+    /// (slot 1176).
+    pub fn has_matvec_f32_rows_exact(&self) -> bool {
+        self.kernels.matvec_f32_rows_exact.is_some()
+    }
+
     /// [`Self::matvec_f32_rows`] with every row on the bits a one-row call
     /// gives it: `pd_matvec_f32_batch` runs its block-reduce kernel below 16
     /// rows - row-invariant, and the kernel a decode tick's single row takes -
     /// and a warp-per-row tile from 16, which sums K in another order. A
-    /// row-exact walk (the speculative verify) runs its rows in chunks of 15.
+    /// row-exact walk (the speculative verify) takes slot 1176, every row in
+    /// one launch: that kernel to 8 rows, past them its multi-row twin (the
+    /// same walk, its x loads shared by a few output rows). On a pack without
+    /// the slot it runs its rows in chunks of 15.
     #[allow(clippy::too_many_arguments)]
     pub fn matvec_f32_rows_exact(
         &self,
@@ -750,18 +759,50 @@ impl GpuExecutor {
         batch: usize,
     ) -> Result<(), GpuError> {
         const CHUNK: usize = 15;
+        if w.len() < (first_row + out_dim) * in_dim
+            || x.len() < batch * in_dim
+            || y.len() < batch * out_dim
+        {
+            return Err(GpuError::Unsupported(format!(
+                "matvec_f32_rows_exact: rows {first_row}..{} of a plane of {} / x {} / y {} for \
+                 {batch} rows over {in_dim}",
+                first_row + out_dim,
+                w.len(),
+                x.len(),
+                y.len()
+            )));
+        }
+        let (wp, _g1) = w.device_ptr(&self.stream);
+        let (xp, _g2) = x.device_ptr(&self.stream);
+        let (yp, _g3) = y.device_ptr_mut(&self.stream);
+        if let Some(f) = self.kernels.matvec_f32_rows_exact
+            && f32_rows_x_on()
+        {
+            // SAFETY: ABI contract (slot 1176); x [batch, in_dim] and y
+            // [batch, out_dim] row-major, the plane's rows from first_row,
+            // all three held to their lengths above
+            return check(unsafe {
+                f(
+                    (wp + (first_row * in_dim * 4) as u64) as *const _,
+                    xp as *const _,
+                    yp as *mut _,
+                    in_dim as u32,
+                    out_dim as u32,
+                    batch as u32,
+                    self.stream_ptr(),
+                )
+            });
+        }
         let f = self
             .kernels
             .matvec_f32_batch
             .ok_or(GpuError::MissingOp("matvec_f32_batch"))?;
-        let (wp, _g1) = w.device_ptr(&self.stream);
-        let (xp, _g2) = x.device_ptr(&self.stream);
-        let (yp, _g3) = y.device_ptr_mut(&self.stream);
         let mut r0 = 0;
         while r0 < batch {
             let rows = (batch - r0).min(CHUNK);
             // SAFETY: ABI contract; x [batch, in_dim] and y [batch, out_dim]
-            // row-major, so a row range is a pointer offset on each
+            // row-major (lengths checked above), so a row range is a pointer
+            // offset on each
             check(unsafe {
                 f(
                     (wp + (first_row * in_dim * 4) as u64) as *const _,
@@ -2053,4 +2094,18 @@ impl GpuExecutor {
     pub fn has_q4x_gdn_split_widen_tiled(&self) -> bool {
         self.kernels.q4x_gdn_split_widen_tiled.is_some()
     }
+}
+
+/// Whether [`GpuExecutor::matvec_f32_rows_exact`] takes slot 1176's one
+/// launch (the same bits) instead of its chunks of 15. Default on; in a
+/// development build PADDOCK_F32_ROWS_X=0 is the A/B arm.
+fn f32_rows_x_on() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            paddock_models::dev_var!("PADDOCK_F32_ROWS_X").as_deref(),
+            Ok("0") | Ok("off")
+        )
+    })
 }

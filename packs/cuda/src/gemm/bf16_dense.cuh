@@ -502,6 +502,93 @@ __global__ __launch_bounds__(WPB * 32u) void pd_bf16_gemv_nk_mrw_f32_kernel(
     }
 }
 
+// One level of the transposed butterfly below: C values a lane in, C/2 out.
+// The lanes whose bit M is set keep the upper half of their values and send
+// the lower; their partners (lane ^ M) keep the lower and send the upper; each
+// adds what it receives to what it kept. So every kept value is one node of
+// the shuffle tree `v += __shfl_down_sync(.., v, M)` builds at lane 0 for the
+// same output - (lane, lane ^ M)'s partials, one fp add (commutative) - and
+// after the five levels (M = 16 .. 1) lane l holds output l's lane-0 value.
+template <uint32_t C, uint32_t M>
+__device__ __forceinline__ void pd_nk_xpose_level(float* v, uint32_t lane) {
+    const bool up = (lane & M) != 0u;
+    #pragma unroll
+    for (uint32_t j = 0; j < C / 2u; ++j) {
+        const float keep = up ? v[j + C / 2u] : v[j];
+        const float send = up ? v[j] : v[j + C / 2u];
+        v[j] = keep + __shfl_xor_sync(0xffffffffu, send, M);
+    }
+}
+
+// The WR twin for planes one step deep (in <= 256: Qwen4-35B-A3B's
+// hyper-connection up, [256 -> 8192]). There a lane's whole walk is one step,
+// eight FMAs an output, and the twins above then spend their time on the tail:
+// five shuffles and adds an output, and a lane-0 store each - 320 shuffles a
+// warp for its 64 outputs at 16 rows, against 512 FMAs. Here a warp owns WR
+// rows x BT tokens = 32 outputs and reduces them TRANSPOSED
+// (pd_nk_xpose_level): 31 shuffles for all 32, after which lane l holds output
+// l and one store instruction writes them all. Each output keeps the one-row
+// kernel's lane walk, step expression and (as the level note shows) shuffle
+// tree, so its value is pd_bf16_gemv_nk_f32's, bit for bit
+// (crates/paddock-engine/tests/gpu_bf16_rows_exact.rs).
+//
+// grid = (ceil(out_dim / (WPB*WR)), ceil(batch / BT)).
+template <uint32_t WPB, uint32_t WR, uint32_t BT>
+__global__ __launch_bounds__(WPB * 32u) void pd_bf16_gemv_nk_mrt_f32_kernel(
+    const __nv_bfloat16* __restrict__ w, const float* __restrict__ bias,
+    const float* __restrict__ x, float* __restrict__ y,
+    uint32_t in_dim, uint32_t out_dim, uint32_t batch) {
+    static_assert(WR * BT == 32u, "one output a lane");
+    PD_PDL_ARM();
+    const uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    const uint32_t o0 = (blockIdx.x * WPB + warp) * WR;
+    if (o0 >= out_dim) return;  // the whole warp: no barrier below
+    const uint32_t t0 = blockIdx.y * BT;
+    const uint32_t nb = batch - t0 < BT ? batch - t0 : BT;
+    const float* xt = pd_pdl_after(x) + (size_t)t0 * in_dim;
+    // a ragged last warp walks the plane's last row again (in bounds, never
+    // stored), so the step body stays branch-free
+    const __nv_bfloat16* __restrict__ rows[WR];
+    #pragma unroll
+    for (uint32_t r = 0; r < WR; ++r)
+        rows[r] = w + (size_t)(o0 + r < out_dim ? o0 + r : out_dim - 1u) * in_dim;
+    float v[32];  // output k = r * BT + b
+    #pragma unroll
+    for (uint32_t k = 0; k < 32u; ++k) v[k] = 0.0f;
+    for (uint32_t base = lane * 8u; base < in_dim; base += 256u) {
+        float wf[WR][8];
+        #pragma unroll
+        for (uint32_t r = 0; r < WR; ++r) {
+            const int4 wv = *reinterpret_cast<const int4*>(rows[r] + base);
+            const __nv_bfloat16* wa = reinterpret_cast<const __nv_bfloat16*>(&wv);
+            #pragma unroll
+            for (uint32_t i = 0; i < 8u; ++i) wf[r][i] = __bfloat162float(wa[i]);
+        }
+        #pragma unroll
+        for (uint32_t b = 0; b < BT; ++b) {
+            if (b >= nb) continue;
+            const float* xr = xt + (size_t)b * in_dim + base;
+            const float4 x0 = *reinterpret_cast<const float4*>(xr);
+            const float4 x1 = *reinterpret_cast<const float4*>(xr + 4);
+            #pragma unroll
+            for (uint32_t r = 0; r < WR; ++r)
+                v[r * BT + b] += wf[r][0] * x0.x + wf[r][1] * x0.y + wf[r][2] * x0.z + wf[r][3] * x0.w
+                               + wf[r][4] * x1.x + wf[r][5] * x1.y + wf[r][6] * x1.z + wf[r][7] * x1.w;
+        }
+    }
+    pd_nk_xpose_level<32u, 16u>(v, lane);
+    pd_nk_xpose_level<16u, 8u>(v, lane);
+    pd_nk_xpose_level<8u, 4u>(v, lane);
+    pd_nk_xpose_level<4u, 2u>(v, lane);
+    pd_nk_xpose_level<2u, 1u>(v, lane);
+    const uint32_t r = lane / BT, b = lane % BT, o = o0 + r;
+    if (b < nb && o < out_dim) {
+        float val = v[0];
+        if (bias) val += bias[o];
+        y[(size_t)(t0 + b) * out_dim + o] = val;
+    }
+}
+
 // The die's SM count, read once. (The older arms size their grids for 148
 // SMs; their elections were measured that way.)
 static inline uint32_t pd_bf16_nk_sms() {
@@ -527,6 +614,26 @@ static void pd_bf16_gemv_nk_mrw_go(const void* w, const void* bias, const void* 
               dim3((out_dim + WR - 1u) / WR, (batch + BT - 1u) / BT), 32u, 0u, st,
               (const __nv_bfloat16*)w, (const float*)bias, (const float*)x, (float*)y, in_dim,
               out_dim, batch);
+}
+
+// One mrt launch, WPB warps a block: the most that still leave ~4 blocks an
+// SM where the plane allows.
+template <uint32_t WR, uint32_t BT>
+static void pd_bf16_gemv_nk_mrt_go(const void* w, const void* bias, const void* x, void* y,
+                                   uint32_t in_dim, uint32_t out_dim, uint32_t batch,
+                                   cudaStream_t st) {
+    const uint32_t want = 4u * pd_bf16_nk_sms();
+    const uint32_t rows = (out_dim + WR - 1u) / WR;
+#define PD_NKMRT_GO(WPB)                                                                    \
+    pd_pdl_go(pd_bf16_gemv_nk_mrt_f32_kernel<WPB, WR, BT>,                                  \
+              dim3((rows + (WPB) - 1u) / (WPB), (batch + BT - 1u) / BT), (WPB) * 32u, 0u,   \
+              st, (const __nv_bfloat16*)w, (const float*)bias, (const float*)x, (float*)y,  \
+              in_dim, out_dim, batch)
+    if (rows >= want * 8u) PD_NKMRT_GO(8u);
+    else if (rows >= want * 4u) PD_NKMRT_GO(4u);
+    else if (rows >= want * 2u) PD_NKMRT_GO(2u);
+    else PD_NKMRT_GO(1u);
+#undef PD_NKMRT_GO
 }
 
 // The WR twin with x through shared memory (the mrs arm), for deep planes.
@@ -703,13 +810,30 @@ int pd_bf16_gemv_nk_mr_f32(const void* w, const void* bias, const void* x,
         else pd_bf16_gemv_nk_mrs_go<32u>(w, bias, x, y, in_dim, out_dim, batch, st);
         return pd_launch_status();
     }
-    // Past 8 rows a plane one step deep (Qwen4-35B-A3B's hyper-connection up,
-    // [256 -> 8192]) takes the WR arm: 16-row groups at WR = 4, 24- or 32-row
-    // groups at WR = 2, so the plane is read once a group and not once every 8
-    // rows (GB10, timed as above: 35.2 -> 30.8 us at 16 rows, 65.2 -> 53.6 at
-    // 32). Every other plane, and up to 8 rows this one too, keeps the kernel
-    // below. Elected on GB10 (pd_bf16_mr_twins): another die keeps the kernel
-    // below at every width.
+    // From 9 to 16 rows a plane one step deep (Qwen4-35B-A3B's
+    // hyper-connection up) takes the transposed-tail twin, 32 outputs a warp:
+    // 2 rows x 16 tokens. To 8 rows the plane's one read sets the time, and
+    // the kernel below is as fast. Elected on GB10, where it was measured:
+    // other boards keep the arms below until measured. PADDOCK_NK_MRT=1 takes
+    // it on any device, =0 on none (the arms below: the same bits); set, it
+    // reads as pd_env_on does.
+    static const bool mrt_on = [] {
+        const char* e = pd_env("PADDOCK_NK_MRT");
+        if (e != nullptr && e[0] != '\0') return !(e[0] == '0' && e[1] == '\0');
+        return pd_bf16_gb10();
+    }();
+    if (mrt_on && batch > 8u && batch <= 16u && in_dim <= 256u && (in_dim & 7u) == 0u) {
+        pd_bf16_gemv_nk_mrt_go<2u, 16u>(w, bias, x, y, in_dim, out_dim, batch,
+                                        (cudaStream_t)stream);
+        return pd_launch_status();
+    }
+    // What the twin above leaves of such a plane past 8 rows takes the WR arm:
+    // 16-row groups at WR = 4, 24- or 32-row groups at WR = 2, so that it is
+    // read once a group and not once every 8 rows. On GB10 that is from 17
+    // rows on; PADDOCK_NK_MRT=0 leaves it the widths below as well. Every
+    // other plane, and this one to 8 rows, keeps the kernel below. Elected on
+    // GB10 (pd_bf16_mr_twins): another die keeps the kernel below at every
+    // width.
     if (pd_bf16_mr_twins() && batch > 8u && in_dim <= 256u && (in_dim & 7u) == 0u) {
         const cudaStream_t st = (cudaStream_t)stream;
         if (batch <= 16u)
@@ -937,13 +1061,17 @@ int pd_bf16_gemv_mrow_f32(const void* w, const void* bias, const void* x,
 // (crates/paddock-engine/tests/gpu_bf16_rows_exact.rs). PF as the one-row
 // kernel elects it (pd_bf16_gemv_pf): thread 0 hands the block's rows to L2
 // ahead of the PDL wait, the weights being no predecessor's output; x is
-// read only after the wait, through pd_pdl_after.
+// read only after the wait, through pd_pdl_after. Rows from `split` on land
+// in y2 ([batch, out_dim - split]) and the rows before it in y ([batch,
+// split]), through pd_q4x_scale_silu's scale + silu where silu_inv != 0
+// (slot 1175); split = out_dim, silu_inv = 0 is the plain plane (slot 1059).
 //
 // grid = (ceil(out_dim / WR), ceil(batch / BT)).
 template <uint32_t BT, uint32_t WR, bool PF>
 __global__ __launch_bounds__(128) void pd_bf16_gemv_mrow_x_kernel(
     const __nv_bfloat16* __restrict__ w, const float* __restrict__ x,
-    float* __restrict__ y, uint32_t in_dim, uint32_t out_dim, uint32_t batch) {
+    float* __restrict__ y, float* __restrict__ y2, uint32_t in_dim, uint32_t out_dim,
+    uint32_t split, float silu_inv, uint32_t batch) {
     constexpr uint32_t NTH = 128u;
     const uint32_t o0 = blockIdx.x * WR;
     if (PF && threadIdx.x == 0 && o0 < out_dim) {
@@ -1014,20 +1142,48 @@ __global__ __launch_bounds__(128) void pd_bf16_gemv_mrow_x_kernel(
         float v = 0.0f;
         #pragma unroll
         for (uint32_t j = 0; j < NTH / 32u; ++j) v += wsum[j][r][b];
-        y[(size_t)(t0 + b) * out_dim + o] = v;
+        if (o >= split) {
+            y2[(size_t)(t0 + b) * (out_dim - split) + (o - split)] = v;
+            continue;
+        }
+        if (silu_inv != 0.0f) {
+            // pd_q4x_scale_silu's expression, so the row is what it makes
+            const float s = v * silu_inv;
+            v = s * (1.0f / (1.0f + expf(-s)));
+        }
+        y[(size_t)(t0 + b) * split + o] = v;
     }
 }
 
 template <uint32_t BT, uint32_t WR>
-static void pd_bf16_gemv_mrow_x_go(const void* w, const void* x, void* y, uint32_t in_dim,
-                                   uint32_t out_dim, uint32_t batch, cudaStream_t st) {
+static void pd_bf16_gemv_mrow_x_go(const void* w, const void* x, void* y, void* y2,
+                                   uint32_t in_dim, uint32_t out_dim, uint32_t split,
+                                   float silu_inv, uint32_t batch, cudaStream_t st) {
     const dim3 grid((out_dim + WR - 1u) / WR, (batch + BT - 1u) / BT);
     if (pd_bf16_gemv_pf())
         pd_pdl_go(pd_bf16_gemv_mrow_x_kernel<BT, WR, true>, grid, 128u, 0u, st,
-                  (const __nv_bfloat16*)w, (const float*)x, (float*)y, in_dim, out_dim, batch);
+                  (const __nv_bfloat16*)w, (const float*)x, (float*)y, (float*)y2, in_dim,
+                  out_dim, split, silu_inv, batch);
     else
         pd_pdl_go(pd_bf16_gemv_mrow_x_kernel<BT, WR, false>, grid, 128u, 0u, st,
-                  (const __nv_bfloat16*)w, (const float*)x, (float*)y, in_dim, out_dim, batch);
+                  (const __nv_bfloat16*)w, (const float*)x, (float*)y, (float*)y2, in_dim,
+                  out_dim, split, silu_inv, batch);
+}
+
+// slot 1059's election over rows [0, out_dim), split between y and y2
+static void pd_bf16_gemv_mrow_x_elect(const void* w, const void* x, void* y, void* y2,
+                                      uint32_t in_dim, uint32_t out_dim, uint32_t split,
+                                      float silu_inv, uint32_t batch, cudaStream_t st) {
+    if (out_dim < 64u || batch <= 2u)
+        pd_bf16_gemv_mrow_x_go<2u, 1u>(w, x, y, y2, in_dim, out_dim, split, silu_inv, batch, st);
+    else if (batch <= 4u)
+        pd_bf16_gemv_mrow_x_go<4u, 2u>(w, x, y, y2, in_dim, out_dim, split, silu_inv, batch, st);
+    else if (batch <= 8u)
+        pd_bf16_gemv_mrow_x_go<8u, 2u>(w, x, y, y2, in_dim, out_dim, split, silu_inv, batch, st);
+    else if (batch <= 16u)
+        pd_bf16_gemv_mrow_x_go<8u, 8u>(w, x, y, y2, in_dim, out_dim, split, silu_inv, batch, st);
+    else
+        pd_bf16_gemv_mrow_x_go<16u, 8u>(w, x, y, y2, in_dim, out_dim, split, silu_inv, batch, st);
 }
 
 // slot 1059: the multi-row twin of pd_bf16_gemv_f32, row for row (the
@@ -1076,17 +1232,30 @@ int pd_bf16_gemv_mrow_exact_f32(const void* w, const void* x, void* y, uint32_t 
         }
         return 0;
     }
-    const cudaStream_t st = (cudaStream_t)stream;
-    if (out_dim < 64u || batch <= 2u)
-        pd_bf16_gemv_mrow_x_go<2u, 1u>(w, x, y, in_dim, out_dim, batch, st);
-    else if (batch <= 4u)
-        pd_bf16_gemv_mrow_x_go<4u, 2u>(w, x, y, in_dim, out_dim, batch, st);
-    else if (batch <= 8u)
-        pd_bf16_gemv_mrow_x_go<8u, 2u>(w, x, y, in_dim, out_dim, batch, st);
-    else if (batch <= 16u)
-        pd_bf16_gemv_mrow_x_go<8u, 8u>(w, x, y, in_dim, out_dim, batch, st);
-    else
-        pd_bf16_gemv_mrow_x_go<16u, 8u>(w, x, y, in_dim, out_dim, batch, st);
+    pd_bf16_gemv_mrow_x_elect(w, x, y, nullptr, in_dim, out_dim, out_dim, 0.0f, batch,
+                              (cudaStream_t)stream);
+    return pd_launch_status();
+}
+
+// slot 1175: slot 1059 over two row segments of one plane in one launch -
+// rows [0, split) to y ([batch, split]; through pd_q4x_scale_silu's scale +
+// silu when silu_inv != 0), rows [split, out_dim) to y2 ([batch, out_dim -
+// split]). Every row is slot 1059's, so the one-row GEMV's, bit for bit, and
+// a silu row is what pd_q4x_scale_silu makes of it. The hyper-connection down
+// at an exact walk: its low-rank rows and its 4 inject rows were two launches
+// and the silu a third, the inject one a 4-row segment of an 8192-deep
+// plane: a whole launch's latency for 64 KB. The grid's one more column of 8
+// rows rides the low-rank launch's wave. 801 on a ragged K (slot 1059's
+// scalar walk has no segmented store).
+PD_EXPORT
+int pd_bf16_gemv_mrow_exact_2seg_f32(const void* w, const void* x, void* y, void* y2,
+                                     uint32_t in_dim, uint32_t out_dim, uint32_t split,
+                                     float silu_inv, uint32_t batch, void* stream) {
+    if (out_dim == 0 || in_dim == 0 || batch == 0) return 0;
+    if (split == 0u || split >= out_dim) return (int)cudaErrorInvalidValue;
+    if (in_dim & 15u) return (int)cudaErrorNotSupported;
+    pd_bf16_gemv_mrow_x_elect(w, x, y, y2, in_dim, out_dim, split, silu_inv, batch,
+                              (cudaStream_t)stream);
     return pd_launch_status();
 }
 

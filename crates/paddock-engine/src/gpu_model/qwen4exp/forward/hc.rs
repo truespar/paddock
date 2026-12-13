@@ -336,11 +336,27 @@ pub(super) fn hc_mix_pass(
         // the segmented store instead of two row-range calls). Measured at
         // c32: 2.02 + 2.00 launches/layer and 0.944 + 0.801 ms/step went to
         // one launch - the hc chain was half our whole dense launch count.
-        if stage.exact_band
-            || stage.inv
-            || !w
-                .down
-                .matmul_2seg(e, lr, hc, &sc.d_xn, &mut sc.d_m, &mut sc.d_inj, n)?
+        // An exact walk has one of its own, with the low-rank rows' scale +
+        // silu in the epilogue: each row the two calls' and the silu's bits
+        // (slot 1175).
+        if stage.exact_rows(n) && super::super::hc_down_2seg_exact_on() {
+            silu_done = w.down.matmul_rows_exact_2seg(
+                e,
+                lr,
+                hc,
+                &sc.d_xn,
+                &mut sc.d_m,
+                &mut sc.d_inj,
+                n,
+                Some(1.0 / hc as f32),
+            )?;
+        }
+        if !silu_done
+            && (stage.exact_band
+                || stage.inv
+                || !w
+                    .down
+                    .matmul_2seg(e, lr, hc, &sc.d_xn, &mut sc.d_m, &mut sc.d_inj, n)?)
         {
             w.down
                 .matmul_rows(e, 0, lr, &sc.d_xn, &mut sc.d_m, n, stage)?;

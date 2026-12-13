@@ -142,6 +142,72 @@ impl GpuExecutor {
         Ok(true)
     }
 
+    /// [`Self::bf16_gemv_rows_exact`] over two row segments of the plane in
+    /// one launch (slot 1175): rows `[0, split)` to `ya` (`[batch, split]`),
+    /// through `q4x_scale_silu`'s scale + silu when `silu_inv` is given, and
+    /// rows `[split, split + ob)` to `yb`. Every row is slot 1059's bit for
+    /// bit. `Ok(false)` when the pack predates the slot or the plane's K is
+    /// not a multiple of 16: the caller runs its two segment calls.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bf16_gemv_rows_exact_2seg(
+        &self,
+        w: &QuantTensor,
+        split: usize,
+        ob: usize,
+        x: &CudaSlice<f32>,
+        ya: &mut CudaSlice<f32>,
+        yb: &mut CudaSlice<f32>,
+        batch: usize,
+        silu_inv: Option<f32>,
+    ) -> Result<bool, GpuError> {
+        let Some(f) = self.kernels.bf16_gemv_mrow_exact_2seg_f32 else {
+            return Ok(false);
+        };
+        let w = self.bf16_plane(w, "bf16_gemv_rows_exact_2seg")?;
+        let in_dim = w.dims[0];
+        let out_dim = split + ob;
+        if split == 0
+            || ob == 0
+            || out_dim > w.dims[1]
+            || x.len() < batch * in_dim
+            || ya.len() < batch * split
+            || yb.len() < batch * ob
+        {
+            return Err(GpuError::Unsupported(format!(
+                "bf16_gemv_rows_exact_2seg: rows 0..{split}..{out_dim} of {} / x {} / ya {} / \
+                 yb {} for {batch} rows",
+                w.dims[1],
+                x.len(),
+                ya.len(),
+                yb.len()
+            )));
+        }
+        if !in_dim.is_multiple_of(16) {
+            return Ok(false);
+        }
+        let (wp, _g1) = w.bytes.device_ptr(&self.stream);
+        let (xp, _g2) = x.device_ptr(&self.stream);
+        let (ap, _g3) = ya.device_ptr_mut(&self.stream);
+        let (bp, _g4) = yb.device_ptr_mut(&self.stream);
+        // SAFETY: ABI contract (slot 1175); sizes checked above, both
+        // segments inside the plane
+        check(unsafe {
+            f(
+                wp as *const _,
+                xp as *const _,
+                ap as *mut _,
+                bp as *mut _,
+                in_dim as u32,
+                out_dim as u32,
+                split as u32,
+                silu_inv.unwrap_or(0.0),
+                batch as u32,
+                self.stream_ptr(),
+            )
+        })?;
+        Ok(true)
+    }
+
     /// True when the pack carries the draft's seen-id pick (slot 1172).
     pub fn has_bf16_draft_seen(&self) -> bool {
         self.kernels.bf16_draft_seen.is_some()
