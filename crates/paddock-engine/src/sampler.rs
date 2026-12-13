@@ -716,7 +716,7 @@ impl Sampler {
     /// normalized over the survivors' parent set exactly like the classic
     /// pipeline: over the top-k head when top_k is set, over the full vocab
     /// otherwise (nucleus semantics) - the tail's mass is a second O(V) pass,
-    /// never a vocab sort.
+    /// never a vocab sort. The head itself is [`select_head`]'s.
     fn build_nucleus(&mut self, logits: &[f32]) -> usize {
         let p = &self.params;
         let inv_t = 1.0 / p.temperature;
@@ -736,18 +736,7 @@ impl Sampler {
         };
         loop {
             let cand = &mut self.scratch;
-            cand.clear();
-            cand.extend(
-                logits
-                    .iter()
-                    .enumerate()
-                    .map(|(i, &l)| (i as u32, l * inv_t)),
-            );
-            if width < cand.len() {
-                cand.select_nth_unstable_by(width - 1, |a, b| b.1.total_cmp(&a.1));
-                cand.truncate(width);
-            }
-            cand.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+            select_head(logits, inv_t, width, cand);
 
             let mut head_sum = 0.0f32;
             for c in cand.iter_mut() {
@@ -844,10 +833,12 @@ fn sample_all(logits: &[f32], inv_t: f32, u: f32) -> u32 {
 /// the exact `build_nucleus` (top_k > 0 branch) + `draw` pipeline on the
 /// compact candidates the pd_topk_rows kernel returned. Valid whenever the
 /// head is a superset of the top_k candidates and contains the row argmax
-/// (K = 64 ≥ k guarantees both): selection order is f32 total order on
-/// scaled logits exactly like the host's total_cmp (inv_t > 0 monotonic),
-/// m is the global max (the argmax is in the head), and the denominator is
-/// the top-k head sum - the top_k > 0 semantics verbatim.
+/// (K = 64 ≥ k guarantees both): the head is ranked by `by_rank` - the raw
+/// logit, then the lower id - and scaled only then, as `build_nucleus` keeps
+/// it and the device draw (mode 5) sorts it, so logits equal before scaling
+/// or only after it land in the same slots on all three paths; m is the
+/// global max (the argmax is in the head), and the denominator is the top-k
+/// head sum - the top_k > 0 semantics verbatim.
 pub fn sample_trunc_head(
     head: &[(u32, f32)],
     inv_t: f32,
@@ -856,9 +847,12 @@ pub fn sample_trunc_head(
     top_p: f32,
     min_p: f32,
 ) -> u32 {
-    let mut cand: Vec<(u32, f32)> = head.iter().map(|&(id, l)| (id, l * inv_t)).collect();
-    cand.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+    let mut cand = head.to_vec();
+    cand.sort_unstable_by(by_rank);
     cand.truncate((k as usize).max(1));
+    for c in cand.iter_mut() {
+        c.1 *= inv_t;
+    }
     let m = cand[0].1;
     let mut head_sum = 0.0f32;
     for c in cand.iter_mut() {
@@ -903,6 +897,130 @@ fn draw(cand: &[(u32, f32)], u: f32) -> u32 {
         }
     }
     cand.last().map(|c| c.0).unwrap_or(0)
+}
+
+/// The order a candidate head is kept in: f32 total order on the raw logit,
+/// best first, and the lower id first among equal logits. The id makes it a
+/// total order, so which of several equal logits make a head - and where they
+/// sit in it - no longer depends on how a select happened to partition the
+/// row. A head is ranked before it is scaled by 1/T: scaling keeps the order
+/// (T > 0) but can round two neighbouring logits to one value, and those keep
+/// their raw order - the device's own (`pd_topk_rows` and its draw: the raw
+/// logit's key, then the lower index), so a head the device made and the
+/// row's own hold the same ids in the same slots.
+fn by_rank(a: &(u32, f32), b: &(u32, f32)) -> std::cmp::Ordering {
+    b.1.total_cmp(&a.1).then(a.0.cmp(&b.0))
+}
+
+/// `f32::total_cmp` as a key: two keys compare as i32 exactly as their floats
+/// compare under it (the same bit trick the standard library uses), and a
+/// key is cheap enough to take for every element of a row.
+#[inline(always)]
+fn total_key(x: f32) -> i32 {
+    let b = x.to_bits() as i32;
+    b ^ (((b >> 31) as u32) >> 1) as i32
+}
+
+/// Widest head [`select_head`] scans for; wider ones (the top_k = 0 nucleus
+/// starts at 512) select over the materialized row.
+const SCAN_HEAD_MAX: usize = 256;
+
+/// The `width` best candidates of `logits` by [`by_rank`] into `head`, in that
+/// order, as (id, logit scaled by `inv_t`).
+///
+/// A top-k head is what every truncated host draw needs, and the old way to
+/// it - materialize all V (id, logit) pairs, select_nth, sort - costs ~0.3 ms
+/// a row at Qwen4's 248k vocabulary on GB10's Cortex-X925, paid per sampled
+/// row: a constrained (tool-carrying) request samples every token on the
+/// host. Up to [`SCAN_HEAD_MAX`] wide, one pass instead: a 16-wide chunk whose
+/// best key is under the floor is dismissed after a vector compare, the rest
+/// pile up and a small select raises the floor. The floor starts at the
+/// width-th best of a sample of 16 disjoint blocks spread over the row - a
+/// lower bound on the row's own width-th best - so a row whose large values
+/// come late cannot turn the pass into an insert storm, and once a select has
+/// run a value equal to the floor is passed over as well, so neither can a
+/// row of one value. ~0.02 ms a row for width 20 and 64 (peaked, flat,
+/// rising and falling rows alike), the same head as before wherever the
+/// scaled logits hold no ties (ties take the higher raw logit, then the lower
+/// id, now).
+fn select_head(logits: &[f32], inv_t: f32, width: usize, head: &mut Vec<(u32, f32)>) {
+    select_raw_head(logits, width, head);
+    for c in head.iter_mut() {
+        c.1 *= inv_t;
+    }
+}
+
+/// [`select_head`] before the scaling: the raw logits.
+fn select_raw_head(logits: &[f32], width: usize, head: &mut Vec<(u32, f32)>) {
+    head.clear();
+    let n = logits.len();
+    let width = width.min(n);
+    if width == 0 {
+        return;
+    }
+    if width > SCAN_HEAD_MAX {
+        head.extend(logits.iter().enumerate().map(|(i, &l)| (i as u32, l)));
+        if width < n {
+            head.select_nth_unstable_by(width - 1, by_rank);
+            head.truncate(width);
+        }
+        head.sort_unstable_by(by_rank);
+        return;
+    }
+    // candidates at or above the floor pile up to `cap`; a select then keeps
+    // the best `width` and raises the floor past the worst of them
+    let cap = (4 * width).max(256);
+    const BLOCKS: usize = 16;
+    const BLOCK: usize = 64;
+    let mut floor = i32::MIN;
+    // disjoint blocks only: an id sampled twice could lift the floor above
+    // the row's width-th best
+    if n > cap && n >= 2 * BLOCKS * BLOCK {
+        let mut keys = [0i32; BLOCKS * BLOCK];
+        for b in 0..BLOCKS {
+            let at = (n - BLOCK) * b / (BLOCKS - 1);
+            for (k, &l) in keys[b * BLOCK..(b + 1) * BLOCK]
+                .iter_mut()
+                .zip(&logits[at..at + BLOCK])
+            {
+                *k = total_key(l);
+            }
+        }
+        let (_, kth, _) = keys.select_nth_unstable_by(width - 1, |a, b| b.cmp(a));
+        floor = *kth;
+    }
+    let take = |head: &mut Vec<(u32, f32)>, floor: &mut i32, id: usize, s: f32| {
+        if total_key(s) >= *floor {
+            head.push((id as u32, s));
+            if head.len() >= cap {
+                head.select_nth_unstable_by(width - 1, by_rank);
+                head.truncate(width);
+                // (past it: whatever comes now has a higher id than the
+                // `width` kept, so the worst one's own key no longer ranks)
+                *floor = total_key(head[width - 1].1).saturating_add(1);
+            }
+        }
+    };
+    const CHUNK: usize = 16;
+    let (chunks, tail) = logits.as_chunks::<CHUNK>();
+    for (ci, c) in chunks.iter().enumerate() {
+        let best = c.iter().fold(i32::MIN, |m, &l| m.max(total_key(l)));
+        if best < floor {
+            continue;
+        }
+        for (j, &l) in c.iter().enumerate() {
+            take(head, &mut floor, ci * CHUNK + j, l);
+        }
+    }
+    let base = n - tail.len();
+    for (j, &l) in tail.iter().enumerate() {
+        take(head, &mut floor, base + j, l);
+    }
+    if width < head.len() {
+        head.select_nth_unstable_by(width - 1, by_rank);
+        head.truncate(width);
+    }
+    head.sort_unstable_by(by_rank);
 }
 
 /// Walk the tokens the sliding-window no-repeat-ngram guard bans at this
@@ -1400,13 +1518,119 @@ mod tests {
         }
     }
 
+    /// The first two neighbouring f32 at or above `from` (> 0) that `inv_t`
+    /// scales to one value, lower first: the pair whose order a head keeps by
+    /// its raw logits ([`by_rank`]).
+    fn scaled_tie(from: f32, inv_t: f32) -> (f32, f32) {
+        let mut lo = from;
+        for _ in 0..1024 {
+            let hi = lo.next_up();
+            if lo * inv_t == hi * inv_t {
+                return (lo, hi);
+            }
+            lo = hi;
+        }
+        panic!("no two neighbours from {from} scale to one value by {inv_t}");
+    }
+
+    /// Two neighbouring logits that 1/T rounds to one value keep their raw
+    /// order in the row's head, the lower id behind, as the device's heads
+    /// hold them (`pd_topk_rows` by the raw logit's key): the head of one is
+    /// the higher, whatever its id.
+    #[test]
+    fn logits_equal_only_once_scaled_keep_their_raw_order() {
+        let inv_t = 1.0f32 / 0.7;
+        let (lo, hi) = scaled_tie(6.0, inv_t);
+        assert!(lo < hi && lo * inv_t == hi * inv_t);
+        for n in [1000usize, 20_000] {
+            let mut row = vec![-3.0f32; n];
+            (row[17], row[900]) = (lo, hi);
+            let mut head = Vec::new();
+            for width in [1usize, 2, 300] {
+                select_head(&row, inv_t, width, &mut head);
+                assert_eq!(head[0], (900, hi * inv_t), "n {n}, width {width}");
+                if width > 1 {
+                    assert_eq!(head[1], (17, lo * inv_t), "n {n}, width {width}");
+                }
+            }
+        }
+    }
+
+    /// `select_head` is the full sort's head, bit for bit and in order, for
+    /// every width on both sides of the scan cut and rows of every shape the
+    /// scan treats differently: ties everywhere, signed zeros, infinities,
+    /// NaNs of both signs, values that rise or fall with the id (the seeded
+    /// floor's case), one value everywhere and a row masked but for a few
+    /// (the floor's own value at every id), rows shorter than the head.
+    #[test]
+    fn select_head_is_the_full_sort_head() {
+        let mut x = 0x9e3779b97f4a7c15u64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let reference = |row: &[f32], inv_t: f32, width: usize| {
+            let mut all: Vec<(u32, f32)> = row
+                .iter()
+                .enumerate()
+                .map(|(i, &l)| (i as u32, l))
+                .collect();
+            all.sort_unstable_by(by_rank);
+            all.truncate(width);
+            all.iter().map(|&(i, l)| (i, l * inv_t)).collect::<Vec<_>>()
+        };
+        let bits = |h: &[(u32, f32)]| h.iter().map(|c| (c.0, c.1.to_bits())).collect::<Vec<_>>();
+        let mut head = Vec::new();
+        for case in 0..336usize {
+            let n = [1usize, 7, 20, 300, 2048, 2049, 5000, 20_000][case % 8];
+            let row: Vec<f32> = (0..n)
+                .map(|i| {
+                    let r = next();
+                    let u = (r >> 40) as f32 / (1u64 << 24) as f32;
+                    match (case / 8) % 7 {
+                        // few distinct values: ties at every boundary
+                        0 => ((u * 12.0).floor() - 6.0) * 0.5,
+                        1 => match r % 19 {
+                            0 => f32::NEG_INFINITY,
+                            1 => 0.0,
+                            2 => -0.0,
+                            3 => f32::NAN,
+                            4 => -f32::NAN,
+                            5 => f32::INFINITY,
+                            _ => u * 20.0 - 10.0,
+                        },
+                        2 => i as f32 * 1e-3 + u,
+                        3 => -(i as f32) * 1e-3 + u,
+                        4 => 1.5,
+                        5 if r % 400 != 0 => f32::NEG_INFINITY,
+                        _ => u * 30.0 - 15.0,
+                    }
+                })
+                .collect();
+            for width in [1usize, 20, 64, 256, 257, 512] {
+                for inv_t in [1.0f32, 1.0 / 0.7] {
+                    select_head(&row, inv_t, width, &mut head);
+                    assert_eq!(
+                        bits(&head),
+                        bits(&reference(&row, inv_t, width)),
+                        "case {case}: n {n}, width {width}, inv_t {inv_t}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn trunc_head_matches_full_host_pipeline() {
         // P65 contract: TruncCat (device top-64 head + sample_trunc_head)
         // must draw the same token as the full host pipeline for the same
         // seed position - the head is a superset of the top-k candidates,
         // the u comes from the same stream slot, and the nucleus math is
-        // the top_k>0 branch verbatim. 200 seeded trials, 4k vocab.
+        // the top_k>0 branch verbatim. 200 seeded trials, 4k vocab. Trial
+        // 189's row holds two equal logits at ranks 12 and 13 (ids 1681 and
+        // 2656), so the order among equal logits is held to as well.
         for trial in 0u64..200 {
             let params = SamplingParams {
                 temperature: 0.85,
@@ -1449,6 +1673,45 @@ mod tests {
                 idx[..64].iter().map(|&i| (i, logits[i as usize])).collect();
             let dev_tok = sample_trunc_head(&head, inv_t, u, k, top_p, min_p);
             assert_eq!(host_tok, dev_tok, "trial {trial}");
+        }
+        // Two logits that are equal only once scaled, the lower one at the
+        // lower id: by its raw logits the head holds the higher first, by its
+        // scaled ones the lower id first, and the two have one probability,
+        // so a draw that lands on the pair names whichever comes first.
+        for seed in 0u64..16 {
+            let params = SamplingParams {
+                temperature: 0.7,
+                top_k: 20,
+                top_p: 0.95,
+                seed: 4242 + seed,
+                ..Default::default()
+            };
+            let mut dev = Sampler::new(params.clone());
+            let plan = dev.device_plan_trunc().expect("trunc-plannable");
+            let crate::sampler::DevicePlan::TruncCat {
+                inv_t,
+                u,
+                k,
+                top_p,
+                min_p,
+            } = plan
+            else {
+                panic!("expected TruncCat, got {plan:?}");
+            };
+            let (lo, hi) = scaled_tie(6.0, inv_t);
+            let mut logits = vec![-3.0f32; 4096];
+            (logits[17], logits[900]) = (lo, hi);
+            let host_tok = Sampler::new(params).sample(&mut logits.clone(), &[]);
+            // the device's head: its key is the raw logit, then the lower id
+            let mut head: Vec<(u32, f32)> = logits
+                .iter()
+                .enumerate()
+                .map(|(i, &l)| (i as u32, l))
+                .collect();
+            head.sort_unstable_by(by_rank);
+            head.truncate(64);
+            let dev_tok = sample_trunc_head(&head, inv_t, u, k, top_p, min_p);
+            assert_eq!(host_tok, dev_tok, "the scaled tie, seed {seed}");
         }
     }
 }
