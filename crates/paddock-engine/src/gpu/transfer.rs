@@ -64,6 +64,32 @@ impl GpuExecutor {
         self.stream.clone_dtoh(&view).map_err(drv)
     }
 
+    /// [`Self::to_host_len`] into the front of `out` - for a readback the
+    /// caller repeats every round into a buffer it keeps. A fresh Vec per
+    /// round goes back to the allocator after use, and once that has given
+    /// the pages back to the OS the next read faults every one of them in
+    /// again: 0.2 ms a MB on GB10, and a verify round's logits are 1 MB a
+    /// row.
+    ///
+    /// `out` grows to hold `n` and never shrinks: cut to a short round and
+    /// grown again for the next, it would be filled with zeros where the
+    /// copy lands a moment later.
+    pub fn to_host_len_into(
+        &self,
+        buf: &CudaSlice<f32>,
+        n: usize,
+        out: &mut Vec<f32>,
+    ) -> Result<(), GpuError> {
+        let view = buf
+            .try_slice(0..n)
+            .ok_or_else(|| oob("to_host_len_into: n out of range"))?;
+        if out.len() < n {
+            out.resize(n, 0.0);
+        }
+        self.stream.synchronize().map_err(drv)?;
+        self.stream.memcpy_dtoh(&view, &mut out[..n]).map_err(drv)
+    }
+
     /// Sync then copy `n` bytes at `offset` from a device byte buffer - for
     /// pulling a couple of weight rows out of a resident tensor without
     /// moving the whole plane.

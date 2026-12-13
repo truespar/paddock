@@ -75,6 +75,11 @@ fn gguf_sampled_verify_commits_what_the_greedy_round_does() {
     let mut pend = [argmax(&l0) as u32; 2];
     let (mut out0, mut out1) = (Vec::new(), Vec::new());
     let mut accepted = 0usize;
+    // The sampled rounds read their rows as the scheduler does, into one
+    // buffer for all of them (`forward_spec_verify_into`): a round's rows are
+    // its front, whatever a longer round left behind them.
+    let vocab = m.config().vocab;
+    let mut rows = vec![f32::NAN; 2 * (1 + depth) * vocab];
     for round in 0..16 {
         let draft = |m: &mut Qwen4ExpGpu, slot: usize, pending: u32| -> Vec<u32> {
             let d = m
@@ -105,12 +110,15 @@ fn gguf_sampled_verify_commits_what_the_greedy_round_does() {
         let pos1 = m.slot_position(1);
         let c1 = draft(&mut m, 1, pend[1]);
         assert_eq!(c1, c0, "round {round}: the head drafted differently");
-        let rows = m
-            .forward_spec_verify(&[(1, pos1, c1.clone())])
-            .expect("sampled round")
-            .expect("the sampled round declined");
-        let vocab = rows.len() / c1.len();
-        let hp: Vec<u32> = rows.chunks(vocab).map(|r| argmax(r) as u32).collect();
+        assert!(
+            m.forward_spec_verify_into(&[(1, pos1, c1.clone())], &mut rows)
+                .expect("sampled round"),
+            "the sampled round declined"
+        );
+        let hp: Vec<u32> = rows[..c1.len() * vocab]
+            .chunks(vocab)
+            .map(|r| argmax(r) as u32)
+            .collect();
         assert_eq!(
             hp, picks,
             "round {round}: the sampled round's rows pick differently"
