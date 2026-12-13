@@ -101,6 +101,111 @@ fn draft_cut(pin: Option<&str>, elected: bool, tail: usize, vocab: usize) -> Res
         )),
     }
 }
+/// Most ids past the prefix a slot's draft also picks among (`Seen`), first
+/// come: whole agentic transcripts of 50K - 160K tokens held 700 - 2600.
+const SEEN_CAP: usize = 4096;
+
+/// The draft's second vocabulary: per slot, the ids past `Mtp::draft_prefix`
+/// its token stream has held. Merge order puts the names, words and markup a
+/// conversation repeats past the prefix - "bash", "Hmm", most words of other
+/// languages - and on agentic transcripts 7 to 8 % of the model's tokens lay
+/// there, four in five of them seen earlier in their sequence. A draft step
+/// picks the best of the prefix and these (`GpuExecutor::bf16_draft_seen`),
+/// reading 4 KB of head a seen id where the whole vocabulary reads 1 GB.
+struct Seen {
+    host: Vec<SeenIds>,
+    /// `[slots, SEEN_CAP]`, and each slot's count
+    ids: CudaSlice<u32>,
+    cnt: CudaSlice<u32>,
+    /// a draft step's rows' slots, and the rows' seen ids' logits
+    /// `[slots, SEEN_CAP]`
+    rows: CudaSlice<u32>,
+    ext: CudaSlice<f32>,
+}
+
+/// One slot's half of `Seen` on the host.
+#[derive(Default)]
+struct SeenIds {
+    /// ascending
+    ids: Vec<u32>,
+    /// the stream entries read into `ids`
+    read: usize,
+    /// the device holds `ids`
+    uploaded: bool,
+}
+
+impl SeenIds {
+    /// Reads what `stream` (its 2-entry priming first) gained since the last
+    /// call: its ids in `prefix..vocab`, the first `SEEN_CAP` of them. One
+    /// shorter than what was read is a sequence whose start went unannounced,
+    /// read afresh.
+    fn follow(&mut self, stream: &[i64], prefix: usize, vocab: usize) {
+        if stream.len() < self.read {
+            *self = Self::default();
+        }
+        for &t in stream.get(self.read.max(2)..).unwrap_or(&[]) {
+            if self.ids.len() >= SEEN_CAP {
+                break;
+            }
+            let Ok(id) = u32::try_from(t) else { continue };
+            if !(prefix..vocab).contains(&(id as usize)) {
+                continue;
+            }
+            if let Err(at) = self.ids.binary_search(&id) {
+                self.ids.insert(at, id);
+                self.uploaded = false;
+            }
+        }
+        self.read = stream.len();
+    }
+}
+
+impl Seen {
+    fn new(e: &GpuExecutor, slots: usize) -> Result<Self, GpuError> {
+        Ok(Seen {
+            host: (0..slots).map(|_| SeenIds::default()).collect(),
+            ids: e.alloc_u32(slots * SEEN_CAP)?,
+            cnt: e.alloc_u32(slots)?,
+            rows: e.alloc_u32(slots)?,
+            ext: e.alloc(slots * SEEN_CAP)?,
+        })
+    }
+
+    /// The slot's sequence is gone: nothing of it counts as seen.
+    fn forget(&mut self, slot: usize) {
+        self.host[slot] = SeenIds::default();
+    }
+
+    /// A draft step's rows are `slots`' (row j drafts for `slots[j]`): read
+    /// what each one's token stream gained since the last step into its ids,
+    /// upload the ids that changed, and stage the rows' slots. Returns the
+    /// most ids a row has (0: no row has any).
+    fn stage(
+        &mut self,
+        e: &GpuExecutor,
+        streams: &[Vec<i64>],
+        slots: &[usize],
+        prefix: usize,
+        vocab: usize,
+    ) -> Result<usize, GpuError> {
+        let mut n_max = 0;
+        for &s in slots {
+            let h = &mut self.host[s];
+            h.follow(&streams[s], prefix, vocab);
+            if !h.uploaded {
+                if !h.ids.is_empty() {
+                    e.upload_u32_at(&h.ids, &mut self.ids, s * SEEN_CAP)?;
+                }
+                e.upload_u32_at(&[h.ids.len() as u32], &mut self.cnt, s)?;
+                h.uploaded = true;
+            }
+            n_max = n_max.max(h.ids.len());
+        }
+        let rows: Vec<u32> = slots.iter().map(|&s| s as u32).collect();
+        e.upload_u32(&rows, &mut self.rows)?;
+        Ok(n_max)
+    }
+}
 
 pub(crate) struct Mtp {
     w: crate::gpu_model::qwen4exp::load_gguf::MtpWeights,
@@ -168,6 +273,10 @@ pub(crate) struct Mtp {
     /// cost acceptance, never correctness.
     draft_prefix: usize,
     draft_tail: usize,
+    /// The ids past the prefix each slot's sequence has held, which its
+    /// drafts pick among too (`Seen`). None on a GGUF head, a whole-vocabulary
+    /// draft, or a pack without the pick.
+    seen: Option<Seen>,
     /// Scheduler hints (`Generator::spec_fuse_hint` / `spec_warm_hint`): is
     /// speculation the plan for the current width at all? Feeding this head is
     /// not free (every decode row is stashed, and every drain runs a head
@@ -273,6 +382,13 @@ fn share_on(e: &GpuExecutor) -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     e.compute_capability() == (12, 1)
         && *V.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_Q4X_MTP_NO_SHARE").is_none())
+}
+
+/// `PADDOCK_Q4X_DRAFT_NO_SEEN=1`: a draft picks over the prefix alone, as it
+/// did before it took its sequence's own ids too (the A/B arm of `Seen`).
+fn seen_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_Q4X_DRAFT_NO_SEEN").is_none())
 }
 
 /// Whether the head keeps an indexer of its own (`Mtp::idx`). Elected where
@@ -602,7 +718,8 @@ impl Qwen4ExpGpu {
                 }
             }
             // safetensors shards carry no token types: no tail, so on that
-            // lane a control token is never a draft
+            // lane a control token is a draft only once its sequence has held
+            // it (`Seen`)
             PleSource::St(_) => 0,
         };
         // in a development build PADDOCK_Q38FN_DRAFT_VOCAB=<prefix ids> moves
@@ -623,6 +740,21 @@ impl Qwen4ExpGpu {
             eprintln!(
                 "[q4x-mtp] draft vocabulary shortlist: ids [0, {draft_prefix}) + tail {draft_tail} of {}",
                 c.vocab
+            );
+        }
+        // and each sequence's own ids past the prefix (`Seen`), where the
+        // prefix is a row range of a bf16 head and the pack carries the pick
+        let seen = (draft_prefix > 0
+            && draft_tail == 0
+            && seen_on()
+            && e.has_bf16_draft_seen()
+            && matches!(self.lm_head, DensePlane::Bf16(_) | DensePlane::Dual { .. }))
+        .then(|| Seen::new(e, slots))
+        .transpose()?;
+        if seen.is_some() {
+            eprintln!(
+                "[q4x-mtp] draft vocabulary: and each sequence's own ids past the shortlist, \
+                 up to {SEEN_CAP} a slot"
             );
         }
         // The head layer is a QSA layer like the trunk's (its own indexer is
@@ -676,6 +808,7 @@ impl Qwen4ExpGpu {
             seed_chunk: seed,
             draft_prefix,
             draft_tail,
+            seen,
             feed: true,
             warm_prefills: true,
             rs_active: false,
@@ -793,6 +926,9 @@ impl Qwen4ExpGpu {
         m.base[slot] = base;
         m.end[slot] = start;
         m.stash_n[slot] = 0;
+        if let Some(s) = m.seen.as_mut() {
+            s.forget(slot);
+        }
         Ok(())
     }
 
@@ -822,6 +958,9 @@ impl Qwen4ExpGpu {
         }
         m.tracked[slot] = false;
         m.stash_n[slot] = 0;
+        if let Some(s) = m.seen.as_mut() {
+            s.forget(slot);
+        }
     }
 
     /// Every slot let go and nothing is kept (`reset`).
@@ -831,6 +970,9 @@ impl Qwen4ExpGpu {
             m.live.iter_mut().for_each(|l| *l = false);
             m.tracked.iter_mut().for_each(|t| *t = false);
             m.stash_n.iter_mut().for_each(|n| *n = 0);
+            if let Some(s) = m.seen.as_mut() {
+                (0..s.host.len()).for_each(|slot| s.forget(slot));
+            }
         }
     }
 
@@ -1218,6 +1360,7 @@ impl Qwen4ExpGpu {
             mm,
             trunk_wide,
             qsa_mode,
+            stream,
             ..
         } = self;
         let m = mtp.as_mut().expect("MTP head attached");
@@ -1334,6 +1477,7 @@ impl Qwen4ExpGpu {
             multi,
             draft_prefix,
             draft_tail,
+            seen,
             ..
         } = &mut **m;
         let (h, hc, lr) = (c.hidden, c.hc_count, c.hc_lowrank);
@@ -1355,6 +1499,7 @@ impl Qwen4ExpGpu {
             .up
             .matmul(e, &sc.d_m, &mut sc.d_gate, s_n, stage)?;
         e.q4x_hc_mix(&sc.d_pkn, &sc.d_gate, &mut sc.d_bi, None, s_n, hc, h)?;
+        let row_slots: Vec<usize> = items.iter().map(|it| it.1).collect();
         let ids = draft_picks(
             e,
             c,
@@ -1365,6 +1510,7 @@ impl Qwen4ExpGpu {
             pick,
             s_n,
             (*draft_prefix, *draft_tail),
+            (seen.as_mut(), &row_slots, stream),
         )?;
         // fed through the pending token's row: the head now holds every row
         // below the slot's position, as `mtp_draft` leaves it
@@ -1422,6 +1568,7 @@ impl Qwen4ExpGpu {
                 trunk_wide,
                 pos: slot_pos,
                 qsa_mode,
+                stream,
                 ..
             } = self;
             let m = mtp.as_mut().expect("MTP head attached");
@@ -1493,6 +1640,7 @@ impl Qwen4ExpGpu {
                 multi,
                 draft_prefix,
                 draft_tail,
+                seen,
                 ..
             } = &mut **m;
             let (h, hc, lr) = (c.hidden, c.hc_count, c.hc_lowrank);
@@ -1506,6 +1654,7 @@ impl Qwen4ExpGpu {
                 .up
                 .matmul(e, &sc.d_m, &mut sc.d_gate, s_n, stage)?;
             e.q4x_hc_mix(&sc.d_pkn, &sc.d_gate, &mut sc.d_bi, None, s_n, hc, h)?;
+            let row_slots: Vec<usize> = items.iter().map(|&(_, slot)| slot).collect();
             let ids = draft_picks(
                 e,
                 c,
@@ -1516,6 +1665,7 @@ impl Qwen4ExpGpu {
                 pick,
                 s_n,
                 (*draft_prefix, *draft_tail),
+                (seen.as_mut(), &row_slots, stream),
             )?;
             for (j, &(i, _)) in items.iter().enumerate() {
                 out[i].push(ids[j]);
@@ -1555,6 +1705,7 @@ impl Qwen4ExpGpu {
             mm,
             trunk_wide,
             qsa_mode,
+            stream,
             ..
         } = self;
         let m = mtp.as_mut().expect("MTP head attached");
@@ -1631,6 +1782,7 @@ impl Qwen4ExpGpu {
             pick,
             draft_prefix,
             draft_tail,
+            seen,
             ..
         } = &mut **m;
         let (h, hw, hc, lr) = (c.hidden, c.hc_width(), c.hc_count, c.hc_lowrank);
@@ -1658,6 +1810,7 @@ impl Qwen4ExpGpu {
             pick,
             1,
             (*draft_prefix, *draft_tail),
+            (seen.as_mut(), &[slot], stream),
         )?;
         Ok(ids.first().copied())
     }
@@ -1887,11 +2040,12 @@ fn head_block(
 
 /// The head's picks for `rows` rows of `x` (the head mixer's output): the
 /// target's lm_head over the draft vocabulary (`Mtp::draft_prefix` /
-/// `draft_tail`), its argmax, read back as token ids. Every draft step takes
-/// it - the one-slot pass and both steps of the multi-slot chain - so a bf16
-/// or f16 head reads the same rows whichever path drafts. A k-quant or MXFP8
-/// head takes the shortlist at one row and the whole head at more, an f8row
-/// head the whole head always (see the arms).
+/// `draft_tail`, and with `seen` each row's slot's own ids past the prefix -
+/// row j drafts for `slots[j]`), its argmax, read back as token ids. Every
+/// draft step takes it - the one-slot pass and both steps of the multi-slot
+/// chain - so a bf16 or f16 head reads the same rows whichever path drafts. A
+/// k-quant or MXFP8 head takes the shortlist at one row and the whole head at
+/// more, an f8row head the whole head always (see the arms).
 fn draft_picks(
     e: &GpuExecutor,
     c: &Qwen4ExpConfig,
@@ -1902,7 +2056,11 @@ fn draft_picks(
     pick: &mut CudaSlice<u32>,
     rows: usize,
     (prefix, tail): (usize, usize),
+    (seen, slots, streams): (Option<&mut Seen>, &[usize], &[Vec<i64>]),
 ) -> Result<Vec<u32>, GpuModelError> {
+    // a pick past the prefix is a packed position into the row's slot's seen
+    // ids where this is set, else into the added-token tail
+    let mut seen_map: Option<&Seen> = None;
     let short = match lm_head {
         // The batch-1 W4A8 GEMV the full head runs (same quantize, same
         // kernel, so every read row's logit is the full launch's bit for
@@ -1965,6 +2123,32 @@ fn draft_picks(
         {
             lm_head.matmul_rows(e, 0, prefix, x, logits, rows, stage)?;
             e.argmax_rows(logits, pick, rows, prefix)?;
+            if let (Some(s), DensePlane::Bf16(w) | DensePlane::Dual { w, .. }) = (seen, lm_head) {
+                let n_max = s.stage(e, streams, &slots[..rows], prefix, c.vocab)?;
+                if n_max > 0 {
+                    let Seen {
+                        ids,
+                        cnt,
+                        rows: row_slot,
+                        ext,
+                        ..
+                    } = &mut *s;
+                    if e.bf16_draft_seen(
+                        w,
+                        x,
+                        logits,
+                        prefix,
+                        (ids, cnt, SEEN_CAP),
+                        row_slot,
+                        ext,
+                        pick,
+                        rows,
+                        n_max,
+                    )? {
+                        seen_map = Some(&*s);
+                    }
+                }
+            }
             true
         }
         _ => {
@@ -1981,15 +2165,24 @@ fn draft_picks(
         .clone_dtoh(&view)
         .map_err(crate::gpu::from_driver)?;
     // a shortlisted pick is a packed position: the prefix is the id, the tail
-    // sits behind it (packing prefix-first keeps id order, so the argmax's
-    // lowest-index tie rule still picks the lowest id)
+    // or the row's seen ids sit behind it (packing prefix-first keeps id
+    // order, so the argmax's lowest-index tie rule still picks the lowest id)
     Ok(ids
         .into_iter()
-        .map(|id| {
-            if short && id as usize >= prefix {
-                (c.vocab - tail + (id as usize - prefix)) as u32
-            } else {
-                id
+        .enumerate()
+        .map(|(j, id)| {
+            let past = (id as usize).wrapping_sub(prefix);
+            match seen_map {
+                _ if !short || (id as usize) < prefix => id,
+                // in range by construction (the pick pass packs j below the
+                // row's count); a stray one drafts token 0, which the verify
+                // rejects like any miss
+                Some(s) => {
+                    let seen = s.host[slots[j]].ids.get(past).copied();
+                    debug_assert!(seen.is_some(), "MTP pick {id}: past the row's seen ids");
+                    seen.unwrap_or(0)
+                }
+                None => (c.vocab - tail + past) as u32,
             }
         })
         .collect())
@@ -2017,6 +2210,37 @@ fn h_rows_out(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A slot's seen ids are its own sequence's: read as the stream grows,
+    /// each once, only those past the prefix and inside the vocabulary, the
+    /// first `SEEN_CAP` of them; a stream shorter than what was read is another
+    /// sequence's, read afresh.
+    #[test]
+    fn seen_ids_follow_their_stream() {
+        let (prefix, vocab) = (100, 10_000);
+        let mut s = SeenIds::default();
+        // the priming's two entries are no tokens of the sequence
+        let mut stream = vec![800i64, 800, 5, 700, 300, 700, 99, 100, 10_000, -1];
+        s.follow(&stream, prefix, vocab);
+        assert_eq!(s.ids, [100, 300, 700]);
+        assert!(!s.uploaded);
+        s.uploaded = true;
+        stream.extend([300, 5]);
+        s.follow(&stream, prefix, vocab);
+        assert!(s.uploaded, "no new id, nothing to upload");
+        stream.push(200);
+        s.follow(&stream, prefix, vocab);
+        assert_eq!(s.ids, [100, 200, 300, 700]);
+        assert!(!s.uploaded);
+        s.uploaded = true;
+        s.follow(&[800, 800, 400], prefix, vocab);
+        assert_eq!(s.ids, [400], "another sequence's ids are gone");
+        assert!(!s.uploaded);
+        let long: Vec<i64> = (0..SEEN_CAP as i64 + 50).map(|i| 9_999 - i).collect();
+        s.follow(&[&[800, 800, 400], &long[..]].concat(), prefix, vocab);
+        assert_eq!(s.ids.len(), SEEN_CAP);
+        assert_eq!(s.ids[..2], [400, 9_999 - (SEEN_CAP as u32 - 2)]);
+    }
 
     /// A chain takes step 0's view only where step 0 noted it for the same
     /// slots in the same order: the same count over other slots, or the

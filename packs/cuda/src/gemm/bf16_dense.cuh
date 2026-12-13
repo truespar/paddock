@@ -639,6 +639,108 @@ int pd_bf16_gemv_mrow_exact_f32(const void* w, const void* x, void* y, uint32_t 
     return 0;
 }
 
+// slot 1172: the speculative draft's second vocabulary. A draft picks over a
+// prefix of the lm_head's rows - the ids BPE merged first, the frequent ones in
+// general text - and, here, over the ids each row's own sequence has already
+// held past that prefix: the names, words and markup a conversation repeats,
+// which merge order puts late. (On agentic transcripts, 7 to 8 % of the model's
+// tokens lay past a 32768-id prefix, and four in five of those had appeared
+// earlier in their sequence.)
+//
+// Row r drafts for slot row_slot[r], whose ids are ids[slot * cap ..
+// + cnt[slot]], ascending. The logits pass (grid (ceil(n_max / 8), rows), 8
+// warps): each warp takes one id and lands its logit against x row r in
+// ext[r * cap + j]. The pick pass (a block a row): the best of the row's ext,
+// the lowest j on ties; where it beats the prefix's pick strictly - every
+// prefix id is lower, so a tie stays with the prefix, as a whole-vocabulary
+// argmax would leave it - pick[r] becomes prefix + j, a packed position the
+// host maps back through the slot's list. The draft only proposes (the
+// verify decides every token), so these logits summing in another order than
+// the prefix GEMV's can move a near-tie, never a token.
+__global__ __launch_bounds__(256) void pd_bf16_draft_seen_logits_kernel(
+    const __nv_bfloat16* __restrict__ w, const float* __restrict__ x,
+    const uint32_t* __restrict__ ids, const uint32_t* __restrict__ cnt, uint32_t cap,
+    const uint32_t* __restrict__ row_slot, float* __restrict__ ext, uint32_t in_dim) {
+    const uint32_t r = blockIdx.y, s = row_slot[r];
+    const uint32_t n = cnt[s] < cap ? cnt[s] : cap;
+    const uint32_t j = blockIdx.x * 8u + (threadIdx.x >> 5), lane = threadIdx.x & 31u;
+    if (j >= n) return;  // a warp's own exit: nothing below syncs the block
+    const __nv_bfloat16* row = w + (size_t)ids[(size_t)s * cap + j] * in_dim;
+    const float* xr = x + (size_t)r * in_dim;
+    float acc = 0.0f;
+    for (uint32_t k = lane * 8u; k < in_dim; k += 256u) {
+        const int4 wv = *reinterpret_cast<const int4*>(row + k);
+        const __nv_bfloat16* wb = reinterpret_cast<const __nv_bfloat16*>(&wv);
+        const float4 x0 = *reinterpret_cast<const float4*>(xr + k);
+        const float4 x1 = *reinterpret_cast<const float4*>(xr + k + 4);
+        acc += __bfloat162float(wb[0]) * x0.x + __bfloat162float(wb[1]) * x0.y
+             + __bfloat162float(wb[2]) * x0.z + __bfloat162float(wb[3]) * x0.w
+             + __bfloat162float(wb[4]) * x1.x + __bfloat162float(wb[5]) * x1.y
+             + __bfloat162float(wb[6]) * x1.z + __bfloat162float(wb[7]) * x1.w;
+    }
+    for (uint32_t o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    if (lane == 0) ext[(size_t)r * cap + j] = acc;
+}
+
+__global__ __launch_bounds__(256) void pd_bf16_draft_seen_pick_kernel(
+    const float* __restrict__ logits, uint32_t prefix, const uint32_t* __restrict__ cnt,
+    uint32_t cap, const uint32_t* __restrict__ row_slot, const float* __restrict__ ext,
+    uint32_t* __restrict__ pick) {
+    const uint32_t r = blockIdx.x, s = row_slot[r], tid = threadIdx.x;
+    const uint32_t n = cnt[s] < cap ? cnt[s] : cap;
+    const float* e = ext + (size_t)r * cap;
+    // ascending j a thread and a strict compare, then the lower j on ties:
+    // the lowest j among the best (NaN never wins)
+    float bv = -INFINITY;
+    uint32_t bj = 0xffffffffu;
+    for (uint32_t j = tid; j < n; j += 256u) {
+        const float v = e[j];
+        if (v > bv) { bv = v; bj = j; }
+    }
+    #pragma unroll
+    for (uint32_t off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+        const uint32_t oj = __shfl_down_sync(0xffffffffu, bj, off);
+        if (ov > bv || (ov == bv && oj < bj)) { bv = ov; bj = oj; }
+    }
+    __shared__ float sv[8];
+    __shared__ uint32_t sj[8];
+    const uint32_t lane = tid & 31u, warp = tid >> 5;
+    if (lane == 0) { sv[warp] = bv; sj[warp] = bj; }
+    __syncthreads();
+    if (warp == 0) {
+        bv = lane < 8u ? sv[lane] : -INFINITY;
+        bj = lane < 8u ? sj[lane] : 0xffffffffu;
+        #pragma unroll
+        for (uint32_t off = 16; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+            const uint32_t oj = __shfl_down_sync(0xffffffffu, bj, off);
+            if (ov > bv || (ov == bv && oj < bj)) { bv = ov; bj = oj; }
+        }
+        if (lane == 0 && bj != 0xffffffffu && bv > logits[(size_t)r * prefix + pick[r]])
+            pick[r] = prefix + bj;
+    }
+}
+
+PD_EXPORT
+int pd_bf16_draft_seen(const void* w, const void* x, const void* logits, uint32_t prefix,
+                       const void* ids, const void* cnt, uint32_t cap, const void* row_slot,
+                       void* ext, void* pick, uint32_t rows, uint32_t n_max, uint32_t in_dim,
+                       void* stream) {
+    if (rows == 0 || n_max == 0 || cap == 0) return 0;
+    // 16-byte rows for the vector loads (every Qwen hidden size is)
+    if (in_dim == 0 || (in_dim & 7u) || prefix == 0) return -1;
+    const cudaStream_t st = (cudaStream_t)stream;
+    const uint32_t nm = n_max < cap ? n_max : cap;
+    pd_bf16_draft_seen_logits_kernel<<<dim3((nm + 7u) / 8u, rows), 256u, 0, st>>>(
+        (const __nv_bfloat16*)w, (const float*)x, (const uint32_t*)ids, (const uint32_t*)cnt,
+        cap, (const uint32_t*)row_slot, (float*)ext, in_dim);
+    pd_bf16_draft_seen_pick_kernel<<<rows, 256u, 0, st>>>(
+        (const float*)logits, prefix, (const uint32_t*)cnt, cap, (const uint32_t*)row_slot,
+        (const float*)ext, (uint32_t*)pick);
+    return pd_launch_status();
+}
+
 PD_EXPORT
 int pd_bf16_gemv_up_hcmix(const void* w, const void* x, const void* xn,
                           void* out, void* out16, uint32_t in_dim,

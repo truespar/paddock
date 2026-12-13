@@ -5100,6 +5100,10 @@ struct KernelTableV1 {
     int (*ca_rms_q)(const void*, const void*, void*, uint32_t, uint32_t, float, float, void*);
     // 1171 Cohere Transcribe 2: the decoder's linears at any step width, one arithmetic `(w, x, y, bias, in_dim, out_dim, batch, epi, stream)` - epi 0 f16, 1 bias + residual, 2 SwiGLU -> f16 (16-row re-lay), 3 f32.
     int (*ca_gemv)(const void*, const void*, void*, const void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+    // 1172 bf16_draft_seen: (w, x, logits, prefix, ids, cnt, cap, row_slot, ext, pick, rows, n_max,
+    // in_dim, stream) - the draft's pick among each row's slot's seen ids past the prefix
+    int (*bf16_draft_seen)(const void*, const void*, const void*, uint32_t, const void*, const void*,
+                           uint32_t, const void*, void*, void*, uint32_t, uint32_t, uint32_t, void*);
 };
 
 } // extern "C"
