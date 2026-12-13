@@ -156,6 +156,8 @@ pub(super) fn moe_pass(
             .iter()
             .all(|p| p.exact_twin(e));
     let moe_forked = fork_ok && twins && super::super::gdn_fork_enabled() && e.side_fork().is_ok();
+    // until the join no plane may stage rows one at a time (`DenseStage::forked`)
+    stage.forked = moe_forked;
     // (its scalar gate with it on GB10, where that was measured: on another
     // board the gate of a tick the router does not fold stays on the walk's
     // stream, as it was)
@@ -466,6 +468,7 @@ pub(super) fn moe_pass(
     }
     if moe_forked {
         e.side_join()?;
+        stage.forked = false;
     } else {
         // shared expert (unforked twin): same fused arm, same fallback
         // slot 546 (PADDOCK_Q38FN_SH2): at n=1 the gate|up pair + swiglu run

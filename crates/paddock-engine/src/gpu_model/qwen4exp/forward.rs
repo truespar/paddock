@@ -2286,11 +2286,27 @@ impl Qwen4ExpGpu {
         Ok(())
     }
 
+    /// One walk over the staged rows (`walk_layers`). A pass that fails between
+    /// its fork and its join leaves its branch open: whatever is launched next
+    /// would go to the side stream, or not wait for it. So the branch is ended
+    /// here, and waited for, before the error goes up.
+    fn device_walk(&mut self, n: usize, phase: Phase) -> Result<(), GpuModelError> {
+        let walked = self.walk_layers(n, phase);
+        if walked.is_err()
+            && std::mem::take(&mut self.stage.forked)
+            && let Err(e) = self.exec.side_end().and_then(|()| self.exec.side_join())
+        {
+            // (the walk's own error is the one to return)
+            tracing::warn!("qwen4exp: a failed walk's side branch was not joined: {e}");
+        }
+        walked
+    }
+
     /// The device-only layer walk. Contains no host reads, no allocation and
     /// no data-dependent host branching, so a decode-shaped call is capturable
     /// as-is (the `Dump` triage path is the one exception, and it refuses to
     /// coexist with capture).
-    fn device_walk(&mut self, n: usize, phase: Phase) -> Result<(), GpuModelError> {
+    fn walk_layers(&mut self, n: usize, phase: Phase) -> Result<(), GpuModelError> {
         let Self {
             exec: e,
             cfg: c,
@@ -2413,6 +2429,15 @@ impl Qwen4ExpGpu {
                 && n <= super::DECODE_BAND_ROWS
                 && e.compute_capability() == (12, 1)
                 && super::verify_fork_on());
+        // ... and its GDN and attention layers' side branches (`gdn_pass`,
+        // `attn_pass`): GDN's z [2048 -> 4096] is 128 CTAs at two an SM, a
+        // part wave whose tail the qkv plane's CTAs then fill instead of
+        // queueing behind it; the attention's k / v chain hides under q. The
+        // same kernels on the same inputs, so the same bits; a pass whose
+        // planes would run their one-row entries row by row keeps one stream
+        // (`DensePlane::exact_twin`). PADDOCK_Q38FN_VERIFY_MIX_FORK=0 is the
+        // A/B arm.
+        let mix_fork_ok = fork_ok || (moe_fork_ok && super::verify_mix_fork_on());
         // MIRROR EXPIRY (walk-scoped). A bf16 mirror is valid only inside the
         // walk that wrote it. The buffers never move, so a pointer match alone
         // survives across walks: a mirror written on an n==1 walk was matched
@@ -2575,7 +2600,7 @@ impl Qwen4ExpGpu {
                         cur_slots.first().copied().unwrap_or(0),
                         seq_runs,
                         lead,
-                        fork_ok,
+                        mix_fork_ok,
                         row0,
                         verify
                             .as_mut()
@@ -2637,7 +2662,7 @@ impl Qwen4ExpGpu {
                         seq_runs,
                         lead,
                         row0,
-                        fork_ok,
+                        mix_fork_ok,
                         false,
                         None,
                     )?;
@@ -2933,7 +2958,12 @@ fn gdn_pass(
             )?,
             None => false,
         };
-    let forked = fork_ok && super::gdn_fork_enabled() && e.side_fork().is_ok();
+    // a row-exact walk forks only where both branches' planes run their
+    // multi-row twins (a one-row fallback stages through `stage`)
+    let twins = !stage.row_exact || (w.z.exact_twin(e) && w.qkv.exact_twin(e));
+    let forked = fork_ok && twins && super::gdn_fork_enabled() && e.side_fork().is_ok();
+    // until the join no plane may stage rows one at a time (`DenseStage::forked`)
+    stage.forked = forked;
     let bq = !forked && !fused_zq && bi_preq(e, sc, &[&w.z, &w.qkv], h, n, stage)?;
     if !forked {
         if !fused_zq {
@@ -3183,6 +3213,7 @@ fn gdn_pass(
     // Join before the recurrence: it is the first consumer of both branches.
     if forked {
         e.side_join()?;
+        stage.forked = false;
     } else if !inpass {
         // g = ssm_a * softplus(a + dt_bias) with ssm_a = -exp(A_log) folded at
         // load; beta = sigmoid(b). The same expressions as reference::gdn_gates.
