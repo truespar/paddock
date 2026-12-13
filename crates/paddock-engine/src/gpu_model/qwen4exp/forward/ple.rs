@@ -638,9 +638,7 @@ fn ple_row_dequant(ty: GgmlType, row: &[u8], out: &mut [f32]) {
 ///
 /// Pure integer arithmetic on the token ids: it touches no table memory, which
 /// is exactly why the hash stays on the host while the rows are read off the
-/// table. `rq::ple_window`'s previous-EOS scan is O(i) per position (the host
-/// lane called it per row until 2026-09-30: quadratic in the prompt), so the
-/// running cursor here is what keeps a long prefill linear.
+/// table. The windows come from [`ple_windows`].
 fn ple_row_ids(
     c: &Qwen4ExpConfig,
     ple: &PleW,
@@ -657,24 +655,8 @@ fn ple_row_ids(
             stream.len()
         )));
     }
-    // the last EOS before the first row, looked for from the back: a
-    // decode tick hashes one row at the end of the whole stream
-    let mut prev_eos: i64 = stream[..first]
-        .iter()
-        .rposition(|&t| t == eos)
-        .map_or(-1, |j| j as i64);
     let mut out = vec![0u32; n * heads];
-    for tk in 0..n {
-        let i = first + tk;
-        let pos_in_seg = i as i64 - prev_eos - 1;
-        // rq::ple_window: a token within `shift` of its segment start reads
-        // EOS instead of the real previous token
-        let mut w = [stream[i], eos, eos];
-        for (shift, slot) in [(1usize, 1usize), (2, 2)] {
-            if i >= shift && pos_in_seg >= shift as i64 {
-                w[slot] = stream[i - shift];
-            }
-        }
+    for (tk, w) in ple_windows(stream, first, n, eos).enumerate() {
         for ngram in 2..=c.ngram_size {
             let mut mixed = w[0].wrapping_mul(ple.multipliers[0]);
             for (wk, m) in w.iter().zip(&ple.multipliers).take(ngram).skip(1) {
@@ -695,11 +677,54 @@ fn ple_row_ids(
                 out[tk * heads + start + hh] = rid as u32;
             }
         }
+    }
+    Ok(out)
+}
+
+/// The EOS-segment windows of `n` consecutive positions of `stream` from
+/// `first` - `rq::ple_window` of each, in one pass. `rq::ple_window` looks
+/// for the previous EOS from the start of the stream at every position (the
+/// host lane called it per row until 2026-09-30: quadratic in the prompt);
+/// here a cursor carries it from row to row.
+///
+/// A window reads the previous EOS only through the row's place in its
+/// segment, `pos_in_seg`, and only as far as `pos_in_seg >= shift` for the
+/// shifts 1 and 2. So an EOS more than two positions before `first` leaves
+/// every window as no EOS at all would, and the search before `first` stops
+/// after two positions. It used to run back to the last EOS, which in one
+/// long prompt is the stream's head (the stream opens with two BOS ids, and
+/// EOS is BOS here): every walk's staging read the whole stream, 2.6 MB at
+/// 327K tokens, 93 us of GB10's CPU with the GPU waiting.
+fn ple_windows(
+    stream: &[i64],
+    first: usize,
+    n: usize,
+    eos: i64,
+) -> impl Iterator<Item = [i64; 3]> + '_ {
+    const SHIFTS: [(usize, usize); 2] = [(1, 1), (2, 2)];
+    let lo = first.saturating_sub(SHIFTS.len());
+    // past `lo` there is no EOS: `lo - 1` stands for any earlier one, from
+    // which every row from `first` on sits further than the widest shift
+    // (lo = 0 reads the whole prefix, and -1 is "none")
+    let mut prev_eos = stream[lo..first]
+        .iter()
+        .rposition(|&t| t == eos)
+        .map_or(lo as i64 - 1, |j| (lo + j) as i64);
+    (first..first + n).map(move |i| {
+        let pos_in_seg = i as i64 - prev_eos - 1;
+        // a token within `shift` of its segment start reads EOS instead of
+        // the real previous token
+        let mut w = [stream[i], eos, eos];
+        for (shift, slot) in SHIFTS {
+            if i >= shift && pos_in_seg >= shift as i64 {
+                w[slot] = stream[i - shift];
+            }
+        }
         if stream[i] == eos {
             prev_eos = i as i64;
         }
-    }
-    Ok(out)
+        w
+    })
 }
 
 /// Stage `n` PLE rows into `sc.d_emb` off the device table (slot 532).
@@ -815,4 +840,51 @@ pub(super) fn ple_device_table(exec: &Arc<GpuExecutor>, c: &Qwen4ExpConfig) -> b
         return false;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `ple_windows` is `rq::ple_window` row for row, for every span of
+    /// streams with EOS often and rarely - so with and without an EOS within
+    /// two positions of the span's first row - that open with the EOS pair a
+    /// served stream opens with, or with no EOS at all before their first.
+    #[test]
+    fn windows_match_reference() {
+        let eos = 7i64;
+        let mut s = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for trial in 0..400 {
+            let every = if trial % 2 == 0 { 4 } else { 24 };
+            let len = 2 + (next() % 48) as usize;
+            let mut stream = if trial % 4 < 2 {
+                vec![eos; 2]
+            } else {
+                Vec::new()
+            };
+            while stream.len() < len {
+                let t = if next() % every == 0 {
+                    eos
+                } else {
+                    (next() % 5) as i64
+                };
+                stream.push(t);
+            }
+            for first in 0..len {
+                for n in 0..=len - first {
+                    let got: Vec<[i64; 3]> = ple_windows(&stream, first, n, eos).collect();
+                    let want: Vec<[i64; 3]> = (first..first + n)
+                        .map(|i| rq::ple_window(&stream, i, eos))
+                        .collect();
+                    assert_eq!(got, want, "stream {stream:?}, rows {first}..{}", first + n);
+                }
+            }
+        }
+    }
 }
