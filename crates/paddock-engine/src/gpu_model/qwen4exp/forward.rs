@@ -250,7 +250,7 @@ pub struct Qwen4ExpGpu {
     /// which attention the walks take (`QsaMode::Auto` serves)
     qsa_mode: QsaMode,
     /// the routed experts sit on the NVFP4 seat, on a GB10: what was measured
-    /// on that lane alone is elected there alone (`reply_ckpt_every`). Other
+    /// on that lane is elected on it alone. Measured on GB10 only; other
     /// boards keep the Q8_0 lane's elections until measured.
     nvf4_lane: bool,
     /// how many independent sequences this instance carries. 1 is the

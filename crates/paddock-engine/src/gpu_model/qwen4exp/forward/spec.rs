@@ -40,15 +40,20 @@
 //! is the greedy stream bit for bit rather than to the last ulp (a near-tie
 //! does not survive the last ulp - measured on real text, 2026-09-14).
 //!
-//! NOT on the safetensors MX/NVFP4 export: its bf16 hyper-connection planes,
-//! MXFP8 dense planes and W4A4 experts pick kernels by row count (the hc down
-//! is fused with its silu at one row and segmented above it, for one), and
-//! `row_exact` does not reach them. Measured 2026-09-30: no verify row's
-//! logits bit-identical to the tick's (0.014 off on the first row), so a
-//! greedy spec stream parts from plain decode at a near tie - different
-//! numerics of the same model, not a wrong answer. The target is
-//! batch-invariant decode-band kernels (one reduction order per row at every
-//! width); `verify_rows_carry_the_decode_logits` is the gate that says so.
+//! NOT on Flash-Next's safetensors MX/NVFP4 export: its bf16 hyper-connection
+//! planes pick kernels by row count (the down is fused with its silu at one row
+//! and segmented above it, for one), and `row_exact` does not reach them (it
+//! reaches the dense planes, and holds the W4A4 experts to the tick's class up
+//! to `moe_layer::VERIFY_BAND_ROWS`). Measured 2026-09-30: no verify row's
+//! logits bit-identical to the tick's (0.014 off on the first row), so a greedy
+//! spec stream parts from plain decode at a near tie - different numerics of
+//! the same model, not a wrong answer. The target is batch-invariant
+//! decode-band kernels (one reduction order per row at every width);
+//! `verify_rows_carry_the_decode_logits` is the gate that says so. Qwen4's
+//! safetensors lanes are there: in a verify walk of any width every dense plane
+//! computes a row as the one-row tick's kernel does (`DenseStage::exact_rows`),
+//! so a verify row is that tick's - with NVFP4 experts in walks of up to
+//! `VERIFY_BAND_ROWS` rows (`gpu_qwen4_verify_exact`).
 //!
 //! Why hold-and-advance and not per-row state snapshots inside the walk (an
 //! intermediate-state cache, as serving stacks keep for mamba layers): the

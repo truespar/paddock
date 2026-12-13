@@ -76,8 +76,8 @@ fn fork_slack(every: usize) -> usize {
 /// lm_head a draft step reads. BPE ids are merge-ordered, so the low ids are
 /// the frequent tokens; the verify's full-vocabulary pick decides every
 /// token, so the cut can cost acceptance, never correctness. Elected where it
-/// was measured, Qwen4 on the NVFP4 lane of a GB10; other lanes and boards
-/// draft over the whole vocabulary until measured.
+/// was measured, Qwen4 on the NVFP4 lane of a GB10 (`nvf4_lane`); other lanes
+/// and boards draft over the whole vocabulary until measured.
 const DRAFT_VOCAB: usize = 32768;
 
 /// Where the draft vocabulary is cut, in ids (0: the whole vocabulary). `pin`
@@ -733,14 +733,7 @@ impl Qwen4ExpGpu {
         // the cut (see `DRAFT_VOCAB`)
         let pin = paddock_models::dev_var_os!("PADDOCK_Q38FN_DRAFT_VOCAB")
             .map(|v| v.to_string_lossy().into_owned());
-        let elected = self.cfg.qwen4
-            && self.layers.iter().any(|l| {
-                matches!(
-                    l.moe.seats,
-                    crate::gpu_model::qwen4exp::ExpertSeats::Nvf4 { .. }
-                )
-            })
-            && e.compute_capability() == (12, 1);
+        let elected = self.cfg.qwen4 && self.nvf4_lane;
         let draft_prefix = draft_cut(pin.as_deref(), elected, draft_tail, c.vocab)
             .map_err(GpuModelError::Unsupported)?;
         if draft_prefix > 0 {
