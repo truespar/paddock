@@ -4,6 +4,20 @@
 
 use super::*;
 
+/// An MTP chain step's view under index sharing (`mtp::share_on`): its rows
+/// attend to what step 0's last row of their slot attended - that row's
+/// selection and its tail up to its position - while their own K / V and
+/// index keys still land at their own positions. That is how vLLM serves the
+/// head (`index_share_for_mtp_iteration`): a chain step never attends to the
+/// chain's own rows, the drafts above step 0's, itself included.
+pub(super) struct ChainSee<'a> {
+    /// step 0's last-row head position, one a chain row
+    pub(super) pos: &'a [u32],
+    /// step 0 attended through the indexer, and its selections and counts
+    /// sit staged in `d_qsa_sel` / `d_qsa_cnt`, one a chain row
+    pub(super) staged: bool,
+}
+
 /// Gated full attention, dense path. The QSA sparse walk is a later rung and
 /// is exact anyway while the visible window stays inside the indexer budget.
 #[allow(clippy::too_many_arguments)]
@@ -42,6 +56,8 @@ pub(super) fn attn_pass(
     // rows, whose only product is the cache (the same kernels in the same
     // order up to the appends, so the cached bytes are the full pass's)
     kv_only: bool,
+    // an MTP chain step's view under index sharing (`ChainSee`)
+    see: Option<&ChainSee>,
 ) -> Result<(), GpuModelError> {
     let (nh, nkv, hd) = (c.n_heads, c.n_kv_heads, c.head_dim);
     let (kv_dim, q_dim) = (nkv * hd, nh * hd);
@@ -257,34 +273,56 @@ pub(super) fn attn_pass(
     if kv_only {
         return Ok(());
     }
+    // a chain step under index sharing sees what step 0 saw: from here on
+    // its rows' positions are step 0's, which ends their tails there (the
+    // appends above wrote at their own)
+    if let Some(see) = see {
+        e.upload_u32(see.pos, &mut sc.d_pos)?;
+    }
     let scale = 1.0 / (hd as f32).sqrt();
     let sparse = match cache {
         Some(cache) if qsa => {
-            qsa_attend(
-                e,
-                c,
-                sc,
-                cache,
-                kc,
-                vc,
-                max_ctx,
-                tab,
-                bps,
-                n,
-                scale,
-                kv4,
-                stage.row_exact,
-                // a single-sequence prompt walk's rows below the QSA line
-                // are a prefix: they skip QSA for the dense kernel - from
-                // the even position before the line, since the pair
-                // kernel pairs (even, even + 1) by position and the first
-                // deep row's partner sits just below it (a runs walk
-                // keeps every row, so the pair forms there too)
-                (stage.inv && !kv4).then(|| match phase {
-                    Phase::Prefill => (QSA_DENSE_EXACT & !1).saturating_sub(row0).min(n),
-                    _ => 0,
-                }),
-            )?;
+            match see {
+                Some(s) if s.staged => qsa_attend_selected(
+                    e,
+                    c,
+                    sc,
+                    kc,
+                    vc,
+                    tab,
+                    bps,
+                    n,
+                    scale,
+                    kv4,
+                    stage.row_exact,
+                    None,
+                )?,
+                _ => qsa_attend(
+                    e,
+                    c,
+                    sc,
+                    cache,
+                    kc,
+                    vc,
+                    max_ctx,
+                    tab,
+                    bps,
+                    n,
+                    scale,
+                    kv4,
+                    stage.row_exact,
+                    // a single-sequence prompt walk's rows below the QSA line
+                    // are a prefix: they skip QSA for the dense kernel - from
+                    // the even position before the line, since the pair
+                    // kernel pairs (even, even + 1) by position and the first
+                    // deep row's partner sits just below it (a runs walk
+                    // keeps every row, so the pair forms there too)
+                    (stage.inv && !kv4).then(|| match phase {
+                        Phase::Prefill => (QSA_DENSE_EXACT & !1).saturating_sub(row0).min(n),
+                        _ => 0,
+                    }),
+                )?,
+            }
             pm_lap(e, "attn-qsa");
             true
         }
