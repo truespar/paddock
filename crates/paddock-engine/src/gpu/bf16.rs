@@ -374,6 +374,14 @@ impl GpuExecutor {
         Ok(true)
     }
 
+    /// True when the pack carries both multi-row twins a row-exact walk
+    /// serves a bf16 plane with (slots 522 and 1059): one launch over every
+    /// row, where an older pack runs the plane's one-row entry row by row.
+    pub fn has_bf16_exact_twins(&self) -> bool {
+        self.kernels.bf16_gemv_nk_mr_f32.is_some()
+            && self.kernels.bf16_gemv_mrow_exact_f32.is_some()
+    }
+
     /// Multi-row narrow-K GEMV (slot 522) - the batch > 1 arm of
     /// `bf16_gemv_nk`. `x` is `[batch, in_dim]`, `y` is `[batch, out_dim]`.
     /// `Ok(false)` when the pack predates the slot.

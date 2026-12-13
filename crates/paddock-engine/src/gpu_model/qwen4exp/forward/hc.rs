@@ -436,7 +436,10 @@ pub(super) fn hc_mix_pass(
     let fused = rn.is_none()
         && !stage.inv
         && !stage.exact_band
-        && match (&w.up_hcmix, (2..=32).contains(&n)) {
+        && match (
+            &w.up_hcmix,
+            (2..=super::super::DECODE_BAND_ROWS).contains(&n),
+        ) {
             (Some(wp), true) => {
                 e.bf16_hcmix_gemm(wp, &sc.d_m, &sc.d_xn, &mut sc.d_bi, lr, h, hc, n)?
             }

@@ -2357,8 +2357,7 @@ impl Qwen4ExpGpu {
         // created, so clamping the f16 K-split then costs occupancy and buys
         // nothing -- hc down (320 rows out of K=10240) falls to a 5-CTA
         // launch on a 148-SM machine.
-        let fork_ok = matches!(phase, Phase::Decode | Phase::DecodeBatch)
-            && super::gdn_fork_enabled()
+        let fork_class = super::gdn_fork_enabled()
             && layers
                 .first()
                 .map(|l| matches!(l.attn_hc.down, super::DensePlane::Bf16(_)))
@@ -2366,6 +2365,7 @@ impl Qwen4ExpGpu {
             // the k-quant dense class stages its batched activations in the
             // one DenseStage; a side-stream twin would race it at width > 1
             && !matches!(lm_head, DensePlane::Kq { .. });
+        let fork_ok = matches!(phase, Phase::Decode | Phase::DecodeBatch) && fork_class;
         // Declare co-residency to the f16 lane for this walk. A forked walk
         // may have a side-stream kernel resident, and the lane's K-split is a
         // cross-CTA spin whose factor assumes it owns the machine - so the
@@ -2399,6 +2399,20 @@ impl Qwen4ExpGpu {
         // them on the batched GEMMs (A/B).
         stage.row_exact = verify.as_ref().is_some_and(|v| v.active) && spec::verify_exact_on();
         stage.inv = inv::walk(phase, lead, verify.as_ref().is_some_and(|v| v.active));
+        // A verify walk forks its MoE layers' shared expert as a decode tick
+        // does (`moe_pass`): the shared rows and their scalar gate read only
+        // the block input, so on the side stream they run beside the routed
+        // experts instead of after them. The same kernels on the same inputs
+        // either way, so every row keeps its bits. The hazard bounds below
+        // then hold for the whole walk.
+        // Measured on GB10 only; other boards keep the older election (one
+        // stream) until measured. PADDOCK_Q38FN_VERIFY_FORK=0 is the A/B arm.
+        let moe_fork_ok = fork_ok
+            || (fork_class
+                && stage.row_exact
+                && n <= super::DECODE_BAND_ROWS
+                && e.compute_capability() == (12, 1)
+                && super::verify_fork_on());
         // MIRROR EXPIRY (walk-scoped). A bf16 mirror is valid only inside the
         // walk that wrote it. The buffers never move, so a pointer match alone
         // survives across walks: a mirror written on an n==1 walk was matched
@@ -2409,7 +2423,7 @@ impl Qwen4ExpGpu {
         // invalidate; `mir_*_n` still bounds the row count within a walk.
         stage.f16_ok = e.has_f16_ksplit_set() && e.has_f16_mmaf_gate();
         if stage.f16_ok {
-            e.f16_ksplit_set(!fork_ok)?;
+            e.f16_ksplit_set(!moe_fork_ok)?;
             // MMAF RE-ENABLED 2026-08-29. The arm was declined because it
             // returned garbage on a MOVING set of (plane, batch) pairs inside
             // its own 5..32 window. Root-caused with bench/mmaf_race.cu:
@@ -2424,7 +2438,7 @@ impl Qwen4ExpGpu {
             // 155 bad -> 0 bad. `PADDOCK_Q38FN_MMAF=0` declines it again.
             e.f16_mmaf_set(super::mmaf_enabled());
         }
-        stage.f16_max = if fork_ok {
+        stage.f16_max = if moe_fork_ok {
             super::f16_fork_max_batch()
         } else {
             usize::MAX
@@ -2693,7 +2707,7 @@ impl Qwen4ExpGpu {
                 sc,
                 stage,
                 n,
-                fork_ok,
+                moe_fork_ok,
                 matches!(phase, Phase::Decode | Phase::DecodeBatch),
                 trunk_wide.as_mut(),
             )?;
