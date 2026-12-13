@@ -63,6 +63,17 @@ impl GpuQwen35 {
             .max(self.conv_dim + self.value_dim)
     }
 
+    /// The widest activation a walk quantizes a row of (`quantize_q8`, mmq). The
+    /// projections' INPUT dims differ: wo reads heads x head_dim, the DeltaNet's
+    /// out_w value_dim, ffn down the FFN's width, the MTP head's eh_proj
+    /// 2 x embd - and any of them can be the widest.
+    pub(super) fn q8_in_max(&self) -> usize {
+        self.ff
+            .max(2 * self.embd)
+            .max(self.n_heads * self.head_dim)
+            .max(self.value_dim)
+    }
+
     pub fn set_kv_dtype(&mut self, dtype: KvDtype) {
         self.pipe_abort(); // pipe events/rings point into the old BatchState
         self.kv_dtype = dtype;
@@ -1680,22 +1691,14 @@ impl GpuQwen35 {
         let e = &self.exec;
         let q_dim = self.n_heads * self.head_dim;
         let kv_dim = self.n_kv_heads * self.head_dim;
-        // Widest activation any prefill quantize (q8 / mmq) will see: the
-        // projection INPUT dims differ per weight - wo reads q_dim, out_w reads
-        // value_dim, ffn down reads ff/moe_ff - and several exceed embd. The
-        // activation staging (d_x16/d_pxq/d_pxs/d_yq) must cover the true max, or
+        // The activation staging (d_x16/d_pxq/d_pxs/d_yq) must cover the widest
+        // activation any prefill quantize (q8 / mmq) will see, or
         // pd_quantize_q8_mmq (grid = ceil(in_dim/128) × round_up(batch,128), stride
         // 144 B/chunk) writes past the buffer. That OOB was long latent: the classic
         // prefill's large cap left pool slack after d_yq so the spill was benign;
         // the fused tick's small cap (unified_prefill_rows) put a live buffer there
         // and the spill corrupted it (garbled decode / illegal-address crash).
-        let qw = self
-            .embd
-            .max(2 * self.embd) // eh_proj input (spec concat) - sums plane cover
-            .max(self.ff)
-            .max(q_dim)
-            .max(self.value_dim)
-            .max(self.moe.map_or(0, |m| m.moe_ff));
+        let qw = self.q8_in_max();
         let v_scratch0 = cudarc::driver::result::mem_get_info()
             .map(|(f, _)| f)
             .unwrap_or(0);
@@ -1995,9 +1998,9 @@ impl GpuQwen35 {
             d_hin: e.alloc(WARM_CHUNK * self.embd)?,
             d_hout: e.alloc(WARM_CHUNK * self.embd)?,
             d_mtp_tok: e.alloc_u32(WARM_CHUNK)?,
-            d_xq: e.alloc_i8(SPEC_ROWS * self.ff.max(2 * self.embd))?,
+            d_xq: e.alloc_i8(SPEC_ROWS * self.q8_in_max())?,
             d_ks_part: e.alloc(8 * 64 * self.ks_out_max())?,
-            d_xs: e.alloc(SPEC_ROWS * self.ff.max(2 * self.embd) / 32)?,
+            d_xs: e.alloc(SPEC_ROWS * self.q8_in_max() / 32)?,
         });
         Ok(())
     }

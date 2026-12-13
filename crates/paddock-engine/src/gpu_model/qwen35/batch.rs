@@ -612,8 +612,8 @@ impl GpuQwen35 {
             d_fin_logits: e.alloc(max_batch * self.vocab)?,
             d_fin_par: e.alloc_u32(max_batch * 4)?,
             d_fin_out: e.alloc_u32(max_batch)?,
-            d_xq: e.alloc_i8(max_batch * self.ff.max(2 * self.embd))?,
-            d_xs: e.alloc(max_batch * self.ff.max(2 * self.embd) / 32)?,
+            d_xq: e.alloc_i8(max_batch * self.q8_in_max())?,
+            d_xs: e.alloc(max_batch * self.q8_in_max() / 32)?,
             // K-split mma partial planes at the UNIFORM 64-row envelope: every
             // holder sizes identically so the mmq capacity predicate is the
             // same on both sides of every spec exactness pair, and bmm!'s
