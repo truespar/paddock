@@ -662,8 +662,8 @@ fn gguf_kq_dense_tile_matches_dp4a() {
 /// COLD and bit-identical to its first run (the in-walk checkpoint trade of
 /// 2026-09-15: resuming would replay rows the first run computed inside one
 /// walk through a shorter one), and the multi-turn shape - the prompt plus a
-/// decoded reply plus a new message - resumes at the reply's last page and
-/// stays greedy-identical to a cold walk of the same turn (loose L2: the
+/// decoded reply plus a new message - resumes at the reply's last checkpoint
+/// and stays greedy-identical to a cold walk of the same turn (loose L2: the
 /// resumed walk starts where the cold reference walked on, the qwen35 gate's
 /// class).
 ///
@@ -709,17 +709,20 @@ fn gguf_prefix_cache_resumes_and_matches_cold() {
     let tail = tok
         .encode(" The committee then turned to the question of quorum, and")
         .expect("enc");
-    let n_reply = 45usize;
-
     // --- instance A, cache off: the reply the prompt greedily continues into,
     // and the cold reference for the multi-turn prompt
     unsafe { std::env::set_var("PADDOCK_NO_PREFIX_CACHE", "1") };
-    let (reply, reference, c) = {
+    let (reply, reference, c, every, n_reply) = {
         common::qwen4exp_exact_kv();
         let mut m = Qwen4ExpGpu::load_gguf_with_slots(&exec, &path, 4096, 2).expect("load gguf");
         let headroom = exec.vram_headroom().unwrap_or(0);
         m.enable_moe_cache(headroom.saturating_sub(512 << 20))
             .expect("cache");
+        // the reply reaches two reply checkpoint boundaries past the prompt
+        // (its checkpoint rolls once) and ends 5 tokens past the second, off
+        // a page
+        let every = m.reply_ckpt_every();
+        let n_reply = (a.len() / every + 2) * every + 5 - a.len();
         let l = m.prefill_slot(0, &a).expect("prefill A");
         let mut reply = vec![argmax(&l) as u32];
         for _ in 1..n_reply {
@@ -733,7 +736,7 @@ fn gguf_prefix_cache_resumes_and_matches_cold() {
         c.extend_from_slice(&tail);
         let reference = m.prefill_slot(0, &c).expect("cold prefill of the turn");
         assert_eq!(m.take_prefill_reused(0), 0, "the cache is off");
-        (reply, reference, c)
+        (reply, reference, c, every, n_reply)
     };
     unsafe { std::env::remove_var("PADDOCK_NO_PREFIX_CACHE") };
 
@@ -776,12 +779,12 @@ fn gguf_prefix_cache_resumes_and_matches_cold() {
         "instance B's greedy reply differs from instance A's"
     );
     // the multi-turn prompt: the reply checkpoint (stage F) filed the reply's
-    // pages as the decode ticks closed them, so the turn resumes at the
-    // reply's last page boundary - past the prompt's last cut - and walks
+    // pages as the decode ticks reached its boundaries, so the turn resumes
+    // at the reply's last boundary - past the prompt's last cut - and walks
     // only the reply's tail and the new message
     let got = m.prefill_slot(0, &c).expect("prefill the turn");
     let reused = m.take_prefill_reused(0);
-    let reply_cut = (a.len() + n_reply) / 16 * 16;
+    let reply_cut = (a.len() + n_reply) / every * every;
     let r = rel(&got, &reference);
     eprintln!(
         "PREFIX CACHE multi-turn: reused {reused} of {} (prompt {} + reply {} + tail {}; prompt cut {b1}, reply cut {reply_cut}); rel {r:.2e}; greedy {} vs {}",
@@ -794,11 +797,11 @@ fn gguf_prefix_cache_resumes_and_matches_cold() {
     );
     assert!(
         reply_cut > b1,
-        "the test's reply must cross a page boundary"
+        "the test's reply must cross a checkpoint boundary"
     );
     assert_eq!(
         reused, reply_cut,
-        "the turn must resume at the reply's last page"
+        "the turn must resume at the reply's last checkpoint"
     );
     // the decision headroom at this position (logit units): top-1 minus
     // top-2 of each, and where each put the other's winner

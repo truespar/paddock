@@ -158,12 +158,13 @@ fn gguf_sampled_verify_commits_what_the_greedy_round_does() {
 
 /// The reply checkpoint of a speculating reply. A reply decoded through
 /// greedy verify rounds must leave the checkpoint the decode ticks leave for
-/// the same tokens - including at a page a round passed MID-round, where the
-/// state at the boundary is rebuilt from the round's rollback planes - so
-/// the next turn, run after the slot is released as the scheduler does,
-/// resumes at the same point with bit-identical logits. The rounds stop
-/// right after a round passes a page mid-round, so that is the rolling
-/// checkpoint the next turn reads. Two loads: each files its own pages.
+/// the same tokens - including at a boundary (`reply_ckpt_tokens`) a round
+/// passed MID-round, where the state there is rebuilt from the round's
+/// rollback planes - so the next turn, run after the slot is released as
+/// the scheduler does, resumes at the same point with bit-identical logits.
+/// The rounds stop right after a round passes a boundary mid-round, so that
+/// is the rolling checkpoint the next turn reads. Two loads: each files its
+/// own pages.
 #[test]
 fn gguf_spec_reply_checkpoint_matches_the_decode_ticks() {
     if !common::heavy() {
@@ -218,15 +219,16 @@ fn gguf_spec_reply_checkpoint_matches_the_decode_ticks() {
         (m.take_prefill_reused(0), l)
     };
 
-    // load 1: speculate until a round has passed a page mid-round (twice, the
-    // second one the last round)
-    let (reply, pend, at_spec, l_spec) = {
+    // load 1: speculate until a round has passed a checkpoint boundary
+    // mid-round (twice, the second one the last round)
+    let (reply, pend, at_spec, l_spec, every) = {
         let mut m = load(true);
+        let every = m.reply_ckpt_every();
         let l = m.prefill_slot(0, &p).expect("prefill");
         let mut pend = argmax(&l) as u32;
         let mut reply: Vec<u32> = Vec::new();
         let (depth, mut mid, mut accepted) = (3usize, 0usize, 0usize);
-        for _ in 0..96 {
+        for _ in 0..384 {
             let pos0 = m.slot_position(0);
             let d = m
                 .spec_draft_batch(&[(0, pend)], depth)
@@ -247,7 +249,7 @@ fn gguf_spec_reply_checkpoint_matches_the_decode_ticks() {
             pend = picks[a];
             accepted += a;
             let pos = m.slot_position(0);
-            if pos / 16 > pos0 / 16 && pos % 16 != 0 {
+            if pos / every > pos0 / every && pos % every != 0 {
                 mid += 1;
                 if mid >= 2 {
                     break;
@@ -256,10 +258,10 @@ fn gguf_spec_reply_checkpoint_matches_the_decode_ticks() {
         }
         assert!(
             mid >= 2,
-            "no round passed a page mid-round ({accepted} drafts accepted)"
+            "no round passed a checkpoint boundary mid-round ({accepted} drafts accepted)"
         );
         let (at, l2) = turn2(&mut m, &reply);
-        (reply, pend, at, l2)
+        (reply, pend, at, l2, every)
     };
 
     // load 2: the same reply through decode ticks
@@ -284,8 +286,8 @@ fn gguf_spec_reply_checkpoint_matches_the_decode_ticks() {
     );
     assert_eq!(
         at_spec,
-        end / 16 * 16,
-        "the speculating reply's checkpoint is not at its last page"
+        end / every * every,
+        "the speculating reply's checkpoint is not at its last boundary"
     );
     assert_eq!(
         at_spec, at_dec,
@@ -316,12 +318,13 @@ fn picture(w: usize, h: usize) -> Vec<u8> {
 /// The reply checkpoint of a speculating reply to a prompt with a picture.
 /// The radix holds such a prompt's picture rows under their keys, not under
 /// the image token, and the next turn asks for them so. The checkpoint a
-/// round leaves at a page it passed MID-round has to stand under those keys
-/// too, as the one a decode tick leaves does, or no later turn finds it. The
-/// rounds stop right after a round passes a page mid-round, so that is the
-/// rolling checkpoint, and the next turn, run after the slot is released as
-/// the scheduler does, must resume there. (What such a checkpoint holds is
-/// the test above's to check; this one is about where it is filed.)
+/// round leaves at a boundary (`reply_ckpt_tokens`) it passed MID-round has
+/// to stand under those keys too, as the one a decode tick leaves does, or
+/// no later turn finds it. The rounds stop right after a round passes a
+/// boundary mid-round, so that is the rolling checkpoint, and the next
+/// turn, run after the slot is released as the scheduler does, must resume
+/// there. (What such a checkpoint holds is the test above's to check; this
+/// one is about where it is filed.)
 #[test]
 fn checkpoint_picture_reply_checkpoint_is_where_the_next_turn_resumes() {
     use paddock_engine::service::MmChunk;
@@ -371,12 +374,13 @@ fn checkpoint_picture_reply_checkpoint_is_where_the_next_turn_resumes() {
     let (l, rows) = m.prefill_multimodal(0, &turn(&[])).expect("prefill");
     assert!(rows > p.len(), "the picture brought no rows");
 
-    // speculate until a round has passed a page mid-round (twice, the second
-    // one the last round)
+    // speculate until a round has passed a checkpoint boundary mid-round
+    // (twice, the second one the last round)
+    let every = m.reply_ckpt_every();
     let mut pend = argmax(&l) as u32;
     let mut reply: Vec<u32> = Vec::new();
     let (depth, mut mid, mut accepted) = (3usize, 0usize, 0usize);
-    for _ in 0..96 {
+    for _ in 0..384 {
         let pos0 = m.slot_position(0);
         let d = m
             .spec_draft_batch(&[(0, pend)], depth)
@@ -397,7 +401,7 @@ fn checkpoint_picture_reply_checkpoint_is_where_the_next_turn_resumes() {
         pend = picks[a];
         accepted += a;
         let pos = m.slot_position(0);
-        if pos / 16 > pos0 / 16 && !pos.is_multiple_of(16) {
+        if pos / every > pos0 / every && !pos.is_multiple_of(every) {
             mid += 1;
             if mid >= 2 {
                 break;
@@ -406,7 +410,7 @@ fn checkpoint_picture_reply_checkpoint_is_where_the_next_turn_resumes() {
     }
     assert!(
         mid >= 2,
-        "no round passed a page mid-round ({accepted} drafts accepted)"
+        "no round passed a checkpoint boundary mid-round ({accepted} drafts accepted)"
     );
 
     // the next turn: the history (prompt + the tokens the reply fed) and a
@@ -425,7 +429,7 @@ fn checkpoint_picture_reply_checkpoint_is_where_the_next_turn_resumes() {
     );
     assert_eq!(
         at,
-        end / 16 * 16,
-        "the next turn does not resume at the reply's last page"
+        end / every * every,
+        "the next turn does not resume at the reply's last boundary"
     );
 }

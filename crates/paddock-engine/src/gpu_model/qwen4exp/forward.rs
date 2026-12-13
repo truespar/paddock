@@ -249,6 +249,10 @@ pub struct Qwen4ExpGpu {
     qsa_ready: bool,
     /// which attention the walks take (`QsaMode::Auto` serves)
     qsa_mode: QsaMode,
+    /// the routed experts sit on the NVFP4 seat, on a GB10: what was measured
+    /// on that lane alone is elected there alone (`reply_ckpt_every`). Other
+    /// boards keep the Q8_0 lane's elections until measured.
+    nvf4_lane: bool,
     /// how many independent sequences this instance carries. 1 is the
     /// single-sequence lane every gate is stamped against; > 1 sizes every
     /// carried-state buffer per slot and unlocks `decode_step_batch`.
@@ -1138,6 +1142,9 @@ impl Qwen4ExpGpu {
             } else {
                 qsa_mode_env()
             },
+            // measured on GB10 only; other boards keep the older election
+            // until measured
+            nvf4_lane: nvf4_experts && exec.compute_capability() == (12, 1),
             pos: vec![0usize; slots],
             stream: vec![Vec::new(); slots],
             vision: None,
@@ -1432,12 +1439,26 @@ impl Qwen4ExpGpu {
     // A prompt's two cuts are filed during its prefill; without more, the
     // next turn - the same history plus this reply plus a new message -
     // resumes at the prompt's last cut and re-walks the whole reply. So a
-    // tracked slot checkpoints its reply too: every time a decode tick
-    // closes a 16-token page, the page is filed under the radix (the slot's page
-    // already holds its rows) and the carried state is snapshotted there,
-    // replacing the slot's previous reply checkpoint. One rolling
-    // checkpoint per reply; the next turn prefills <= 15 reply tokens plus
-    // its new message. Kill: PADDOCK_NO_REPLY_CKPT=1.
+    // tracked slot checkpoints its reply too: every time a decode tick or a
+    // verify round reaches a multiple of `reply_ckpt_every` (four 16-token
+    // pages for Qwen4 on the NVFP4 lane of a GB10, one elsewhere), the
+    // reply's pages are filed under the radix (the slot's pages already hold
+    // their rows) and the carried state is snapshotted there, replacing the
+    // slot's previous reply checkpoint. One rolling checkpoint per reply; the
+    // next turn prefills at most `reply_ckpt_every - 1` reply tokens (63 at
+    // four pages) plus its new message, in one walk. Kill:
+    // PADDOCK_NO_REPLY_CKPT=1.
+    //
+    // Four pages, not one: a snapshot moves the slot's whole carried state
+    // (~35 MB on Qwen4: 30 GDN layers' recurrence in f16, and their conv
+    // window), and one a verify round ran past is first rebuilt layer by
+    // layer (`reply_snapshot_mid`). At every page that is a snapshot nearly
+    // every round at eight streams, and the round's commit waits for it. Only
+    // the newest checkpoint (and the one a tool call holds) is kept, so the
+    // cadence costs only the reply tail the next turn re-walks: up to 48 rows
+    // more, in the walk that prefills its new message anyway. Measured with
+    // Qwen4 on GB10's NVFP4 lane: Flash-Next, other lanes and other boards
+    // keep every page.
 
     /// Admission: the prompt just landed in `slot`. Track its reply when the
     /// cache is on and the sequence is long enough to be worth a checkpoint.
@@ -1450,13 +1471,20 @@ impl Qwen4ExpGpu {
             && self.pos[slot] >= super::prefix::MIN_SNAPSHOT_LEN;
     }
 
+    /// Tokens between two of a reply's checkpoints on this model's lane
+    /// (`reply_ckpt_tokens`).
+    pub fn reply_ckpt_every(&self) -> usize {
+        super::reply_ckpt_tokens(self.cfg.qwen4 && self.nvf4_lane)
+    }
+
     /// A decode tick advanced `rows` (its copies queue behind the walk on
-    /// the stream): every tracked slot whose new position closes a page gets
-    /// its reply checkpoint there.
+    /// the stream): every tracked slot whose new position reaches a multiple
+    /// of `reply_ckpt_every` gets its reply checkpoint there.
     fn reply_after_rows(&mut self, rows: &[(usize, u32)]) -> Result<(), GpuModelError> {
+        let every = self.reply_ckpt_every();
         for &(sl, _) in rows {
             self.qsa_dense_guard(sl);
-            if self.reply_track[sl] && self.pos[sl].is_multiple_of(BLOCK_TOKENS) {
+            if self.reply_track[sl] && self.pos[sl].is_multiple_of(every) {
                 self.reply_snapshot(sl)?;
             }
         }
@@ -1501,8 +1529,8 @@ impl Qwen4ExpGpu {
 
     /// The reply just started its first tool call (see
     /// `Generator::reply_pin`): the rolling checkpoint becomes the held one
-    /// and the next page's snapshot opens a new rolling one instead of
-    /// dropping it. Once per reply.
+    /// and the next snapshot opens a new rolling one instead of dropping it.
+    /// Once per reply.
     fn reply_pin(&mut self, slot: usize) {
         if slot >= self.reply_pinned.len() || self.reply_pinned[slot].is_some() {
             return;

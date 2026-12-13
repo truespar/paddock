@@ -833,7 +833,7 @@ pub trait Generator: Send {
     /// left the free phase on the last committed token): hold the reply
     /// checkpoint the slot has RIGHT NOW - every token it covers precedes the
     /// call - through the rest of the reply, instead of recycling it when the
-    /// next page's snapshot replaces it.
+    /// next snapshot replaces it.
     ///
     /// Why: the next agent turn resends this reply, and a client's round trip
     /// re-serializes the tool call rather than echoing it (Claude Code
