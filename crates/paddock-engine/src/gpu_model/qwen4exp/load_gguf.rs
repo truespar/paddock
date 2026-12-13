@@ -805,10 +805,10 @@ pub(super) fn load_head(
 }
 
 /// The MTP head off its own GGUF (unsloth's `mtp-*-shared-Q8_0.gguf`, the
-/// file ds4 opens through `--mtp-model`): one ordinary full-attention qwen4exp
-/// block at index `n_layer`, the nextn input projections, and the head's own
-/// hyper-connection mixer. No `token_embd` / `output` in the file - the head
-/// borrows the target's (`qwen4exp.nextn_shared_target_tensors`).
+/// file ds4 opens through `--mtp-model`): one qwen4exp block at index
+/// `n_layer`, the nextn input projections, and the head's own hyper-connection
+/// mixer. No `token_embd` / `output` in the file - the head borrows the
+/// target's (`qwen4exp.nextn_shared_target_tensors`).
 pub(super) struct MtpWeights {
     pub layer: Qwen4ExpLayer,
     /// `nextn.eh_proj` split at load into its two input halves. The plane is

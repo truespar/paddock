@@ -2,7 +2,8 @@
 //! the per-slot bookkeeping that keeps the head's cache in step with the trunk.
 //!
 //! The head (unsloth's `mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf`) is one
-//! ordinary full-attention qwen4exp block plus the nextn glue. Head row `p`
+//! qwen4exp block plus the nextn glue; past the QSA window it attends through
+//! an indexer of its own where it keeps one (`Mtp::idx`). Head row `p`
 //! consumes the pair (the trunk's PRE-final-mixer 4-stream row at `p`, the
 //! token at `p + 1`) and proposes the token at `p + 2`:
 //!
@@ -90,6 +91,12 @@ pub(crate) struct Mtp {
     /// its own dense planes (the prefix cache never carries it)
     kv_k: CudaSlice<u8>,
     kv_v: CudaSlice<u8>,
+    /// the head layer's own QSA indexer state, in the trunk's layout: the
+    /// compressed keys on the planes' block ids `[slots * bps, 4, 128]` bf16
+    /// and the raw-key ring `[slots, QSA_RING, 128]` f32. None on a pack
+    /// without the QSA kernels and off GB10 (`head_qsa_on`): the head then
+    /// attends densely at any depth.
+    idx: Option<(CudaSlice<half::bf16>, CudaSlice<f32>)>,
     /// the identity table the trunk's paged attention kernels read those
     /// planes through: page `j` of slot `s` is block `s * bps + j`
     tab: CudaSlice<u32>,
@@ -191,6 +198,16 @@ pub(crate) const RS_PAR_ROWS: usize = 256;
 pub(crate) fn spec_rs_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_SPEC_RS").is_some())
+}
+
+/// Whether the head keeps an indexer of its own (`Mtp::idx`). Elected where
+/// it was measured, on GB10: another board's head attends to every row at any
+/// depth, as it did. In a development build `PADDOCK_Q4X_MTP_DENSE=1` is the
+/// same on GB10 (the A/B arm).
+fn head_qsa_on(e: &GpuExecutor) -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    e.compute_capability() == (12, 1)
+        && *V.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_Q4X_MTP_DENSE").is_none())
 }
 
 impl Qwen4ExpGpu {
@@ -348,10 +365,24 @@ impl Qwen4ExpGpu {
                 c.vocab
             );
         }
+        // The head layer is a QSA layer like the trunk's (its own indexer is
+        // in the checkpoint, `mtp.layers.0.self_attn.indexer.*`): past the
+        // indexer's 2048-token budget it attends to its selection, not to
+        // every row, so it keeps the trunk's index state for its own rows.
+        let idx = if self.qsa_ready && head_qsa_on(e) {
+            let blocks = slots * bps * super::super::pages::IDX_ROWS_PER_PAGE;
+            Some((
+                e.stream_alloc_bf16(blocks * c.idx_head_dim)?,
+                e.alloc(slots * QSA_RING * c.idx_head_dim)?,
+            ))
+        } else {
+            None
+        };
         let m = Mtp {
             w,
             kv_k: e.alloc_u8(kv_bytes)?,
             kv_v: e.alloc_u8(kv_bytes)?,
+            idx,
             tab: super::super::pages::identity_table(e, slots, bps)?,
             bps,
             tracked: vec![false; slots],
@@ -811,6 +842,7 @@ impl Qwen4ExpGpu {
             mtp,
             mm,
             trunk_wide,
+            qsa_mode,
             ..
         } = self;
         let m = mtp.as_mut().expect("MTP head attached");
@@ -893,6 +925,8 @@ impl Qwen4ExpGpu {
         } else {
             Phase::PrefillRuns
         };
+        let deepest = runs.iter().map(|r| r.row0 + r.len - 1).max().unwrap_or(0);
+        let qsa = qsa_takes(m.idx.is_some(), *qsa_mode, deepest);
         head_block(
             e,
             c,
@@ -906,6 +940,7 @@ impl Qwen4ExpGpu {
             &runs,
             &splice,
             true,
+            qsa,
             trunk_wide.as_mut(),
         )?;
         let Mtp {
@@ -1002,6 +1037,7 @@ impl Qwen4ExpGpu {
                 mm,
                 trunk_wide,
                 pos: slot_pos,
+                qsa_mode,
                 ..
             } = self;
             let m = mtp.as_mut().expect("MTP head attached");
@@ -1030,6 +1066,8 @@ impl Qwen4ExpGpu {
             e.upload_u32(&block, &mut sc.d_idx_bpos)?;
             e.upload_u32(&slots, &mut sc.d_slots)?;
             e.copy_region(&m.multi, 0, &mut sc.d_gate, 0, s_n * hw)?;
+            let deepest = hpos.iter().copied().max().unwrap_or(0) as usize;
+            let qsa = qsa_takes(m.idx.is_some(), *qsa_mode, deepest);
             head_block(
                 e,
                 c,
@@ -1043,6 +1081,7 @@ impl Qwen4ExpGpu {
                 &[],
                 &[],
                 true,
+                qsa,
                 trunk_wide.as_mut(),
             )?;
             let Mtp {
@@ -1110,6 +1149,7 @@ impl Qwen4ExpGpu {
             mtp,
             mm,
             trunk_wide,
+            qsa_mode,
             ..
         } = self;
         let m = mtp.as_mut().expect("MTP head attached");
@@ -1152,6 +1192,7 @@ impl Qwen4ExpGpu {
             &[],
             &splice,
             draft,
+            qsa_takes(m.idx.is_some(), *qsa_mode, hp0 + n - 1),
             trunk_wide.as_mut(),
         )?;
         let Mtp {
@@ -1212,6 +1253,9 @@ fn head_block(
     runs: &[Run],
     splice: &[super::multimodal::Splice],
     draft: bool,
+    // the pass attends through the head's indexer (`qsa_takes` over its
+    // deepest row); else densely
+    qsa: bool,
     // the trunk's sorted-MoE scratch: a pass wider than the head's own takes
     // it (the two never run at once; the attach checked its kinds)
     trunk_wide: Option<&mut Q8Wide>,
@@ -1221,6 +1265,7 @@ fn head_block(
         w,
         kv_k,
         kv_v,
+        idx,
         tab,
         bps,
         zero_inj,
@@ -1271,13 +1316,17 @@ fn head_block(
     )?;
 
     // the block - the trunk's own sub-passes, on the head's weights and KV.
-    // The stage flags are per walk; the head's planes are all Kq, which
-    // reads none of them, so they go to their inert values.
+    // The stage flags are per walk, and these are the pass's own, whatever
+    // walk ran last. `inv` matters to the attention too: a prompt walk
+    // splits its rows at the QSA line, counted from the walk's first row,
+    // and a pass of several rows would go to the dense kernel whole, at
+    // any depth.
     stage.f16_ok = false;
     stage.lowm_ok = false;
     stage.f16_max = usize::MAX;
     stage.row_exact = false;
     stage.prefill = false;
+    stage.inv = false;
     let l = &w.layer;
     let MixerW::Attn(aw) = &l.mixer else {
         return Err(GpuModelError::Unsupported(
@@ -1286,14 +1335,32 @@ fn head_block(
     };
     let attn_inj = hc_mix_pass(e, c, &l.attn_hc, sc, stage, n, false, false, None)?;
     // Fed rows (a prompt's seed, a stash drain) are written for their K / V
-    // alone: one block, so a row's cache entry is its own input's projection
-    // and nothing past the appends reads it. A 28K prompt's seed ran the
-    // whole block for nothing but those bytes - dense attention over every
-    // earlier row and the routed experts - 5.6% of its TTFT.
+    // and index keys alone: one block, so a row's cache entry is its own
+    // input's projection and nothing past the appends reads it. A 28K
+    // prompt's seed ran the whole block for nothing but those bytes - dense
+    // attention over every earlier row and the routed experts - 5.6% of its
+    // TTFT. The head's planes keep `KV()` rows, never NVFP4 ones.
     attn_pass(
-        e, c, aw, sc, stage, kv_k, kv_v,
-        None, // the MTP head's attention is dense: it drafts, the model verifies
-        false, max_tokens, tab, *bps, n, phase, runs, 0, 0, false, !draft,
+        e,
+        c,
+        aw,
+        sc,
+        stage,
+        kv_k,
+        kv_v,
+        idx.as_mut().map(|(cache, ring)| (cache, ring)),
+        qsa,
+        false,
+        max_tokens,
+        tab,
+        *bps,
+        n,
+        phase,
+        runs,
+        0,
+        0,
+        false,
+        !draft,
     )?;
     if !draft {
         return Ok(());
@@ -1465,6 +1532,23 @@ fn h_rows_out(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A head pass elects its attention by the trunk's rule (`qsa_for` is
+    /// this over the model's own state): through the indexer once its
+    /// deepest row sees more than the dense budget, as pinned otherwise,
+    /// and never without index state.
+    #[test]
+    fn a_head_pass_elects_qsa_by_its_deepest_row() {
+        let last_dense = QSA_DENSE_EXACT - 1;
+        assert!(!qsa_takes(true, QsaMode::Auto, 0));
+        assert!(!qsa_takes(true, QsaMode::Auto, last_dense));
+        assert!(qsa_takes(true, QsaMode::Auto, last_dense + 1));
+        assert!(qsa_takes(true, QsaMode::Sparse, 0));
+        assert!(!qsa_takes(true, QsaMode::Dense, last_dense + 1));
+        for mode in [QsaMode::Auto, QsaMode::Sparse, QsaMode::Dense] {
+            assert!(!qsa_takes(false, mode, last_dense + 1));
+        }
+    }
 
     /// The shortlist is the measured lane's alone, and a pin it cannot take
     /// is an error rather than the default or the whole vocabulary.

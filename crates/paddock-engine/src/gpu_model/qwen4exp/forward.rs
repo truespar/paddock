@@ -2569,6 +2569,9 @@ impl Qwen4ExpGpu {
                             "attn layer has a gdn mixer".into(),
                         ));
                     };
+                    let idx = idx_cache[li].as_mut().zip(idx_ring[li].as_mut());
+                    // NVFP4 pools are the indexer's layers' (see `KV4`)
+                    let kv4 = KV4() && idx.is_some();
                     attn_pass(
                         e,
                         c,
@@ -2577,8 +2580,9 @@ impl Qwen4ExpGpu {
                         stage,
                         kv_k[li].as_mut().expect("kv k"),
                         kv_v[li].as_mut().expect("kv v"),
-                        idx_cache[li].as_mut().zip(idx_ring[li].as_mut()),
+                        idx,
                         *walk_qsa,
+                        kv4,
                         *max_tokens,
                         &pages.d_tab,
                         pages.bps,
@@ -3924,7 +3928,7 @@ mod generator_impl;
 use moe_q8::{Q8Wide, f8g_moe_routed, q8_moe_routed};
 pub(crate) use probes::pm_lap;
 use probes::{Dump, PHASE_MS, PhaseMs, phase_ms_on};
-use qsa::{kv_append, qsa_attend, qsa_index};
+use qsa::{kv_append, qsa_attend, qsa_index, qsa_takes};
 
 #[cfg(test)]
 mod tests;

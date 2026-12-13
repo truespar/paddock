@@ -16,10 +16,13 @@ pub(super) fn attn_pass(
     kc: &mut CudaSlice<u8>,
     vc: &mut CudaSlice<u8>,
     // the layer's QSA indexer state (compressed keys, raw ring); None where
-    // the lane keeps none (an old pack, the MTP head's own layer)
+    // the lane keeps none (an old pack, an MTP head off GB10)
     idx: Option<(&mut CudaSlice<half::bf16>, &mut CudaSlice<f32>)>,
     // this walk attends through QSA (needs `idx`); else the dense kernels
     qsa: bool,
+    // `kc` / `vc` hold NVFP4 head rows (`KV4`, the trunk's pools); the MTP
+    // head's own planes keep `KV()`
+    kv4: bool,
     max_ctx: usize,
     // the block table `kc` / `vc` / the index are read through, and its
     // stride: the pool's (the trunk) or an identity table (the MTP head)
@@ -35,17 +38,14 @@ pub(super) fn attn_pass(
     // walk's runs carry their own)
     row0: usize,
     fork_ok: bool,
-    // append the rows' K / V and stop: the MTP head's fed rows, whose only
-    // product is the cache (the same kernels in the same order up to the
-    // appends, so the cached bytes are the full pass's)
+    // append the rows' K / V and index keys and stop: the MTP head's fed
+    // rows, whose only product is the cache (the same kernels in the same
+    // order up to the appends, so the cached bytes are the full pass's)
     kv_only: bool,
 ) -> Result<(), GpuModelError> {
     let (nh, nkv, hd) = (c.n_heads, c.n_kv_heads, c.head_dim);
     let (kv_dim, q_dim) = (nkv * hd, nh * hd);
     let yarn = yarn_params(c);
-    // NVFP4 pools are the trunk's (the layers the indexer serves); the MTP
-    // head's own planes keep `KV()`
-    let kv4 = KV4() && idx.is_some();
     // q and the k/v pair are independent from `d_bi` down to the attention
     // kernel: same fork shape as the GDN and MoE blocks above.
     // One-launch q|k|v (slot 424, the rival's qkv_proj shape): q rows first,
@@ -244,45 +244,51 @@ pub(super) fn attn_pass(
         )?;
     }
     pm_lap(e, "attn-qkv");
+    // the indexer's compressed keys are cache as much as K / V are, so a
+    // fed-rows walk writes them too before it stops
+    let cache = match idx {
+        Some((cache, ring)) => {
+            qsa_index(e, c, w, sc, stage, cache, ring, tab, bps, n)?;
+            pm_lap(e, "attn-qsa-index");
+            Some(cache)
+        }
+        None => None,
+    };
     if kv_only {
         return Ok(());
     }
     let scale = 1.0 / (hd as f32).sqrt();
-    let sparse = match idx {
-        Some((cache, ring)) => {
-            qsa_index(e, c, w, sc, stage, cache, ring, tab, bps, n)?;
-            pm_lap(e, "attn-qsa-index");
-            if qsa {
-                qsa_attend(
-                    e,
-                    c,
-                    sc,
-                    cache,
-                    kc,
-                    vc,
-                    max_ctx,
-                    tab,
-                    bps,
-                    n,
-                    scale,
-                    kv4,
-                    stage.row_exact,
-                    // a single-sequence prompt walk's rows below the QSA line
-                    // are a prefix: they skip QSA for the dense kernel - from
-                    // the even position before the line, since the pair
-                    // kernel pairs (even, even + 1) by position and the first
-                    // deep row's partner sits just below it (a runs walk
-                    // keeps every row, so the pair forms there too)
-                    (stage.inv && !kv4).then(|| match phase {
-                        Phase::Prefill => (QSA_DENSE_EXACT & !1).saturating_sub(row0).min(n),
-                        _ => 0,
-                    }),
-                )?;
-                pm_lap(e, "attn-qsa");
-            }
-            qsa
+    let sparse = match cache {
+        Some(cache) if qsa => {
+            qsa_attend(
+                e,
+                c,
+                sc,
+                cache,
+                kc,
+                vc,
+                max_ctx,
+                tab,
+                bps,
+                n,
+                scale,
+                kv4,
+                stage.row_exact,
+                // a single-sequence prompt walk's rows below the QSA line
+                // are a prefix: they skip QSA for the dense kernel - from
+                // the even position before the line, since the pair
+                // kernel pairs (even, even + 1) by position and the first
+                // deep row's partner sits just below it (a runs walk
+                // keeps every row, so the pair forms there too)
+                (stage.inv && !kv4).then(|| match phase {
+                    Phase::Prefill => (QSA_DENSE_EXACT & !1).saturating_sub(row0).min(n),
+                    _ => 0,
+                }),
+            )?;
+            pm_lap(e, "attn-qsa");
+            true
         }
-        None => false,
+        _ => false,
     };
     if sparse && stage.inv && !kv4 {
         dense_below_qsa(e, c, sc, kc, vc, tab, bps, n, phase, runs, row0, scale)?;
