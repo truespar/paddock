@@ -444,8 +444,12 @@ int pd_q4x_hc_widen_h16(const void* h, void* out, uint64_t n, void* stream) {
 }
 
 // m = silu(m * inv) in place - the low-rank mix's activation, where the
-// hyper-connection divides by hc before the nonlinearity.
+// hyper-connection divides by hc before the nonlinearity. On GB10 a
+// programmatic dependent that waits for its producer and releases nothing
+// early, like pd_mul_sigmoid: a decode chain kernel launched plainly paid
+// ~2 us of idle die before it there (abi.cuh, the launches elected on GB10).
 __global__ void pd_q4x_scale_silu_kernel(float* __restrict__ m, uint32_t n, float inv) {
+    PD_PDL_WAIT_GB10();  // on GB10 a programmatic dependent: full predecessor completion
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const float s = m[i] * inv;
@@ -455,8 +459,8 @@ __global__ void pd_q4x_scale_silu_kernel(float* __restrict__ m, uint32_t n, floa
 PD_EXPORT
 int pd_q4x_scale_silu(void* m, uint32_t n, float inv, void* stream) {
     if (n == 0) return 0;
-    pd_q4x_scale_silu_kernel<<<(n + 255) / 256, 256, 0, (cudaStream_t)stream>>>(
-        (float*)m, n, inv);
+    pd_pdl_go_gb10(pd_q4x_scale_silu_kernel, dim3((n + 255) / 256), dim3(256), 0u,
+                   (cudaStream_t)stream, (float*)m, n, inv);
     return pd_launch_status();
 }
 
@@ -844,9 +848,12 @@ __global__ void pd_q4x_gdn_split_widen_kernel(const float* __restrict__ conv,
                                               float* __restrict__ v,
                                               uint32_t hk, uint32_t hv,
                                               uint32_t kd, uint32_t vd) {
+    PD_PDL_WAIT_GB10();  // on GB10 a programmatic dependent: full predecessor completion
     const uint32_t vh = blockIdx.x, r = blockIdx.y;
     const uint32_t kdim = hk * kd;
-    const float* row = conv + (size_t)r * (2u * kdim + hv * vd);
+    // the conv's output: where the kernel is a dependent, read only through
+    // the laundered pointer (abi.cuh)
+    const float* row = PD_PDL_AFTER_GB10(conv) + (size_t)r * (2u * kdim + hv * vd);
     const uint32_t kh = TILED ? (vh % hk) : (vh / (hv / hk));
     const size_t qo = ((size_t)r * hv + vh) * kd;
     for (uint32_t i = threadIdx.x; i < kd; i += blockDim.x) {
@@ -866,9 +873,12 @@ int pd_q4x_gdn_split_widen(const void* conv, void* q, void* k, void* v,
     if (rows == 0 || v_heads == 0 || k_heads == 0) return 0;
     if (v_heads % k_heads != 0) return cudaErrorInvalidValue;
     dim3 grid(v_heads, rows);
-    pd_q4x_gdn_split_widen_kernel<false><<<grid, 256, 0, (cudaStream_t)stream>>>(
-        (const float*)conv, (float*)q, (float*)k, (float*)v,
-        k_heads, v_heads, k_dim, v_dim);
+    // on GB10 a programmatic dependent of the conv (plainly launched, the
+    // die idled ~2 us before it every GDN layer of a decode walk there);
+    // other dies launch it plainly, as before
+    pd_pdl_go_gb10(pd_q4x_gdn_split_widen_kernel<false>, grid, dim3(256), 0u,
+                   (cudaStream_t)stream, (const float*)conv, (float*)q, (float*)k, (float*)v,
+                   k_heads, v_heads, k_dim, v_dim);
     return pd_launch_status();
 }
 
@@ -880,9 +890,9 @@ int pd_q4x_gdn_split_widen_tiled(const void* conv, void* q, void* k, void* v,
     if (rows == 0 || v_heads == 0 || k_heads == 0) return 0;
     if (v_heads % k_heads != 0) return cudaErrorInvalidValue;
     dim3 grid(v_heads, rows);
-    pd_q4x_gdn_split_widen_kernel<true><<<grid, 256, 0, (cudaStream_t)stream>>>(
-        (const float*)conv, (float*)q, (float*)k, (float*)v,
-        k_heads, v_heads, k_dim, v_dim);
+    pd_pdl_go_gb10(pd_q4x_gdn_split_widen_kernel<true>, grid, dim3(256), 0u,
+                   (cudaStream_t)stream, (const float*)conv, (float*)q, (float*)k, (float*)v,
+                   k_heads, v_heads, k_dim, v_dim);
     return pd_launch_status();
 }
 

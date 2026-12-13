@@ -1575,13 +1575,18 @@ __global__ void pd_moe_topk_batch_shm_kernel_t(const float* __restrict__ logits,
                                          const float* __restrict__ bias, uint32_t n_expert,
                                          uint32_t rs, uint32_t k, uint32_t* __restrict__ out_idx,
                                          float* __restrict__ out_w) {
-    PD_PDL_ARM();  // consumer-safe for early PDL launches (2026-08-31)
+    // consumer-safe for early PDL launches (2026-08-31); on GB10 a programmatic
+    // dependent itself, on the split arm (abi.cuh, the launches elected there)
+    PD_PDL_ARM_GB10();
     extern __shared__ float sl[];
     const uint32_t b = blockIdx.x;
-    const float* src = logits + (size_t)b * rs;
+    // the router's output: where the kernel is a dependent, read only through
+    // the laundered pointer
+    const float* src = PD_PDL_AFTER_GB10(logits) + (size_t)b * rs;
     for (uint32_t i = threadIdx.x; i < n_expert; i += blockDim.x)
         sl[i] = src[i] + (bias ? bias[i] : 0.0f);
     __syncthreads();
+    PD_PDL_RELEASE_GB10();  // late release: the row is in shared memory
     if (threadIdx.x < 32u)
         pd_moe_topk_warp_t<VJ>(sl, nullptr, n_expert, k,
                                out_idx + (size_t)b * k, out_w + (size_t)b * k);

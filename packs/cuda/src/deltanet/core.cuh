@@ -2567,7 +2567,7 @@ __global__ void pd_imrope_kernel(float* __restrict__ x, const unsigned int* __re
                                  uint32_t n_rot, float theta_scale, float freq_scale,
                                  float corr_low, float corr_high, float ext_factor, float mscale,
                                  uint32_t s0, uint32_t s1, uint32_t s2, uint32_t s3) {
-    PD_PDL_ARM();
+    PD_PDL_ARM_GB10();  // on GB10 a programmatic dependent, on the split arm (abi.cuh)
     (void)s3;
     uint32_t half = n_rot / 2;
     uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -2576,11 +2576,15 @@ __global__ void pd_imrope_kernel(float* __restrict__ x, const unsigned int* __re
     uint32_t idx = gid / half;                    // (t, h) flat index
     uint32_t t = idx / n_heads;
     float* head = x + (size_t)idx * head_dim;
+    // the positions are an upload, or a device-advanced graph's own plane
+    // (qwen35's captured decode bumps them on the device): where the kernel
+    // is a dependent, read them only through the laundered pointer
+    const unsigned int* pos = PD_PDL_AFTER_GB10(positions);
     float base;
-    if (p % 3u == 1u && p < 3u * s1) base = (float)positions[(size_t)n_tokens + t];
-    else if (p % 3u == 2u && p < 3u * s2) base = (float)positions[(size_t)2 * n_tokens + t];
-    else if (p % 3u == 0u && p < 3u * s0) base = (float)positions[t];
-    else base = (float)positions[(size_t)3 * n_tokens + t];
+    if (p % 3u == 1u && p < 3u * s1) base = (float)pos[(size_t)n_tokens + t];
+    else if (p % 3u == 2u && p < 3u * s2) base = (float)pos[(size_t)2 * n_tokens + t];
+    else if (p % 3u == 0u && p < 3u * s0) base = (float)pos[t];
+    else base = (float)pos[(size_t)3 * n_tokens + t];
     for (uint32_t i = 0; i < p; ++i) base *= theta_scale;
     float y = ((float)p - corr_low) / fmaxf(0.001f, corr_high - corr_low);
     float ramp = (1.0f - fminf(1.0f, fmaxf(0.0f, y))) * ext_factor;
@@ -2589,6 +2593,7 @@ __global__ void pd_imrope_kernel(float* __restrict__ x, const unsigned int* __re
     float cs = cosf(angle) * mscale;
     float a = head[p];
     float b = head[p + half];
+    PD_PDL_RELEASE_GB10();  // late release: this thread's loads are in
     head[p] = a * cs - b * sn;
     head[p + half] = a * sn + b * cs;
 }
@@ -2602,9 +2607,14 @@ int pd_imrope(void* x, const void* positions, uint32_t n_tokens, uint32_t n_head
     if (total == 0) return 0;
     uint32_t threads = 256;
     uint32_t blocks = (total + threads - 1) / threads;
-    pd_imrope_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(
-        (float*)x, (const unsigned int*)positions, n_tokens, n_heads, head_dim, n_rot,
-        theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, s0, s1, s2, s3);
+    // on GB10 a programmatic dependent of its stream predecessor (it waits
+    // for it; x is rotated in place and the positions are read after the
+    // wait): plainly launched, the die idled ~2 us before every rope of a
+    // decode walk there. Other dies launch it plainly, as before.
+    pd_pdl_go_gb10(pd_imrope_kernel, dim3(blocks), dim3(threads), 0u, (cudaStream_t)stream,
+                   (float*)x, (const unsigned int*)positions, n_tokens, n_heads, head_dim,
+                   n_rot, theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, s0,
+                   s1, s2, s3);
     return pd_launch_status();
 }
 

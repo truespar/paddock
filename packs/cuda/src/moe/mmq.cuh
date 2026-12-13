@@ -488,15 +488,21 @@ int pd_moe_slot_combine(const void* part, void* residual, uint32_t embd,
 __global__ void pd_moe_slot_combine_init_kernel(
     const float4* __restrict__ part, float4* __restrict__ residual,
     uint32_t embd4, uint32_t n_active, uint32_t rows) {
-    PD_PDL_ARM();  // consumer-safe for early PDL launches (2026-08-31)
+    // consumer-safe for early PDL launches (2026-08-31); on GB10 a programmatic
+    // dependent itself, on the split arm (abi.cuh, the launches elected there)
+    PD_PDL_ARM_GB10();
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (size_t)rows * embd4) return;
     const size_t t = i / embd4, r = i % embd4;
+    // the partials: where the kernel is a dependent, read only through the
+    // laundered pointer
+    const float4* pt = PD_PDL_AFTER_GB10(part);
     float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
     for (uint32_t k = 0; k < n_active; ++k) {
-        const float4 p = part[((size_t)t * n_active + k) * embd4 + r];
+        const float4 p = pt[((size_t)t * n_active + k) * embd4 + r];
         acc.x += p.x; acc.y += p.y; acc.z += p.z; acc.w += p.w;
     }
+    PD_PDL_RELEASE_GB10();  // late release: this thread's partials are in
     residual[i] = acc;
 }
 
@@ -507,8 +513,12 @@ int pd_moe_slot_combine_init(const void* part, void* residual, uint32_t embd,
     if (embd & 3u) return cudaErrorInvalidValue;
     const size_t total = (size_t)rows * (embd >> 2);
     const uint32_t blocks = (uint32_t)((total + 255u) / 256u);
-    pd_moe_slot_combine_init_kernel<<<blocks, 256, 0, (cudaStream_t)stream>>>(
-        (const float4*)part, (float4*)residual, embd >> 2, n_active, rows);
+    // on GB10 a programmatic dependent of its stream predecessor (it waits
+    // for it): plainly launched, the die idled ~2 us before it every MoE
+    // layer there. Other dies launch it plainly, as before.
+    pd_pdl_go_gb10(pd_moe_slot_combine_init_kernel, dim3(blocks), dim3(256), 0u,
+                   (cudaStream_t)stream, (const float4*)part, (float4*)residual, embd >> 2,
+                   n_active, rows);
     return pd_launch_status();
 }
 

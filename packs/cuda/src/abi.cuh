@@ -5472,3 +5472,66 @@ static inline void pd_pdl_go(K kern, dim3 grid, dim3 block, uint32_t smem,
     cfg.numAttrs = 1;
     cudaLaunchKernelEx(&cfg, kern, args...);
 }
+
+// ---- dependent launches elected on GB10 alone ------------------------------
+// Chain kernels that launched plainly, and that launch as programmatic
+// dependents where that was measured: on GB10 (cc 12.1) the die sat idle
+// ~2 us ahead of a plain launch and under 0.1 us ahead of a dependent one
+// (nsys): 0.4 ms of a 20.5 ms token at one stream. Every other
+// die keeps the launch and the arm it had - the split-arm law above was
+// measured per die, and nobody has timed these kernels elsewhere - so its
+// images do not change. Whoever measures there widens pd_pdl_gb10 and the
+// image test below, together.
+//
+// Host half: pd_pdl_go_gb10 is pd_pdl_go where pd_pdl_gb10 holds and a plain
+// launch on every other device. Device half, in the cc 12.1 images (sm_121
+// and sm_121a): PD_PDL_ARM_GB10 and PD_PDL_WAIT_GB10 are the split arm - the
+// wait and no top trigger, as the law asks of a kernel that replaces a plain
+// launch - PD_PDL_RELEASE_GB10 its late release, and PD_PDL_AFTER_GB10 the
+// laundered read (pd_pdl_after) of a plane a predecessor writes. In every
+// other image PD_PDL_ARM_GB10 is the PD_PDL_ARM the kernel had, the others
+// nothing, and the pointer the pointer.
+//
+// The two halves must agree: a dependent launch of an image without the wait
+// and the laundered reads would read its predecessor's planes early. So the
+// host asks for more than the device's cc: PD_BS_SM121 says that this pack
+// carries the cc 12.1 images (build.sh and build.ps1 define it with them),
+// and a 12.1 die then runs one of them (pd_dev_bs_sass's note). A pack
+// without them keeps GB10 on plain launches, as every other die.
+static inline bool pd_pdl_gb10() {
+#ifdef PD_BS_SM121
+    static const bool v = [] {
+        int dev = 0, cma = 0, cmi = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&cma, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaDeviceGetAttribute(&cmi, cudaDevAttrComputeCapabilityMinor, dev);
+        return cma == 12 && cmi == 1;
+    }();
+    return v;
+#else
+    return false;
+#endif
+}
+template <typename K, typename... Args>
+static inline void pd_pdl_go_gb10(K kern, dim3 grid, dim3 block, uint32_t smem,
+                                  cudaStream_t st, const Args&... args) {
+    if (pd_pdl_gb10()) {
+        pd_pdl_go(kern, grid, block, smem, st, args...);
+        return;
+    }
+    kern<<<grid, block, smem, st>>>(args...);
+}
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 1210)
+#define PD_PDL_ARM_GB10() PD_PDL_ARM_WAIT()
+#define PD_PDL_WAIT_GB10() PD_PDL_ARM_WAIT()
+#define PD_PDL_RELEASE_GB10() PD_PDL_RELEASE()
+#define PD_PDL_AFTER_GB10(p) pd_pdl_after(p)
+#else
+// The pointer as written, not an identity function inlined over it: that
+// one already renumbered values in five kernel instances of the sm_89
+// image, and these images are to compile from the statements they had.
+#define PD_PDL_ARM_GB10() PD_PDL_ARM()
+#define PD_PDL_WAIT_GB10() do { } while (0)
+#define PD_PDL_RELEASE_GB10() do { } while (0)
+#define PD_PDL_AFTER_GB10(p) (p)
+#endif
