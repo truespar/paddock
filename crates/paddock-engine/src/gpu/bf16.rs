@@ -684,7 +684,8 @@ impl GpuExecutor {
     /// `bf16_gemm` over a row segment of a fused plane (see
     /// `bf16_gemv_rows`) - the per-projection fallback when the pack lacks
     /// the fused `bf16_qkv_gemm_mma` slot, and the 2..=8 decode band's
-    /// path (which stays on the multi-row GEMV class either way).
+    /// path on the multi-row GEMV class (`bf16_gemm_rows_tile` is the
+    /// tile's).
     pub fn bf16_gemm_rows(
         &self,
         w: &QuantTensor,
@@ -861,6 +862,25 @@ impl GpuExecutor {
         }
         check(rc)?;
         Ok(true)
+    }
+
+    /// `bf16_gemm_tile` over a row segment of a fused plane: the
+    /// `bf16_gemm_rows` entry for a family that elected the tile over the
+    /// 2..=8 multi-row GEMV (see `bf16_gemm_tile`). One row stays on the
+    /// segment GEMV, as in `bf16_gemm_rows`.
+    pub fn bf16_gemm_rows_tile(
+        &self,
+        w: &QuantTensor,
+        first_row: usize,
+        out_dim: usize,
+        x: &CudaSlice<f32>,
+        y: &mut CudaSlice<f32>,
+        batch: usize,
+    ) -> Result<(), GpuError> {
+        if batch == 1 {
+            return self.bf16_gemv_rows(w, first_row, out_dim, x, y);
+        }
+        self.bf16_gemm_dispatch(w, first_row, out_dim, None, x, y, batch, false)
     }
 
     #[allow(clippy::too_many_arguments)]

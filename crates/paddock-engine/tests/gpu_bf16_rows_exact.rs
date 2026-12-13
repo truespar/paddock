@@ -7,7 +7,10 @@
 //! - `bf16_gemv_nk` (one warp a row, the wide-out planes) against
 //!   `bf16_gemv_nk_mr`.
 //!
-//! Gated on: CUDA device + a pack carrying slot 1059.
+//! And a row segment on the tile (`bf16_gemm_rows_tile`), which is exact in
+//! another sense: the plane the segment would be alone, bit for bit.
+//!
+//! Gated on: CUDA device + a pack carrying slot 1059 (the twins).
 
 // Test code: a failed assumption stops the test where it happened.
 #![allow(clippy::unwrap_used)]
@@ -151,5 +154,91 @@ fn bf16_verify_twins_are_the_one_row_calls() {
             }
         }
         eprintln!("[{in_dim} -> {out}]: twins bit-identical to the one-row calls");
+    }
+}
+
+/// A row segment of a fused plane on the tile, at the widths where it stands
+/// in for the multi-row GEMV (2..=8 rows) and one past them: the host's
+/// products over the segment's rows, and bit for bit what the tile gives the
+/// segment as a plane of its own - so the rows read are the segment's, at the
+/// hyper-connection down's two segments and at one inside a plane.
+#[test]
+fn a_row_segment_on_the_tile_is_the_plane_it_would_be_alone() {
+    let Some(e) = common::gpu() else { return };
+    // (in, out, the segment's first row, its rows): hc down's lowrank head
+    // and its inject tail over the 4-stream state, the middle of k / v
+    let shapes = [
+        (8192usize, 260usize, 0usize, 256usize),
+        (8192, 260, 256, 4),
+        (2048, 640, 200, 312),
+    ];
+    for (in_dim, out, r0, seg) in shapes {
+        let w: Vec<f32> = det(out * in_dim, 0x51 + out as u64)
+            .iter()
+            .map(|v| half::bf16::from_f32(v * 0.05).to_f32())
+            .collect();
+        let plane = |rows: std::ops::Range<usize>| QuantTensor {
+            bytes: e
+                .to_device_u8(
+                    &w[rows.start * in_dim..rows.end * in_dim]
+                        .iter()
+                        .flat_map(|v| half::bf16::from_f32(*v).to_le_bytes())
+                        .collect::<Vec<u8>>(),
+                )
+                .unwrap(),
+            ty: GgmlType::Bf16,
+            dims: vec![in_dim, rows.len()],
+        };
+        let (whole, alone) = (plane(0..out), plane(r0..r0 + seg));
+        for batch in [2usize, 4, 8, 9] {
+            let x = det(batch * in_dim, 0x77 + batch as u64 + in_dim as u64);
+            let d_x = e.to_device(&x).unwrap();
+            let tile = |w: &QuantTensor, first: usize| {
+                let mut d_y = e.to_device(&vec![f32::NAN; batch * seg]).unwrap();
+                e.bf16_gemm_rows_tile(w, first, seg, &d_x, &mut d_y, batch)
+                    .unwrap();
+                e.to_host(&d_y).unwrap()
+            };
+            let got = tile(&whole, r0);
+            assert_eq!(
+                bits(&got),
+                bits(&tile(&alone, 0)),
+                "[{in_dim} -> {out}] rows {r0}.. x {batch}: not the segment alone"
+            );
+            // The tensor-core arm rounds the activations to bf16 where it
+            // stages them, the f32 tile of an older pack takes them as they
+            // are: the products are over one or the other.
+            let host = |round: bool| -> f64 {
+                let (mut num, mut den) = (0f64, 0f64);
+                for (r, xr) in x.chunks_exact(in_dim).enumerate() {
+                    for (o, wr) in w[r0 * in_dim..].chunks_exact(in_dim).take(seg).enumerate() {
+                        let want: f64 = wr
+                            .iter()
+                            .zip(xr)
+                            .map(|(w, x)| {
+                                let x = if round {
+                                    half::bf16::from_f32(*x).to_f32()
+                                } else {
+                                    *x
+                                };
+                                f64::from(*w) * f64::from(x)
+                            })
+                            .sum();
+                        num += (f64::from(got[r * seg + o]) - want).powi(2);
+                        den += want * want;
+                    }
+                }
+                (num / den).sqrt()
+            };
+            let err = host(true).min(host(false));
+            assert!(
+                err < 1e-5,
+                "[{in_dim} -> {out}] rows {r0}.. x {batch}: {err:e} off the host's products"
+            );
+        }
+        eprintln!(
+            "[{in_dim} -> {out}] rows {r0}..{}: the tile's segment is the plane alone",
+            r0 + seg
+        );
     }
 }
