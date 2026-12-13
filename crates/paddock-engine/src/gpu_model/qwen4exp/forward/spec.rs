@@ -127,6 +127,12 @@ pub(crate) struct Verify {
     sh_ring: Option<CudaSlice<f32>>,
     /// the batched save / rollback copies' descriptors (`Copies`)
     desc: CudaSlice<u64>,
+    /// The walk's captures, every GDN layer's in one list staged before the
+    /// walk (`stage_captures`): layer `li`'s copies are the `CAP_COPIES`
+    /// descriptors from `cap_at[li]` on, for a walk of `cap_rows` rows.
+    cap_desc: CudaSlice<u64>,
+    cap_at: Vec<Option<usize>>,
+    cap_rows: Option<usize>,
     /// one layer's recurrence re-advanced to a page boundary inside the
     /// round, for the reply checkpoint there (`reply_snapshot_mid`)
     snap_state: CudaSlice<f32>,
@@ -215,6 +221,9 @@ impl Verify {
             },
             // per slot: state + window a layer, the ring, a rollback's ring rows
             desc: e.alloc_u64(3 * slots * (2 * c.n_layer + VERIFY_MAX_CHUNK + 1))?,
+            cap_desc: e.alloc_u64(3 * CAP_COPIES * c.n_layer)?,
+            cap_at: vec![None; c.n_layer],
+            cap_rows: None,
             snap_state: e.alloc(st)?,
             c_slot: e.alloc_u32(slots)?,
             c_off: e.alloc_u32(slots)?,
@@ -289,6 +298,82 @@ impl Verify {
         (&mut self.rows, carry)
     }
 
+    /// Stage the captures of a verify walk over `n` rows: every GDN layer's
+    /// copies into one descriptor list, uploaded once, so a layer's capture
+    /// is one launch of the batched copy instead of six memcpys (on GB10 the
+    /// six, with the gaps between them, held the GPU ~16 us a layer - 0.5 ms
+    /// of a one-slot round). Called after `gdn_fold_begin`, which decides
+    /// which planes this walk captures into. Without the batched copy, or
+    /// for a span off its 16-byte grid, the captures stay per copy. The
+    /// launch takes its planes by address, so each span is held to both of
+    /// its planes here, as `copy_region` held it.
+    pub(crate) fn stage_captures(
+        &mut self,
+        e: &GpuExecutor,
+        c: &Qwen4ExpConfig,
+        sc: &Scratch,
+        n: usize,
+    ) -> Result<(), GpuModelError> {
+        use cudarc::driver::{DevicePtr, DevicePtrMut};
+        self.cap_rows = None;
+        if !e.has_batched_copy() {
+            return Ok(());
+        }
+        let hv = c.gdn_v_heads;
+        let (kdim, vdim, qr) = (hv * c.gdn_k_dim, hv * c.gdn_v_dim, c.gdn_qkv_rows());
+        let widths = [kdim, kdim, vdim, hv, hv, qr];
+        if widths.iter().any(|&w| !(n * w).is_multiple_of(4)) {
+            return Ok(());
+        }
+        let srcs = [&sc.d_dq, &sc.d_dk, &sc.d_dv, &sc.d_g, &sc.d_beta, &sc.d_qkv];
+        let mut d: Vec<u64> = Vec::with_capacity(3 * CAP_COPIES * c.n_layer);
+        for li in 0..c.n_layer {
+            self.cap_at[li] = None;
+            if self.cap_q[li].is_none() {
+                continue;
+            }
+            self.cap_at[li] = Some(d.len() / 3);
+            let dsts = [
+                &mut self.cap_q,
+                &mut self.cap_k,
+                &mut self.cap_v,
+                &mut self.cap_g,
+                &mut self.cap_b,
+                &mut self.cap_qkv,
+            ];
+            for ((src, dst), w) in srcs.iter().zip(dsts).zip(widths) {
+                let dst = gdn_plane_mut(dst, li);
+                if n * w > src.len().min(dst.len()) {
+                    return Err(GpuError::Driver(format!(
+                        "a verify walk of {n} rows captures {} words of layer {li}, its planes \
+                         hold {} and {}",
+                        n * w,
+                        src.len(),
+                        dst.len()
+                    ))
+                    .into());
+                }
+                let (sp, _g1) = src.device_ptr(&e.stream);
+                let (dp, _g2) = dst.device_ptr_mut(&e.stream);
+                d.extend([sp, dp, 4 * (n * w) as u64]);
+            }
+        }
+        if d.is_empty() {
+            return Ok(());
+        }
+        {
+            let mut v = self.cap_desc.slice_mut(0..d.len());
+            e.htod(&d, &mut v)?;
+        }
+        self.cap_rows = Some(n);
+        Ok(())
+    }
+
+    /// The walk is over: what `stage_captures` staged no longer applies.
+    pub(crate) fn unstage_captures(&mut self) {
+        self.cap_rows = None;
+    }
+
     /// Called by device_walk right after GDN layer `li` of a verify walk.
     pub(crate) fn capture_gdn(
         &mut self,
@@ -298,6 +383,13 @@ impl Verify {
         li: usize,
         n: usize,
     ) -> Result<(), GpuModelError> {
+        if let (Some(rows), Some(at)) = (self.cap_rows, self.cap_at[li])
+            && rows == n
+        {
+            let v = self.cap_desc.slice(3 * at..3 * (at + CAP_COPIES));
+            e.batched_copy(&v, CAP_COPIES)?;
+            return Ok(());
+        }
         let hv = c.gdn_v_heads;
         let (kdim, vdim, qr) = (hv * c.gdn_k_dim, hv * c.gdn_v_dim, c.gdn_qkv_rows());
         e.copy_region(&sc.d_dq, 0, gdn_plane_mut(&mut self.cap_q, li), 0, n * kdim)?;
@@ -315,6 +407,9 @@ impl Verify {
         Ok(())
     }
 }
+
+/// The copies a GDN layer's capture makes: q, k, v, g, beta and qkv.
+const CAP_COPIES: usize = 6;
 
 /// A per-layer plane that exists on GDN layers only.
 fn gdn_plane(v: &[Option<CudaSlice<f32>>], li: usize) -> &CudaSlice<f32> {
@@ -714,9 +809,13 @@ impl Qwen4ExpGpu {
         self.cur_runs = runs.clone();
         self.walk_qsa = self.qsa_for_runs(&runs);
         self.gdn_fold_begin(&runs)?;
-        self.verify.as_mut().expect("built").active = true;
+        let vf = self.verify.as_mut().expect("built");
+        vf.stage_captures(&self.exec, &self.cfg, &self.sc, total)?;
+        vf.active = true;
         let walked = self.device_walk(total, Phase::PrefillRuns);
-        self.verify.as_mut().expect("built").active = false;
+        let vf = self.verify.as_mut().expect("built");
+        vf.active = false;
+        vf.unstage_captures();
         self.cur_runs.clear();
         walked?;
         Ok(Some(runs))
