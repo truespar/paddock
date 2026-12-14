@@ -2860,9 +2860,15 @@ fn message_prefix_generations(experiment: u8) {
             super::super::qsa::DIRECT_RUNS_FOR_TEST.with(|v| v.set(true));
             prompt::GROUPED_PROMPT_FOR_TEST.with(|v| v.set(false));
             super::super::moe::EXTENDED_ORDER_FOR_TEST.with(|v| v.set(true));
+            prompt::BALANCED_SEGMENTS_FOR_TEST.with(|v| v.set(true));
         }
     }
     let _reset = Reset;
+    // PADDOCK_TEST_GRID_PLAN: the same gate on the plain 1024 grid (A/B of
+    // the shared-segment planner against the plan it replaced).
+    if std::env::var_os("PADDOCK_TEST_GRID_PLAN").is_some() {
+        prompt::BALANCED_SEGMENTS_FOR_TEST.with(|v| v.set(false));
+    }
     // Independent old full-tail cold execution remains the oracle. Both new
     // cold and restored/mixed execution must preserve every vocabulary bit.
     forward::CACHE_ONLY_TAIL_FOR_TEST.with(|v| v.set(false));

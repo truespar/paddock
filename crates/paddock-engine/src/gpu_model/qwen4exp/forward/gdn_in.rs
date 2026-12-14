@@ -20,8 +20,15 @@ pub(super) fn inpass_pinned_off() -> bool {
 /// segment walk serves the layer (128-wide heads, more than one row) and
 /// the pack carries the pass and its walk. Must match the recurrence's own
 /// election in `gdn_pass` - the records are only the segment walk's.
-pub(super) fn inpass_route(e: &GpuExecutor, c: &Qwen4ExpConfig, n: usize, forked: bool) -> bool {
-    n > 1
+pub(super) fn inpass_route(
+    e: &GpuExecutor,
+    c: &Qwen4ExpConfig,
+    n: usize,
+    forked: bool,
+    // a batch-invariant prompt walk (`DenseStage::inv`): one row too
+    inv: bool,
+) -> bool {
+    (n > 1 || inv)
         && !forked
         && c.gdn_k_dim == 128
         && c.gdn_v_dim == c.gdn_k_dim

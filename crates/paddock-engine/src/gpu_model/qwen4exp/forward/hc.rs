@@ -312,7 +312,7 @@ pub(super) fn hc_mix_pass(
     }
     pm_lap(e, "hc-norm");
     let mut silu_done = false;
-    let inj = if w.inject_rows > 0 && n == 1 && !stage.exact_band {
+    let inj = if w.inject_rows > 0 && n == 1 && !stage.inv && !stage.exact_band {
         // One launch for both projections: the inject logits come out as the
         // tail of the low-rank output and are read there, so folding the
         // launch does not cost a copy back. The scale+silu that follows is
@@ -337,6 +337,7 @@ pub(super) fn hc_mix_pass(
         // c32: 2.02 + 2.00 launches/layer and 0.944 + 0.801 ms/step went to
         // one launch - the hc chain was half our whole dense launch count.
         if stage.exact_band
+            || stage.inv
             || !w
                 .down
                 .matmul_2seg(e, lr, hc, &sc.d_xn, &mut sc.d_m, &mut sc.d_inj, n)?
@@ -417,6 +418,7 @@ pub(super) fn hc_mix_pass(
     // does the same rows in ~20 us. Above the band the plain matmul below
     // takes the Dual election and the separate q4x_hc_mix launch is noise.
     let fused = rn.is_none()
+        && !stage.inv
         && !stage.exact_band
         && match (&w.up_hcmix, (2..=32).contains(&n)) {
             (Some(wp), true) => {
@@ -426,6 +428,7 @@ pub(super) fn hc_mix_pass(
         };
     if !fused {
         let upmix = n == 1
+            && !stage.inv
             && !stage.exact_band
             && super::super::fuse_upmix_on()
             && match super::super::plane_bytes(&w.up) {

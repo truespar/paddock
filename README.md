@@ -99,8 +99,8 @@ Every model below runs on the engine today. Sizes are the checkpoint's own, and
 **Text, vision and tool use**
 
 - **Qwen** - 3.5 9B, 3.6 27B, 3.6 35B-A3B, 3.8 27B, 3.8 Flash Next, and 4
-  35B-A3B; Qwen 4 reads pictures and runs on NVIDIA GPUs for now (its official
-  FP8 build on Ada or newer)
+  35B-A3B; Qwen 4 reads pictures, on NVIDIA GPUs (its official FP8 build on
+  Ada or newer) and on the Mac from its MLX 4-bit build
 - **Gemma 4** - 31B, 26B-A4B, and 12B; the 12B also takes speech, on NVIDIA
   GPUs for now
 - **DiffusionGemma** - 26B-A4B, which writes a whole block of text per step

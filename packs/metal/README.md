@@ -40,7 +40,7 @@ drives those kernels.
 | `granite`, `granite_attention64`, `granite_prefill`, `granite_speech`, `granite_vision` | `granite/` |
 | `gemma4`, `gemma4_vision`, `gemma_moe`, `gemma_mlx`, `gemma_mlx_vision`, `muse`, `muse_vision` | `gemma4/` |
 | `qwen_attention`, `qwen_projection`, `qwen_moe`, `mlx_qwen`, `vision` | `qwen35/` |
-| `qwen4exp`, `qwen4exp_affine`, `qwen4exp_decode`, `qwen4exp_mlx`, `qwen4exp_moe`, `qwen4exp_qsa`, `qwen4exp_qsa_decode`, `qwen4exp_qsa_prefill` | `qwen4exp/` |
+| `qwen4exp`, `qwen4exp_affine`, `qwen4exp_decode`, `qwen4exp_mlx`, `qwen4exp_moe`, `qwen4exp_qsa`, `qwen4exp_qsa_decode`, `qwen4exp_qsa_prefill` | `qwen4exp/`; Qwen 4's MLX picture tower runs `qwen35/`'s vision path (`qwen_mlx_vision` 72-channel QKV/attention entries over `qwen_mlx_vision_nax`'s 80-wide NAX walk) |
 | `qwen3_encoder`, `qwen3_asr`, `qwen3_aligner` | `qwen3/`, `qwen3_asr/` |
 | `embedding_gemma2`, `embedding_gemma2_attention`, `embedding_gemma2_vision`, `embedding_gemma2_audio` | `embedding_gemma2/`: bidirectional encoder, request-local affine8 projection reductions, bounded-slab BF16 attention/softmax (GGUF F16 QKV/F32 softmax and accumulation, KT32), GPU mean pooling/MRL; GGUF and MLX image/audio towers, sampled video, grouped image projections, packed causal-isolated audio, GPU resize and compensated FFT; 128-row media-projection candidates are diagnostic-only |
 | `splash`, `splash_attention`, `splash_draft`, `splash_draft_attention` | `splash` (the packed-Q4 package format) |

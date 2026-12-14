@@ -274,6 +274,10 @@ pub struct DenseStage {
     /// `kq_matmul`). Set per walk; the MTP head's passes and every decode walk
     /// leave it off, so their measured elections do not move.
     pub prefill: bool,
+    /// A prompt walk reads every plane in ONE association at every walk
+    /// width, so a prompt's rows are the same bits alone or packed beside
+    /// other prompts (`forward/inv.rs`). Set per walk.
+    pub inv: bool,
     /// The block input's mmq rows are in `d_hcq` already: the hyper-connection
     /// up + mix wrote them from its epilogue (slot 1083) for the sublayer's
     /// `bi_preq` to take instead of quantizing. Set by that launch, taken by
@@ -1306,7 +1310,7 @@ impl DensePlane {
     /// the same pipe.
     pub fn takes_preq_mmq(&self, e: &GpuExecutor, batch: usize, stage: &DenseStage) -> bool {
         matches!(self, DensePlane::Kq { w: QuantW::Q8(_), in_dim, .. } if in_dim.is_multiple_of(128))
-            && batch > 64
+            && (batch > 64 || stage.inv)
             && batch <= HC_PREQ_MAX_ROWS
             && !stage.row_exact
             && hc_preq_enabled()
@@ -1418,7 +1422,7 @@ impl DensePlane {
         };
         let in_dim = *in_dim;
         let mmq_rows = in_dim.div_ceil(128) * KQ_TILE_ROWS * 144;
-        if !(batch > 64
+        if !((batch > 64 || stage.inv)
             && hc == 4
             && hidden.is_multiple_of(8)
             && q.dims[1] == hc * hidden
@@ -1466,7 +1470,7 @@ impl DensePlane {
             return false;
         };
         let in_dim = *in_dim;
-        batch > 64
+        (batch > 64 || stage.inv)
             && hc == 4
             && hidden.is_multiple_of(8)
             && q.dims[1] == hc * hidden
@@ -1603,6 +1607,16 @@ impl DensePlane {
             stage.yrow = Some(yr);
             return res;
         }
+        // a batch-invariant prompt walk: the bf16 plane on the unsplit MMA
+        // tiles at every width (slot 1091) - the GEMV / mr / K-split rungs
+        // each sum in their own order
+        if stage.inv
+            && let DensePlane::Bf16(w) | DensePlane::Dual { w, .. } = self
+            && e.bf16_gemm_inv(w, 0, w.dims[1], x, y, batch)?
+        {
+            dense_site(site, w.dims[0], w.dims[1], batch, "bf16_gemm_inv");
+            return Ok(());
+        }
         match self {
             DensePlane::Bf16(w) => bf16_matmul(e, w, x, y, batch),
             DensePlane::Dual {
@@ -1684,6 +1698,12 @@ impl DensePlane {
                 // mistake the f16 class already paid for here (blanket f16
                 // lost the decode rungs). Measure, then elect.
                 match batch {
+                    _ if stage.inv => {
+                        e.quantize_e4m3(x, &mut stage.xq8, &mut stage.xs8, batch * *in_dim)?;
+                        e.f8_gemm_w8(
+                            plane, 0, &stage.xq8, &stage.xs8, y, *in_dim, *out_dim, batch,
+                        )
+                    }
                     1 if mxf8_ks_on() => {
                         e.quantize_e4m3(x, &mut stage.xq8, &mut stage.xs8, *in_dim)?;
                         e.f8_gemm_mma_ks(
@@ -1725,7 +1745,7 @@ impl DensePlane {
                     batch,
                     if batch == 1 { "f8r_gemv" } else { "f8row_gemm" },
                 );
-                if batch == 1 {
+                if batch == 1 && !stage.inv {
                     // f32 activations straight in - no quantize launch, which
                     // is why this class was elected first on a tick whose
                     // profile is launch-sensitive.
@@ -1866,6 +1886,14 @@ impl DensePlane {
             stage.xrow = Some(xr);
             stage.yrow = Some(yr);
             return res;
+        }
+        // a batch-invariant prompt walk: the segment on slot 1091 (see
+        // `matmul`)
+        if stage.inv
+            && let DensePlane::Bf16(w) | DensePlane::Dual { w, .. } = self
+            && e.bf16_gemm_inv(w, first_row, out_dim, x, y, batch)?
+        {
+            return Ok(());
         }
         match self {
             DensePlane::Bf16(w) | DensePlane::Dual { w, .. } => {
@@ -2310,6 +2338,51 @@ fn kq_matmul_rows_exact(
     res
 }
 
+/// The Q8_0 mmq tile is in the pack and the walk's staging holds a launch.
+fn q8_mmq_ok(e: &GpuExecutor, mmq_rows: usize, stage: &DenseStage) -> bool {
+    e.has_q8_0_gemm_mmq()
+        && stage.yq.len() >= mmq_rows
+        && paddock_models::dev_var_os!("PADDOCK_Q4X_NO_Q8_TILE").is_none()
+}
+
+/// A Q8_0 plane on the mmq tile (the prefill class): the rows quantized to
+/// the tile's records a launch at a time, then the tile.
+fn q8_mmq(
+    e: &GpuExecutor,
+    q: &crate::gpu::RepackedQ8,
+    x: &CudaSlice<f32>,
+    y: &mut CudaSlice<f32>,
+    batch: usize,
+    stage: &mut DenseStage,
+) -> Result<(), GpuError> {
+    let in_dim = in_dim_of(q);
+    // the pipelined tile is the same tile arithmetic with its K stages
+    // streamed two deep - the dense prefill rung qwen35, gemma4 and gpt-oss
+    // already take
+    let pipe = e.has_q8_0_gemm_mmq_pipe() && q8_pipe_enabled();
+    let step = q8_launch_rows(in_dim, stage.yq.len());
+    let mut off = 0;
+    while off < batch {
+        let rows = (batch - off).min(step);
+        e.quantize_q8_mmq_rows(x, off, &mut stage.yq, in_dim, rows)?;
+        // Split the dense rung in situ. The bench times this tile at 348 us
+        // for [2560 -> 6144] x 1024 with its activations staged, and the
+        // walk's attn-qmm lap bills 737 for the same call - these two laps
+        // say which half carries it.
+        forward::pm_lap(e, "dq-quant");
+        // no fixup plane: plain tiling, which is the bit-exact class against
+        // the mma route
+        if pipe {
+            e.q8_0_gemm_mmq_pipe_rows(q, &stage.yq, 0, y, off, rows)?;
+            forward::pm_lap(e, "dq-gemm");
+        } else {
+            e.q8_0_gemm_mmq_rows(q, &stage.yq, None, y, off, rows)?;
+        }
+        off += rows;
+    }
+    Ok(())
+}
+
 fn kq_matmul(
     e: &GpuExecutor,
     w: &QuantW,
@@ -2341,6 +2414,12 @@ fn kq_matmul(
             // the shape (rows the launch has vs the blocks the die holds),
             // not chosen: it is the factor that fills the machine, capped so
             // each chunk stays deep enough to amortize its own reduction.
+            // a batch-invariant prompt walk: the mmq tile at every width -
+            // its K order is the tile's whatever the row count, so a row is
+            // the same bits alone or packed (`DenseStage::inv`)
+            if stage.inv && q8_mmq_ok(e, mmq_rows, stage) {
+                return q8_mmq(e, q, x, y, batch, stage);
+            }
             if q8_int8_decode(e, q, batch, stage) {
                 return q8_int8_matmul(e, q, x, y, batch, stage);
             }
@@ -2361,37 +2440,8 @@ fn kq_matmul(
             }
             if batch == 1 {
                 e.q8_0_gemv_repacked(q, None, x, y)
-            } else if batch > 64
-                && e.has_q8_0_gemm_mmq()
-                && stage.yq.len() >= mmq_rows
-                && paddock_models::dev_var_os!("PADDOCK_Q4X_NO_Q8_TILE").is_none()
-            {
-                let in_dim = in_dim_of(q);
-                // the pipelined tile is the same tile arithmetic with its K
-                // stages streamed two deep - the dense prefill rung qwen35,
-                // gemma4 and gpt-oss already take
-                let pipe = e.has_q8_0_gemm_mmq_pipe() && q8_pipe_enabled();
-                let step = q8_launch_rows(in_dim, stage.yq.len());
-                let mut off = 0;
-                while off < batch {
-                    let rows = (batch - off).min(step);
-                    e.quantize_q8_mmq_rows(x, off, &mut stage.yq, in_dim, rows)?;
-                    // Split the dense rung in situ. The bench times this tile
-                    // at 348 us for [2560 -> 6144] x 1024 with its activations
-                    // staged, and the walk's attn-qmm lap bills 737 for the
-                    // same call - these two laps say which half carries it.
-                    forward::pm_lap(e, "dq-quant");
-                    // no fixup plane: plain tiling, which is the bit-exact
-                    // class against the mma route
-                    if pipe {
-                        e.q8_0_gemm_mmq_pipe_rows(q, &stage.yq, 0, y, off, rows)?;
-                        forward::pm_lap(e, "dq-gemm");
-                    } else {
-                        e.q8_0_gemm_mmq_rows(q, &stage.yq, None, y, off, rows)?;
-                    }
-                    off += rows;
-                }
-                Ok(())
+            } else if batch > 64 && q8_mmq_ok(e, mmq_rows, stage) {
+                q8_mmq(e, q, x, y, batch, stage)
             } else if stage.prefill && batch <= Q8_MT_ROWS {
                 // Prefill width, 13..=16 rows: the mt tile holds 16 rows per
                 // weight pass. The plain per-row GEMM below re-reads each
@@ -2449,7 +2499,7 @@ fn kq_matmul(
             // needs the pack's window-unpack tile (slot 585).
             let iq = crate::gpu::kq_is_iq(k.ty);
             let chunk_rows = in_dim.div_ceil(128) * KQ_TILE_ROWS;
-            if batch > 64
+            if (batch > 64 || stage.inv)
                 && in_dim.is_multiple_of(256)
                 && e.has_kquant_gemm_w4a8_pipe2()
                 && (!iq || e.has_kquant_iq_tile())

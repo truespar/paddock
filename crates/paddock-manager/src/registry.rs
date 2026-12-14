@@ -2261,3 +2261,5 @@ mod flash_next_nvfp4_tests;
 mod kolibri_tests;
 #[cfg(test)]
 mod paddleocr_layout_tests;
+#[cfg(test)]
+mod qwen4_mlx_tests;

@@ -171,6 +171,25 @@ pub fn qwen4exp_exact_kv() {
     ONCE.call_once(|| unsafe { std::env::set_var("PADDOCK_Q38FN_KV8", "0") });
 }
 
+/// A recurrent-state plane at the process's state class (`dn_state_esz`):
+/// under the f16 class (`PADDOCK_DN_STATE_F16=1`) two halves a word, so a
+/// walk reads these values rather than an f32 word's halves.
+pub fn state_plane(vals: &[f32]) -> Vec<f32> {
+    if GpuExecutor::dn_state_esz() != 2 {
+        return vals.to_vec();
+    }
+    let h = |x: f32| u32::from(half::f16::from_f32(x).to_bits());
+    vals.chunks(2)
+        .map(|p| f32::from_bits(h(p[0]) | h(p.get(1).copied().unwrap_or(0.0)) << 16))
+        .collect()
+}
+
+/// f32 words `elems` state elements take at the process's state class: host
+/// slices of a state plane count these, kernel offsets count elements.
+pub fn state_words(elems: usize) -> usize {
+    (elems * GpuExecutor::dn_state_esz() as usize).div_ceil(4)
+}
+
 pub fn gpu() -> Option<GpuExecutor> {
     // A `--features static-pack` test build gates the kernels linked INTO it,
     // the same table the release runner ships - not whatever .so is lying in

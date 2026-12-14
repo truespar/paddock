@@ -57,6 +57,13 @@ impl GpuExecutor {
         self.kernels.q4x_qsa_logits_mma.is_some()
     }
 
+    /// True when the pack carries the one-read QSA selection: the scorer
+    /// that writes group maxima (slot 1088) and the select that reads them
+    /// (slot 1089).
+    pub fn has_qsa_gmax(&self) -> bool {
+        self.kernels.q4x_qsa_logits_gmax_paged.is_some() && self.kernels.q4x_qsa_topk_gmax.is_some()
+    }
+
     /// True when the pack carries the QSA selection ops (slots 664-665).
     pub fn has_qsa_select(&self) -> bool {
         self.kernels.q4x_qsa_logits.is_some() && self.kernels.q4x_qsa_topk.is_some()
@@ -326,6 +333,106 @@ impl GpuExecutor {
         check(unsafe {
             f(
                 sp as *const _,
+                pp as *const _,
+                lp as *mut _,
+                np as *mut _,
+                row0 as u32,
+                rows as u32,
+                cap as u32,
+                cr as u32,
+                k as u32,
+                self.stream_ptr(),
+            )
+        })
+    }
+
+    /// [`Self::q4x_qsa_logits_paged`] on the streaming scorer (slot 1088),
+    /// also writing each row's group maxima into `gmax` ([rows, ceil(cap /
+    /// 16)]: the largest order-preserving key of every 16 blocks below the
+    /// row's nb) for [`Self::q4x_qsa_topk_gmax`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4x_qsa_logits_gmax_paged(
+        &self,
+        q: &CudaSlice<f32>,
+        cache: &CudaSlice<half::bf16>,
+        pos: &CudaSlice<u32>,
+        slots: &CudaSlice<u32>,
+        block_tables: &CudaSlice<u32>,
+        blocks_per_slot: usize,
+        scores: &mut CudaSlice<f32>,
+        gmax: &mut CudaSlice<u32>,
+        row0: usize,
+        rows: usize,
+        heads: usize,
+        hd: usize,
+        cap: usize,
+        cr: usize,
+        k: usize,
+    ) -> Result<(), GpuError> {
+        let f = self
+            .kernels
+            .q4x_qsa_logits_gmax_paged
+            .ok_or(GpuError::MissingOp("q4x_qsa_logits_gmax_paged"))?;
+        let (qp, _g1) = q.device_ptr(&self.stream);
+        let (cp, _g2) = cache.device_ptr(&self.stream);
+        let (pp, _g3) = pos.device_ptr(&self.stream);
+        let (lp, _g4) = slots.device_ptr(&self.stream);
+        let (bp, _g5) = block_tables.device_ptr(&self.stream);
+        let (sp, _g6) = scores.device_ptr_mut(&self.stream);
+        let (gp, _g7) = gmax.device_ptr_mut(&self.stream);
+        // SAFETY: ABI contract (slot 1088); shapes are the caller's
+        check(unsafe {
+            f(
+                qp as *const _,
+                cp as *const _,
+                pp as *const _,
+                lp as *const _,
+                bp as *const _,
+                blocks_per_slot as u32,
+                sp as *mut _,
+                gp as *mut _,
+                row0 as u32,
+                rows as u32,
+                heads as u32,
+                hd as u32,
+                cap as u32,
+                cr as u32,
+                k as u32,
+                self.stream_ptr(),
+            )
+        })
+    }
+
+    /// [`Self::q4x_qsa_topk`] over scores slot 1088 wrote, with their group
+    /// maxima (slot 1089): each row's scores read once, the same selection.
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4x_qsa_topk_gmax(
+        &self,
+        scores: &CudaSlice<f32>,
+        gmax: &CudaSlice<u32>,
+        pos: &CudaSlice<u32>,
+        sel: &mut CudaSlice<u32>,
+        cnt: &mut CudaSlice<u32>,
+        row0: usize,
+        rows: usize,
+        cap: usize,
+        cr: usize,
+        k: usize,
+    ) -> Result<(), GpuError> {
+        let f = self
+            .kernels
+            .q4x_qsa_topk_gmax
+            .ok_or(GpuError::MissingOp("q4x_qsa_topk_gmax"))?;
+        let (sp, _g1) = scores.device_ptr(&self.stream);
+        let (gp, _g2) = gmax.device_ptr(&self.stream);
+        let (pp, _g3) = pos.device_ptr(&self.stream);
+        let (lp, _g4) = sel.device_ptr_mut(&self.stream);
+        let (np, _g5) = cnt.device_ptr_mut(&self.stream);
+        // SAFETY: ABI contract (slot 1089); buffers sized by the caller
+        check(unsafe {
+            f(
+                sp as *const _,
+                gp as *const _,
                 pp as *const _,
                 lp as *mut _,
                 np as *mut _,
@@ -676,10 +783,64 @@ impl GpuExecutor {
         scale: f32,
         kv_dtype: KvDtype,
     ) -> Result<bool, GpuError> {
+        self.q4x_qsa_attn_pair_paged_at(
+            q,
+            pool_k,
+            pool_v,
+            pos,
+            slots,
+            block_tables,
+            blocks_per_slot,
+            sel,
+            cnt,
+            out,
+            (0, rows),
+            nh,
+            nkv,
+            hd,
+            k,
+            cr,
+            scale,
+            kv_dtype,
+        )
+    }
+
+    /// [`Self::q4x_qsa_attn_pair_paged`] over rows `[row0, row0 + rows)` of
+    /// the walk's planes (q / out / positions / slots / the selection): a row
+    /// is its own CTAs, so its output is the same bits in either launch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4x_qsa_attn_pair_paged_at(
+        &self,
+        q: &CudaSlice<f32>,
+        pool_k: &CudaSlice<u8>,
+        pool_v: &CudaSlice<u8>,
+        pos: &CudaSlice<u32>,
+        slots: &CudaSlice<u32>,
+        block_tables: &CudaSlice<u32>,
+        blocks_per_slot: usize,
+        sel: &CudaSlice<u32>,
+        cnt: &CudaSlice<u32>,
+        out: &mut CudaSlice<f32>,
+        (row0, rows): (usize, usize),
+        nh: usize,
+        nkv: usize,
+        hd: usize,
+        k: usize,
+        cr: usize,
+        scale: f32,
+        kv_dtype: KvDtype,
+    ) -> Result<bool, GpuError> {
         let Some(f) = self.kernels.q4x_qsa_attn_pair_paged else {
             return Ok(false);
         };
-        if out.len() < rows * nh * hd || q.len() < rows * nh * hd {
+        let end = row0 + rows;
+        if out.len() < end * nh * hd
+            || q.len() < end * nh * hd
+            || pos.len() < end
+            || slots.len() < end
+            || cnt.len() < end
+            || sel.len() < end * k
+        {
             return Err(GpuError::Unsupported(format!(
                 "q4x_qsa_attn_pair_paged: {rows} rows of {nh} x {hd} overrun q ({}) or out ({})",
                 q.len(),
@@ -695,8 +856,18 @@ impl GpuExecutor {
         let (sp, _g7) = sel.device_ptr(&self.stream);
         let (np, _g8) = cnt.device_ptr(&self.stream);
         let (op, _g9) = out.device_ptr_mut(&self.stream);
-        // SAFETY: ABI contract (slot 1055); -1 (a shape it does not take) is
-        // Ok(false)
+        // the rows' own slices of the per-row planes
+        let (f4, u4) = (4u64, 4u64);
+        let qp = qp + (row0 * nh * hd) as u64 * f4;
+        let op = op + (row0 * nh * hd) as u64 * f4;
+        let (pp, lp, np) = (
+            pp + row0 as u64 * u4,
+            lp + row0 as u64 * u4,
+            np + row0 as u64 * u4,
+        );
+        let sp = sp + (row0 * k) as u64 * u4;
+        // SAFETY: ABI contract (slot 1055); the row range checked above; -1
+        // (a shape it does not take) is Ok(false)
         let rc = unsafe {
             f(
                 qp as *const _,

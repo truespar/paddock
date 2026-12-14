@@ -1527,7 +1527,19 @@ pub(super) const KERNELS: &[&str] = &[
     "vis_attention64_12",
     "vis_attention64_16",
     "qmlx_vis_mm",
+    "qmlx_vis_mmh_f",
+    "qmlx_vis_mmh_h",
+    "qmlx_vis_mmh_f_64x128",
+    #[cfg(test)]
+    "qmlx_vis_mmh_f_128x64",
+    #[cfg(test)]
+    "qmlx_vis_mmh_f_128x128",
+    #[cfg(test)]
+    "qmlx_vis_mmh_f_64x32",
+    #[cfg(test)]
+    "qmlx_vis_mmh_f_32x64",
     "qmlx_vis_norm",
+    "qmlx_vis_norm_h",
     "qmlx_vis_patches",
     "qmlx_vis_patch_mm",
     "qmlx_vis_position",
@@ -1535,6 +1547,10 @@ pub(super) const KERNELS: &[&str] = &[
     "qmlx_vis_qkv_16",
     "qmlx_vis_attention_12",
     "qmlx_vis_attention_16",
+    "qmlx_vis_qkv72",
+    "qmlx_vis_attention72",
+    #[cfg(test)]
+    "qmlx_vis_attention72_mpp",
     #[cfg(test)]
     "qmlx_vis_attention_candidate_12",
     #[cfg(test)]

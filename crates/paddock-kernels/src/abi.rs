@@ -10524,9 +10524,68 @@ pub struct KernelTableV1 {
     /// once, then walks its own `run_len[r]` rows held; 0 rows = the commit
     /// alone. Same declines as slot 1080; a zero-run call is a probe.
     pub gated_delta_recurrent_runs_slots_hold_carry: Option<GatedDeltaRunsSlotsCarryFn>,
+    /// Slot 1088: `pd_q4x_qsa_logits_gmax_paged` - slot 694 (q, cache, pos,
+    /// slots, block_tables, blocks_per_slot, scores, gmax, row0, rows, heads,
+    /// hd, cap, cr, k, stream) on the streaming scorer at any row count, also
+    /// writing each row's group maxima: gmax[br * ceil(cap/16) + g] = the
+    /// largest order-preserving key among blocks [16g, 16g + 16) below the
+    /// row's nb. -1 for a shape it does not take (4 x 128, cr 4, cap % 4).
+    pub q4x_qsa_logits_gmax_paged: Option<Q4xQsaLogitsGmaxPagedFn>,
+    /// Slot 1089: `pd_q4x_qsa_topk_gmax` - slot 665 (scores, gmax, pos, sel,
+    /// cnt, row0, rows, cap, cr, k, stream) reading a row's scores once,
+    /// bounded by slot 1088's group maxima; the same blocks, the same order.
+    pub q4x_qsa_topk_gmax: Option<Q4xQsaTopkGmaxFn>,
+    /// Slot 1090: `pd_matvec_f32_kwin` - [`Self::matvec_f32_batch`]'s
+    /// arguments (w, x, out, in_dim, out_dim, batch, stream) in ONE f32
+    /// association at every row count: K in 256-wide windows, each an
+    /// ascending FMA chain from zero, the window sums added in ascending
+    /// order - so a row's bits do not depend on the rows beside it (a packed
+    /// prompt walk reads it). -1 unless out_dim % 32 == 0 and in_dim % 256 == 0.
+    pub matvec_f32_kwin: Option<MatvecF32BatchFn>,
+    /// Slot 1091: `pd_bf16_gemm_mma_inv` - [`Self::bf16_gemm_mma`]'s
+    /// arguments in ONE association at every row count: the unsplit tiles
+    /// only (no K-split), one row admitted to them - a row's bits do not
+    /// depend on the rows beside it (a packed prompt walk's bf16 planes).
+    /// -2 = declined (in_dim % 16).
+    pub bf16_gemm_mma_inv: Option<Bf16GemmF32Fn>,
 }
 
 type CVoid = core::ffi::c_void;
+
+/// See [`KernelTableV1::q4x_qsa_logits_gmax_paged`] (slot 1088).
+pub type Q4xQsaLogitsGmaxPagedFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    u32,
+    *mut CVoid,
+    *mut CVoid,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::q4x_qsa_topk_gmax`] (slot 1089).
+pub type Q4xQsaTopkGmaxFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    *mut CVoid,
+) -> KernelStatus;
 
 /// See [`KernelTableV1::gated_delta_recurrent_runs_slots_hold_carry`] (slot 1087).
 pub type GatedDeltaRunsSlotsCarryFn = unsafe extern "C" fn(
@@ -15273,7 +15332,7 @@ pub type AddRmsnormQ8XnFn = unsafe extern "C" fn(
 /// the copy to the smaller of declared and expected, so an old pack against a
 /// new engine (or the reverse) reads missing entries as None rather than a
 /// shifted slot.
-pub const KERNEL_TABLE_SLOTS: usize = 1073;
+pub const KERNEL_TABLE_SLOTS: usize = 1077;
 
 const _: () = assert!(
     core::mem::size_of::<KernelTableV1>() == 8 + KERNEL_TABLE_SLOTS * 8,

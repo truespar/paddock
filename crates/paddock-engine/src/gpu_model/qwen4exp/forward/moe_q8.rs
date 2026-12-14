@@ -116,6 +116,10 @@ pub(super) fn q8_moe_routed(
     n: usize,
     wide: Option<&mut Q8Wide>,
     row_exact: bool,
+    // a batch-invariant prompt walk (`DenseStage::inv`): the mmq-tile pair
+    // at every width, so a row's arithmetic is the same whatever walks
+    // beside it (its blocks only group rows)
+    inv: bool,
     tail16: bool,
     // `d_hcq` already holds `d_bi`'s mmq rows (bi_q.rs): the pair reads them
     bi_q: bool,
@@ -123,9 +127,8 @@ pub(super) fn q8_moe_routed(
     let (h, k, ff) = (c.hidden, c.n_active, c.moe_ff);
     let sorted = n > q8_sorted_min_rows() && !row_exact;
     // the mmq-tile pair takes the sorted arm once its 128-row blocks fill
-    let pm = sorted
+    let pm = (inv || sorted && n * k >= c.n_expert * pm_fill())
         && wide.as_deref().is_some_and(|wd| wd.yq.is_some())
-        && n * k >= c.n_expert * pm_fill()
         && !pm_pinned_off();
     if !pm {
         e.quantize_q8(&sc.d_bi, &mut sc.d_xq, &mut sc.d_xs, n * h)?;

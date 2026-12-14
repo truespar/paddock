@@ -5,6 +5,46 @@
 
 use super::*;
 
+/// Which attention a walk takes. `Auto` is the serving rule: QSA sparse
+/// attention once any row of the walk sees more than `QSA_DENSE_EXACT` tokens.
+/// Below that the selection is every block, dense is the same answer, and the
+/// dense kernels are the faster way to it (DeepSeek's production rule for its
+/// own indexer). `Dense` and `Sparse` pin one path: gate instruments (the
+/// sparse path against the dense one where both must agree) and the A/B.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QsaMode {
+    Auto,
+    Dense,
+    Sparse,
+}
+
+/// The serving mode, or a pinned one for A/B legs: `PADDOCK_Q38FN_QSA=dense`
+/// or `=sparse` (a development switch; `QsaMode::Auto` otherwise).
+pub(super) fn qsa_mode_env() -> QsaMode {
+    match paddock_models::dev_var!("PADDOCK_Q38FN_QSA")
+        .ok()
+        .as_deref()
+    {
+        Some("dense") => QsaMode::Dense,
+        Some("sparse") => QsaMode::Sparse,
+        _ => QsaMode::Auto,
+    }
+}
+
+/// Bytes of the per-walk QSA score scratch: rows are scored and selected in
+/// batches of as many as fit, so the plane stays this size at any context
+/// (65536 blocks x 256 rows at 262K) - but never fewer than
+/// `QSA_SCORE_MIN_ROWS` rows.
+pub(super) const QSA_SCORE_BYTES: usize = 64 << 20;
+
+/// Rows a QSA score batch holds at least. Every batch re-reads the slot's
+/// whole compressed key cache, so at a 1M context's 64-row batches a deep
+/// walk's scores were bound on that DRAM stream: 736K deep, 4096 rows, a
+/// layer's scores + select 61.1 ms at 64-row batches against 50.2 at 256
+/// (GB10, 2026-12-11; 512K 38.0 / 35.2, 128K the same). The plane grows only
+/// where 64 MB holds fewer: 256 MB at 1M, unchanged at 262K and below.
+pub(super) const QSA_SCORE_MIN_ROWS: usize = 256;
+
 /// QSA attention for this walk's `n` rows, into `d_attn` (where the dense
 /// kernels write): every row's blocks scored against the layer's compressed
 /// keys and the top k selected, in batches of `qsa_rb` rows (the score plane
@@ -31,15 +71,59 @@ pub(super) fn qsa_attend(
     // a row-exact walk (the speculative verify): every row at the split count
     // a one-row decode tick takes
     row_exact: bool,
+    // a batch-invariant prompt walk (`DenseStage::inv`): the rows from
+    // `first` on attend here (the ones before it see too few tokens for QSA
+    // and take the dense kernel), always on the pair kernel - its rows are
+    // their own CTAs at any walk width, where the split arm's split count
+    // came from the width
+    inv: Option<usize>,
 ) -> Result<(), GpuModelError> {
     let (ih, ihd) = (c.idx_heads, c.idx_head_dim);
     let (nh, nkv, hd) = (c.n_heads, c.n_kv_heads, c.head_dim);
     let cap = max_ctx.div_ceil(QSA_BLOCK);
     let k = c.idx_budget / c.idx_compress;
     let (score_route, attn_route) = qsa_routes(e, c);
-    let mut row0 = 0;
+    // the one-read selection: the scorer writes each row's group maxima and
+    // the select reads the scores once (slots 1088-1089) - prefill batches
+    // on tensor cores; the same blocks as the pair below
+    let gmax = gmax_on(e) && matches!(score_route, QsaRoute::Mma) && cap.is_multiple_of(4);
+    let first = inv.unwrap_or(0).min(n);
+    let mut row0 = first;
     while row0 < n {
         let rows = sc.qsa_rb.min(n - row0);
+        if gmax && rows >= QSA_GMAX_MIN_ROWS {
+            e.q4x_qsa_logits_gmax_paged(
+                &sc.d_idx_q,
+                cache,
+                &sc.d_pos,
+                &sc.d_slots,
+                tab,
+                bps,
+                &mut sc.d_qsa_scores,
+                &mut sc.d_qsa_gmax,
+                row0,
+                rows,
+                ih,
+                ihd,
+                cap,
+                QSA_BLOCK,
+                k,
+            )?;
+            e.q4x_qsa_topk_gmax(
+                &sc.d_qsa_scores,
+                &sc.d_qsa_gmax,
+                &sc.d_pos,
+                &mut sc.d_qsa_sel,
+                &mut sc.d_qsa_cnt,
+                row0,
+                rows,
+                cap,
+                QSA_BLOCK,
+                k,
+            )?;
+            row0 += rows;
+            continue;
+        }
         e.q4x_qsa_logits_paged(
             score_route,
             &sc.d_idx_q,
@@ -76,6 +160,33 @@ pub(super) fn qsa_attend(
     // row-exact walk gives every row the count a one-row tick takes: at 4
     // rows (12 splits against 16) the first layer's output moved in the 7th
     // digit and a later near-tie turned it into a 2.9 logit gap.
+    if inv.is_some()
+        && !kv4
+        && !pair_pinned_off()
+        && (first == n
+            || e.q4x_qsa_attn_pair_paged_at(
+                &sc.d_qn,
+                kc,
+                vc,
+                &sc.d_pos,
+                &sc.d_slots,
+                tab,
+                bps,
+                &sc.d_qsa_sel,
+                &sc.d_qsa_cnt,
+                &mut sc.d_attn,
+                (first, n - first),
+                nh,
+                nkv,
+                hd,
+                k,
+                QSA_BLOCK,
+                scale,
+                KV(),
+            )?)
+    {
+        return Ok(());
+    }
     let ctas = if row_exact { nkv } else { n * nkv };
     let fill = 2 * e.sm_count().max(1);
     // prefill widths: row pairs over the union of their selections, the
@@ -175,6 +286,20 @@ pub(super) fn qsa_attend(
         splits,
     )?;
     Ok(())
+}
+
+/// Rows from which a score batch takes the one-read selection: the
+/// streaming scorer's own floor (narrower batches - decode ticks, verify
+/// rounds - keep the one-tile scorer and its select).
+const QSA_GMAX_MIN_ROWS: usize = 64;
+
+/// The one-read selection is in the pack and not pinned off: dev switch
+/// `PADDOCK_Q4X_QSA_NO_GMAX=1` takes the scorer + two-read select pair (A/B;
+/// the same blocks either way).
+fn gmax_on(e: &GpuExecutor) -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    e.has_qsa_gmax()
+        && !*OFF.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_Q4X_QSA_NO_GMAX").is_some())
 }
 
 /// The sparse path's kernels: tensor cores wherever the pack has them and

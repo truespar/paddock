@@ -77,7 +77,7 @@ fn staged_segment_walk_is_the_direct_walk() {
             ]
         })
         .collect();
-    let state0 = det(SLOTS * ST, 35, 0.02);
+    let state0 = common::state_plane(&det(SLOTS * ST, 35, 0.02));
     let (dq, dk, dv, dgp) = (
         e.to_device(&q).unwrap(),
         e.to_device(&k).unwrap(),

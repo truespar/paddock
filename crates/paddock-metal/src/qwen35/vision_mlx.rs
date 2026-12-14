@@ -1,5 +1,6 @@
-//! Sanitized MLX-VLM tower storage shared by Bonsai and small Qwen OCR.
+//! Sanitized MLX-VLM tower storage shared by Bonsai, small Qwen OCR and Qwen4.
 //! Preserve matrix dtypes; expand only norms/biases and transpose patch axes.
+use super::geometry::TowerGeometry;
 use super::*;
 use paddock_models::safetensors::{ShardedSafetensors, StDtype};
 
@@ -97,6 +98,96 @@ pub(super) fn vision_budget(path: &Path) -> Result<(u64, u64)> {
     Ok((min, max))
 }
 
+/// Qwen4's patch matrix is stored flat, [width, 1536] over (C, T, H, W) -
+/// oMLX reshapes it to MLX's Conv3d layout before loading. Permute each
+/// output row to the (T, H, W, C) order qmlx_vis_patch_mm walks.
+pub(super) fn qwen4_patch_weight(
+    device: &MetalDevice,
+    source: &ShardedSafetensors,
+    width: usize,
+) -> Result<Weight> {
+    let data = bytes(
+        source,
+        "model.vision_tower.patch_embed.proj.weight",
+        StDtype::Bf16,
+        &[width, 1536],
+    )?;
+    if data
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .any(|&b| !half::bf16::from_bits(u16::from_le_bytes(b)).is_finite())
+    {
+        return Err(error("non-finite Qwen4 patch weight"));
+    }
+    let buffer = device.upload_with(width * 1536 * 2, |out| {
+        for row in 0..width {
+            for (i, at) in qwen4_patch_order().enumerate() {
+                let src = (row * 1536 + at) * 2;
+                let dst = (row * 1536 + i) * 2;
+                out[dst..dst + 2].copy_from_slice(&data[src..src + 2]);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(Weight {
+        buffer,
+        ty: 30,
+        k: 1536,
+        n: width,
+    })
+}
+
+/// Source index (C, T, H, W) of each (T, H, W, C) patch column.
+fn qwen4_patch_order() -> impl Iterator<Item = usize> {
+    (0..1536).map(|i| {
+        let (t, y, x, c) = (i / 768, i / 48 % 16, i / 3 % 16, i % 3);
+        ((c * 2 + t) * 16 + y) * 16 + x
+    })
+}
+
+/// The tower Qwen4's decoder was trained with, and nothing else: the config
+/// must name this geometry exactly (a matching width is not permission to
+/// run another ViT), the projector must land in the decoder's width, and the
+/// image processor must be the Qwen2-VL one MLX-VLM reproduces.
+pub(super) fn validate_qwen4_tower(path: &Path, g: TowerGeometry, decoder: usize) -> Result<()> {
+    let path = path.join("config.json");
+    if std::fs::metadata(&path)
+        .map_err(|e| error(e.to_string()))?
+        .len()
+        > 1 << 20
+    {
+        return Err(error("config exceeds 1 MiB"));
+    }
+    let c: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(path).map_err(|e| error(e.to_string()))?)
+            .map_err(|e| error(e.to_string()))?;
+    let v = &c["vision_config"];
+    for (key, value) in [
+        ("model_type", serde_json::json!("qwen4_moe_vision")),
+        ("depth", serde_json::json!(g.layers)),
+        ("hidden_size", serde_json::json!(g.width)),
+        ("intermediate_size", serde_json::json!(g.ff)),
+        ("num_heads", serde_json::json!(g.heads)),
+        ("out_hidden_size", serde_json::json!(decoder)),
+        ("hidden_act", serde_json::json!("gelu_pytorch_tanh")),
+        ("in_channels", serde_json::json!(3)),
+        ("patch_size", serde_json::json!(16)),
+        ("temporal_patch_size", serde_json::json!(2)),
+        ("spatial_merge_size", serde_json::json!(2)),
+        ("num_position_embeddings", serde_json::json!(2304)),
+        ("deepstack_visual_indexes", serde_json::json!([])),
+    ] {
+        if v[key] != value {
+            return Err(error(format!("unsupported Qwen4 vision_config {key}")));
+        }
+    }
+    if c["image_token_id"] != serde_json::json!(248056) {
+        return Err(error("unsupported Qwen4 image token"));
+    }
+    Ok(())
+}
+
 pub(super) fn vision_weight(
     device: &MetalDevice,
     source: &ShardedSafetensors,
@@ -142,7 +233,21 @@ pub(super) fn vision_weight_typed(
     half: bool,
     dtype: StDtype,
 ) -> Result<Weight> {
-    let hf = match name {
+    vision_weight_in(device, source, "", name, dims, half, dtype)
+}
+
+/// `vision_weight_typed` for a tower stored under `prefix` (Qwen4's MLX
+/// checkpoint keeps it at `model.vision_tower.*`).
+pub(super) fn vision_weight_in(
+    device: &MetalDevice,
+    source: &ShardedSafetensors,
+    prefix: &str,
+    name: &str,
+    dims: &[usize],
+    half: bool,
+    dtype: StDtype,
+) -> Result<Weight> {
+    let hf: String = match name {
         "v.patch_embd.weight" | "v.patch_embd.weight.1" => {
             "vision_tower.patch_embed.proj.weight".into()
         }
@@ -162,6 +267,7 @@ pub(super) fn vision_weight_typed(
             .replace("ffn_up.", "mlp.linear_fc1.")
             .replace("ffn_down.", "mlp.linear_fc2."),
     };
+    let hf = format!("{prefix}{hf}");
     let patch = name == "v.patch_embd.weight" || name == "v.patch_embd.weight.1";
     let shape = if patch {
         vec![dims[3], 2, 16, 16, 3]
@@ -221,6 +327,20 @@ pub(super) fn vision_weight_typed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn qwen4_patch_columns_follow_the_conv3d_reshape() {
+        let order = qwen4_patch_order().collect::<Vec<_>>();
+        // (t, y, x, c) column -> the flat (c, t, y, x) source
+        assert_eq!(order[0], 0);
+        assert_eq!(order[1], 512, "c=1 at t=0,y=0,x=0");
+        assert_eq!(order[2], 1024, "c=2");
+        assert_eq!(order[3], 1, "x=1, c=0");
+        assert_eq!(order[48], 16, "y=1");
+        assert_eq!(order[768], 256, "t=1");
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert!(sorted.iter().copied().eq(0..1536), "a permutation");
+    }
     #[test]
     fn processor_contract_rejects_conflicting_normalization_and_pixel_budgets() {
         let p = serde_json::json!({"do_convert_rgb":true,"do_normalize":true,"do_rescale":true,

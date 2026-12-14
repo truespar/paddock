@@ -664,7 +664,7 @@ fn runs_slots_walk_matches_per_row_slots_gn() {
     let beta: Vec<f32> = det(rows * h, 25).iter().map(|x| x + 0.5).collect();
     let z = det(rows * hd, 26);
     let w: Vec<f32> = det(d, 27).iter().map(|x| 1.0 + x).collect();
-    let states0 = det(n_slots * h * d * d, 28);
+    let states0 = common::state_plane(&det(n_slots * h * d * d, 28));
 
     let dq = exec.to_device(&q).expect("q");
     let dk = exec.to_device(&k).expect("k");

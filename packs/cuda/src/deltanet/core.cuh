@@ -191,6 +191,46 @@ static const PackInfo PD_INFO = {
     { 0, 25, 0 },
 };
 
+template <typename T> struct pd_is_half { static constexpr bool v = false; };
+template <> struct pd_is_half<__half> { static constexpr bool v = true; };
+template <typename T> struct pd_is_f32_state { static constexpr bool v = false; };
+template <> struct pd_is_f32_state<float> { static constexpr bool v = true; };
+
+// A state value as its class stores it - what a store and a load give back
+// (the identity for f32).
+template <typename ST>
+__device__ __forceinline__ float pd_dns_rt(float x) {
+    ST t;
+    pd_dns_st(&t, x);
+    return pd_dns_ld(&t);
+}
+
+// The f16 state class's one row of the delta rule over a thread's state
+// column. The decode ticks (slots 42 / 69 / 564) and the verify's store form
+// and held twins (slots 599 / 1080 / 1087) all run it, so they agree bit for
+// bit by construction: every rounding is pinned (the compiler contracts the
+// plain expressions differently from kernel to kernel), and the column is
+// left on f16 values - what a store and the next row's load give, so a held
+// row computes what the store form computes. `col` holds the state as
+// loaded; returns the row's output (before the state rounds).
+template <uint32_t D>
+__device__ __forceinline__ float pd_dn_row_f16(float (&col)[D], const float* __restrict__ k_sh,
+                                               const float* __restrict__ q_sh, float g_t,
+                                               float beta_t, float vj) {
+    float u = 0.0f;
+#pragma unroll
+    for (uint32_t i = 0; i < D; ++i) u = __fmaf_rn(__fmul_rn(g_t, col[i]), k_sh[i], u);
+    const float delta = __fmul_rn(beta_t, __fsub_rn(vj, u));
+    float o = 0.0f;
+#pragma unroll
+    for (uint32_t i = 0; i < D; ++i) {
+        col[i] = __fmaf_rn(delta, k_sh[i], __fmul_rn(g_t, col[i]));
+        o = __fmaf_rn(col[i], q_sh[i], o);
+        col[i] = __half2float(__float2half_rn(col[i]));
+    }
+    return o;
+}
+
 // ---------------------------------------------------------------------------
 // Qwen3.5 Gated DeltaNet (linear attention) - sequential recurrence.
 //
@@ -281,11 +321,11 @@ static inline bool pd_dn_rec_generic_env() {
 // re-stream the whole column four extra times: measured 15.27 us against the
 // ~6 us this shape should cost, and against a rival's 5.48 us for the same
 // work. Registers make the pass state-read + state-write and nothing else.
-template <uint32_t D>
+template <uint32_t D, typename ST = float>
 __global__ __launch_bounds__(D) void pd_gated_delta_recurrent_kernel_t(
         const float* __restrict__ q, const float* __restrict__ k,
         const float* __restrict__ v, const float* __restrict__ g,
-        const float* __restrict__ beta, float* __restrict__ state,
+        const float* __restrict__ beta, ST* __restrict__ state,
         float* __restrict__ out, uint32_t n_tokens, uint32_t n_heads) {
     const uint32_t h = blockIdx.x;
     const uint32_t j = threadIdx.x;
@@ -298,9 +338,9 @@ __global__ __launch_bounds__(D) void pd_gated_delta_recurrent_kernel_t(
     const float scale = rsqrtf((float)D);
 
     float col[D];
-    float* s_head = state + (size_t)h * D * D;
+    ST* s_head = state + (size_t)h * D * D;
     #pragma unroll
-    for (uint32_t i = 0; i < D; ++i) col[i] = s_head[(size_t)i * D + j];
+    for (uint32_t i = 0; i < D; ++i) col[i] = pd_dns_ld(s_head + (size_t)i * D + j);
 
     for (uint32_t t = 0; t < n_tokens; ++t) {
         const size_t base = ((size_t)t * n_heads + h) * (size_t)D;
@@ -324,19 +364,24 @@ __global__ __launch_bounds__(D) void pd_gated_delta_recurrent_kernel_t(
         const float g_t = expf(g[(size_t)t * n_heads + h]);
         const float beta_t = beta[(size_t)t * n_heads + h];
 
-        float u = 0.0f;
-        #pragma unroll
-        for (uint32_t i = 0; i < D; ++i) { col[i] *= g_t; u += col[i] * k_sh[i]; }
-        const float delta = beta_t * (vj - u);
-        float o = 0.0f;
-        #pragma unroll
-        for (uint32_t i = 0; i < D; ++i) { col[i] += k_sh[i] * delta; o += col[i] * q_sh[i]; }
+        float o;
+        if constexpr (pd_is_half<ST>::v) {
+            o = pd_dn_row_f16<D>(col, k_sh, q_sh, g_t, beta_t, vj);   // the f16 class
+        } else {
+            float u = 0.0f;
+            #pragma unroll
+            for (uint32_t i = 0; i < D; ++i) { col[i] *= g_t; u += col[i] * k_sh[i]; }
+            const float delta = beta_t * (vj - u);
+            o = 0.0f;
+            #pragma unroll
+            for (uint32_t i = 0; i < D; ++i) { col[i] += k_sh[i] * delta; o += col[i] * q_sh[i]; }
+        }
         out[base + j] = o;
         __syncthreads();
     }
 
     #pragma unroll
-    for (uint32_t i = 0; i < D; ++i) s_head[(size_t)i * D + j] = col[i];
+    for (uint32_t i = 0; i < D; ++i) pd_dns_st(s_head + (size_t)i * D + j, col[i]);
 }
 
 // Single-sequence walk, P-SPLIT + PRE-NORMED (slot 596's kernel). Three
@@ -364,11 +409,11 @@ __global__ __launch_bounds__(D) void pd_gated_delta_recurrent_kernel_t(
 // re-associates is the two dots - a P-lane butterfly where one thread summed
 // D terms - which is the wave-prefill class this lane already carries; the
 // decode entries below keep the unsplit order.
-template <uint32_t D, uint32_t P>
+template <uint32_t D, uint32_t P, typename ST = float>
 __global__ __launch_bounds__(128) void pd_gated_delta_recurrent_pn_kernel_t(
         const float* __restrict__ q, const float* __restrict__ k,
         const float* __restrict__ v, const float* __restrict__ g,
-        const float* __restrict__ beta, float* __restrict__ state,
+        const float* __restrict__ beta, ST* __restrict__ state,
         float* __restrict__ out, const float* __restrict__ rn,
         uint32_t n_tokens, uint32_t n_heads) {
     constexpr uint32_t C = 128u / P;      // state columns a block owns
@@ -384,9 +429,9 @@ __global__ __launch_bounds__(128) void pd_gated_delta_recurrent_pn_kernel_t(
     const float scale = rsqrtf((float)D);
 
     float col[R];
-    float* s_head = state + (size_t)h * D * D;
+    ST* s_head = state + (size_t)h * D * D;
     #pragma unroll
-    for (uint32_t ii = 0; ii < R; ++ii) col[ii] = s_head[(size_t)(i0 + ii) * D + j];
+    for (uint32_t ii = 0; ii < R; ++ii) col[ii] = pd_dns_ld(s_head + (size_t)(i0 + ii) * D + j);
 
     for (uint32_t t = 0; t < n_tokens; ++t) {
         const size_t base = ((size_t)t * n_heads + h) * (size_t)D;
@@ -437,7 +482,7 @@ __global__ __launch_bounds__(128) void pd_gated_delta_recurrent_pn_kernel_t(
     }
 
     #pragma unroll
-    for (uint32_t ii = 0; ii < R; ++ii) s_head[(size_t)(i0 + ii) * D + j] = col[ii];
+    for (uint32_t ii = 0; ii < R; ++ii) pd_dns_st(s_head + (size_t)(i0 + ii) * D + j, col[ii]);
 }
 
 // PRE-NORM pass (slot 541 companion): the walk's two per-token tree
@@ -490,11 +535,11 @@ __global__ __launch_bounds__(D) void pd_gdn_qk_rnorm_kernel(
 // The reduction across those lanes is a reassociation of the dot the unsplit
 // walk did in one thread - the wave prefill's own class, and the decode
 // entries below keep the unsplit order.
-template <uint32_t D, uint32_t P>
+template <uint32_t D, uint32_t P, typename ST = float>
 __global__ __launch_bounds__(128) void pd_gated_delta_recurrent_runs_pn_kernel_t(
         const float* __restrict__ q, const float* __restrict__ k,
         const float* __restrict__ v, const float* __restrict__ g,
-        const float* __restrict__ beta, float* __restrict__ state,
+        const float* __restrict__ beta, ST* __restrict__ state,
         float* __restrict__ out, const unsigned int* __restrict__ run_off,
         const unsigned int* __restrict__ run_len,
         const unsigned int* __restrict__ run_slot,
@@ -522,10 +567,10 @@ __global__ __launch_bounds__(128) void pd_gated_delta_recurrent_runs_pn_kernel_t
     const float scale = rsqrtf((float)D);
 
     float col[R];
-    float* s_head = state
+    ST* s_head = state
         + ((size_t)run_slot[r_run] * (size_t)n_heads + (size_t)h) * (size_t)D * (size_t)D;
     #pragma unroll
-    for (uint32_t ii = 0; ii < R; ++ii) col[ii] = s_head[(size_t)(i0 + ii) * D + j];
+    for (uint32_t ii = 0; ii < R; ++ii) col[ii] = pd_dns_ld(s_head + (size_t)(i0 + ii) * D + j);
 
     for (uint32_t t = 0; t < len; ++t) {
         const size_t base = ((size_t)(off + t) * n_heads + h) * (size_t)D;
@@ -578,7 +623,7 @@ __global__ __launch_bounds__(128) void pd_gated_delta_recurrent_runs_pn_kernel_t
     }
 
     #pragma unroll
-    for (uint32_t ii = 0; ii < R; ++ii) s_head[(size_t)(i0 + ii) * D + j] = col[ii];
+    for (uint32_t ii = 0; ii < R; ++ii) pd_dns_st(s_head + (size_t)(i0 + ii) * D + j, col[ii]);
 }
 
 // Runs twin (slot 534): `n_runs` INDEPENDENT sequences in one launch, each
@@ -591,11 +636,11 @@ __global__ __launch_bounds__(128) void pd_gated_delta_recurrent_runs_pn_kernel_t
 // times over; batching the runs fills the die instead, and the arithmetic per
 // run is byte-identical because each block still walks its own sequence in
 // order.
-template <uint32_t D>
+template <uint32_t D, typename ST = float>
 __global__ __launch_bounds__(D) void pd_gated_delta_recurrent_runs_kernel_t(
         const float* __restrict__ q, const float* __restrict__ k,
         const float* __restrict__ v, const float* __restrict__ g,
-        const float* __restrict__ beta, float* __restrict__ state,
+        const float* __restrict__ beta, ST* __restrict__ state,
         float* __restrict__ out, const unsigned int* __restrict__ run_off,
         const unsigned int* __restrict__ run_len,
         const unsigned int* __restrict__ run_slot, uint32_t n_heads) {
@@ -614,10 +659,10 @@ __global__ __launch_bounds__(D) void pd_gated_delta_recurrent_runs_kernel_t(
     const float scale = rsqrtf((float)D);
 
     float col[D];
-    float* s_head = state
+    ST* s_head = state
         + ((size_t)run_slot[r] * (size_t)n_heads + (size_t)h) * (size_t)D * (size_t)D;
     #pragma unroll
-    for (uint32_t i = 0; i < D; ++i) col[i] = s_head[(size_t)i * D + j];
+    for (uint32_t i = 0; i < D; ++i) col[i] = pd_dns_ld(s_head + (size_t)i * D + j);
 
     // Software pipeline: token t+1's five loads issue before token t's
     // compute, so the serial walk pays one global latency at the top instead
@@ -668,7 +713,7 @@ __global__ __launch_bounds__(D) void pd_gated_delta_recurrent_runs_kernel_t(
     }
 
     #pragma unroll
-    for (uint32_t i = 0; i < D; ++i) s_head[(size_t)i * D + j] = col[i];
+    for (uint32_t i = 0; i < D; ++i) pd_dns_st(s_head + (size_t)i * D + j, col[i]);
 }
 
 PD_EXPORT
@@ -678,23 +723,32 @@ int pd_gated_delta_recurrent_runs(const void* q, const void* k, const void* v,
                                   const void* run_len, const void* run_slot,
                                   uint32_t n_runs, uint32_t n_heads,
                                   uint32_t head_dim, void* stream) {
+    // f32 or f16 state: the walk runs in f32 registers and the class only
+    // sets the load and the store (a prompt span, not the decode row)
+    const int cls = pd_dns_state_class();
+    if (cls != 0 && cls != 2) return cudaErrorInvalidValue;
     if (n_runs == 0 || n_heads == 0 || head_dim == 0) return 0;
     if (head_dim > PD_DN_MAX_D) return cudaErrorInvalidValue;
     const size_t shmem = ((size_t)2 * head_dim + 2) * sizeof(float);
     const dim3 grid(n_heads, n_runs);
-#define PD_DN_RUNS_T(DD)                                                      \
+#define PD_DN_RUNS_T(DD, SS)                                                  \
     do {                                                                      \
-        pd_gated_delta_recurrent_runs_kernel_t<DD>                            \
+        pd_gated_delta_recurrent_runs_kernel_t<DD, SS>                        \
             <<<grid, (DD), shmem, (cudaStream_t)stream>>>(                    \
                 (const float*)q, (const float*)k, (const float*)v,            \
-                (const float*)g, (const float*)beta, (float*)state,           \
+                (const float*)g, (const float*)beta, (SS*)state,              \
                 (float*)out, (const unsigned int*)run_off,                    \
                 (const unsigned int*)run_len, (const unsigned int*)run_slot,  \
                 n_heads);                                                     \
         return pd_launch_status();                                            \
     } while (0)
-    if (head_dim == 128u) PD_DN_RUNS_T(128u);
-    if (head_dim == 64u) PD_DN_RUNS_T(64u);
+    if (cls == 2) {
+        if (head_dim == 128u) PD_DN_RUNS_T(128u, __half);
+        if (head_dim == 64u) PD_DN_RUNS_T(64u, __half);
+    } else {
+        if (head_dim == 128u) PD_DN_RUNS_T(128u, float);
+        if (head_dim == 64u) PD_DN_RUNS_T(64u, float);
+    }
 #undef PD_DN_RUNS_T
     // no runtime-D twin: the register-resident column is the whole point
     return cudaErrorInvalidValue;
@@ -711,6 +765,8 @@ int pd_gated_delta_recurrent_runs_pn(const void* q, const void* k, const void* v
                                      uint32_t n_runs, uint32_t n_tokens,
                                      uint32_t n_heads, uint32_t head_dim,
                                      void* rn, void* stream) {
+    const int cls = pd_dns_state_class();
+    if (cls != 0 && cls != 2) return cudaErrorInvalidValue;   // f32 or f16 state
     if (n_runs == 0 || n_heads == 0 || head_dim == 0) return 0;
     if (head_dim > PD_DN_MAX_D) return cudaErrorInvalidValue;
     const size_t shmem = ((size_t)2 * head_dim) * sizeof(float);
@@ -718,24 +774,29 @@ int pd_gated_delta_recurrent_runs_pn(const void* q, const void* k, const void* v
     // P is the row split (see the kernel note): the walk is register-bound,
     // so a head takes D/(128/P) blocks of 128 threads instead of one block of
     // D threads holding whole columns.
-#define PD_DN_RUNS_PN_T(DD, PP)                                               \
+#define PD_DN_RUNS_PN_T(DD, PP, SS)                                           \
     do {                                                                      \
         constexpr uint32_t C_ = 128u / (PP);                                  \
         const dim3 wgrid(n_heads * ((DD) / C_), n_runs);                      \
         pd_gdn_qk_rnorm_kernel<DD>                                            \
             <<<ngrid, (DD), shmem, (cudaStream_t)stream>>>(                   \
                 (const float*)q, (const float*)k, (float*)rn, n_heads);       \
-        pd_gated_delta_recurrent_runs_pn_kernel_t<DD, PP>                     \
+        pd_gated_delta_recurrent_runs_pn_kernel_t<DD, PP, SS>                 \
             <<<wgrid, 128u, shmem, (cudaStream_t)stream>>>(                   \
                 (const float*)q, (const float*)k, (const float*)v,            \
-                (const float*)g, (const float*)beta, (float*)state,           \
+                (const float*)g, (const float*)beta, (SS*)state,              \
                 (float*)out, (const unsigned int*)run_off,                    \
                 (const unsigned int*)run_len, (const unsigned int*)run_slot,  \
                 (const float*)rn, n_heads);                                   \
         return pd_launch_status();                                            \
     } while (0)
-    if (head_dim == 128u) PD_DN_RUNS_PN_T(128u, 4u);
-    if (head_dim == 64u) PD_DN_RUNS_PN_T(64u, 2u);
+    if (cls == 2) {
+        if (head_dim == 128u) PD_DN_RUNS_PN_T(128u, 4u, __half);
+        if (head_dim == 64u) PD_DN_RUNS_PN_T(64u, 2u, __half);
+    } else {
+        if (head_dim == 128u) PD_DN_RUNS_PN_T(128u, 4u, float);
+        if (head_dim == 64u) PD_DN_RUNS_PN_T(64u, 2u, float);
+    }
 #undef PD_DN_RUNS_PN_T
     return cudaErrorInvalidValue;
 }
@@ -744,12 +805,28 @@ PD_EXPORT
 int pd_gated_delta_recurrent(const void* q, const void* k, const void* v, const void* g,
                              const void* beta, void* state, void* out, uint32_t n_tokens,
                              uint32_t n_heads, uint32_t head_dim, void* stream) {
-    // the legacy sequential kernel has no narrow-state variant (no engine
-    // caller on the qwen35 serving paths) - fail loud rather than misread
-    if (pd_dns_nonf32_env()) return cudaErrorInvalidValue;
+    // f32, or the f16 class on the compile-time-D kernel (the pinned row the
+    // verify forms run); every other narrow class fails loud
+    const int cls = pd_dns_state_class();
+    if (cls != 0 && cls != 2) return cudaErrorInvalidValue;
     if (n_tokens == 0 || n_heads == 0 || head_dim == 0) return 0;
     if (head_dim > PD_DN_MAX_D) return cudaErrorInvalidValue;
     size_t shmem = ((size_t)2 * head_dim + 2) * sizeof(float);
+    if (cls == 2) {
+        if (head_dim == 128u)
+            pd_gated_delta_recurrent_kernel_t<128u, __half>
+                <<<n_heads, 128u, shmem, (cudaStream_t)stream>>>(
+                    (const float*)q, (const float*)k, (const float*)v, (const float*)g,
+                    (const float*)beta, (__half*)state, (float*)out, n_tokens, n_heads);
+        else if (head_dim == 64u)
+            pd_gated_delta_recurrent_kernel_t<64u, __half>
+                <<<n_heads, 64u, shmem, (cudaStream_t)stream>>>(
+                    (const float*)q, (const float*)k, (const float*)v, (const float*)g,
+                    (const float*)beta, (__half*)state, (float*)out, n_tokens, n_heads);
+        else
+            return cudaErrorInvalidValue;
+        return pd_launch_status();
+    }
 #define PD_DN_REC_T(DD)                                                       \
     do {                                                                      \
         pd_gated_delta_recurrent_kernel_t<DD>                                 \
@@ -780,11 +857,12 @@ int pd_gated_delta_recurrent_pn(const void* q, const void* k, const void* v,
                                 const void* g, const void* beta, void* state,
                                 void* out, uint32_t n_tokens, uint32_t n_heads,
                                 uint32_t head_dim, void* rn, void* stream) {
-    if (pd_dns_nonf32_env()) return cudaErrorInvalidValue;
+    const int cls = pd_dns_state_class();
+    if (cls != 0 && cls != 2) return cudaErrorInvalidValue;   // f32 or f16 state
     if (n_tokens == 0 || n_heads == 0 || head_dim == 0) return 0;
     if (head_dim > PD_DN_MAX_D) return cudaErrorInvalidValue;
     if (rn == nullptr) return cudaErrorInvalidValue;
-#define PD_DN_REC_PN_T(DD, PP)                                                \
+#define PD_DN_REC_PN_T(DD, PP, SS)                                            \
     do {                                                                      \
         constexpr uint32_t C_ = 128u / (PP);                                  \
         const dim3 ngrid_(n_tokens, n_heads);                                 \
@@ -792,15 +870,20 @@ int pd_gated_delta_recurrent_pn(const void* q, const void* k, const void* v,
             <<<ngrid_, (DD), (size_t)2 * (DD) * sizeof(float),                \
                (cudaStream_t)stream>>>(                                       \
                 (const float*)q, (const float*)k, (float*)rn, n_heads);       \
-        pd_gated_delta_recurrent_pn_kernel_t<DD, PP>                          \
+        pd_gated_delta_recurrent_pn_kernel_t<DD, PP, SS>                      \
             <<<n_heads * ((DD) / C_), 128u, 0u, (cudaStream_t)stream>>>(      \
                 (const float*)q, (const float*)k, (const float*)v,            \
-                (const float*)g, (const float*)beta, (float*)state,           \
+                (const float*)g, (const float*)beta, (SS*)state,              \
                 (float*)out, (const float*)rn, n_tokens, n_heads);            \
         return pd_launch_status();                                            \
     } while (0)
-    if (head_dim == 128u) PD_DN_REC_PN_T(128u, 16u);
-    if (head_dim == 64u) PD_DN_REC_PN_T(64u, 8u);
+    if (cls == 2) {
+        if (head_dim == 128u) PD_DN_REC_PN_T(128u, 16u, __half);
+        if (head_dim == 64u) PD_DN_REC_PN_T(64u, 8u, __half);
+    } else {
+        if (head_dim == 128u) PD_DN_REC_PN_T(128u, 16u, float);
+        if (head_dim == 64u) PD_DN_REC_PN_T(64u, 8u, float);
+    }
 #undef PD_DN_REC_PN_T
     return cudaErrorInvalidValue;
 }
@@ -883,11 +966,11 @@ __device__ __forceinline__ void pd_gdn_seg_sum2(float& a, float& b) {
 // so a run walks bit for bit as it would alone. CUTS: after local row
 // `cut_row[i]` (ascending, 0xFFFFFFFF = none, at most 3) the state as it
 // stands is also stored at `snap_at(i)` (the head's [D][D] there).
-template <bool CUTS, typename SnapAt>
+template <bool CUTS, typename ST, typename SnapAt>
 __device__ __forceinline__ void pd_gdn_seg_walk(
         const float* __restrict__ q, const float* __restrict__ k,
         const float* __restrict__ v, const float* __restrict__ gp,
-        float* __restrict__ s_head, float* __restrict__ out, size_t th0,
+        ST* __restrict__ s_head, float* __restrict__ out, size_t th0,
         uint32_t n_tokens, uint32_t n_heads, const uint32_t* cut_row, SnapAt snap_at) {
     constexpr uint32_t D = 128u;
     const uint32_t tid = threadIdx.x;
@@ -902,20 +985,39 @@ __device__ __forceinline__ void pd_gdn_seg_walk(
         #pragma unroll
         for (uint32_t m = 0; m < 4u; ++m) {
             const size_t rr = r0 + 32u * m;
-            hs[c][m] = make_float4(s_head[rr * D + c0 + c], s_head[(rr + 1u) * D + c0 + c],
-                                   s_head[(rr + 2u) * D + c0 + c], s_head[(rr + 3u) * D + c0 + c]);
+            hs[c][m] = make_float4(pd_dns_ld(s_head + rr * D + c0 + c),
+                                   pd_dns_ld(s_head + (rr + 1u) * D + c0 + c),
+                                   pd_dns_ld(s_head + (rr + 2u) * D + c0 + c),
+                                   pd_dns_ld(s_head + (rr + 3u) * D + c0 + c));
         }
     }
-    auto store = [&](float* dst) {
+    auto store = [&](ST* dst) {
         #pragma unroll
         for (uint32_t c = 0; c < 2u; ++c) {
             #pragma unroll
             for (uint32_t m = 0; m < 4u; ++m) {
                 const size_t rr = r0 + 32u * m;
-                dst[rr * D + c0 + c] = hs[c][m].x;
-                dst[(rr + 1u) * D + c0 + c] = hs[c][m].y;
-                dst[(rr + 2u) * D + c0 + c] = hs[c][m].z;
-                dst[(rr + 3u) * D + c0 + c] = hs[c][m].w;
+                pd_dns_st(dst + rr * D + c0 + c, hs[c][m].x);
+                pd_dns_st(dst + (rr + 1u) * D + c0 + c, hs[c][m].y);
+                pd_dns_st(dst + (rr + 2u) * D + c0 + c, hs[c][m].z);
+                pd_dns_st(dst + (rr + 3u) * D + c0 + c, hs[c][m].w);
+            }
+        }
+    };
+    // the state as its class stores it, carried on in registers. A narrow
+    // class does this at every page boundary of the span (every 16 rows from
+    // its first, which sits on one: a fresh prompt, a resume, the span after
+    // a cut or a full walk) and after each cut it files - so a walk split
+    // anywhere a span can end, or resumed from any checkpoint, carries the
+    // same state as the walk that ran through, bit for bit (a no-op for f32)
+    auto settle = [&]() {
+        #pragma unroll
+        for (uint32_t c = 0; c < 2u; ++c) {
+            #pragma unroll
+            for (uint32_t m = 0; m < 4u; ++m) {
+                float4& h = hs[c][m];
+                h = make_float4(pd_dns_rt<ST>(h.x), pd_dns_rt<ST>(h.y), pd_dns_rt<ST>(h.z),
+                                pd_dns_rt<ST>(h.w));
             }
         }
     };
@@ -974,9 +1076,11 @@ __device__ __forceinline__ void pd_gdn_seg_walk(
         base += (size_t)n_heads * D;
         if (CUTS && t + 1u == next) {
             store(snap_at(ci));
+            settle();
             ++ci;
             next = ci < 3u ? cut_row[ci] : 0xFFFFFFFFu;
         }
+        if (!pd_is_f32_state<ST>::v && ((t + 1u) & 15u) == 0u) settle();
     }
     store(s_head);
 }
@@ -1001,11 +1105,11 @@ __device__ __forceinline__ void pd_gdn_st_cp16(float* smem, const float* g, bool
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(s), "l"(g), "r"(ok ? 16u : 0u));
 }
 
-template <bool CUTS, typename SnapAt>
+template <bool CUTS, typename ST, typename SnapAt>
 __device__ __forceinline__ void pd_gdn_seg_walk_st(
         const float* __restrict__ q, const float* __restrict__ k,
         const float* __restrict__ v, const float* __restrict__ gp,
-        float* __restrict__ s_head, float* __restrict__ out, size_t th0,
+        ST* __restrict__ s_head, float* __restrict__ out, size_t th0,
         uint32_t n_tokens, uint32_t n_heads, const uint32_t* cut_row, SnapAt snap_at) {
     constexpr uint32_t D = 128u, NTH = 512u, TOK = PD_GDN_ST_TOK, CT = PD_GDN_ST_CT;
     extern __shared__ __align__(16) float pd_gdn_st_sh[];
@@ -1021,20 +1125,39 @@ __device__ __forceinline__ void pd_gdn_seg_walk_st(
         #pragma unroll
         for (uint32_t m = 0; m < 4u; ++m) {
             const size_t rr = r0 + 32u * m;
-            hs[c][m] = make_float4(s_head[rr * D + c0 + c], s_head[(rr + 1u) * D + c0 + c],
-                                   s_head[(rr + 2u) * D + c0 + c], s_head[(rr + 3u) * D + c0 + c]);
+            hs[c][m] = make_float4(pd_dns_ld(s_head + rr * D + c0 + c),
+                                   pd_dns_ld(s_head + (rr + 1u) * D + c0 + c),
+                                   pd_dns_ld(s_head + (rr + 2u) * D + c0 + c),
+                                   pd_dns_ld(s_head + (rr + 3u) * D + c0 + c));
         }
     }
-    auto store = [&](float* dst) {
+    auto store = [&](ST* dst) {
         #pragma unroll
         for (uint32_t c = 0; c < 2u; ++c) {
             #pragma unroll
             for (uint32_t m = 0; m < 4u; ++m) {
                 const size_t rr = r0 + 32u * m;
-                dst[rr * D + c0 + c] = hs[c][m].x;
-                dst[(rr + 1u) * D + c0 + c] = hs[c][m].y;
-                dst[(rr + 2u) * D + c0 + c] = hs[c][m].z;
-                dst[(rr + 3u) * D + c0 + c] = hs[c][m].w;
+                pd_dns_st(dst + rr * D + c0 + c, hs[c][m].x);
+                pd_dns_st(dst + (rr + 1u) * D + c0 + c, hs[c][m].y);
+                pd_dns_st(dst + (rr + 2u) * D + c0 + c, hs[c][m].z);
+                pd_dns_st(dst + (rr + 3u) * D + c0 + c, hs[c][m].w);
+            }
+        }
+    };
+    // the state as its class stores it, carried on in registers. A narrow
+    // class does this at every page boundary of the span (every 16 rows from
+    // its first, which sits on one: a fresh prompt, a resume, the span after
+    // a cut or a full walk) and after each cut it files - so a walk split
+    // anywhere a span can end, or resumed from any checkpoint, carries the
+    // same state as the walk that ran through, bit for bit (a no-op for f32)
+    auto settle = [&]() {
+        #pragma unroll
+        for (uint32_t c = 0; c < 2u; ++c) {
+            #pragma unroll
+            for (uint32_t m = 0; m < 4u; ++m) {
+                float4& h = hs[c][m];
+                h = make_float4(pd_dns_rt<ST>(h.x), pd_dns_rt<ST>(h.y), pd_dns_rt<ST>(h.z),
+                                pd_dns_rt<ST>(h.w));
             }
         }
     };
@@ -1126,9 +1249,11 @@ __device__ __forceinline__ void pd_gdn_seg_walk_st(
             base += (size_t)n_heads * D;
             if (CUTS && cc * CT + i + 1u == next) {
                 store(snap_at(ci));
+                settle();
                 ++ci;
                 next = ci < 3u ? cut_row[ci] : 0xFFFFFFFFu;
             }
+            if (!pd_is_f32_state<ST>::v && ((cc * CT + i + 1u) & 15u) == 0u) settle();
         }
     }
     asm volatile("cp.async.wait_group 0;");
@@ -1145,28 +1270,30 @@ static bool pd_gdn_seg_direct_env() {
     return e != nullptr && *e != '\0' && *e != '0';
 }
 
+template <typename ST>
 __global__ __launch_bounds__(512, 1) void pd_gated_delta_recurrent_seg_st_kernel(
         const float* __restrict__ q, const float* __restrict__ k,
         const float* __restrict__ v, const float* __restrict__ gp,
-        float* __restrict__ state, float* __restrict__ out,
+        ST* __restrict__ state, float* __restrict__ out,
         uint32_t n_tokens, uint32_t n_heads) {
     constexpr uint32_t D = 128u;
     const uint32_t h = blockIdx.x;
     if (h >= n_heads) return;
-    pd_gdn_seg_walk_st<false>(q, k, v, gp, state + (size_t)h * D * D, out, h, n_tokens, n_heads,
-                              nullptr, [](uint32_t) { return (float*)nullptr; });
+    pd_gdn_seg_walk_st<false, ST>(q, k, v, gp, state + (size_t)h * D * D, out, h, n_tokens,
+                                  n_heads, nullptr, [](uint32_t) { return (ST*)nullptr; });
 }
 
+template <typename ST>
 __global__ __launch_bounds__(128, 4) void pd_gated_delta_recurrent_seg_kernel(
         const float* __restrict__ q, const float* __restrict__ k,
         const float* __restrict__ v, const float* __restrict__ gp,
-        float* __restrict__ state, float* __restrict__ out,
+        ST* __restrict__ state, float* __restrict__ out,
         uint32_t n_tokens, uint32_t n_heads) {
     constexpr uint32_t D = 128u;
     const uint32_t h = blockIdx.x;
     if (h >= n_heads) return;
-    pd_gdn_seg_walk<false>(q, k, v, gp, state + (size_t)h * D * D, out, h, n_tokens, n_heads,
-                           nullptr, [](uint32_t) { return (float*)nullptr; });
+    pd_gdn_seg_walk<false, ST>(q, k, v, gp, state + (size_t)h * D * D, out, h, n_tokens,
+                               n_heads, nullptr, [](uint32_t) { return (ST*)nullptr; });
 }
 
 // slot 1078: slot 1061's walk over a RUNS walk - grid (heads, 4, runs), run r
@@ -1178,10 +1305,11 @@ __global__ __launch_bounds__(128, 4) void pd_gated_delta_recurrent_seg_kernel(
 // In-walk checkpoints: `cut_row` [runs][3] the run's local rows after which
 // its state is stored (ascending, 0xFFFFFFFF = none), `cut_blob` [runs][3]
 // where - at snap + blob * snap_stride + snap_off, the [heads][D][D] layout.
+template <typename ST>
 __global__ __launch_bounds__(128, 4) void pd_gated_delta_recurrent_seg_gp_runs_kernel(
         const float* __restrict__ q, const float* __restrict__ k,
         const float* __restrict__ v, const float* __restrict__ gp,
-        float* __restrict__ state, float* __restrict__ out,
+        ST* __restrict__ state, float* __restrict__ out,
         const uint32_t* __restrict__ run_off, const uint32_t* __restrict__ run_len,
         const uint32_t* __restrict__ run_slot, uint32_t n_heads,
         const uint32_t* __restrict__ cut_row, const uint32_t* __restrict__ cut_blob,
@@ -1190,24 +1318,25 @@ __global__ __launch_bounds__(128, 4) void pd_gated_delta_recurrent_seg_gp_runs_k
     const uint32_t h = blockIdx.x, r = blockIdx.z;
     if (h >= n_heads) return;
     const size_t hoff = (size_t)h * D * D;
-    float* s_head = state + (size_t)run_slot[r] * n_heads * D * D + hoff;
+    ST* s_head = state + (size_t)run_slot[r] * n_heads * D * D + hoff;
     const size_t th0 = (size_t)run_off[r] * n_heads + h;
     if (cut_row != nullptr) {
         const uint32_t* cr = cut_row + 3u * r;
         const uint32_t* cb = cut_blob + 3u * r;
-        pd_gdn_seg_walk<true>(q, k, v, gp, s_head, out, th0, run_len[r], n_heads, cr,
-                              [&](uint32_t i) { return snap + cb[i] * snap_stride + snap_off + hoff; });
+        pd_gdn_seg_walk<true, ST>(q, k, v, gp, s_head, out, th0, run_len[r], n_heads, cr,
+                              [&](uint32_t i) { return (ST*)(snap + cb[i] * snap_stride + snap_off) + hoff; });
     } else {
-        pd_gdn_seg_walk<false>(q, k, v, gp, s_head, out, th0, run_len[r], n_heads, nullptr,
-                               [](uint32_t) { return (float*)nullptr; });
+        pd_gdn_seg_walk<false, ST>(q, k, v, gp, s_head, out, th0, run_len[r], n_heads, nullptr,
+                               [](uint32_t) { return (ST*)nullptr; });
     }
 }
 
 // slot 1078 on the staged walk: grid (heads, 1, runs), 512 threads
+template <typename ST>
 __global__ __launch_bounds__(512, 1) void pd_gated_delta_recurrent_seg_gp_runs_st_kernel(
         const float* __restrict__ q, const float* __restrict__ k,
         const float* __restrict__ v, const float* __restrict__ gp,
-        float* __restrict__ state, float* __restrict__ out,
+        ST* __restrict__ state, float* __restrict__ out,
         const uint32_t* __restrict__ run_off, const uint32_t* __restrict__ run_len,
         const uint32_t* __restrict__ run_slot, uint32_t n_heads,
         const uint32_t* __restrict__ cut_row, const uint32_t* __restrict__ cut_blob,
@@ -1216,17 +1345,34 @@ __global__ __launch_bounds__(512, 1) void pd_gated_delta_recurrent_seg_gp_runs_s
     const uint32_t h = blockIdx.x, r = blockIdx.z;
     if (h >= n_heads) return;
     const size_t hoff = (size_t)h * D * D;
-    float* s_head = state + (size_t)run_slot[r] * n_heads * D * D + hoff;
+    ST* s_head = state + (size_t)run_slot[r] * n_heads * D * D + hoff;
     const size_t th0 = (size_t)run_off[r] * n_heads + h;
     if (cut_row != nullptr) {
         const uint32_t* cr = cut_row + 3u * r;
         const uint32_t* cb = cut_blob + 3u * r;
-        pd_gdn_seg_walk_st<true>(q, k, v, gp, s_head, out, th0, run_len[r], n_heads, cr,
-                                 [&](uint32_t i) { return snap + cb[i] * snap_stride + snap_off + hoff; });
+        pd_gdn_seg_walk_st<true, ST>(q, k, v, gp, s_head, out, th0, run_len[r], n_heads, cr,
+                                 [&](uint32_t i) { return (ST*)(snap + cb[i] * snap_stride + snap_off) + hoff; });
     } else {
-        pd_gdn_seg_walk_st<false>(q, k, v, gp, s_head, out, th0, run_len[r], n_heads, nullptr,
-                                  [](uint32_t) { return (float*)nullptr; });
+        pd_gdn_seg_walk_st<false, ST>(q, k, v, gp, s_head, out, th0, run_len[r], n_heads, nullptr,
+                                  [](uint32_t) { return (ST*)nullptr; });
     }
+}
+
+// slots 604 / 1061's walk at state class ST (the f16 class stores the state
+// at the walk's boundaries; the token loop is f32 either way)
+template <typename ST>
+static int pd_gdn_seg_go(const void* q, const void* k, const void* v, const void* gp,
+                         void* state, void* out, uint32_t n_tokens, uint32_t n_heads,
+                         cudaStream_t st) {
+    if (n_tokens >= PD_GDN_ST_MIN_ROWS && !pd_gdn_seg_direct_env())
+        pd_gated_delta_recurrent_seg_st_kernel<ST><<<dim3(n_heads, 1u), 512u, PD_GDN_ST_SMEM, st>>>(
+            (const float*)q, (const float*)k, (const float*)v, (const float*)gp, (ST*)state,
+            (float*)out, n_tokens, n_heads);
+    else
+        pd_gated_delta_recurrent_seg_kernel<ST><<<dim3(n_heads, 4u), 128u, 0u, st>>>(
+            (const float*)q, (const float*)k, (const float*)v, (const float*)gp, (ST*)state,
+            (float*)out, n_tokens, n_heads);
+    return pd_launch_status();
 }
 
 // Slot 596's arguments with `gp` in place of `rn`: caller scratch of
@@ -1236,21 +1382,15 @@ int pd_gated_delta_recurrent_seg(const void* q, const void* k, const void* v,
                                  const void* g, const void* beta, void* state,
                                  void* out, uint32_t n_tokens, uint32_t n_heads,
                                  uint32_t head_dim, void* gp, void* stream) {
-    if (pd_dns_nonf32_env()) return cudaErrorInvalidValue;
+    const int cls = pd_dns_state_class();
+    if (cls != 0 && cls != 2) return cudaErrorInvalidValue;   // f32 or f16 state
     if (n_tokens == 0 || n_heads == 0) return 0;
     if (head_dim != 128u || gp == nullptr) return cudaErrorInvalidValue;
     cudaStream_t st = (cudaStream_t)stream;
     pd_gdn_prep4_kernel<<<dim3(n_tokens, n_heads), 128u, (size_t)2 * 128u * sizeof(float), st>>>(
         (const float*)q, (const float*)k, (const float*)g, (const float*)beta, (float*)gp, n_heads);
-    if (n_tokens >= PD_GDN_ST_MIN_ROWS && !pd_gdn_seg_direct_env())
-        pd_gated_delta_recurrent_seg_st_kernel<<<dim3(n_heads, 1u), 512u, PD_GDN_ST_SMEM, st>>>(
-            (const float*)q, (const float*)k, (const float*)v, (const float*)gp, (float*)state,
-            (float*)out, n_tokens, n_heads);
-    else
-        pd_gated_delta_recurrent_seg_kernel<<<dim3(n_heads, 4u), 128u, 0u, st>>>(
-            (const float*)q, (const float*)k, (const float*)v, (const float*)gp, (float*)state,
-            (float*)out, n_tokens, n_heads);
-    return pd_launch_status();
+    return cls == 2 ? pd_gdn_seg_go<__half>(q, k, v, gp, state, out, n_tokens, n_heads, st)
+                    : pd_gdn_seg_go<float>(q, k, v, gp, state, out, n_tokens, n_heads, st);
 }
 
 // slot 1061: slot 604's walk over records the caller already wrote
@@ -1261,19 +1401,14 @@ int pd_gated_delta_recurrent_seg_gp(const void* q, const void* k, const void* v,
                                     const void* gp, void* state, void* out,
                                     uint32_t n_tokens, uint32_t n_heads,
                                     uint32_t head_dim, void* stream) {
-    if (pd_dns_nonf32_env()) return cudaErrorInvalidValue;
+    const int cls = pd_dns_state_class();
+    if (cls != 0 && cls != 2) return cudaErrorInvalidValue;   // f32 or f16 state
     if (n_tokens == 0 || n_heads == 0) return 0;
     if (head_dim != 128u || gp == nullptr) return cudaErrorInvalidValue;
-    if (n_tokens >= PD_GDN_ST_MIN_ROWS && !pd_gdn_seg_direct_env())
-        pd_gated_delta_recurrent_seg_st_kernel<<<dim3(n_heads, 1u), 512u, PD_GDN_ST_SMEM,
-                                                 (cudaStream_t)stream>>>(
-            (const float*)q, (const float*)k, (const float*)v, (const float*)gp, (float*)state,
-            (float*)out, n_tokens, n_heads);
-    else
-        pd_gated_delta_recurrent_seg_kernel<<<dim3(n_heads, 4u), 128u, 0u, (cudaStream_t)stream>>>(
-            (const float*)q, (const float*)k, (const float*)v, (const float*)gp, (float*)state,
-            (float*)out, n_tokens, n_heads);
-    return pd_launch_status();
+    return cls == 2 ? pd_gdn_seg_go<__half>(q, k, v, gp, state, out, n_tokens, n_heads,
+                                            (cudaStream_t)stream)
+                    : pd_gdn_seg_go<float>(q, k, v, gp, state, out, n_tokens, n_heads,
+                                           (cudaStream_t)stream);
 }
 
 // slot 1078: see the kernel. `cut_row` null = no in-walk checkpoints (then
@@ -1286,27 +1421,34 @@ int pd_gated_delta_recurrent_seg_gp_runs(const void* q, const void* k, const voi
                                          uint32_t n_heads, uint32_t head_dim,
                                          const void* cut_row, const void* cut_blob, void* snap,
                                          uint64_t snap_stride, uint64_t snap_off, void* stream) {
-    if (pd_dns_nonf32_env()) return cudaErrorInvalidValue;
+    const int cls = pd_dns_state_class();
+    if (cls != 0 && cls != 2) return cudaErrorInvalidValue;   // f32 or f16 state
     if (n_runs == 0 || n_heads == 0) return 0;
     if (head_dim != 128u || gp == nullptr) return cudaErrorInvalidValue;
     if (cut_row != nullptr && (cut_blob == nullptr || snap == nullptr)) return cudaErrorInvalidValue;
-    // the runs walk packs prompt spans: the staged walk (its run lengths are
-    // on the device; a short run costs it one chunk)
-    if (!pd_gdn_seg_direct_env())
-        pd_gated_delta_recurrent_seg_gp_runs_st_kernel<<<dim3(n_heads, 1u, n_runs), 512u,
-                                                         PD_GDN_ST_SMEM, (cudaStream_t)stream>>>(
-            (const float*)q, (const float*)k, (const float*)v, (const float*)gp, (float*)state,
-            (float*)out, (const uint32_t*)run_off, (const uint32_t*)run_len,
-            (const uint32_t*)run_slot, n_heads, (const uint32_t*)cut_row,
-            (const uint32_t*)cut_blob, (float*)snap, (size_t)snap_stride, (size_t)snap_off);
-    else
-        pd_gated_delta_recurrent_seg_gp_runs_kernel<<<dim3(n_heads, 4u, n_runs), 128u, 0u,
-                                                      (cudaStream_t)stream>>>(
-            (const float*)q, (const float*)k, (const float*)v, (const float*)gp, (float*)state,
-            (float*)out, (const uint32_t*)run_off, (const uint32_t*)run_len,
-            (const uint32_t*)run_slot, n_heads, (const uint32_t*)cut_row,
-            (const uint32_t*)cut_blob, (float*)snap, (size_t)snap_stride, (size_t)snap_off);
-    return pd_launch_status();
+    auto go = [&](auto tag) {
+        using ST = decltype(tag);
+        // the runs walk packs prompt spans: the staged walk (its run lengths
+        // are on the device; a short run costs it one chunk)
+        if (!pd_gdn_seg_direct_env())
+            pd_gated_delta_recurrent_seg_gp_runs_st_kernel<ST>
+                <<<dim3(n_heads, 1u, n_runs), 512u, PD_GDN_ST_SMEM, (cudaStream_t)stream>>>(
+                    (const float*)q, (const float*)k, (const float*)v, (const float*)gp,
+                    (ST*)state, (float*)out, (const uint32_t*)run_off,
+                    (const uint32_t*)run_len, (const uint32_t*)run_slot, n_heads,
+                    (const uint32_t*)cut_row, (const uint32_t*)cut_blob, (float*)snap,
+                    (size_t)snap_stride, (size_t)snap_off);
+        else
+            pd_gated_delta_recurrent_seg_gp_runs_kernel<ST>
+                <<<dim3(n_heads, 4u, n_runs), 128u, 0u, (cudaStream_t)stream>>>(
+                    (const float*)q, (const float*)k, (const float*)v, (const float*)gp,
+                    (ST*)state, (float*)out, (const uint32_t*)run_off,
+                    (const uint32_t*)run_len, (const uint32_t*)run_slot, n_heads,
+                    (const uint32_t*)cut_row, (const uint32_t*)cut_blob, (float*)snap,
+                    (size_t)snap_stride, (size_t)snap_off);
+        return pd_launch_status();
+    };
+    return cls == 2 ? go(__half()) : go(float());
 }
 
 // Depthwise causal conv1d (kernel k) + SiLU - DeltaNet input conv. One thread per

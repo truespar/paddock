@@ -42,10 +42,12 @@ fn same(what: &str, a: &[f32], b: &[f32]) {
     }
 }
 
-/// (slot, rows, continues, local cut rows)
+/// (slot, rows, continues, local cut rows) - cuts on page boundaries from
+/// the run's first row, as a walk takes them (a narrow state class also
+/// settles there, so a split anywhere else is not a cut the walk would take)
 const RUNS: [(usize, usize, bool, &[usize]); 3] = [
     (2, 300, false, &[64, 160, 288]),
-    (0, 257, true, &[100]),
+    (0, 257, true, &[112]),
     (1, 2, true, &[]),
 ];
 
@@ -68,7 +70,9 @@ fn gdn_runs_walk_each_run_as_its_own_walk() {
         .iter()
         .map(|x| 0.5 + 0.45 * x)
         .collect();
-    let state0 = det(SLOTS * ST, 26, 0.02);
+    let state0 = common::state_plane(&det(SLOTS * ST, 26, 0.02));
+    // a slot's state in host words (kernel offsets stay in elements)
+    let stw = common::state_words(ST);
     let d_qkv = e.to_device(&qkv).unwrap();
     let d_w = e.to_device(&w).unwrap();
     let d_win = e.to_device(&win).unwrap();
@@ -206,8 +210,8 @@ fn gdn_runs_walk_each_run_as_its_own_walk() {
                 from = c;
                 if j < cuts.len() {
                     let b = blobs.iter().position(|&x| x == (i, c)).unwrap();
-                    let at = e.to_host(&st1).unwrap()[slot * ST..(slot + 1) * ST].to_vec();
-                    let got = &hsnap[b * stride + snap_off..b * stride + snap_off + ST];
+                    let at = e.to_host(&st1).unwrap()[slot * stw..(slot + 1) * stw].to_vec();
+                    let got = &hsnap[b * stride + snap_off..b * stride + snap_off + stw];
                     same(&format!("{what}: the state at cut {c}"), &at, got);
                 }
             }
@@ -239,8 +243,8 @@ fn gdn_runs_walk_each_run_as_its_own_walk() {
             );
             same(
                 &format!("{what}: carried state"),
-                &e.to_host(&st1).unwrap()[slot * ST..(slot + 1) * ST],
-                &hst2[slot * ST..(slot + 1) * ST],
+                &e.to_host(&st1).unwrap()[slot * stw..(slot + 1) * stw],
+                &hst2[slot * stw..(slot + 1) * stw],
             );
             eprintln!(
                 "{what}: q/k/v, records, output, state and {} cut states bit-identical",

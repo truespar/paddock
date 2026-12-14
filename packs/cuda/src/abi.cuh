@@ -4852,6 +4852,21 @@ struct KernelTableV1 {
         const void*, const void*, const void*, const void*, void*, void*, const void*,
         const void*, const void*, const void*, const void*, const void*, const void*, float,
         uint32_t, uint32_t, uint32_t, void*);
+    // 1088 slot 694 on the streaming scorer, also writing each row's group maxima (16 blocks)
+    int (*q4x_qsa_logits_gmax_paged)(const void*, const void*, const void*, const void*,
+                                     const void*, uint32_t, void*, void*, uint32_t, uint32_t,
+                                     uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+    // 1089 slot 665 reading the scores once, bounded by slot 1088's group maxima
+    int (*q4x_qsa_topk_gmax)(const void*, const void*, const void*, void*, void*, uint32_t,
+                             uint32_t, uint32_t, uint32_t, uint32_t, void*);
+    // 1090 matvec_f32_batch's arguments in one f32 association at every row count
+    // (256-wide K windows, ascending chains, ascending window sum); -1 off its shapes
+    int (*matvec_f32_kwin)(const void*, const void*, void*, uint32_t, uint32_t, uint32_t,
+                           void*);
+    // 1091 bf16_gemm_mma in one association at every row count: unsplit tiles only,
+    // one row admitted (w, bias, x, y, in_dim, out_dim, batch, stream); -2 declines
+    int (*bf16_gemm_mma_inv)(const void*, const void*, const void*, void*, uint32_t, uint32_t,
+                             uint32_t, void*);
 };
 
 } // extern "C"

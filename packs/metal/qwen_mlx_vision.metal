@@ -33,6 +33,28 @@ kernel void qmlx_vis_norm(device const float* x [[buffer(0)]],device const float
     for(uint i=0;i<8;++i){uint col=tid*8+i;if(col<n)out[base+col]=mlx_bf(fma(mlx_bf(values[i]*inv),w[col],bias[col]));}
 }
 
+// qmlx_vis_norm with BF16 storage: the same values, read by the BF16-input
+// GEMMs below. Kept as its own entry so the F32 form's code stays untouched.
+kernel void qmlx_vis_norm_h(device const float* x [[buffer(0)]],device const float* w [[buffer(1)]],
+    device const float* bias [[buffer(2)]],device bfloat* out [[buffer(3)]],constant uint* p [[buffer(4)]],
+    uint row [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
+    #pragma clang fp contract(off)
+    #pragma clang fp reassociate(off)
+    uint n=p[0],threads=((n+255)/256)*32,lane=tid%32;ulong base=ulong(row)*n;
+    threadgroup float sums[32];float values[8],total=0;
+    for(uint i=0;i<8;++i){uint col=tid*8+i;values[i]=col<n?x[base+col]:0.0f;total+=values[i];}
+    total=simd_sum(total);if(lane==0)sums[tid/32]=total;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mean=precise::divide(simd_sum(lane<threads/32?sums[lane]:0.0f),float(n));
+    threadgroup_barrier(mem_flags::mem_threadgroup);total=0;
+    for(uint i=0;i<8;++i){values[i]=tid*8+i<n?values[i]-mean:0.0f;total=fma(values[i],values[i],total);}
+    total=simd_sum(total);if(lane==0)sums[tid/32]=total;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float var=precise::divide(simd_sum(lane<threads/32?sums[lane]:0.0f),float(n));
+    float inv=precise::rsqrt(var+as_type<float>(p[1]));
+    for(uint i=0;i<8;++i){uint col=tid*8+i;if(col<n)out[base+col]=bfloat(mlx_bf(fma(mlx_bf(values[i]*inv),w[col],bias[col])));}
+}
+
 kernel void qmlx_vis_mm(device bfloat* w [[buffer(0)]],device float* x [[buffer(1)]],
     device float* out [[buffer(2)]],device const float* bias [[buffer(3)]],
     constant uint* p [[buffer(4)]],uint2 g [[threadgroup_position_in_grid]]) {
@@ -55,6 +77,51 @@ kernel void qmlx_vis_mm(device bfloat* w [[buffer(0)]],device float* x [[buffer(
         }
     }
 }
+
+// The same contraction over BF16-stored activations. Every tower GEMM input
+// is already a BF16 value (norm, attention, GELU and merger outputs all round
+// there), so the F32 storage above only doubles the operand traffic and keeps
+// the tensor op off its BF16 x BF16 path. O is the output storage: F32 for
+// the residual, the QKV plane and the merged rows, BF16 for a GEMM input.
+template<int TM,int TN,int SG,typename O>
+inline void qmlx_vis_mmh_impl(device bfloat* w,device bfloat* x,device O* out,
+    device const float* bias,constant uint* p,uint2 g) {
+    uint K=p[0],N=p[1],M=p[2],m=g.y*TM,n=g.x*TN;
+    auto a=tensor(x,dextents<int,2>(K,M),array<int,2>{1,int(K)}).slice(0,m);
+    auto b=tensor(w,dextents<int,2>(K,N),array<int,2>{1,int(K)}).slice(0,n);
+    constexpr auto desc=matmul2d_descriptor(TM,TN,dynamic_length_v<int>,false,true,true);
+    matmul2d<desc,execution_simdgroups<SG>> op;
+    auto acc=op.template get_destination_cooperative_tensor<decltype(a),decltype(b),float>();
+    op.run(a,b,acc);
+    for(auto it=acc.begin();it!=acc.end();++it) {
+        auto ij=it.get_multidimensional_index();uint col=n+ij[0],row=m+ij[1];
+        if(it.is_valid_element() && row<M && col<N) {
+            ulong at=ulong(row)*N+col;
+            float z=mlx_bf(*it+bias[col]);
+            if(p[3]==2)z=mlx_bf(z+float(out[at]));
+            if(p[3]==3)z=qmlx_tanh_gelu(z);
+            if(p[3]==4)z=gmlx_erf_activation(z);
+            out[at]=O(z);
+        }
+    }
+}
+#define QMLX_VIS_MMH(name,TM,TN,SG,O) \
+kernel void name(device bfloat* w [[buffer(0)]],device bfloat* x [[buffer(1)]], \
+    device O* out [[buffer(2)]],device const float* bias [[buffer(3)]], \
+    constant uint* p [[buffer(4)]],uint2 g [[threadgroup_position_in_grid]]) { \
+    qmlx_vis_mmh_impl<TM,TN,SG,O>(w,x,out,bias,p,g); \
+}
+QMLX_VIS_MMH(qmlx_vis_mmh_f,64,64,4,float)
+QMLX_VIS_MMH(qmlx_vis_mmh_h,64,64,4,bfloat)
+// The 4304-deep down projection re-reads its activations once per 64-column
+// tile; 128 columns halve that (16384 rows: 4.50 -> 3.33 ms, 4800: ~even).
+QMLX_VIS_MMH(qmlx_vis_mmh_f_64x128,64,128,4,float)
+#ifdef PADDOCK_KERNEL_DIAGNOSTICS
+QMLX_VIS_MMH(qmlx_vis_mmh_f_128x64,128,64,4,float)
+QMLX_VIS_MMH(qmlx_vis_mmh_f_128x128,128,128,8,float)
+QMLX_VIS_MMH(qmlx_vis_mmh_f_64x32,64,32,4,float)
+QMLX_VIS_MMH(qmlx_vis_mmh_f_32x64,32,64,4,float)
+#endif
 
 kernel void qmlx_vis_patches(device const uchar* rgb [[buffer(0)]],device bfloat* out [[buffer(1)]],
     constant uint* p [[buffer(2)]],uint i [[thread_position_in_grid]]) {
@@ -154,6 +221,28 @@ QMLX_QKV(12)
 QMLX_QKV(16)
 #undef QMLX_QKV
 
+// Qwen4's tower is 1152 wide: sixteen 72-channel heads, which the head64
+// kernels above cannot hold. Same MLX-VLM boundaries: the rotary in F32 on
+// the BF16 projection (18 frequencies a half, h then w), BF16 Q/K/V padded
+// to 80 channels with zeros. inv = 1 / 10000^(2k/36): 2k/36 and k/18 round
+// to the same F32.
+kernel void qmlx_vis_qkv72(device const float* x [[buffer(0)]],device const uint2* xy [[buffer(1)]],
+    device bfloat* q [[buffer(2)]],device bfloat* k [[buffer(3)]],device bfloat* v [[buffer(4)]],
+    constant uint* p [[buffer(5)]],uint i [[thread_position_in_grid]]) {
+    #pragma clang fp contract(off)
+    #pragma clang fp reassociate(off)
+    uint row=i/(16*80),h=i/80%16,d=i%80;if(row>=p[0]+64)return;
+    float a=0,b=0,c=0;
+    if(row<p[0] && d<72) {
+        ulong at=ulong(row)*3456+h*72;uint pair=d%36,other=(d+36)%72;
+        float inv=precise::divide(1.0f,precise::pow(10000.0f,float(pair%18)/18.0f));
+        float theta=float(pair<18?xy[row].y:xy[row].x)*inv;
+        float cs=precise::cos(theta),sn=precise::sin(theta)*(d<36?-1.0f:1.0f);
+        a=x[at+d]*cs+x[at+other]*sn;b=x[at+1152+d]*cs+x[at+1152+other]*sn;c=x[at+2304+d];
+    }
+    q[i]=bfloat(a);k[i]=bfloat(b);v[i]=bfloat(c);
+}
+
 // Explicit register operands keep the M5 tensor contractions on their native
 // 16x32x16 tile. Q/K/V use bounded register fragments to avoid register-pressure
 // spills. F32 probabilities and accumulators are never rounded to BF16.
@@ -252,6 +341,46 @@ else QMLX_ELECTED(HEADS,false); }
 QMLX_ATTN(12)
 QMLX_ATTN(16)
 #undef QMLX_ATTN
+
+// Qwen4's 72-channel heads, stored 80 wide: 64 query rows a group of 128
+// threads, 16 rows a SIMD group. BF16 operands, F32 scores, softmax and
+// accumulation, the result rounded to BF16 on its way out (p[0] = 31) like
+// MLX's SDPA. M5 runs the register-fragment NAX walk above (about 4x the
+// MPP template's rate at 16K patches); earlier GPUs keep vision.metal's.
+[[max_total_threads_per_threadgroup(128)]] kernel void qmlx_vis_attention72(device bfloat* q [[buffer(0)]],
+    device bfloat* k [[buffer(1)]],device bfloat* v [[buffer(2)]],device ushort* out [[buffer(3)]],
+    device const uint4* tiles [[buffer(4)]],constant uint* p [[buffer(5)]],
+    uint2 g [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
+#ifdef PADDOCK_APPLE9
+    threadgroup float correction[64],normalizer[64],remap[64*64];
+    vis_attention_impl<false,72,80,16,false,false,bfloat>(q,k,v,out,tiles,p,g,tid,correction,normalizer,remap);
+#else
+    uint4 t=tiles[g.y];
+    bool aligned=t.y%16==0 && t.w%32==0;
+    // p[0]: 31 = F32 storage of the BF16 result, 30 = BF16 storage (the
+    // output projection then takes its BF16 x BF16 path). Same values.
+    if(p[0]==30) {
+        device bfloat* o=reinterpret_cast<device bfloat*>(out);
+        if(aligned)qmlx_nax::attention<16,true,80,72,bfloat>(q,k,v,o,t,g.x,tid);
+        else qmlx_nax::attention<16,false,80,72,bfloat>(q,k,v,o,t,g.x,tid);
+    } else {
+        device float* o=reinterpret_cast<device float*>(out);
+        if(aligned)qmlx_nax::attention<16,true,80,72>(q,k,v,o,t,g.x,tid);
+        else qmlx_nax::attention<16,false,80,72>(q,k,v,o,t,g.x,tid);
+    }
+#endif
+}
+
+#ifdef PADDOCK_KERNEL_DIAGNOSTICS
+// The MPP template the NAX walk replaced on M5, kept for cost comparison.
+[[max_total_threads_per_threadgroup(128)]] kernel void qmlx_vis_attention72_mpp(device bfloat* q [[buffer(0)]],
+    device bfloat* k [[buffer(1)]],device bfloat* v [[buffer(2)]],device ushort* out [[buffer(3)]],
+    device const uint4* tiles [[buffer(4)]],constant uint* p [[buffer(5)]],
+    uint2 g [[threadgroup_position_in_grid]],uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float correction[64],normalizer[64],remap[64*64];
+    vis_attention_impl<false,72,80,16,false,false,bfloat>(q,k,v,out,tiles,p,g,tid,correction,normalizer,remap);
+}
+#endif
 
 #ifdef PADDOCK_KERNEL_DIAGNOSTICS
 #ifdef PADDOCK_APPLE9

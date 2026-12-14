@@ -31,7 +31,7 @@ pub(super) fn moe_pass(
     // n_expert). At batch 1 the topk reads logits[0..n_expert] in place; above
     // it the two are row-segment reads of the same residency, because a fused
     // output is only contiguous per projection at one row.
-    let fused_router = n == 1;
+    let fused_router = n == 1 && !stage.inv;
     // row stride of the logits plane: the low-M GEMM arm below writes the
     // PADDED width, every other arm the folded ne+1. `router_folded` says the
     // plane carries the shared-expert gate as row n_expert (every batch arm
@@ -99,6 +99,17 @@ pub(super) fn moe_pass(
             n,
         )?;
         router_folded = true;
+    } else if super::inv::f32_rows(
+        e,
+        &w.router.buf,
+        h,
+        c.n_expert,
+        &sc.d_bi,
+        &mut sc.d_logits,
+        stage,
+        n,
+    )? {
+        // a prompt walk: the router in one association at every walk width
     } else if stage.row_exact {
         // A verify walk: the router's logits are the decode tick's bit for
         // bit only on the batch matvec's sub-16-row kernel. From 16 rows its
@@ -143,6 +154,7 @@ pub(super) fn moe_pass(
         // slot 546 (PADDOCK_Q38FN_SH2): at n=1 the gate|up pair + swiglu run
         // as one dual-plane GEMV writing silu(g)*u into d_shg directly.
         let sh2 = n == 1
+            && !stage.inv
             && !stage.exact_band
             && super::super::sh2_on()
             && match (
@@ -246,8 +258,10 @@ pub(super) fn moe_pass(
             // f32 on the GEMV at every width - 4-bit activations are a
             // precision class the weights were never calibrated against.
             let wave_max = sc.d_nvf4_part.len() / ((k + 1) * h);
+            // (a batch-invariant prompt walk takes the declared W4A4 pair
+            // at every width: the GEMV below is another activation class)
             let bs = cal.is_some()
-                && n >= super::super::nvf4_bs_min_rows()
+                && (n >= super::super::nvf4_bs_min_rows() || stage.inv)
                 && e.has_nvf4_moe_gu_swiglu_bs()
                 && e.has_nvf4_moe_bs()
                 && c.hidden.is_multiple_of(32)
@@ -389,7 +403,7 @@ pub(super) fn moe_pass(
             up,
             down,
             cache,
-        } => kq_moe_routed(e, c, gate, up, down, cache.as_deref(), sc, n)?,
+        } => kq_moe_routed(e, c, gate, up, down, cache.as_deref(), sc, n, stage.inv)?,
         ExpertSeats::Q8 { gate, up, down } => {
             // the gated add below takes the f16 tail when it is the plain
             // (prefill) arm: the decode arms read the gate elsewhere
@@ -404,6 +418,7 @@ pub(super) fn moe_pass(
                 n,
                 wide.as_deref_mut(),
                 stage.row_exact,
+                stage.inv,
                 tail,
                 bq,
             )?;
@@ -419,6 +434,7 @@ pub(super) fn moe_pass(
         // slot 546 (PADDOCK_Q38FN_SH2): at n=1 the gate|up pair + swiglu run
         // as one dual-plane GEMV writing silu(g)*u into d_shg directly.
         let sh2 = n == 1
+            && !stage.inv
             && !stage.exact_band
             && super::super::sh2_on()
             && match (

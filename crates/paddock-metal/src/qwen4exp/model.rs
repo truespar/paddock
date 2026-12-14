@@ -15,6 +15,7 @@ use std::{collections::VecDeque, path::Path};
 
 mod forward;
 mod mlx_load;
+mod multimodal;
 mod pipe;
 mod prefix;
 mod prompt;
@@ -70,16 +71,22 @@ struct Slot {
     length: usize,
     reused: usize,
     plan: prompt::Plan,
+    /// The slot's picture prompt (rope layout, pictures until walked).
+    mm: Option<multimodal::SlotMm>,
 }
 struct Pending {
     slot: usize,
     tokens: Vec<u32>,
+    /// The prefix cache's identity of `tokens`: the tokens themselves, or a
+    /// picture row's content key where the token is `<|image_pad|>`.
+    keys: Vec<u32>,
     offset: usize,
 }
 
 /// Native IQ3-labelled GGUF and affine MLX text graphs. Explicit-only experimental
 /// implementation, not an automatic-device or performance qualification.
-/// F32 recurrent/indexer state; GGUF F16 / MLX BF16 paged KV. No vision/MTP.
+/// F32 recurrent/indexer state; GGUF F16 / MLX BF16 paged KV. Pictures on
+/// the MLX checkpoint with its own tower (multimodal.rs); no MTP.
 pub struct FlashNext {
     device: MetalDevice,
     embedding: Weight,
@@ -107,6 +114,8 @@ pub struct FlashNext {
     // Pipelined decode in progress (see pipe.rs). Every other entry point
     // refuses until it drains.
     pipe: Option<pipe::Pipe>,
+    /// The vision tower, prompts waiting on it and encoded pictures.
+    pictures: multimodal::Pictures,
     pub last_gpu_seconds: f64,
 }
 
@@ -199,6 +208,7 @@ impl FlashNext {
             cache_bytes,
             poisoned: false,
             pipe: None,
+            pictures: Default::default(),
             last_gpu_seconds: 0.,
         })
     }
@@ -282,13 +292,27 @@ impl FlashNext {
             s.length = 0;
             s.reused = 0;
             s.plan = prompt::Plan::default();
+            s.mm = None;
         }
     }
     fn prepare(&mut self, slot: usize, tokens: &[u32]) -> Result<usize> {
+        self.prepare_keyed(slot, tokens, tokens, None)
+    }
+    /// `keys` is what the prefix cache matches (`tokens`, but a picture
+    /// row's content key in place of its `<|image_pad|>`); `mm` the picture
+    /// prompt's layout. The slot's rope header is set before any walk.
+    fn prepare_keyed(
+        &mut self,
+        slot: usize,
+        tokens: &[u32],
+        keys: &[u32],
+        mm: Option<multimodal::SlotMm>,
+    ) -> Result<usize> {
         self.healthy()?;
         if slot >= self.slots.len()
             || tokens.is_empty()
             || tokens.len() > self.context
+            || keys.len() != tokens.len()
             || tokens.iter().any(|&t| t as usize >= VOCAB)
             || self.pending.iter().any(|p| p.slot == slot)
         {
@@ -298,7 +322,9 @@ impl FlashNext {
         }
         self.release(slot);
         self.slots[slot].plan = self.prompt_plan(tokens);
-        let reused = self.restore_prefix(slot, tokens)?;
+        self.slots[slot].mm = mm;
+        self.set_slot_rope(slot);
+        let reused = self.restore_prefix(slot, keys)?;
         self.slots[slot].reused = reused;
         Ok(reused)
     }

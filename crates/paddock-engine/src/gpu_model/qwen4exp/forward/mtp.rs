@@ -1321,7 +1321,7 @@ fn head_block(
     attn_pass(
         e, c, aw, sc, stage, kv_k, kv_v,
         None, // the MTP head's attention is dense: it drafts, the model verifies
-        false, max_tokens, tab, *bps, n, phase, runs, 0, false, !draft,
+        false, max_tokens, tab, *bps, n, phase, runs, 0, 0, false, !draft,
     )?;
     if !draft {
         return Ok(());

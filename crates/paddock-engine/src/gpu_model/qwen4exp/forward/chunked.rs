@@ -56,6 +56,12 @@ use super::{Phase, Qwen4ExpGpu, Run};
 use crate::gpu_model::gpt_oss::GpuModelError;
 use crate::gpu_model::prefix_cache::BLOCK_TOKENS;
 
+/// The GDN state class is narrow (f16): it settles every page of a walk, so
+/// a prompt's spans end on pages to walk its unchunked walk's bits.
+fn narrow_spans() -> bool {
+    crate::gpu::GpuExecutor::dn_state_esz() == 2
+}
+
 /// Fewest rows a second prompt's span brings into a walk on a pack without
 /// the runs walk's own GDN lane (see `mixed_walk_rest`).
 const RUNS_MIN_ROWS: usize = 1024;
@@ -265,13 +271,17 @@ impl Qwen4ExpGpu {
     /// again, `walk_origin`) - never past its next checkpoint cut. With the
     /// cache on, a span the room ends early ends on a page boundary, so the
     /// span after it can take its cuts in the walk too. Returns (end, the end
-    /// is a cut, cuts taken inside).
+    /// is a cut, cuts taken inside). A narrow (f16) GDN state ends such a
+    /// span on a page boundary with the cache off too: a walk settles that
+    /// state every page from its start, so page-aligned spans walk the
+    /// unchunked walk's settle points and a prompt's bits do not depend on
+    /// how the room cut it (`narrow_spans`).
     fn span_end(&self, qi: usize, room: usize, inwalk: bool, blobs: usize) -> (usize, bool, usize) {
         let c = &self.chunked[qi];
         let len = c.tokens.len();
         let bound = (c.cursor / self.walk_rows + 1) * self.walk_rows;
         let mut to = (c.cursor + room).min(len).min(bound);
-        if self.prefix.is_some() && to < len && to < bound {
+        if (self.prefix.is_some() || narrow_spans()) && to < len && to < bound {
             let paged = to / BLOCK_TOKENS * BLOCK_TOKENS;
             if paged > c.cursor {
                 to = paged;
@@ -490,6 +500,14 @@ impl Qwen4ExpGpu {
             let (to, at_cut, inside) = self.span_end(qi, left, may, blobs);
             let c = &self.chunked[qi];
             let finishes = to == c.tokens.len();
+            // a sliver under a page behind another span waits for a tick
+            // with room: ending off a page would settle a narrow state where
+            // the prompt's own walk does not (the head walks one regardless,
+            // so a prompt always moves)
+            if !spans.is_empty() && !finishes && narrow_spans() && !to.is_multiple_of(BLOCK_TOKENS)
+            {
+                break;
+            }
             if let Some(h) = spans.first().filter(|h| h.finishes) {
                 if !finishes {
                     break;
@@ -776,6 +794,10 @@ impl Qwen4ExpGpu {
     /// two and one - every one of them in a walk of its own, or all three in
     /// one, left the mean first-token time higher.
     fn finisher_rows(&self, head: usize) -> usize {
+        // `PADDOCK_Q4X_WALK_PACK=all` (gates): every finisher that fits packs
+        if paddock_models::dev_var_os!("PADDOCK_Q4X_WALK_PACK").is_some() {
+            return usize::MAX;
+        }
         let mut q = 0;
         for c in &self.chunked {
             let left = c.tokens.len() - c.cursor;

@@ -57,7 +57,7 @@ mod spec;
 mod spec_tests;
 #[cfg(test)]
 mod tests;
-mod vision;
+pub(crate) mod vision;
 mod workspace;
 
 const CHUNK: usize = 512;

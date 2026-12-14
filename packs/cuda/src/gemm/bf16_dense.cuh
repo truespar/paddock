@@ -1601,10 +1601,14 @@ __global__ void pd_bf16_ks_combine_kernel(
 // plane on every die, and to the per-segment GEMMs only where both sides
 // elect the same nz (the gate compares the former, and the latter at the
 // regroup class).
+// Held by slot 1091 around its launch: no K-split, so a row's k walk is the
+// unsplit tile's whatever the grid (see pd_bf16_gemm_mma_inv).
+static thread_local bool pd_bf16ks_hold = false;
+
 static uint32_t pd_bf16ks_nz(uint32_t blocks2d, uint32_t in_dim,
                              uint32_t out_m, uint32_t batch) {
     static const bool off = pd_env("PADDOCK_NO_BF16_KSPLIT") != nullptr;
-    if (off) return 0u;
+    if (off || pd_bf16ks_hold) return 0u;
     static int nsm = 0;
     if (nsm == 0) {
         int dev = 0;
@@ -2110,10 +2114,10 @@ int pd_bf16_hcmix_gemm(const void* w, const void* x, const void* xn, void* out,
 // cannot fill the device once, the narrow tile quadruples the block count at
 // the same per-element K-walk (summation order is config-independent - RG/CG
 // move warp tile ownership, not the k sequence), so it wins on occupancy.
-PD_EXPORT
-int pd_bf16_gemm_mma(const void* w, const void* bias, const void* x, void* y,
-                     uint32_t in_dim, uint32_t out_dim, uint32_t batch,
-                     void* stream) {
+
+static int pd_bf16_gemm_mma_go(const void* w, const void* bias, const void* x, void* y,
+                               uint32_t in_dim, uint32_t out_dim, uint32_t batch,
+                               void* stream, bool any_rows) {
     if (out_dim == 0 || in_dim == 0 || batch == 0) return 0;
     // batch 2..8 is admitted: on big-out planes (lm_head 4096x100352) the
     // b<=16 tier config holds the wall at b=8 (556.8 us cold vs the mr
@@ -2139,7 +2143,7 @@ int pd_bf16_gemm_mma(const void* w, const void* bias, const void* x, void* y,
     // tile class at every row count (Transcribe's bf16 head - its one-row
     // ticks and prompt tails score like the rows of a wider tick); every
     // other one-row call is a GEMV's
-    if (batch < 2u && out_dim < 256u * (uint32_t)sms) return -2;
+    if (!any_rows && batch < 2u && out_dim < 256u * (uint32_t)sms) return -2;
     // HUGE-out_dim arm (rung 5: the lm_head memory path). Same-instrument nsys
     // at c32 put our lm_head at 439.9 us / 2.89 TB/s = 36% of the 8 TB/s roof
     // against the rival's nvjet at 194.2 us / 6.54 TB/s = 82%, on a 3880-block
@@ -2180,7 +2184,7 @@ int pd_bf16_gemm_mma(const void* w, const void* bias, const void* x, void* y,
         return v ? (uint32_t)atoi(v) : 0u;
     }();
 #if defined(PD_BS_HOST) || defined(PD_TC5_HOST)
-    if (tma_out && out_dim >= tma_out && bp == nullptr) {
+    if (tma_out && !any_rows && out_dim >= tma_out && bp == nullptr) {
         const int r = pd_bf16_tma_cfg<32u, 8u, 2u, 1u, 4u>(
                 wp, xp, bp, yp, in_dim, out_dim, batch, st);
         if (r >= 0) return r;
@@ -2279,6 +2283,28 @@ int pd_bf16_gemm_mma(const void* w, const void* bias, const void* x, void* y,
                 wp, xp, bp, yp, in_dim, out_dim, batch, st);
     return pd_bf16_mma_cfg<128u, 128u, 8u, 3u, 32u, 4u, 4u>(
             wp, xp, bp, yp, in_dim, out_dim, batch, st);
+}
+
+PD_EXPORT
+int pd_bf16_gemm_mma(const void* w, const void* bias, const void* x, void* y,
+                     uint32_t in_dim, uint32_t out_dim, uint32_t batch,
+                     void* stream) {
+    return pd_bf16_gemm_mma_go(w, bias, x, y, in_dim, out_dim, batch, stream, false);
+}
+
+// Slot 1091: pd_bf16_gemm_mma in ONE association at every row count - the
+// unsplit tiles only (the K-split held, the TMA arms passed over), and one
+// row admitted to them too, where the plain entry declines it to the GEMV.
+// Every unsplit tile walks k in ascending k16 chunks into the element's own
+// fragment, so its config (chosen by batch, as the ladder does) moves only
+// ownership: a row is the same bits alone or in a wide walk. -2 = declined.
+PD_EXPORT
+int pd_bf16_gemm_mma_inv(const void* w, const void* bias, const void* x, void* y,
+                         uint32_t in_dim, uint32_t out_dim, uint32_t batch, void* stream) {
+    pd_bf16ks_hold = true;
+    const int r = pd_bf16_gemm_mma_go(w, bias, x, y, in_dim, out_dim, batch, stream, true);
+    pd_bf16ks_hold = false;
+    return r;
 }
 
 // Slot 973: the TMA weight arm at VERIFY widths (a spec round's 16 rows a

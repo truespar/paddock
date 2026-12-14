@@ -59,6 +59,8 @@ impl Generator for FlashNext {
             let _ = self.pipe_drain();
         }
         self.pending.clear();
+        self.pictures.encoding.clear();
+        self.pictures.ready.clear();
         for i in 0..self.slots.len() {
             self.release(i);
         }
@@ -151,6 +153,7 @@ impl Generator for FlashNext {
         for i in 0..self.slots.len() {
             if !occupied.get(i).copied().unwrap_or(false)
                 && !self.pending.iter().any(|p| p.slot == i)
+                && !self.picture_slot(i)
             {
                 self.release(i);
             }
@@ -185,15 +188,51 @@ impl Generator for FlashNext {
         let reused = self.prepare(slot, &tokens)?;
         self.pending.push_back(Pending {
             slot,
+            keys: tokens.clone(),
             tokens,
             offset: reused,
         });
         Ok(())
     }
     fn prefill_abort(&mut self, slot: usize) -> bool {
+        self.abort_pictures(slot);
         self.pending.retain(|p| p.slot != slot);
         self.release(slot);
         true
+    }
+    fn vision_budget(&self) -> Option<paddock_engine::generator::VisionBudget> {
+        self.vision().map(|v| v.budget)
+    }
+    fn supports_mm_slots(&self) -> bool {
+        self.vision().is_some()
+    }
+    fn supports_chunked_multimodal(&self) -> bool {
+        self.vision().is_some()
+    }
+    fn forward_multimodal(
+        &mut self,
+        chunks: &[paddock_engine::service::MmChunk],
+    ) -> std::result::Result<Option<(Vec<f32>, usize)>, GenError> {
+        self.prefill_pictures(0, chunks).map(Some)
+    }
+    fn forward_prefill_multimodal(
+        &mut self,
+        slot: usize,
+        chunks: &[paddock_engine::service::MmChunk],
+    ) -> std::result::Result<(Vec<f32>, usize), GenError> {
+        self.prefill_pictures(slot, chunks)
+    }
+    fn prefill_begin_multimodal(
+        &mut self,
+        items: Vec<(usize, Vec<paddock_engine::service::MmChunk>)>,
+    ) -> Vec<(usize, paddock_engine::generator::MmAdmit)> {
+        self.admit_pictures(items)
+    }
+    fn encode_step(&mut self) -> Vec<(usize, paddock_engine::generator::MmAdmit)> {
+        self.step_pictures()
+    }
+    fn encoding_pending(&self) -> bool {
+        self.pictures_pending()
     }
     fn supports_device_sampling(&self) -> bool {
         true
@@ -530,12 +569,16 @@ impl FlashNext {
                     && p.offset < p.tokens.len()
                     && self.slots[p.slot].plan.cuts().contains(&p.offset)
             })
-            .map(|p| (p.slot, p.tokens.clone()))
+            .map(|p| (p.slot, p.keys.clone()))
             .collect::<Vec<_>>();
-        for (slot, tokens) in captures {
-            self.capture_prefix(slot, &tokens)?;
+        for (slot, keys) in captures {
+            self.capture_prefix(slot, &keys)?;
         }
         self.pending.retain(|p| p.offset < p.tokens.len());
+        // Finished prompts' picture rows are in the KV now.
+        for &(slot, _, _) in &complete {
+            self.drop_pictures(slot);
+        }
         let Some(words) = words else {
             let done = complete
                 .iter()

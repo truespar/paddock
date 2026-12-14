@@ -1778,7 +1778,8 @@ impl GpuExecutor {
             || v.len() < end * kdim
             || out.len() < end * kdim
             || gp.len() < end * n_heads * 4
-            || state.len() < state_elem_off + n_heads * head_dim * head_dim
+            || state.len() * 4
+                < (state_elem_off + n_heads * head_dim * head_dim) * Self::dn_state_esz() as usize
         {
             return Err(GpuError::Unsupported(format!(
                 "gated_delta_recurrent_seg_gp: rows {row0}..{end} against undersized planes"
@@ -1791,7 +1792,8 @@ impl GpuExecutor {
         let (xp, _g4) = gp.device_ptr(&self.stream);
         let (sp, _g5) = state.device_ptr_mut(&self.stream);
         let (op, _g6) = out.device_ptr_mut(&self.stream);
-        let sp = sp + (state_elem_off * std::mem::size_of::<f32>()) as u64;
+        // the offset counts state elements, stored at the state class
+        let sp = sp + state_elem_off as u64 * Self::dn_state_esz();
         // SAFETY: ABI contract (slot 1061); row ranges checked above
         check(unsafe {
             f(

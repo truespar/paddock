@@ -1487,8 +1487,11 @@ mod tests {
                 .iter()
                 .find(|a| a.kind.is_mmproj() && a.workspace.is_some())
             {
+                // The companion's own charge: a weights artifact can carry a
+                // larger tower of its own (Qwen 4's Mac lane bundles one with
+                // a bigger picture workspace), which `tower` above may be.
                 assert_eq!(
-                    tower,
+                    super::towers_bytes_for(m, &reg, None, true, Some(true)),
                     a.total_size() + a.workspace.unwrap(),
                     "{}: the tower's workspace must be charged on top of its file",
                     m.id

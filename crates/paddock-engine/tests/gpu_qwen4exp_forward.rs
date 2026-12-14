@@ -262,9 +262,18 @@ fn continuation_matches_host_reference() {
     // host reference top-8 and its logits at this position
     const IDS: &[u32] = &[760, 6511, 314, 22466, 369, 50332];
     const WANT: &[usize] = &[13, 11, 321, 198, 271, 641, 864, 318];
-    /// Bound on the cross-class logit move at this position. Set from the
-    /// measured value with a 2x margin, not from what makes the gate pass.
-    const W4A4_HOST_LOGIT_BOUND: f32 = 0.7;
+    // Bound on the cross-class logit move at this position. Set from the
+    // measured value with a 2x margin, not from what makes the gate pass.
+    // A batch-invariant prompt walk runs the routed experts W4A4 at every
+    // width, these six rows too (measured 1.139; forcing the W4A4 pair to
+    // one row with prompt walks electing by width measures 1.029, so the
+    // move is the class); `PADDOCK_Q4X_NO_INV` puts six rows back on the
+    // W4A16 GEMV (measured 0.384).
+    let w4a4_host_logit_bound: f32 = if std::env::var_os("PADDOCK_Q4X_NO_INV").is_none() {
+        2.3
+    } else {
+        0.7
+    };
     const WANT_L: &[f32] = &[
         17.7683, 17.5311, 14.7101, 14.2866, 14.0679, 13.8832, 13.8455, 13.8403,
     ];
@@ -302,7 +311,7 @@ fn continuation_matches_host_reference() {
             WANT.len()
         );
         assert!(
-            worst < W4A4_HOST_LOGIT_BOUND,
+            worst < w4a4_host_logit_bound,
             "W4A4 drifts {worst} from the host reference"
         );
     } else {

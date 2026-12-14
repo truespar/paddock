@@ -18,6 +18,8 @@
 //! Usage:
 //!   QWEN4EXP_DIR=... PADDOCK_PACK=... PPL_CORPUS=wiki.test.raw \
 //!   [PPL_MAX_TOK=4096] [PPL_PREFIX=1] [PPL_OUT=perpos.csv] q38fn_ppl
+//! `QWEN4EXP_GGUF=<first shard>` scores a GGUF instead of the HF dir (Qwen4's
+//! Q8_0 line); a `--features static-pack` build uses its built-in kernels.
 //! Prints: token count, mean NLL (nats), perplexity, self-top-1.
 //! Optional CSV: pos,true_id,nll,argmax_id - the cross-leg comparison
 //! (top-1 agreement, positions-worse, median abs delta) is computed from two.
@@ -62,6 +64,7 @@ fn main() {
             std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../packs/cuda/build/pd-cuda-sm120.so")
         });
+    let gguf = std::env::var_os("QWEN4EXP_GGUF").map(std::path::PathBuf::from);
     let corpus = match std::env::var("PPL_CORPUS") {
         Ok(p) => std::fs::read_to_string(&p).expect("read PPL_CORPUS"),
         Err(_) => panic!("PPL_CORPUS required (wikitext-2-raw wiki.test.raw)"),
@@ -76,8 +79,20 @@ fn main() {
         .unwrap_or(1)
         .max(1);
 
+    #[cfg(feature = "static-pack")]
+    let exec = {
+        let _ = pack;
+        Arc::new(GpuExecutor::with_pack(0, None).expect("executor"))
+    };
+    #[cfg(not(feature = "static-pack"))]
     let exec = Arc::new(GpuExecutor::new(0, &pack).expect("executor"));
-    let tok = GgufTokenizer::from_hf_dir(&dir).expect("tokenizer from HF dir");
+    let tok = match &gguf {
+        Some(p) => {
+            let map = paddock_models::mapped::MappedGguf::open(p).expect("open gguf");
+            GgufTokenizer::from_gguf(map.gguf()).expect("tokenizer from gguf")
+        }
+        None => GgufTokenizer::from_hf_dir(&dir).expect("tokenizer from HF dir"),
+    };
     let mut ids = tok.encode(&corpus).expect("encode");
     ids.truncate(max_tok);
     assert!(ids.len() > 2, "corpus too short");
@@ -85,7 +100,11 @@ fn main() {
 
     let t0 = std::time::Instant::now();
     // +8 of slack so the cursor never runs into the cap on the last token
-    let mut m = Qwen4ExpGpu::load(&exec, &dir, ids.len() + 8).expect("load qwen4exp");
+    let mut m = match &gguf {
+        Some(p) => Qwen4ExpGpu::load_gguf_with_slots(&exec, p, ids.len() + 8, 1),
+        None => Qwen4ExpGpu::load(&exec, &dir, ids.len() + 8),
+    }
+    .expect("load qwen4exp");
     eprintln!(
         "loaded in {:.1}s - dense class {}",
         t0.elapsed().as_secs_f32(),

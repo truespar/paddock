@@ -5320,6 +5320,203 @@ revision = "2026-12-05"
     sha256 = "af00aa80af1c7596b813f6f4123ffc70791aeafcf903f66dc5506cf8d93b7b42"
     size = 6970804
 
+  # mlx-community's MLX build, the Mac lane: a named exception to the
+  # sourcing rule (requested 2026-12-11 - Qwen 4 downloadable in the native
+  # macOS app, pictures included). Qwen ships no MLX package, and this is the
+  # checkpoint Metal's Qwen 4 graph reads and was benched on against oMLX.
+  # Served unchanged, straight from Hugging Face at the pinned revision (not
+  # mirrored on R2 - that is a separate step): every file sha256-pinned, the
+  # shards equal to upstream's LFS ids, the rest equal byte for byte;
+  # `.gitattributes` left out, Qwen's own LICENSE added beside it. The BF16
+  # picture tower ships inside (`model.vision_tower.*`) and loads unless
+  # `vision = false`; the checkpoint carries no MTP layer.
+  [[model.artifact]]
+  id = "mlx-4bit"
+  kind = "weights"
+  format = "safetensors"
+  label = "MLX 4-bit (Mac)"
+  quant = "MLX-AFFINE-4-G64"
+  default = false
+
+  [model.artifact.runtime]
+  backends = ["metal"]
+  capability = ["chat", "vision", "tools", "reasoning"]
+  companions = []
+  checkpoint_dir = true
+  kv_cache_dtype = "auto"
+  default_spec = "off"
+  experimental = false
+  qualification = "qualified"
+  # Four sessions at 32K, measured on an M5 Max: four concurrent 30K-token
+  # retrievals (all found) and four concurrent largest pictures (16,384
+  # tokens each). 128K is the measured ceiling (a 118K-token retrieval).
+  default_max_ctx = 32768
+  default_max_batch = 4
+  note = "Native Metal graph on the unchanged MLX affine-4/group-64 checkpoint with its bundled BF16 picture tower. BF16 KV, F32 recurrent state; prefix reuse covers pictures. No MTP (the checkpoint ships none) and no video. Against the oMLX reference on the same checkpoint: three picture fixtures answer identically and 7/8 complete text generations match. A fresh 4096-token picture reaches its first token in 2.24 s, and four long prompts arriving together start streaming together (3.5 s)."
+
+  # Measured at the 131072 x 4 ceiling: 31,306,869,232 weight bytes (resident
+  # n-gram table included), 13,544,833,120 cache, 1,616,474,156 scratch. The
+  # estimator prices BF16 paged KV and 12 complete recurrent states (four
+  # live, eight prefix snapshots) by shape; workspace is the rest - the
+  # scratch plus the snapshots' indexer/PLE state (1,946,271,840).
+  [model.artifact.runtime.memory]
+  weight_bytes = 31306869232
+  nextn_bytes = 0
+  source = "measured"
+  max_ctx = 131072
+  max_batch = 4
+  full_paged_kv = true
+  kv_reserve_sequences = 0
+  workspace_bytes = 3562745996
+
+  # The tower: 899,263,424 bytes resident (BF16 planes). Workspace: 3.25 GiB,
+  # over the 3,458,285,584-byte peak measured with four concurrent largest
+  # pictures (16,384 tokens each) - wave buffers, queued picture rows and the
+  # 256 MiB repeat-picture cache.
+  [model.artifact.runtime.optional_towers.vision]
+  weight_bytes = 899263424
+  workspace_bytes = 3489660928
+  default = true
+
+  [model.artifact.shape]
+  weight_bytes = 31306869232
+  kind = "generative"
+  vocab = 248320
+  max_ctx = 1048576
+  nextn_bytes = 0
+  source = "measured"
+  kv_layers = [
+    { k_dim = 512, v_dim = 512, count = 10 },
+  ]
+
+    [model.artifact.shape.recurrent]
+    layers = 30
+    state_elems = 524288
+    conv_elems = 24576
+    conv_dim = 8192
+    elem_bytes = 4
+
+  [model.artifact.source]
+  repo = "mlx-community/Qwen4-35B-A3B-4bit"
+  revision = "8f55c0174eea7d6ee46ccaefdc1b59b219800209"
+  base_model = "Qwen/Qwen4-35B-A3B"
+  license = "apache-2.0"
+  license_url = "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/849378c8db0d4537b7c6731738147378729d8920/LICENSE"
+
+    [[model.artifact.file]]
+    url = "https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit/resolve/8f55c0174eea7d6ee46ccaefdc1b59b219800209/model-00001-of-00007.safetensors"
+    dest = "Qwen4-35B-A3B-MLX-4bit/model-00001-of-00007.safetensors"
+    sha256 = "5e92b2bce2d6d16b1109e88368a5a9719742e28a30ff00ebe3d8fa8715ffaa46"
+    size = 4840536296
+
+    [[model.artifact.file]]
+    url = "https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit/resolve/8f55c0174eea7d6ee46ccaefdc1b59b219800209/model-00002-of-00007.safetensors"
+    dest = "Qwen4-35B-A3B-MLX-4bit/model-00002-of-00007.safetensors"
+    sha256 = "6394247eb54b945dd0d29cd29fc77a26573575d419c73c8b8075d63b89e89cbd"
+    size = 5040107375
+
+    [[model.artifact.file]]
+    url = "https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit/resolve/8f55c0174eea7d6ee46ccaefdc1b59b219800209/model-00003-of-00007.safetensors"
+    dest = "Qwen4-35B-A3B-MLX-4bit/model-00003-of-00007.safetensors"
+    sha256 = "677267e5808516df50aacf7ea9b388156901aac6b70c77a781708c6fe4c421bd"
+    size = 5309039490
+
+    [[model.artifact.file]]
+    url = "https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit/resolve/8f55c0174eea7d6ee46ccaefdc1b59b219800209/model-00004-of-00007.safetensors"
+    dest = "Qwen4-35B-A3B-MLX-4bit/model-00004-of-00007.safetensors"
+    sha256 = "cab1e494c925968c31be7502034576f4046c26e71fc23ee6f59a40063317c229"
+    size = 5269865294
+
+    [[model.artifact.file]]
+    url = "https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit/resolve/8f55c0174eea7d6ee46ccaefdc1b59b219800209/model-00005-of-00007.safetensors"
+    dest = "Qwen4-35B-A3B-MLX-4bit/model-00005-of-00007.safetensors"
+    sha256 = "cce33105d02b5ce64e8d4d45ddda0e90c760be25c1c683255510d903691ba8c2"
+    size = 5266925558
+
+    [[model.artifact.file]]
+    url = "https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit/resolve/8f55c0174eea7d6ee46ccaefdc1b59b219800209/model-00006-of-00007.safetensors"
+    dest = "Qwen4-35B-A3B-MLX-4bit/model-00006-of-00007.safetensors"
+    sha256 = "27fecdee1a97dc43e943c2541e0989b3e23c1c977df691f3a7332986e0ce62bc"
+    size = 5360164735
+
+    [[model.artifact.file]]
+    url = "https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit/resolve/8f55c0174eea7d6ee46ccaefdc1b59b219800209/model-00007-of-00007.safetensors"
+    dest = "Qwen4-35B-A3B-MLX-4bit/model-00007-of-00007.safetensors"
+    sha256 = "dc74cdf43a2e5f072801154001fe05b290117a73d8d6def012bfe8b3ade488a3"
+    size = 1068319037
+
+    [[model.artifact.file]]
+    url = "https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit/resolve/8f55c0174eea7d6ee46ccaefdc1b59b219800209/model.safetensors.index.json"
+    dest = "Qwen4-35B-A3B-MLX-4bit/model.safetensors.index.json"
+    sha256 = "4bad7e8963ea62c61c6ac3d0d09c8368fbdb61a73e12d995fb76a29ae6b5712d"
+    size = 251324
+
+    [[model.artifact.file]]
+    url = "https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit/resolve/8f55c0174eea7d6ee46ccaefdc1b59b219800209/config.json"
+    dest = "Qwen4-35B-A3B-MLX-4bit/config.json"
+    sha256 = "437067504388d4462cf21df0ca2f9efea7109512146956791e0e3feeab4f50db"
+    size = 4765
+
+    [[model.artifact.file]]
+    url = "https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit/resolve/8f55c0174eea7d6ee46ccaefdc1b59b219800209/generation_config.json"
+    dest = "Qwen4-35B-A3B-MLX-4bit/generation_config.json"
+    sha256 = "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"
+    size = 201
+
+    [[model.artifact.file]]
+    url = "https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit/resolve/8f55c0174eea7d6ee46ccaefdc1b59b219800209/chat_template.jinja"
+    dest = "Qwen4-35B-A3B-MLX-4bit/chat_template.jinja"
+    sha256 = "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
+    size = 11897
+
+    [[model.artifact.file]]
+    url = "https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit/resolve/8f55c0174eea7d6ee46ccaefdc1b59b219800209/tokenizer.json"
+    dest = "Qwen4-35B-A3B-MLX-4bit/tokenizer.json"
+    sha256 = "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+    size = 13305274
+
+    [[model.artifact.file]]
+    url = "https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit/resolve/8f55c0174eea7d6ee46ccaefdc1b59b219800209/tokenizer_config.json"
+    dest = "Qwen4-35B-A3B-MLX-4bit/tokenizer_config.json"
+    sha256 = "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9"
+    size = 8645
+
+    [[model.artifact.file]]
+    url = "https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit/resolve/8f55c0174eea7d6ee46ccaefdc1b59b219800209/vocab.json"
+    dest = "Qwen4-35B-A3B-MLX-4bit/vocab.json"
+    sha256 = "af00aa80af1c7596b813f6f4123ffc70791aeafcf903f66dc5506cf8d93b7b42"
+    size = 6970804
+
+    [[model.artifact.file]]
+    url = "https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit/resolve/8f55c0174eea7d6ee46ccaefdc1b59b219800209/merges.txt"
+    dest = "Qwen4-35B-A3B-MLX-4bit/merges.txt"
+    sha256 = "c816d8f77053cf52c4e3f7eca130460b3f6cc72c1eac31bb0251db38a86a75dd"
+    size = 3600846
+
+    [[model.artifact.file]]
+    url = "https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit/resolve/8f55c0174eea7d6ee46ccaefdc1b59b219800209/preprocessor_config.json"
+    dest = "Qwen4-35B-A3B-MLX-4bit/preprocessor_config.json"
+    sha256 = "d97bcdfe0b0a01e46f7c4e6d550d4595983fac843aefbcab943c6aab927a590c"
+    size = 348
+
+    [[model.artifact.file]]
+    url = "https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit/resolve/8f55c0174eea7d6ee46ccaefdc1b59b219800209/video_preprocessor_config.json"
+    dest = "Qwen4-35B-A3B-MLX-4bit/video_preprocessor_config.json"
+    sha256 = "3c916525051d7301c1fb55589edabb7350826f5fda53501d006b97d069bc7bc0"
+    size = 343
+
+    [[model.artifact.file]]
+    url = "https://huggingface.co/mlx-community/Qwen4-35B-A3B-4bit/resolve/8f55c0174eea7d6ee46ccaefdc1b59b219800209/README.md"
+    dest = "Qwen4-35B-A3B-MLX-4bit/README.md"
+    sha256 = "f4f0d108ce1fb1bc53ca23d49530527f068169ad09ee85dec8234e1afd87b09a"
+    size = 1958
+
+    [[model.artifact.file]]
+    url = "https://huggingface.co/Qwen/Qwen4-35B-A3B/resolve/849378c8db0d4537b7c6731738147378729d8920/LICENSE"
+    dest = "Qwen4-35B-A3B-MLX-4bit/LICENSE"
+    sha256 = "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
+    size = 11544
+
   # The Q8_0's picture tower. workspace: the 1 GiB peak four concurrent
   # largest pictures add (the same tower as the FP8 checkpoint's own).
   [[model.artifact]]

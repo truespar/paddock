@@ -1957,6 +1957,7 @@ fn qwen4_prefill_anatomy() {
             "router" => super::super::moe::ROUTER_MATRIX_FOR_TEST.with(|v| v.set(false)),
             "routedbf" => super::super::moe::BF16_ROUTED_FOR_TEST.with(|v| v.set(false)),
             "group" => super::prompt::GROUPED_PROMPT_FOR_TEST.with(|v| v.set(false)),
+            "balanced" => super::prompt::BALANCED_SEGMENTS_FOR_TEST.with(|v| v.set(false)),
             "sharedreuse" => super::super::moe::SHARED_EXPERT_REUSE_FOR_TEST.with(|v| v.set(false)),
             "gu" => super::super::moe::FUSED_GATE_UP_FOR_TEST.with(|v| v.set(0)),
             "s16" => super::super::affine::NAX_S16_FOR_TEST.with(|v| v.set(false)),
@@ -2116,7 +2117,7 @@ fn qwen4_prefill_anatomy() {
                     at.elapsed().as_secs_f64() * 1e3,
                     (0..4).map(|s| m.slots[s].length).collect::<Vec<_>>()
                 );
-                if tick == 0 {
+                if tick == 0 && stagger {
                     for s in 1..4 {
                         m.prefill_begin(s, prompt(10 + round * 4 + s as u32))
                             .unwrap();
@@ -3640,15 +3641,15 @@ fn qwen4_small_kernel_latency() {
         ),
         (
             "q4b_norm_rope",
-            vec![&a, &c, &e, &b],
-            vec![256, 16, 512, 16 * 512, eps],
+            vec![&a, &c, &e, &b, &f],
+            vec![256, 16, 512, 16 * 512, eps, 0],
             [16, 1, 1],
             32,
         ),
         (
             "q4b_norm_rope",
-            vec![&a, &c, &e, &b],
-            vec![128, 4, 128, 512, eps],
+            vec![&a, &c, &e, &b, &f],
+            vec![128, 4, 128, 512, eps, 0],
             [4, 1, 1],
             32,
         ),

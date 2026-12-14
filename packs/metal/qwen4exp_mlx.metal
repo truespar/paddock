@@ -36,13 +36,42 @@ kernel void q4b_index_split(device const float* x [[buffer(0)]],device float* q 
     if(i>=p[0]*640)return;uint row=i/640,d=i%640;
     if(d<512)q[ulong(row)*512+d]=x[i];else k[ulong(row)*128+d-512]=x[i];
 }
-inline float q4b_rope(float v,float partner,uint d,uint position) {
+// Qwen4's rope is interleaved M-RoPE over the 32 rotary pairs, sections
+// [11, 11, 10]: pair j turns by h when j%3 == 1, by w when j%3 == 2 and
+// j < 30, else by t (HF apply_interleaved_mrope; pd_imrope on CUDA). A text
+// row's three positions are equal, so this is the scalar rope bit for bit.
+inline float q4b_rope(float v,float partner,uint d,uint3 position) {
     #pragma clang fp reassociate(off)
     #pragma clang fp contract(off)
     if(d>=64)return v;
-    float frequency=precise::exp2(-float(d%32)/32.0f*precise::log2(1e7f));
-    float angle=float(position)*frequency,cs=fast::cos(angle),sn=fast::sin(angle);
+    uint j=d%32,at=j%3==1?position.y:(j%3==2 && j<30?position.z:position.x);
+    float frequency=precise::exp2(-float(j)/32.0f*precise::log2(1e7f));
+    float angle=float(at)*frequency,cs=fast::cos(angle),sn=fast::sin(angle);
     return mlx_bf(d<32 ? fma(v,cs,-partner*sn) : fma(partner,sn,v*cs));
+}
+// A row's rope position. The rope buffer opens with one Q4B_ROPE_SLOT-word
+// header per slot: [delta, tail, then the (t, h, w) of rows tail-3..tail-1].
+// Rows from `tail` (the end of the prompt's last picture) on turn by their KV
+// position plus delta - negative, since a picture takes fewer positions than
+// rows; 0 and 0 for text, which is then the scalar position. A pooled index
+// block that starts inside those last three rows reads them from the header,
+// so decode (and the decode pipe, which stages nothing) stays exact right
+// after a picture. A pass holding rows before `tail` has the host stage two
+// uint4 per row after the headers (`staged`): the row's own (t, h, w), and
+// that of its pooled block's first row - the indexer turns a block by its
+// first row's position.
+#define Q4B_ROPE_SLOT 16
+#define Q4B_ROPE_SLOTS 64
+inline uint3 q4b_position(device const uint* rope,uint4 m,uint row,uint staged,bool block) {
+    if(staged) {
+        device const uint* r=rope+Q4B_ROPE_SLOTS*Q4B_ROPE_SLOT+(row*2+uint(block))*4;
+        return uint3(r[0],r[1],r[2]);
+    }
+    device const uint* h=rope+m.x*Q4B_ROPE_SLOT;
+    const uint q=block?m.y-3:m.y,tail=h[1];
+    if(q>=tail)return uint3(uint(int(q)+as_type<int>(h[0])));
+    device const uint* r=h+2+(q+3-tail)*3;
+    return uint3(r[0],r[1],r[2]);
 }
 // One head of q4b_norm_rope, one SIMD group; store(d, value) takes each
 // output (q4b_qsa_decode_prologue also sends K straight to the cache).
@@ -50,7 +79,7 @@ inline float q4b_rope(float v,float partner,uint d,uint position) {
 // latency-bound, and the weight loads used to wait behind the simd_sum.
 template<uint Width,typename Store>
 inline void q4b_norm_rope_head(device const float* x,device const float* w,ulong src,
-    float eps,uint position,uint lane,threadgroup float* normed,Store store) {
+    float eps,uint3 position,uint lane,threadgroup float* normed,Store store) {
     #pragma clang fp reassociate(off)
     #pragma clang fp contract(off)
     constexpr uint N=Width/32;float xv[N],wv[N];
@@ -61,13 +90,15 @@ inline void q4b_norm_rope_head(device const float* x,device const float* w,ulong
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for(uint d=lane;d<Width;d+=32)store(d,q4b_rope(normed[d],normed[d<32?d+32:d-32],d,position));
 }
+// p = width, heads, stride, heads * stride, eps bits, staged (q4b_position).
 kernel void q4b_norm_rope(device const float* x [[buffer(0)]],device const float* w [[buffer(1)]],
-    device const uint4* meta [[buffer(2)]],device float* y [[buffer(3)]],constant uint* p [[buffer(4)]],
-    uint2 g [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    device const uint4* meta [[buffer(2)]],device float* y [[buffer(3)]],device const uint* rope [[buffer(4)]],
+    constant uint* p [[buffer(5)]],uint2 g [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float normed[256];ulong src=ulong(g.y)*p[3]+g.x*p[2],dst=(ulong(g.y)*p[1]+g.x)*p[0];
     auto store=[&](uint d,float v){y[dst+d]=v;};
-    if(p[0]==256)q4b_norm_rope_head<256>(x,w,src,as_type<float>(p[4]),meta[g.y].y,lane,normed,store);
-    else q4b_norm_rope_head<128>(x,w,src,as_type<float>(p[4]),meta[g.y].y,lane,normed,store);
+    const uint3 position=q4b_position(rope,meta[g.y],g.y,p[5],false);
+    if(p[0]==256)q4b_norm_rope_head<256>(x,w,src,as_type<float>(p[4]),position,lane,normed,store);
+    else q4b_norm_rope_head<128>(x,w,src,as_type<float>(p[4]),position,lane,normed,store);
 }
 kernel void q4b_store(device const float* k [[buffer(0)]],device const float* v [[buffer(1)]],
     device const uint4* meta [[buffer(2)]],device const uint* pages [[buffer(3)]],device bfloat* kc [[buffer(4)]],
@@ -80,7 +111,8 @@ kernel void q4b_store(device const float* k [[buffer(0)]],device const float* v 
 // raw[r * Stride]: index_split's copy (128) or the fused projection (640).
 template<uint Stride>
 inline void q4b_pool_row(device const float* raw,device const float* ring,device const float* norm,
-    device const uint4* meta,device float* pooled,constant uint* p,uint row,uint lane,threadgroup float* values) {
+    device const uint4* meta,device float* pooled,device const uint* rope,uint staged,constant uint* p,uint row,
+    uint lane,threadgroup float* values) {
     #pragma clang fp reassociate(off)
     #pragma clang fp contract(off)
     uint4 m=meta[row];if(m.y%4!=3)return;float sq=0;
@@ -96,13 +128,16 @@ inline void q4b_pool_row(device const float* raw,device const float* ring,device
     for(uint d=lane;d<128;d+=32)values[d]=mlx_bf((values[d]*inv)*norm[d]);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     ulong dst=(ulong(m.x)*p[1]+m.y/4)*128;
-    for(uint d=lane;d<128;d+=32)pooled[dst+d]=q4b_rope(values[d],values[d<32?d+32:d-32],d,m.y-3);
+    const uint3 position=q4b_position(rope,m,row,staged,true);
+    for(uint d=lane;d<128;d+=32)pooled[dst+d]=q4b_rope(values[d],values[d<32?d+32:d-32],d,position);
 }
+// p = Workspace::p's five, then staged (q4b_position).
 kernel void q4b_pool(device const float* raw [[buffer(0)]],device const float* ring [[buffer(1)]],
     device const float* norm [[buffer(2)]],device const uint4* meta [[buffer(3)]],device float* pooled [[buffer(4)]],
-    constant uint* p [[buffer(5)]],uint row [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    device const uint* rope [[buffer(5)]],constant uint* p [[buffer(6)]],uint row [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float values[128];
-    q4b_pool_row<128>(raw,ring,norm,meta,pooled,p,row,lane,values);
+    q4b_pool_row<128>(raw,ring,norm,meta,pooled,rope,p[5],p,row,lane,values);
 }
 // Decode passes (every sequence one row): q4b_index_split, the three
 // q4b_norm_rope launches, q4b_store, q4b_pool and q4s_ring_commit as roles
@@ -114,35 +149,36 @@ kernel void q4b_pool(device const float* raw [[buffer(0)]],device const float* r
 // in place of index_split's copies. With one row per sequence, ring_commit
 // writes position y's ring entry and the pool reads y-3..y-1: disjoint.
 // Grid: heads + 2 + 4 + 2 groups of 32 by rows. p = q4b_store/q4b_pool's
-// five, then query heads and the norm epsilon's bits.
+// five, then query heads, the norm epsilon's bits and staged (q4b_position).
 kernel void q4b_qsa_decode_prologue(device const float* qg [[buffer(0)]],device const float* q_norm [[buffer(1)]],
     device float* query [[buffer(2)]],device const float* k [[buffer(3)]],device const float* k_norm [[buffer(4)]],
     device const float* fused [[buffer(5)]],device const float* index_norm [[buffer(6)]],device float* index_query [[buffer(7)]],
     device const float* v [[buffer(8)]],device const uint4* meta [[buffer(9)]],device const uint* pages [[buffer(10)]],
     device bfloat* kc [[buffer(11)]],device bfloat* vc [[buffer(12)]],device float* ring [[buffer(13)]],
-    device const float* pool_norm [[buffer(14)]],device float* pooled [[buffer(15)]],constant uint* p [[buffer(16)]],
-    uint2 g [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
+    device const float* pool_norm [[buffer(14)]],device float* pooled [[buffer(15)]],device const uint* rope [[buffer(16)]],
+    constant uint* p [[buffer(17)]],uint2 g [[threadgroup_position_in_grid]],uint lane [[thread_index_in_simdgroup]]) {
     threadgroup float scratch[256];
     const uint row=g.y,heads=p[5];const float eps=as_type<float>(p[6]);const uint4 m=meta[row];
+    const uint3 position=q4b_position(rope,m,row,p[7],false);
     if(g.x<heads) {
         const ulong dst=(ulong(row)*heads+g.x)*256;
-        q4b_norm_rope_head<256>(qg,q_norm,ulong(row)*heads*512+g.x*512,eps,m.y,lane,scratch,
+        q4b_norm_rope_head<256>(qg,q_norm,ulong(row)*heads*512+g.x*512,eps,position,lane,scratch,
             [&](uint d,float x){query[dst+d]=x;});
     } else if(g.x<heads+2) {
         const uint h=g.x-heads;
         const ulong at=ulong(pages[m.x*p[0]+m.y/16]*16+m.y%16)*512+h*256;
-        q4b_norm_rope_head<256>(k,k_norm,ulong(row)*512+h*256,eps,m.y,lane,scratch,
+        q4b_norm_rope_head<256>(k,k_norm,ulong(row)*512+h*256,eps,position,lane,scratch,
             [&](uint d,float x){kc[at+d]=bfloat(x);});
     } else if(g.x<heads+6) {
         const uint h=g.x-heads-2;const ulong dst=(ulong(row)*4+h)*128;
-        q4b_norm_rope_head<128>(fused,index_norm,ulong(row)*640+h*128,eps,m.y,lane,scratch,
+        q4b_norm_rope_head<128>(fused,index_norm,ulong(row)*640+h*128,eps,position,lane,scratch,
             [&](uint d,float x){index_query[dst+d]=x;});
     } else if(g.x==heads+6) {
         const ulong at=ulong(pages[m.x*p[0]+m.y/16]*16+m.y%16)*512;
         for(uint d=lane;d<512;d+=32)vc[at+d]=bfloat(v[ulong(row)*512+d]);
     } else {
         for(uint d=lane;d<128;d+=32)ring[(m.x*4+m.y%4)*128+d]=fused[ulong(row)*640+512+d];
-        q4b_pool_row<640>(fused+512,ring,pool_norm,meta,pooled,p,row,lane,scratch);
+        q4b_pool_row<640>(fused+512,ring,pool_norm,meta,pooled,rope,p[7],p,row,lane,scratch);
     }
 }
 // Cache-only terminal execution has no attention/FFN output through which to

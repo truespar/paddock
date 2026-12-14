@@ -131,7 +131,11 @@ impl FlashNext {
             self.context,
         )?;
         let dp = deltanet::Plan::new(&positions, &lengths, self.capacity, self.context)?;
-        let qp = qsa::Plan::new(&positions, &lengths, self.capacity, self.context)?;
+        let mut qp = qsa::Plan::new(&positions, &lengths, self.capacity, self.context)?;
+        // Rows before a picture prompt's tail turn by explicit (t, h, w).
+        if let Some(rope) = self.pass_rope(rows) {
+            qp.set_rope(&rope)?;
+        }
         let mut projection_rows = Vec::new();
         if self.is_mlx() {
             let mut span_end = 0;
@@ -304,6 +308,9 @@ impl FlashNext {
         }
         if self.is_mlx() {
             super::super::affine::gather(&cmd, &self.embedding, &s.ids, &s.x, n);
+            // Picture rows take the tower's (BF16-valued) rows before the
+            // streams are broadcast, as every value the BF16 residual holds.
+            self.splice_pictures(&cmd, rows);
         } else {
             cmd.dispatch(
                 "embed",

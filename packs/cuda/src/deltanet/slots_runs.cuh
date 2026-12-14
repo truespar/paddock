@@ -1,3 +1,219 @@
+// The decode tick's GDN recurrence, one token per slot (slots 69 / 564), and
+// below it the verify's row-exact walk over the same body (slot 599).
+//
+// Compile-time-D twin (rung 5: the GDN spill). The runtime-D slots kernel
+// (pd_gated_delta_recurrent_slots_kernel, stage2_sample.cuh) declares `float col[PD_DN_MAX_D]` = 512 B per thread; ncu measures 32
+// registers/thread, so it cannot be in registers - it spills to local memory,
+// which is DRAM-backed. Measured on the live c32 tick:
+//   DRAM read 202.6 MB + write 243.1 MB = 445.7 MB per launch
+//   the algorithm's minimum (state 100.7 MB, read once + written once) = 201.3
+//   spill accounts for the rest: 128 floats x 4 B x (w+r) x 128 thr x 1536 blk
+//                                = 201.3 MB, predicted total 402.7 vs 445.7
+// It is not coalescing (load sectors/request 3.93 of 4.00) and not occupancy
+// (58.8% achieved of a 100% theoretical); the loop already touches the state
+// exactly once. It is one local array.
+//
+// The spill more than doubles the bytes a launch moves, at 29% of the DRAM
+// roof.
+//
+// With D a template parameter the array is indexable at compile time and stays
+// in registers. That costs occupancy - the single-sequence twin
+// (pd_gated_delta_recurrent_kernel_t) lands at 255 reg/thread and 2 blocks/SM -
+// so this is elected by MEASUREMENT, not by the byte argument alone:
+// PADDOCK_DN_SLOTS_GENERIC=1 reverts to the runtime-D kernel for an A/B.
+template <typename ST, uint32_t D>
+__global__ __launch_bounds__(D) void pd_gated_delta_recurrent_slots_kernel_t(
+        const float* __restrict__ q, const float* __restrict__ k,
+        const float* __restrict__ v, const float* __restrict__ g,
+        const float* __restrict__ beta, const unsigned int* __restrict__ slots,
+        ST* __restrict__ states, float* __restrict__ out, uint32_t n_heads,
+        // slot 564: the qwen4_exp gated norm fused into this epilogue. The
+        // norm's row is this block's head output (grid (heads, batch), D
+        // threads), so its reduction is block-local. Same tree, same
+        // 1/sqrt(sum/D + eps), same w[j]*(x*inv)*sigmoid(z) => bit-identical.
+        // gn_w == nullptr keeps the plain `out[base+j] = o` store.
+        const float* __restrict__ gn_z = nullptr,
+        const float* __restrict__ gn_w = nullptr,
+        __nv_bfloat16* __restrict__ gn_out16 = nullptr,
+        float gn_eps = 0.0f) {
+    const uint32_t h = blockIdx.x;
+    const uint32_t b = blockIdx.y;
+    const uint32_t j = threadIdx.x;
+    if (h >= n_heads) return;
+
+    extern __shared__ float smem[];
+    float* q_sh = smem;
+    float* k_sh = smem + D;
+    float* red  = smem + 2 * D;
+    const float scale = rsqrtf((float)D);
+
+    ST* s_head = states + ((size_t)slots[b] * n_heads + h) * (size_t)D * D;
+    const size_t base = ((size_t)b * n_heads + h) * (size_t)D;
+    const float qj = q[base + j];
+    const float kj = k[base + j];
+    const float vj = v[base + j];
+
+    q_sh[j] = qj * qj;
+    k_sh[j] = kj * kj;
+    __syncthreads();
+    #pragma unroll
+    for (uint32_t s = D >> 1; s > 0; s >>= 1) {
+        if (j < s) { q_sh[j] += q_sh[j + s]; k_sh[j] += k_sh[j + s]; }
+        __syncthreads();
+    }
+    if (j == 0) { red[0] = rsqrtf(q_sh[0] + 1e-6f); red[1] = rsqrtf(k_sh[0] + 1e-6f); }
+    __syncthreads();
+    q_sh[j] = qj * red[0] * scale;
+    k_sh[j] = kj * red[1];
+    __syncthreads();
+
+    const float g_t = expf(g[(size_t)b * n_heads + h]);
+    const float beta_t = beta[(size_t)b * n_heads + h];
+
+    // identical arithmetic to the runtime-D kernel, in the identical order -
+    // only col[]'s storage class changes, so this is bit-exact by construction
+    float col[D];
+    float o = 0.0f;
+    if constexpr (pd_is_half<ST>::v) {
+        // the f16 class: the pinned row the verify forms run (core.cuh)
+        #pragma unroll
+        for (uint32_t i = 0; i < D; ++i) col[i] = pd_dns_ld(s_head + (size_t)i * D + j);
+        o = pd_dn_row_f16<D>(col, k_sh, q_sh, g_t, beta_t, vj);
+        #pragma unroll
+        for (uint32_t i = 0; i < D; ++i) pd_dns_st(s_head + (size_t)i * D + j, col[i]);
+    } else {
+        float u = 0.0f;
+        #pragma unroll
+        for (uint32_t i = 0; i < D; ++i) {
+            col[i] = pd_dns_ld(s_head + (size_t)i * D + j) * g_t;
+            u += col[i] * k_sh[i];
+        }
+        const float delta = beta_t * (vj - u);
+        #pragma unroll
+        for (uint32_t i = 0; i < D; ++i) {
+            col[i] += k_sh[i] * delta;
+            o += col[i] * q_sh[i];
+            pd_dns_st(s_head + (size_t)i * D + j, col[i]);
+        }
+    }
+    if (gn_w == nullptr) {
+        out[base + j] = o;
+        return;
+    }
+    __syncthreads();
+    q_sh[j] = o * o;
+    __syncthreads();
+    #pragma unroll
+    for (uint32_t s = D >> 1; s > 0; s >>= 1) {
+        if (j < s) q_sh[j] += q_sh[j + s];
+        __syncthreads();
+    }
+    const float gn_inv = 1.0f / sqrtf(q_sh[0] / (float)D + gn_eps);
+    const float y = gn_w[j] * (o * gn_inv) *
+                    (1.0f / (1.0f + expf(-gn_z[base + j])));
+    out[base + j] = y;
+    if (gn_out16) gn_out16[base + j] = __float2bfloat16(y);
+}
+
+static bool pd_dn_slots_generic_env() {
+    static const bool v = pd_env("PADDOCK_DN_SLOTS_GENERIC") != nullptr;
+    return v;
+}
+
+static int pd_gdrs_impl(const void* q, const void* k, const void* v,
+                                   const void* g, const void* beta, const void* slots,
+                                   void* states, void* out, uint32_t batch,
+                                   uint32_t n_heads, uint32_t head_dim, const void* gn_z, const void* gn_w,
+                        void* gn_out16, float gn_eps, void* stream) {
+    if (batch == 0 || n_heads == 0 || head_dim == 0) return 0;
+    if (head_dim > PD_DN_MAX_D) return cudaErrorInvalidValue;
+    size_t shmem = ((size_t)2 * head_dim + 2) * sizeof(float);
+    dim3 grid(n_heads, batch);
+    const int dns_cls = pd_dns_state_class();
+    // compile-time-D arm first: same arithmetic in the same order, only col[]'s
+    // storage class changes (local-memory spill -> registers), which is worth
+    // 2.21x the kernel's DRAM traffic. See the kernel's header note.
+#define PD_DNS_T(TY, CAST, DD)                                                 \
+    do {                                                                       \
+        pd_gated_delta_recurrent_slots_kernel_t<TY, (DD)>                      \
+            <<<grid, (DD), shmem, (cudaStream_t)stream>>>(                     \
+                (const float*)q, (const float*)k, (const float*)v,             \
+                (const float*)g, (const float*)beta,                           \
+                (const unsigned int*)slots, (CAST*)states, (float*)out,        \
+                n_heads, (const float*)gn_z, (const float*)gn_w,               \
+                (__nv_bfloat16*)gn_out16, gn_eps);                             \
+        return pd_launch_status();                                             \
+    } while (0)
+    if (!pd_dn_slots_generic_env() && (head_dim == 128u || head_dim == 64u)) {
+        if (head_dim == 128u) {
+            if (dns_cls == 3) PD_DNS_T(__nv_fp8_e4m3, __nv_fp8_e4m3, 128u);
+            if (dns_cls == 2) PD_DNS_T(__half, __half, 128u);
+            if (dns_cls == 1) PD_DNS_T(__nv_bfloat16, __nv_bfloat16, 128u);
+            PD_DNS_T(float, float, 128u);
+        } else {
+            if (dns_cls == 3) PD_DNS_T(__nv_fp8_e4m3, __nv_fp8_e4m3, 64u);
+            if (dns_cls == 2) PD_DNS_T(__half, __half, 64u);
+            if (dns_cls == 1) PD_DNS_T(__nv_bfloat16, __nv_bfloat16, 64u);
+            PD_DNS_T(float, float, 64u);
+        }
+    }
+#undef PD_DNS_T
+    if (dns_cls == 3)
+        pd_gated_delta_recurrent_slots_kernel<__nv_fp8_e4m3><<<grid, head_dim, shmem, (cudaStream_t)stream>>>(
+        (const float*)q, (const float*)k, (const float*)v, (const float*)g,
+        (const float*)beta, (const unsigned int*)slots, (__nv_fp8_e4m3*)states, (float*)out,
+        n_heads, head_dim);
+    else if (dns_cls == 2)
+        pd_gated_delta_recurrent_slots_kernel<__half><<<grid, head_dim, shmem, (cudaStream_t)stream>>>(
+        (const float*)q, (const float*)k, (const float*)v, (const float*)g,
+        (const float*)beta, (const unsigned int*)slots, (__half*)states, (float*)out,
+        n_heads, head_dim);
+    else if (dns_cls == 1)
+        pd_gated_delta_recurrent_slots_kernel<__nv_bfloat16><<<grid, head_dim, shmem, (cudaStream_t)stream>>>(
+        (const float*)q, (const float*)k, (const float*)v, (const float*)g,
+        (const float*)beta, (const unsigned int*)slots, (__nv_bfloat16*)states, (float*)out,
+        n_heads, head_dim);
+    else
+        pd_gated_delta_recurrent_slots_kernel<<<grid, head_dim, shmem, (cudaStream_t)stream>>>(
+        (const float*)q, (const float*)k, (const float*)v, (const float*)g,
+        (const float*)beta, (const unsigned int*)slots, (float*)states, (float*)out,
+        n_heads, head_dim);
+    return pd_launch_status();
+}
+
+PD_EXPORT
+int pd_gated_delta_recurrent_slots(const void* q, const void* k, const void* v,
+                                   const void* g, const void* beta, const void* slots,
+                                   void* states, void* out, uint32_t batch,
+                                   uint32_t n_heads, uint32_t head_dim, void* stream) {
+    return pd_gdrs_impl(q, k, v, g, beta, slots, states, out, batch, n_heads,
+                        head_dim, nullptr, nullptr, nullptr, 0.0f, stream);
+}
+
+// slot 564: the same recurrence with qwen4_exp's gated norm folded into its
+// epilogue (2.2 us a layer on the critical branch of 36 of 48 layers). Only
+// the compile-time-D arm carries the fold, so an unsupported geometry declines
+// with -1 and the caller runs the pair.
+PD_EXPORT
+int pd_gated_delta_recurrent_slots_gn(const void* q, const void* k, const void* v,
+                                      const void* g, const void* beta,
+                                      const void* slots, void* states, void* out,
+                                      const void* gn_z, const void* gn_w,
+                                      void* gn_out16, float gn_eps, uint32_t batch,
+                                      uint32_t n_heads, uint32_t head_dim,
+                                      void* stream) {
+    static const bool off = [] {
+        const char* e = pd_env("PADDOCK_Q38FN_GDN_GN");
+        return e && e[0] == '0';
+    }();
+    if (off || gn_w == nullptr || pd_dn_slots_generic_env() ||
+        !(head_dim == 128u || head_dim == 64u)) {
+        return -1;
+    }
+    return pd_gdrs_impl(q, k, v, g, beta, slots, states, out, batch, n_heads,
+                        head_dim, gn_z, gn_w, gn_out16, gn_eps, stream);
+}
+
 // Row-exact GDN walk for a speculative verify (slot 599).
 //
 // A verify row's recurrence has to land exactly where the decode tick lands on
@@ -17,8 +233,10 @@
 // gn_w == nullptr writes the plain recurrence output - the rollback replay's
 // form, where only the state matters.
 //
-// f32 state and the compile-time-D arms only, like the fold it mirrors: every
-// other geometry declines with -1 and the caller keeps its per-row launches.
+// f32 state or the f16 class (both on the decode tick's body: the f16 class's
+// is the pinned row in core.cuh) and the compile-time-D arms only, like the
+// fold it mirrors: every other geometry declines with -1 and the caller keeps
+// its per-row launches.
 //
 // HOLD (slot 1080) is the same walk with the state held: a thread loads its
 // column once, carries it in registers from token to token and never stores
@@ -48,11 +266,11 @@
 // the separate commit (store form: a load and a store per kept row) and the
 // held walk's read were three or more. A run with no rows of its own is that
 // commit alone (the settle before any other reader of the state).
-template <uint32_t D, bool HOLD, bool CARRY = false>
+template <uint32_t D, bool HOLD, bool CARRY = false, typename ST = float>
 __global__ __launch_bounds__(D) void pd_gated_delta_recurrent_runs_slots_kernel_t(
         const float* __restrict__ q, const float* __restrict__ k,
         const float* __restrict__ v, const float* __restrict__ g,
-        const float* __restrict__ beta, float* __restrict__ states,
+        const float* __restrict__ beta, ST* __restrict__ states,
         float* __restrict__ out, const unsigned int* __restrict__ run_off,
         const unsigned int* __restrict__ run_len,
         const unsigned int* __restrict__ run_slot, uint32_t n_heads,
@@ -78,7 +296,7 @@ __global__ __launch_bounds__(D) void pd_gated_delta_recurrent_runs_slots_kernel_
     float* k_sh = smem + D;
     float* red  = smem + 2 * D;
     const float scale = rsqrtf((float)D);
-    float* s_head = states + ((size_t)run_slot[r] * n_heads + h) * (size_t)D * D;
+    ST* s_head = states + ((size_t)run_slot[r] * n_heads + h) * (size_t)D * D;
 
     float col[D];
     if (HOLD) {
@@ -118,7 +336,20 @@ __global__ __launch_bounds__(D) void pd_gated_delta_recurrent_runs_slots_kernel_
 
         float u = 0.0f;
         float o = 0.0f;
-        if (HOLD) {
+        if constexpr (pd_is_half<ST>::v) {
+            // the f16 class: the decode tick's pinned row (core.cuh), the
+            // store form round-tripping the arena, the held form carrying
+            // the same f16 values in registers - equal by construction
+            if (!HOLD) {
+                #pragma unroll
+                for (uint32_t i = 0; i < D; ++i) col[i] = pd_dns_ld(s_head + (size_t)i * D + j);
+            }
+            o = pd_dn_row_f16<D>(col, k_sh, q_sh, g_t, beta_t, vj);
+            if (!HOLD) {
+                #pragma unroll
+                for (uint32_t i = 0; i < D; ++i) pd_dns_st(s_head + (size_t)i * D + j, col[i]);
+            }
+        } else if (HOLD) {
             // the store form's compiled sequence, every rounding pinned (see
             // the note above): decay rounded, u by fma, the update by fma -
             // except element 0, whose update carries its decay unrounded
@@ -186,15 +417,16 @@ static int pd_dn_runs_slots_go(const void* q, const void* k, const void* v, cons
                                uint32_t n_heads, uint32_t head_dim, void* stream,
                                const void* const* carry = nullptr) {
     // decline wherever the decode tick would not have run the compile-time-D
-    // f32 body this mirrors: a narrow state class, a runtime-D geometry, the
-    // generic-kernel pin, or (with the norm) slot 564's own kill switch -
-    // in each of those the tick took another route, so this must not stand in
+    // body this mirrors (f32, or the f16 class's pinned row): another narrow
+    // state class, a runtime-D geometry, the generic-kernel pin, or (with the
+    // norm) slot 564's own kill switch - in each of those the tick took
+    // another route, so this must not stand in
     static const bool gn_off = [] {
         const char* e = pd_env("PADDOCK_Q38FN_GDN_GN");
         return e && e[0] == '0';
     }();
     const int cls = pd_dns_state_class();
-    if (cls == 1 || cls == 2 || cls == 3 || pd_dn_slots_generic_env() ||
+    if (cls == 1 || cls == 3 || pd_dn_slots_generic_env() ||
         !(head_dim == 128u || head_dim == 64u) || (gn_w != nullptr && gn_off)) {
         return -1;
     }
@@ -202,12 +434,12 @@ static int pd_dn_runs_slots_go(const void* q, const void* k, const void* v, cons
     if (n_runs == 0 || n_heads == 0) return 0;
     const size_t shmem = ((size_t)2 * head_dim + 2) * sizeof(float);
     const dim3 grid(n_heads, n_runs);
-#define PD_DN_RUNS_SLOTS_T(DD)                                                 \
+#define PD_DN_RUNS_SLOTS_T(DD, SS)                                             \
     do {                                                                       \
-        pd_gated_delta_recurrent_runs_slots_kernel_t<DD, HOLD, CARRY>          \
+        pd_gated_delta_recurrent_runs_slots_kernel_t<DD, HOLD, CARRY, SS>      \
             <<<grid, (DD), shmem, (cudaStream_t)stream>>>(                     \
                 (const float*)q, (const float*)k, (const float*)v,             \
-                (const float*)g, (const float*)beta, (float*)states,           \
+                (const float*)g, (const float*)beta, (SS*)states,              \
                 (float*)out, (const unsigned int*)run_off,                     \
                 (const unsigned int*)run_len, (const unsigned int*)run_slot,   \
                 n_heads, (const float*)gn_z, (const float*)gn_w, gn_eps,       \
@@ -220,9 +452,14 @@ static int pd_dn_runs_slots_go(const void* q, const void* k, const void* v, cons
                 CARRY ? (const unsigned int*)carry[6] : nullptr);              \
         return pd_launch_status();                                             \
     } while (0)
-    if (head_dim == 128u) PD_DN_RUNS_SLOTS_T(128u);
+    if (cls == 2) {
+        if (head_dim == 128u) PD_DN_RUNS_SLOTS_T(128u, __half);
+        if (CARRY) return -1;   // the held forms are D = 128's (declined above)
+        PD_DN_RUNS_SLOTS_T(64u, __half);
+    }
+    if (head_dim == 128u) PD_DN_RUNS_SLOTS_T(128u, float);
     if (CARRY) return -1;   // the held forms are D = 128's (declined above)
-    PD_DN_RUNS_SLOTS_T(64u);
+    PD_DN_RUNS_SLOTS_T(64u, float);
 #undef PD_DN_RUNS_SLOTS_T
 }
 

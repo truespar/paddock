@@ -31,6 +31,9 @@ pub(super) fn attn_pass(
     // a mixed walk's leading decode rows (see `walk_lead`); `runs` is then
     // just the prompt runs behind them
     lead: usize,
+    // the sequence position of a single-sequence walk's first row (a runs
+    // walk's runs carry their own)
+    row0: usize,
     fork_ok: bool,
     // append the rows' K / V and stop: the MTP head's fed rows, whose only
     // product is the cache (the same kernels in the same order up to the
@@ -53,6 +56,7 @@ pub(super) fn attn_pass(
     let bf16_route = !(stage.f16_ok && n >= super::super::f16_min_batch() && n <= stage.f16_max);
     let fused_qkv = n >= 2
         && bf16_route
+        && !stage.inv
         && !stage.exact_band
         && super::super::fuse_attn_qkv_on()
         && e.has_bf16_qkv_gemm()
@@ -263,6 +267,16 @@ pub(super) fn attn_pass(
                     scale,
                     kv4,
                     stage.row_exact,
+                    // a single-sequence prompt walk's rows below the QSA line
+                    // are a prefix: they skip QSA for the dense kernel - from
+                    // the even position before the line, since the pair
+                    // kernel pairs (even, even + 1) by position and the first
+                    // deep row's partner sits just below it (a runs walk
+                    // keeps every row, so the pair forms there too)
+                    (stage.inv && !kv4).then(|| match phase {
+                        Phase::Prefill => (QSA_DENSE_EXACT & !1).saturating_sub(row0).min(n),
+                        _ => 0,
+                    }),
                 )?;
                 pm_lap(e, "attn-qsa");
             }
@@ -270,6 +284,9 @@ pub(super) fn attn_pass(
         }
         None => false,
     };
+    if sparse && stage.inv && !kv4 {
+        dense_below_qsa(e, c, sc, kc, vc, tab, bps, n, phase, runs, row0, scale)?;
+    }
     if kv4 && !sparse {
         return Err(GpuModelError::Unsupported(
             "qwen4exp: a dense attention walk over an NVFP4 KV pool (the lane pins QSA)".into(),
@@ -330,6 +347,69 @@ pub(super) fn attn_pass(
     // full round trip of d_attn and the quantize another read of it
     attn_gate_out(e, sc, &w.o, n, q_dim, stage)?;
     pm_lap(e, "attn-out");
+    Ok(())
+}
+
+/// A batch-invariant prompt walk that attends through QSA: a row takes QSA
+/// only past `QSA_DENSE_EXACT` visible tokens (`qsa_for`'s own line), so the
+/// rows at or below it - a shallow prompt packed beside a deep one, or a deep
+/// prompt's own head - re-attend here on the dense kernel their own walk
+/// runs, each prompt's shallow rows one launch. Below the line QSA selects
+/// every block, so this is the same attention; what it fixes is which
+/// kernel's association a row gets, which otherwise followed the deepest
+/// row beside it. Only where the dense route is the f16 prefill kernel.
+#[allow(clippy::too_many_arguments)]
+fn dense_below_qsa(
+    e: &GpuExecutor,
+    c: &Qwen4ExpConfig,
+    sc: &mut Scratch,
+    kc: &CudaSlice<u8>,
+    vc: &CudaSlice<u8>,
+    tab: &CudaSlice<u32>,
+    bps: usize,
+    n: usize,
+    phase: Phase,
+    runs: &[Run],
+    row0: usize,
+    scale: f32,
+) -> Result<(), GpuModelError> {
+    let (nh, nkv, hd) = (c.n_heads, c.n_kv_heads, c.head_dim);
+    if !(hd == 256
+        && e.pack_version() >= [0, 25, 0]
+        && super::super::attn_pf16_enabled()
+        && e.has_attn_prefill_f16_paged())
+    {
+        return Ok(());
+    }
+    // rows [off, off + k) of the walk see at most QSA_DENSE_EXACT tokens
+    let below = |row0: usize, len: usize| len.min(QSA_DENSE_EXACT.saturating_sub(row0));
+    let spans: Vec<(usize, usize)> = match phase {
+        Phase::PrefillRuns => runs.iter().map(|r| (r.off, below(r.row0, r.len))).collect(),
+        Phase::Prefill => vec![(0, below(row0, n))],
+        _ => Vec::new(),
+    };
+    for (off, k) in spans.into_iter().filter(|&(_, k)| k > 0) {
+        e.attn_prefill_f16_paged_at(
+            &sc.d_qn,
+            kc,
+            vc,
+            &sc.d_sinks,
+            &mut sc.d_attn,
+            &sc.d_pos,
+            &sc.d_slots,
+            off,
+            tab,
+            bps,
+            nh,
+            nkv,
+            hd,
+            nkv * hd,
+            0,
+            k,
+            scale,
+            KV(),
+        )?;
+    }
     Ok(())
 }
 

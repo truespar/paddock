@@ -817,7 +817,7 @@ fn qsa_logits_topk_match_reference() {
     }
     let cache: Vec<f32> = cache.iter().map(|&v| rq::bf16r(v)).collect();
     // (slot, position): nb = (pos+1)/4
-    let rows: Vec<(usize, usize)> = vec![
+    let narrow: Vec<(usize, usize)> = vec![
         (0, 4095), // nb 1024 - the whole cache
         (0, 2999), // nb 750
         (1, 2047), // nb 512 - selects everything
@@ -826,6 +826,23 @@ fn qsa_logits_topk_match_reference() {
         (1, 99),   // nb 25
         (0, 3500), // nb 875, query flipped: relu zeros tie
     ];
+    // a prefill batch (the streaming scores from 64 rows): the same seven,
+    // then a run of one slot at consecutive positions, then another slot's
+    // run starting inside a 16-row tile (the tile that scores per slot)
+    let mut wide = narrow.clone();
+    wide.extend((0..53).map(|i| (0usize, 3900 + i)));
+    wide.extend((0..12).map(|i| (1usize, 2600 + 37 * i)));
+    for rows in [narrow, wide] {
+        qsa_select_rows(&exec, &rows, (heads, hd, cap, cr, k), &cache);
+    }
+}
+
+fn qsa_select_rows(
+    exec: &GpuExecutor,
+    rows: &[(usize, usize)],
+    (heads, hd, cap, cr, k): (usize, usize, usize, usize, usize),
+    cache: &[f32],
+) {
     let n = rows.len();
     let mut q: Vec<f32> = det(n * heads * hd, 42)
         .iter()
@@ -857,6 +874,89 @@ fn qsa_logits_topk_match_reference() {
         routes.push(QsaRoute::Mma);
     } else {
         common::missing("pack has no tensor-core QSA scores (slot 670)");
+    }
+    // the one-read pair (slots 1088-1089) on a prefill batch: the scorer
+    // writing each row's 16-block group maxima over the cache paged through
+    // an identity table, the select reading the scores once
+    if n >= 64 && exec.has_qsa_gmax() {
+        let bps = cap / 4;
+        let tab: Vec<u32> = (0..2 * bps as u32).collect();
+        let d_tab = exec.to_device_u32(&tab).expect("table");
+        let gcap = cap.div_ceil(16);
+        let mut d_scores = exec.to_device(&vec![f32::NAN; n * cap]).expect("scores");
+        let mut d_gmax = exec.to_device_u32(&vec![0; n * gcap]).expect("gmax");
+        let mut d_sel = exec.to_device_u32(&vec![u32::MAX; n * k]).expect("sel");
+        let mut d_cnt = exec.to_device_u32(&vec![0; n]).expect("cnt");
+        exec.q4x_qsa_logits_gmax_paged(
+            &d_q,
+            &d_cache,
+            &d_pos,
+            &d_slots,
+            &d_tab,
+            bps,
+            &mut d_scores,
+            &mut d_gmax,
+            0,
+            n,
+            heads,
+            hd,
+            cap,
+            cr,
+            k,
+        )
+        .expect("logits gmax");
+        exec.q4x_qsa_topk_gmax(
+            &d_scores, &d_gmax, &d_pos, &mut d_sel, &mut d_cnt, 0, n, cap, cr, k,
+        )
+        .expect("topk gmax");
+        let scores = exec.to_host(&d_scores).expect("scores");
+        let gmax = exec.to_host_u32(&d_gmax).expect("gmax");
+        let sel = exec.to_host_u32(&d_sel).expect("sel");
+        let cnt = exec.to_host_u32(&d_cnt).expect("cnt");
+        let key = |v: f32| {
+            let u = v.to_bits();
+            if u & 0x8000_0000 != 0 {
+                !u
+            } else {
+                u | 0x8000_0000
+            }
+        };
+        for (r, &(s, p)) in rows.iter().enumerate() {
+            let nb = (p + 1) / cr;
+            assert_eq!(cnt[r] as usize, nb.min(k), "one-read row {r}: count");
+            if nb <= k {
+                let all: Vec<u32> = (0..nb as u32).collect();
+                assert_eq!(
+                    &sel[r * k..r * k + nb],
+                    &all[..],
+                    "one-read row {r}: every block"
+                );
+                continue;
+            }
+            let keys = &cache[s * cap * hd..(s * cap + nb) * hd];
+            let want_scores = rq::qsa_scores(&q[r * heads * hd..(r + 1) * heads * hd], keys, hd);
+            let got_scores = &scores[r * cap..r * cap + nb];
+            for (b, (g, w)) in got_scores.iter().zip(&want_scores).enumerate() {
+                assert!(
+                    (g - w).abs() <= 1e-5 * w.abs().max(1.0),
+                    "one-read row {r} block {b}: score {g} vs {w}"
+                );
+            }
+            for (g, chunk) in got_scores.chunks(16).enumerate() {
+                let want = chunk.iter().map(|&v| key(v)).max().unwrap_or(0);
+                assert_eq!(
+                    gmax[r * gcap + g],
+                    want,
+                    "one-read row {r} group {g}: maximum"
+                );
+            }
+            assert_eq!(
+                &sel[r * k..(r + 1) * k],
+                &rq::qsa_select(got_scores, k)[..],
+                "one-read row {r}: selection of the kernel's own scores"
+            );
+        }
+        eprintln!("qsa one-read pair {n} rows: scores, group maxima and selections exact");
     }
     for route in routes {
         let mut d_scores = exec.to_device(&vec![f32::NAN; n * cap]).expect("scores");
@@ -913,7 +1013,11 @@ fn qsa_logits_topk_match_reference() {
                 "row {r}: selection of the kernel's own scores"
             );
             let zeros = got_scores.iter().filter(|&&v| v == 0.0).count();
-            eprintln!("qsa {route:?} row {r}: nb {nb}, {zeros} relu-zero scores, selection exact");
+            if r < 7 {
+                eprintln!(
+                    "qsa {route:?} {n} rows, row {r}: nb {nb}, {zeros} relu-zero scores, selection exact"
+                );
+            }
             if r == 6 {
                 assert!(
                     nb - zeros < k,

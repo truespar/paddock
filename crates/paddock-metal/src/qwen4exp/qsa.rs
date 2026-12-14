@@ -15,6 +15,10 @@ pub(super) const HD: usize = 256;
 pub(super) const Q: usize = HEADS * HD;
 pub(super) const KV: usize = 512;
 pub(super) const BUDGET: usize = 512;
+/// The rope buffer's per-slot header words and slot count (q4b_position:
+/// Q4B_ROPE_SLOT / Q4B_ROPE_SLOTS). Batches are at most 64 slots.
+const ROPE_SLOT: usize = 16;
+const ROPE_SLOTS: usize = 64;
 const SPLITS: usize = 4;
 
 pub(super) struct Weights {
@@ -118,6 +122,9 @@ pub(super) struct Plan {
     meta: Vec<u32>,
     lengths: Vec<usize>,
     blocks: usize,
+    /// Explicit (t, h, w) of every row and of its pooled block's first row,
+    /// two uint4 a row, for a pass holding picture-prompt rows.
+    rope: Option<Vec<u32>>,
 }
 impl Plan {
     pub(super) fn new(
@@ -133,6 +140,7 @@ impl Plan {
             meta: vec![],
             lengths: lengths.to_vec(),
             blocks: 0,
+            rope: None,
         };
         let mut seen = vec![false; lengths.len()];
         let mut first = 0;
@@ -158,6 +166,22 @@ impl Plan {
             first = end;
         }
         Ok(p)
+    }
+    /// Stage explicit rope positions: per row, its own (t, h, w) and its
+    /// pooled index block's first row's (q4b_position). Only a pass holding
+    /// rows before some slot's picture tail needs them.
+    pub(super) fn set_rope(&mut self, rows: &[[[u32; 3]; 2]]) -> Result<()> {
+        if rows.len() * 4 != self.meta.len() {
+            return Err(MetalError::Model(
+                "QSA rope rows differ from the pass".into(),
+            ));
+        }
+        self.rope = Some(
+            rows.iter()
+                .flat_map(|[a, b]| [a[0], a[1], a[2], 0, b[0], b[1], b[2], 0])
+                .collect(),
+        );
+        Ok(())
     }
     /// Every sequence in the batch has exactly one row (a decode pass).
     fn singles(&self) -> bool {
@@ -228,6 +252,8 @@ pub(super) struct Workspace {
     pub(super) attn: Buffer,
     scratch: Buffer,
     parts: Buffer,
+    /// Slot rope headers, then a pass's staged rows (q4b_position).
+    rope: Buffer,
 }
 #[cfg(test)]
 thread_local! {
@@ -276,6 +302,7 @@ impl Workspace {
 
     pub(super) fn bytes_for(g: Geometry, capacity: usize, slots: usize, pages: usize) -> usize {
         slots * pages * 4
+            + Self::rope_words(capacity) * 4
             + capacity
                 * 4
                 * (4 + g.query() * 2
@@ -289,6 +316,9 @@ impl Workspace {
                     + g.query()
                     + 2 * SPLITS * 8192
                     + g.heads * SPLITS * 258)
+    }
+    fn rope_words(capacity: usize) -> usize {
+        ROPE_SLOTS * ROPE_SLOT + capacity * 8
     }
     pub(super) fn new(
         d: &MetalDevice,
@@ -347,7 +377,24 @@ impl Workspace {
             attn: d.alloc(capacity * g.query() * 4)?,
             scratch: d.alloc(units * 2 * 8192 * 4)?,
             parts: d.alloc(units * g.heads * 258 * 4)?,
+            // Every slot starts as text: delta 0, tail 0.
+            rope: d.upload(&vec![0u8; Self::rope_words(capacity) * 4])?,
         })
+    }
+    /// A slot's rope header: past `tail` its rows turn by KV position plus
+    /// `delta`; `last` is the (t, h, w) of rows tail-3..tail-1 (q4b_position).
+    /// Written at admission, never while a pass is in flight.
+    pub(super) fn set_slot_rope(&self, slot: usize, delta: i32, tail: usize, last: [[u32; 3]; 3]) {
+        assert!(slot < self.slots && slot < ROPE_SLOTS);
+        let mut header = [0u32; ROPE_SLOT];
+        header[0] = delta as u32;
+        header[1] = tail as u32;
+        for (i, r) in last.iter().enumerate() {
+            header[2 + i * 3..5 + i * 3].copy_from_slice(r);
+        }
+        // SAFETY: the model's walks are synchronous and the decode pipe
+        // refuses admission; no GPU work reads this slot's header now.
+        unsafe { self.rope.write_u32_at(slot * ROPE_SLOT, &header) }
     }
     fn p(&self, rows: usize) -> [u32; 5] {
         [
@@ -361,6 +408,9 @@ impl Workspace {
     pub(super) fn stage(&self, plan: &Plan) {
         unsafe {
             self.meta.write_u32(&plan.meta);
+            if let Some(rope) = &plan.rope {
+                self.rope.write_u32_at(ROPE_SLOTS * ROPE_SLOT, rope);
+            }
         }
     }
     /// Host-written per-pass control buffers (see deltanet::Workspace).
@@ -429,6 +479,7 @@ impl Workspace {
         let g = cmd.qwen_geometry();
         let n = plan.meta.len() / 4;
         let mlx = affine::is_affine(w.q.ty);
+        let staged = u32::from(plan.rope.is_some());
         let mut p = self.p(n);
         if mlx {
             // Storage/dispatch stride stays fixed. Each MLX sequence elects
@@ -484,8 +535,9 @@ impl Workspace {
                     &cache.ring,
                     &w.index_k_norm.buffer,
                     &cache.pooled,
+                    &self.rope,
                 ],
-                &[&p[..5], &[g.heads as u32, EPS.to_bits()]].concat(),
+                &[&p[..5], &[g.heads as u32, EPS.to_bits(), staged]].concat(),
                 [g.heads + 8, n, 1],
                 32,
             );
@@ -526,17 +578,23 @@ impl Workspace {
                 if !needed {
                     continue;
                 }
-                cmd.dispatch(
-                    if mlx {
-                        "q4b_norm_rope"
-                    } else {
-                        "q4s_norm_rope"
-                    },
-                    &[x, &w.buffer, &self.meta, y],
-                    &[width, heads, stride, heads * stride, EPS.to_bits()],
-                    [heads as usize, n, 1],
-                    32,
-                );
+                if mlx {
+                    cmd.dispatch(
+                        "q4b_norm_rope",
+                        &[x, &w.buffer, &self.meta, y, &self.rope],
+                        &[width, heads, stride, heads * stride, EPS.to_bits(), staged],
+                        [heads as usize, n, 1],
+                        32,
+                    );
+                } else {
+                    cmd.dispatch(
+                        "q4s_norm_rope",
+                        &[x, &w.buffer, &self.meta, y],
+                        &[width, heads, stride, heads * stride, EPS.to_bits()],
+                        [heads as usize, n, 1],
+                        32,
+                    );
+                }
             }
             cmd.dispatch(
                 if mlx { "q4b_store" } else { "q4s_store" },
@@ -552,19 +610,36 @@ impl Workspace {
                 [(n * KV).div_ceil(256), 1, 1],
                 256,
             );
-            cmd.dispatch(
-                if mlx { "q4b_pool" } else { "q4s_pool" },
-                &[
-                    &self.raw,
-                    &cache.ring,
-                    &w.index_k_norm.buffer,
-                    &self.meta,
-                    &cache.pooled,
-                ],
-                &p,
-                [n, 1, 1],
-                32,
-            );
+            if mlx {
+                cmd.dispatch(
+                    "q4b_pool",
+                    &[
+                        &self.raw,
+                        &cache.ring,
+                        &w.index_k_norm.buffer,
+                        &self.meta,
+                        &cache.pooled,
+                        &self.rope,
+                    ],
+                    &[&p[..], &[staged]].concat(),
+                    [n, 1, 1],
+                    32,
+                );
+            } else {
+                cmd.dispatch(
+                    "q4s_pool",
+                    &[
+                        &self.raw,
+                        &cache.ring,
+                        &w.index_k_norm.buffer,
+                        &self.meta,
+                        &cache.pooled,
+                    ],
+                    &p,
+                    [n, 1, 1],
+                    32,
+                );
+            }
             cmd.dispatch(
                 "q4s_ring_commit",
                 &[&self.raw, &cache.ring, &self.meta],

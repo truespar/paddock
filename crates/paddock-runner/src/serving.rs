@@ -1371,11 +1371,14 @@ pub fn is_encoder_arch(arch: &str) -> bool {
 
 /// Whether the checkpoint folder ships Qwen4's picture tower: the visual
 /// tensors in its shard index and the processor file the tower's pixel
-/// budget comes from.
+/// budget comes from. The official release names it `model.visual.*`; the
+/// MLX conversion (MLX-VLM's sanitize) `model.vision_tower.*`.
 fn qwen4_checkpoint_tower(dir: &Path) -> bool {
     dir.join("preprocessor_config.json").is_file()
-        && std::fs::read_to_string(dir.join("model.safetensors.index.json"))
-            .is_ok_and(|s| s.contains("\"model.visual.patch_embed.proj.weight\""))
+        && std::fs::read_to_string(dir.join("model.safetensors.index.json")).is_ok_and(|s| {
+            s.contains("\"model.visual.patch_embed.proj.weight\"")
+                || s.contains("\"model.vision_tower.patch_embed.proj.weight\"")
+        })
 }
 
 /// True when the companion mmproj GGUF carries an audio tower
@@ -2580,10 +2583,14 @@ fn load_hf_dir(
             .is_ok_and(|c| c.value().get("vision_config").is_some());
     // Qwen4's tower on its checkpoint lane: the configured mmproj, else the
     // checkpoint's own `model.visual.*` unless `vision = false` (the engine
-    // leaves it unloaded and the request side answers through `vision_off`)
+    // leaves it unloaded and the request side answers through `vision_off`).
+    // Metal serves the MLX checkpoint's own `model.vision_tower.*` only.
     let qwen4_vision = arch == "qwen4exp"
-        && device != "metal"
-        && (mmproj.is_some() || model_type == "qwen4_moe" && qwen4_checkpoint_tower(dir));
+        && if device == "metal" {
+            dir.is_dir() && model_type == "qwen4_moe" && qwen4_checkpoint_tower(dir)
+        } else {
+            mmproj.is_some() || model_type == "qwen4_moe" && qwen4_checkpoint_tower(dir)
+        };
     if mmproj.is_some() && !qwen4_vision {
         tracing::warn!(
             arch,
@@ -2985,10 +2992,18 @@ fn build_generator(
             }
             if arch == "qwen4exp" && path.is_dir() {
                 if mmproj.is_some() || mtp.is_some() || fp8_native.is_some() || pack.is_some() {
-                    return Err("native Flash Next MLX is text-only; no vision/MTP companions, FP8 sidecars or CUDA packs".into());
+                    return Err("native Flash Next MLX takes its bundled vision tower only; no GGUF vision/MTP companions, FP8 sidecars or CUDA packs".into());
                 }
                 return paddock_metal::FlashNext::load(path, max_ctx, max_batch, vram_budget)
-                    .map(|m| Box::new(m) as Box<dyn Generator>)
+                    .and_then(|mut m| {
+                        // Qwen4's own tower, unless `vision = false`.
+                        if qwen4_checkpoint_tower(path)
+                            && std::env::var_os("PADDOCK_NO_VISION").is_none()
+                        {
+                            m.attach_vision(path)?;
+                        }
+                        Ok(Box::new(m) as Box<dyn Generator>)
+                    })
                     .map_err(|e| e.to_string());
             }
             if arch == "qwen35" && path.is_dir() {

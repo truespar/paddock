@@ -812,6 +812,57 @@ impl GpuExecutor {
         self.bf16_gemm_dispatch(w, 0, out_dim, bias, x, y, batch, false)
     }
 
+    /// [`Self::bf16_gemm_tile`] in one association at every row count (slot
+    /// 1091): the unsplit MMA tiles only, one row included, so a row's bits
+    /// do not depend on the rows beside it. `Ok(false)` when the pack lacks
+    /// the slot or declines the shape - the caller keeps its own arm.
+    pub fn bf16_gemm_inv(
+        &self,
+        w: &QuantTensor,
+        // the plane's rows `[first_row, first_row + out_dim)` (a segment)
+        first_row: usize,
+        out_dim: usize,
+        x: &CudaSlice<f32>,
+        y: &mut CudaSlice<f32>,
+        batch: usize,
+    ) -> Result<bool, GpuError> {
+        let Some(f) = self.kernels.bf16_gemm_mma_inv else {
+            return Ok(false);
+        };
+        let w = self.bf16_plane(w, "bf16_gemm_inv")?;
+        let in_dim = w.dims[0];
+        if first_row + out_dim > w.dims[1] {
+            return Err(GpuError::Unsupported(format!(
+                "bf16_gemm_inv: rows {first_row}..{} of a {}-row plane",
+                first_row + out_dim,
+                w.dims[1]
+            )));
+        }
+        let (wp, _g1) = w.bytes.device_ptr(&self.stream);
+        let wp = wp + (first_row * in_dim * 2) as u64;
+        let (xp, _g2) = x.device_ptr(&self.stream);
+        let (yp, _g3) = y.device_ptr_mut(&self.stream);
+        // SAFETY: ABI contract (slot 1091); w [out_dim, in_dim] bf16, x
+        // [batch, in_dim], y [batch, out_dim]; -2 = declined
+        let rc = unsafe {
+            f(
+                wp as *const _,
+                core::ptr::null(),
+                xp as *const _,
+                yp as *mut _,
+                in_dim as u32,
+                out_dim as u32,
+                batch as u32,
+                self.stream_ptr(),
+            )
+        };
+        if rc == -2 {
+            return Ok(false);
+        }
+        check(rc)?;
+        Ok(true)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn bf16_gemm_dispatch(
         &self,

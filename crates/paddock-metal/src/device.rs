@@ -194,6 +194,17 @@ impl Buffer {
             );
         }
     }
+    /// `write_u32` starting `offset` words in. Same contract.
+    pub unsafe fn write_u32_at(&self, offset: usize, data: &[u32]) {
+        assert!((offset + data.len()) * 4 <= self.len());
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                data.as_ptr(),
+                self.raw.contents().as_ptr().cast::<u32>().add(offset),
+                data.len(),
+            );
+        }
+    }
     pub unsafe fn read_f32(&self, offset: usize, count: usize) -> Vec<f32> {
         assert!((offset + count) * 4 <= self.len());
         unsafe {
@@ -1576,6 +1587,8 @@ mod tests {
             "qmlx_vis_attention_candidate_16",
             "qmlx_vis_attention_candidate_bounded_12",
             "qmlx_vis_attention_candidate_bounded_16",
+            "qmlx_vis_attention72",
+            "qmlx_vis_attention72_mpp",
             "nemo_mlx_prefill_tensor",
         ] {
             let function = lib.newFunctionWithName(&NSString::from_str(name)).unwrap();

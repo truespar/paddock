@@ -1,4 +1,4 @@
-//! Native Qwen3.5/3.6/3.8 and LightOnOCR-3 ViT, independent of CUDA execution.
+//! Native Qwen3.5/3.6/3.8, Qwen4 and LightOnOCR-3 ViT, independent of CUDA execution.
 //! RGB -> patches -> fused-QKV transformer -> merger. The elected LightOn
 //! towers share exact Pillow page resizing with CUDA, then GPU patchification;
 //! existing larger towers retain their separately qualified GPU resize path.
@@ -46,7 +46,7 @@ struct Block {
     downb: Weight,
 }
 
-pub(super) struct Vision {
+pub(crate) struct Vision {
     geometry: TowerGeometry,
     /// Small MLX graph: Pillow grid, BF16 boundaries, and a full NHWC patch
     /// contraction. Other exports retain their independently tested graph.
@@ -65,16 +65,16 @@ pub(super) struct Vision {
     eps: f32,
     mean: [f32; 3],
     std: [f32; 3],
-    pub(super) budget: VisionBudget,
+    pub(crate) budget: VisionBudget,
 }
 
-pub(super) struct Output {
-    pub(super) embd: Buffer,
-    pub(super) nx: usize,
-    pub(super) ny: usize,
+pub(crate) struct Output {
+    pub(crate) embd: Buffer,
+    pub(crate) nx: usize,
+    pub(crate) ny: usize,
 }
 
-pub(super) struct Job {
+pub(crate) struct Job {
     rows: usize,
     grids: Vec<(usize, usize)>,
     x: Buffer,
@@ -88,9 +88,9 @@ pub(super) struct Job {
     tiles: Buffer,
     tile_count: usize,
     layer: usize,
-    pub(super) block_cost: std::time::Duration,
-    pub(super) submits: usize,
-    pub(super) gpu_seconds: f64,
+    pub(crate) block_cost: std::time::Duration,
+    pub(crate) submits: usize,
+    pub(crate) gpu_seconds: f64,
 }
 
 fn error(s: impl Into<String>) -> MetalError {
@@ -140,7 +140,7 @@ pub(super) fn resize(w: usize, h: usize, budget: VisionBudget) -> Result<(usize,
 }
 
 impl Vision {
-    pub(super) fn dimensions(&self, w: usize, h: usize) -> Result<(usize, usize)> {
+    pub(crate) fn dimensions(&self, w: usize, h: usize) -> Result<(usize, usize)> {
         if !self.mlx_bf16 {
             return resize(w, h, self.budget);
         }
@@ -172,6 +172,38 @@ impl Vision {
             return Err(error("MLX image cannot fit pixel budget"));
         }
         Ok((tw, th))
+    }
+
+    /// Qwen4's own tower, as the MLX checkpoint stores it beside the
+    /// decoder: `model.vision_tower.*`, BF16 throughout, the patch matrix
+    /// flattened over (C, T, H, W). MLX-VLM runs it as the Qwen3-VL tower
+    /// (no DeepStack), so it takes the MLX graph above with 72-channel heads.
+    pub(crate) fn load_qwen4_mlx(device: &MetalDevice, path: &Path, width: usize) -> Result<Self> {
+        let g = TowerGeometry::for_decoder(width)?;
+        mlx::validate_qwen4_tower(path, g, width)?;
+        let source = paddock_models::safetensors::ShardedSafetensors::open_dir(path)
+            .map_err(|e| error(e.to_string()))?;
+        let (min_pixels, max_pixels) = mlx::vision_budget(path)?;
+        Self::from_planes(
+            width,
+            1e-6,
+            [0.5; 3],
+            [0.5; 3],
+            min_pixels,
+            max_pixels,
+            Some(mlx::qwen4_patch_weight(device, &source, g.width)?),
+            |name, dims, half| {
+                mlx::vision_weight_in(
+                    device,
+                    &source,
+                    "model.",
+                    name,
+                    dims,
+                    half,
+                    paddock_models::safetensors::StDtype::Bf16,
+                )
+            },
+        )
     }
 
     pub(super) fn load(device: &MetalDevice, path: &Path, width: usize) -> Result<Self> {
@@ -472,7 +504,9 @@ impl Vision {
         rows: usize,
     ) {
         cmd.dispatch(
-            if self.mlx_bf16 {
+            if self.bf16_planes() {
+                "qmlx_vis_norm_h"
+            } else if self.mlx_bf16 {
                 "qmlx_vis_norm"
             } else {
                 "vis_ln"
@@ -498,7 +532,28 @@ impl Vision {
         rows: usize,
         epilogue: u32,
     ) {
-        if self.mlx_bf16 {
+        if self.bf16_planes() {
+            // Inputs are BF16 planes; GELU/erf outputs feed the next GEMM
+            // and stay BF16, everything else (QKV plane, residual, merged
+            // rows) is F32 storage of the same BF16-rounded values.
+            let (kernel, tile_n) = if matches!(epilogue, 3 | 4) {
+                ("qmlx_vis_mmh_h", 64)
+            } else if w.k > 2048 && rows > 8192 {
+                // Deep contractions over big waves: 128-column tiles halve
+                // the activation re-reads (16384 rows 4.50 -> 3.33 ms; at
+                // 4800 rows 64 columns stay slightly ahead).
+                ("qmlx_vis_mmh_f_64x128", 128)
+            } else {
+                ("qmlx_vis_mmh_f", 64)
+            };
+            cmd.dispatch(
+                kernel,
+                &[&w.buffer, x, out, &bias.buffer],
+                &[w.k as u32, w.n as u32, rows as u32, epilogue],
+                [w.n.div_ceil(tile_n), rows.div_ceil(64), 1],
+                128,
+            );
+        } else if self.mlx_bf16 {
             cmd.dispatch(
                 "qmlx_vis_mm",
                 &[&w.buffer, x, out, &bias.buffer],
@@ -511,9 +566,26 @@ impl Vision {
         }
     }
 
+    /// The MLX graph's 72-channel heads (Qwen4's 1152-wide tower). The head64
+    /// MLX kernels tile 64 query rows a group; these take vision.metal's
+    /// 32-row tile, and pad each head to 80 channels.
+    fn head72(&self) -> bool {
+        self.mlx_bf16 && self.geometry.width / self.geometry.heads == 72
+    }
+
+    /// Qwen4's tower keeps its GEMM inputs (norm, attention, GELU and merger
+    /// outputs) as BF16 planes instead of F32 storage of BF16 values: the
+    /// same values and, by qwen4_vision_bf16_input_gemm_matches_f32_input_bits,
+    /// the same GEMM bits, at half the traffic and on the tensor op's
+    /// BF16 x BF16 path (~1.3-1.7x a projection). Other MLX towers keep
+    /// their F32 planes; their attention entries write F32 only.
+    fn bf16_planes(&self) -> bool {
+        self.head72()
+    }
+
     /// Ragged batch: all rowwise projections share one weight walk; the tile
     /// descriptors bound attention to each image, with no padding to max size.
-    pub(super) fn start(
+    pub(crate) fn start(
         &self,
         device: &MetalDevice,
         images: &[(&[u8], usize, usize)],
@@ -550,6 +622,8 @@ impl Vision {
                     ((row / 4 / (pw / 2)) * 2 + row % 4 / 2) as u32,
                 ]);
             }
+            // MLX BF16 towers (Qwen3.5's 64-channel and Qwen4's 72-channel
+            // heads alike) walk 64 query rows a 128-thread group.
             let query_tile = if self.mlx_bf16 { 64 } else { 32 };
             for r in (0..n).step_by(query_tile) {
                 tiles.extend([
@@ -561,16 +635,19 @@ impl Vision {
             }
             first += n;
         }
+        // BF16 planes take half the bytes (patches 1536, merger 4 x width
+        // and the MLP's ff columns all fit the ff plane at 2 bytes).
+        let plane = if self.bf16_planes() { 2 } else { 4 };
         let job = Job {
             rows,
             grids,
             x: device.alloc(rows * e * 4)?,
-            stage: device.alloc(rows * g.ff.max(e) * 4)?,
+            stage: device.alloc(rows * g.ff.max(e) * plane)?,
             qkv: device.alloc(rows * e * 3 * 4)?,
             q: device.alloc((rows + 64) * g.padded_width() * 2)?,
             k: device.alloc((rows + 64) * g.padded_width() * 2)?,
             v: device.alloc((rows + 64) * g.padded_width() * 2)?,
-            attn: device.alloc(rows * e * 4)?,
+            attn: device.alloc(rows * e * plane)?,
             xy: device.upload(&xy.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())?,
             tiles: device.upload(
                 &tiles
@@ -710,7 +787,7 @@ impl Vision {
         self.step_blocks(device, job, 1, false)
     }
 
-    pub(super) fn step_budget(
+    pub(crate) fn step_budget(
         &self,
         device: &MetalDevice,
         job: &mut Job,
@@ -736,7 +813,10 @@ impl Vision {
         let cmd = device.begin()?;
         let rows = job.rows;
         let end = (job.layer + count).min(self.blocks.len());
-        let attention_kernel = if self.mlx_bf16 {
+        let head72 = self.head72();
+        let attention_kernel = if head72 {
+            "qmlx_vis_attention72"
+        } else if self.mlx_bf16 {
             match self.geometry.heads {
                 12 => "qmlx_vis_attention_12",
                 _ => "qmlx_vis_attention_16",
@@ -745,20 +825,24 @@ impl Vision {
             self.geometry.attention_kernel()
         };
         #[cfg(test)]
-        let attention_kernel =
-            if self.mlx_bf16 && std::env::var_os("PADDOCK_METAL_ATTENTION_CANDIDATE").is_some() {
-                match self.geometry.heads {
-                    12 => "qmlx_vis_attention_candidate_12",
-                    _ => "qmlx_vis_attention_candidate_16",
-                }
-            } else {
-                attention_kernel
-            };
+        let attention_kernel = if self.mlx_bf16
+            && !head72
+            && std::env::var_os("PADDOCK_METAL_ATTENTION_CANDIDATE").is_some()
+        {
+            match self.geometry.heads {
+                12 => "qmlx_vis_attention_candidate_12",
+                _ => "qmlx_vis_attention_candidate_16",
+            }
+        } else {
+            attention_kernel
+        };
         for b in &self.blocks[job.layer..end] {
             self.ln(&cmd, &job.x, &b.ln1, &b.ln1b, &job.stage, rows);
             self.project(&cmd, &b.qkv, &job.stage, &job.qkv, &b.qkvb, rows, 1);
             cmd.dispatch(
-                if self.mlx_bf16 {
+                if head72 {
+                    "qmlx_vis_qkv72"
+                } else if self.mlx_bf16 {
                     if self.geometry.heads == 12 {
                         "qmlx_vis_qkv_12"
                     } else {
@@ -779,7 +863,13 @@ impl Vision {
             cmd.dispatch(
                 attention_kernel,
                 &[&job.q, &job.k, &job.v, &job.attn, &job.tiles],
-                &[if self.mlx_bf16 { 31 } else { 0 }],
+                &[if self.bf16_planes() {
+                    30
+                } else if self.mlx_bf16 {
+                    31
+                } else {
+                    0
+                }],
                 [self.geometry.heads, job.tile_count, 1],
                 if self.mlx_bf16 { 128 } else { 64 },
             );

@@ -3,7 +3,7 @@
 use super::{Result, error};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct TowerGeometry {
+pub(crate) struct TowerGeometry {
     pub width: usize,
     pub ff: usize,
     pub layers: usize,

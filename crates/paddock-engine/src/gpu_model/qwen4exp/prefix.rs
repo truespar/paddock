@@ -88,8 +88,9 @@ pub(super) fn ckpt_cuts(t_len: usize) -> [usize; 3] {
     [back, b1.saturating_sub(BLOCK_TOKENS), b1]
 }
 
-/// One checkpoint's record, in f32 elements: per GDN layer, in layer order,
-/// the recurrence then its conv window, then the PLE ring.
+/// One checkpoint's record, in f32 words: per GDN layer, in layer order,
+/// the recurrence then its conv window, then the PLE ring. The recurrence
+/// counts the words its state class stores (half its elements in f16).
 #[derive(Clone, Copy)]
 pub(super) struct CkptGeometry {
     pub(super) st_elems: usize,
@@ -105,7 +106,7 @@ impl CkptGeometry {
             .iter()
             .filter(|b| matches!(b, Qwen4ExpBlock::Gdn))
             .count();
-        let st_elems = cfg.gdn_v_heads * cfg.gdn_k_dim * cfg.gdn_v_dim;
+        let st_elems = super::forward::st_words(cfg.gdn_v_heads * cfg.gdn_k_dim * cfg.gdn_v_dim);
         let win_elems = (cfg.gdn_conv - 1) * cfg.gdn_qkv_rows();
         let ple_elems = if cfg.ple_layers.is_empty() {
             0
@@ -163,7 +164,7 @@ struct WalkFiling<'a> {
 }
 
 impl CkptSink<'_> {
-    /// Element offset of GDN layer `gdn_ord`'s recurrence in slot `idx`.
+    /// f32-word offset of GDN layer `gdn_ord`'s recurrence in slot `idx`.
     pub(super) fn state_off(&self, idx: u32, gdn_ord: usize) -> usize {
         let lf = self.st_elems + self.win_elems;
         match self.walk {
@@ -171,18 +172,18 @@ impl CkptSink<'_> {
             None => idx as usize * self.ckpt_f32 + gdn_ord * lf,
         }
     }
-    /// Element offset of GDN layer `gdn_ord`'s conv window in slot `idx`.
+    /// f32-word offset of GDN layer `gdn_ord`'s conv window in slot `idx`.
     pub(super) fn win_off(&self, idx: u32, gdn_ord: usize) -> usize {
         self.state_off(idx, gdn_ord) + self.st_elems
     }
-    /// Element offset of the PLE ring in slot `idx` (after all `n_gdn`).
+    /// f32-word offset of the PLE ring in slot `idx` (after all `n_gdn`).
     pub(super) fn ple_off(&self, idx: u32, n_gdn: usize) -> usize {
         match &self.walk {
             Some(w) => w.ple_base + idx as usize * w.ple_elems,
             None => idx as usize * self.ckpt_f32 + n_gdn * (self.st_elems + self.win_elems),
         }
     }
-    /// Elements from one slot's recurrence to the next (the strided writers).
+    /// f32 words from one slot's recurrence to the next (the strided writers).
     pub(super) fn cut_stride(&self) -> usize {
         match self.walk {
             Some(_) => self.st_elems + self.win_elems,

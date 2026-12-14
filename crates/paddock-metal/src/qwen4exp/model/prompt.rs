@@ -7,6 +7,7 @@ use super::*;
 #[cfg(test)]
 thread_local! {
     pub(super) static GROUPED_PROMPT_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    pub(super) static BALANCED_SEGMENTS_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
 /// Cold prompts fill the whole physical pass with consecutive logical chunks
@@ -18,6 +19,22 @@ thread_local! {
 pub(super) fn grouping() -> bool {
     #[cfg(test)]
     return GROUPED_PROMPT_FOR_TEST.with(|v| v.get());
+    #[cfg(not(test))]
+    true
+}
+
+/// Share each message-closed segment evenly between its logical chunks.
+/// The plain grid let a header just past a chunk line (within the 256-row
+/// minimum) drop its cut, which left a 16-260-row tail chunk: one or two extra
+/// passes, each re-reading most expert weights (48+22 rows cost 77 ms after a
+/// 195 ms 1024-row pass at 1095 tokens). Even chunks keep every chunk at or
+/// above half the maximum, so the whole segment joins one physical pass, and
+/// the cut lands on the message boundary the next turn can actually reuse.
+/// Splits depend only on the segment's own tokens: appended turns reproduce
+/// them, so the arithmetic contract up to each kept cut is unchanged by them.
+pub(super) fn balanced() -> bool {
+    #[cfg(test)]
+    return BALANCED_SEGMENTS_FOR_TEST.with(|v| v.get());
     #[cfg(not(test))]
     true
 }
@@ -94,6 +111,24 @@ impl Plan {
                 && point < end
             {
                 end = point;
+            } else if let Some(&point) = points.get(next)
+                && point < body
+                && balanced()
+            {
+                // The cut lies beyond this chunk: split the rest of its
+                // segment evenly. Sizes stay multiples of 32 so the pieces
+                // join one pass (see pass_rows); recomputed per piece, which
+                // still depends on nothing past the cut. Small fallback
+                // chunks that cannot keep both sides at the minimum keep the
+                // grid (and its old rule for this cut).
+                let rest = point - start;
+                let size = rest
+                    .div_ceil(rest.div_ceil(chunk))
+                    .next_multiple_of(32)
+                    .min(chunk);
+                if size >= minimum && rest - size >= minimum {
+                    end = start + size;
+                }
             }
             last = start;
             ends.push(end);
@@ -284,15 +319,99 @@ mod tests {
     fn page_aligned_message_cuts_and_singleton_end() {
         let tokens = conversation();
         let plan = Plan::new(&tokens, 1024, Some(&markers()));
-        assert_eq!(plan.ends, [1024, 1648, 1699, 1700]);
+        // The 1648-row segment is shared evenly (832 + 816), not 1024 + 624.
+        assert_eq!(plan.ends, [832, 1648, 1699, 1700]);
         assert_eq!(plan.cuts(), [1648, 1680]);
         assert_eq!(plan.at(1648), (51, 51));
         assert_eq!(plan.at(1661), (51, 38));
         assert_eq!(plan.at(1699), (1, 1));
         let short_header = Plan::new(&tokens[..1658], 1024, Some(&markers()));
-        assert_eq!(short_header.ends, [1024, 1648, 1657, 1658]);
+        assert_eq!(short_header.ends, [832, 1648, 1657, 1658]);
         assert_eq!(short_header.cuts(), [1648, 1648]);
         assert_eq!(short_header.until_cut(1024), 624);
+    }
+
+    /// A header just past a chunk line: the grid dropped its cut (under the
+    /// 256-row minimum after 1024) and split the 70-row tail into two passes;
+    /// the shared segment keeps the cut and runs [0, 1088) as one pass.
+    #[test]
+    fn header_past_a_chunk_line_keeps_its_cut_in_one_pass() {
+        let mut tokens = vec![5; 1095];
+        tokens[0] = 99;
+        tokens[1089..1092].copy_from_slice(&[99, 98, 97]);
+        let plan = Plan::new(&tokens, 1024, Some(&markers()));
+        assert_eq!(plan.ends, [544, 1088, 1094, 1095]);
+        assert_eq!(plan.cuts(), [1088, 1088]);
+        assert_eq!(plan.pass_rows(0, 2048.min(plan.until_cut(0))), 1088);
+        BALANCED_SEGMENTS_FOR_TEST.with(|v| v.set(false));
+        let grid = Plan::new(&tokens, 1024, Some(&markers()));
+        BALANCED_SEGMENTS_FOR_TEST.with(|v| v.set(true));
+        assert_eq!(grid.ends, [1024, 1094, 1095]);
+        assert_eq!(grid.cuts(), [1024, 1072]);
+    }
+
+    /// Every message-closed segment: pieces within the chunk, joinable
+    /// (multiples of 32 before the cut), never below the 256-row minimum, one
+    /// pass when the segment fits the arena, and the same split and contract
+    /// once a reply and a new turn are appended.
+    #[test]
+    fn shared_segments_are_joinable_and_survive_appended_turns() {
+        let classes = [
+            super::super::super::mlx::arithmetic_classes_for(
+                super::super::super::geometry::Geometry::FLASH,
+            ),
+            super::super::super::mlx::arithmetic_classes_for(
+                super::super::super::geometry::Geometry::QWEN4,
+            ),
+        ];
+        for chunk in [256, 512, 1024] {
+            for header in (260..4200).step_by(13) {
+                let mut tokens = vec![5; header + 9];
+                tokens[0] = 99;
+                tokens[header..header + 3].copy_from_slice(&[99, 98, 97]);
+                let plan = Plan::new(&tokens, chunk, Some(&markers()));
+                // The served chunk keeps every header cut in one joinable
+                // pass; small fallback chunks may still drop one (the grid's
+                // own rule), so for them only the reuse contract is checked.
+                if chunk == 1024 {
+                    let point = header / BLOCK_TOKENS * BLOCK_TOKENS;
+                    assert!(plan.ends.contains(&point), "header {header}");
+                    assert_eq!(plan.cuts()[0], point);
+                    let mut start = 0;
+                    for &end in plan.ends.iter().take_while(|&&e| e <= point) {
+                        assert!(end - start <= chunk && end - start >= 256);
+                        if end < point {
+                            assert!((end - start).is_multiple_of(32));
+                        }
+                        start = end;
+                    }
+                    if point <= 2048 {
+                        assert_eq!(plan.pass_rows(0, 2048.min(plan.until_cut(0))), point);
+                    }
+                }
+                let point = plan.cuts()[0];
+                let mut follow = tokens.clone();
+                follow.extend([7; 40]);
+                let next = follow.len();
+                follow.extend([99, 98, 97, 5, 5, 5, 5]);
+                let appended = Plan::new(&follow, chunk, Some(&markers()));
+                assert_eq!(
+                    plan.ends
+                        .iter()
+                        .take_while(|&&e| e <= point)
+                        .collect::<Vec<_>>(),
+                    appended
+                        .ends
+                        .iter()
+                        .take_while(|&&e| e <= point)
+                        .collect::<Vec<_>>()
+                );
+                for c in &classes {
+                    assert_eq!(plan.contract(point, c), appended.contract(point, c));
+                }
+                assert!(next > point);
+            }
+        }
     }
 
     #[test]
@@ -307,7 +426,15 @@ mod tests {
         assert_ne!(a.contract(1680, &classes), b.contract(1680, &classes));
         follow[1650] = 6;
         let changed = Plan::new(&follow, 1024, Some(&markers()));
-        assert_ne!(a.contract(1648, &classes), changed.contract(1648, &classes));
+        // Without its header the follow-up is a plain grid (1024 + 995). For
+        // Flash-Next those rows share 832/816's class, so the arithmetic up to
+        // 1648 is identical and reuse is safe; Qwen4 separates 961-1024 from
+        // 769-960, so there the changed lookahead must be refused.
+        assert_eq!(a.contract(1648, &classes), changed.contract(1648, &classes));
+        let qwen4 = super::super::super::mlx::arithmetic_classes_for(
+            super::super::super::geometry::Geometry::QWEN4,
+        );
+        assert_ne!(a.contract(1648, &qwen4), changed.contract(1648, &qwen4));
         // Removing lookahead may be safe when every arithmetic class remains
         // identical. Do not discard that existing equivalence optimization.
         let mut equivalent = vec![5; 2070];

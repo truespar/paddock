@@ -31,6 +31,14 @@ fn rel(x: &[f32], y: &[f32]) -> f32 {
     (num.sqrt() / den.sqrt().max(1e-12)) as f32
 }
 
+/// Logits whose bits differ.
+fn bits_off(x: &[f32], y: &[f32]) -> usize {
+    x.iter()
+        .zip(y)
+        .filter(|(a, b)| a.to_bits() != b.to_bits())
+        .count()
+}
+
 fn load(
     exec: &std::sync::Arc<paddock_engine::gpu::GpuExecutor>,
     path: &std::path::Path,
@@ -93,15 +101,17 @@ fn prompt(tok: &GgufTokenizer, text: &str, n: usize) -> Vec<u32> {
     base.iter().copied().cycle().take(n).collect()
 }
 
-/// A prompt prefilled through the mixed tick - odd-sized spans, a decode row
-/// riding every one - lands on the distribution the single-slot walk gives
-/// it, and the rider decodes what it decodes alone. Cache OFF, so both sides
-/// are cold walks and span boundaries are the budget's alone.
+/// A prompt prefilled through the mixed tick - budget-sized spans, a decode
+/// row riding every one - lands on the single-slot walk's bits, and the rider
+/// decodes what it decodes alone. Cache OFF, so both sides are cold walks and
+/// span boundaries are the budget's (pages, under a narrow GDN state).
 ///
-/// Not bit-exact, and asserting that would be wrong: a span boundary moves
-/// the GDN chunked scan's grouping and the dense GEMMs see different row
-/// counts (the prefix gate's class). Asserted: the argmax, a loose L2, the
-/// greedy continuation's first token, and the rider's greedy stream.
+/// Bit-exact because prompt walks are batch-invariant (`DenseStage::inv`):
+/// the dense and MoE planes read one association whatever the span's rows,
+/// and the GDN walk continues a span as the unchunked walk does. Under
+/// `PADDOCK_Q4X_NO_INV` a span boundary moves the dense GEMMs' row counts
+/// (the prefix gate's class) and the bar is the argmax, a loose L2, the
+/// greedy continuation's first token and the rider's greedy stream.
 #[test]
 fn gguf_chunked_prefill_matches_single_slot() {
     if !common::heavy() {
@@ -172,6 +182,14 @@ fn gguf_chunked_prefill_matches_single_slot() {
         "chunked prefill moved the argmax"
     );
     assert!(rr < 3e-1, "chunked prefill diverged: rel {rr}");
+    let inv = std::env::var_os("PADDOCK_Q4X_NO_INV").is_none();
+    if inv {
+        assert_eq!(
+            bits_off(&got, &reference),
+            0,
+            "the chunked prompt parted from its single-slot walk (rel {rr:.2e})"
+        );
+    }
     // the control: the same 37-row spans with no rider - single-slot walks
     // continuing the slot, the geometry a checkpoint-cut prefill already
     // has. The rider's rows run as a decode tick of their own, so its
@@ -350,16 +368,15 @@ fn gguf_chunked_prefill_files_its_checkpoints() {
 }
 
 /// A burst of short prompts on an idle server finishes together in ONE
-/// walk, each prompt a run of it taking its cuts inside (cache ON). Each
-/// lands on its own cold walk's argmax, and nearer its own cold walk than any
-/// other prompt's - the wave gate's class (`gpu_qwen4exp_forward.rs`): the
-/// packed walk's GDN layers walk each run as its own walk does, bit for bit,
-/// but its dense and MoE planes see the walk's rows, a different arithmetic
-/// class. Each one's cuts are filed from inside the packed walk: an extended
-/// turn resumes at its deepest cut and lands nearer its own cold walk than
-/// any other prompt's, on its argmax where that is not a near-tie; and an
-/// exact re-send resumes there too (no walk of the prompt alone repeats a
-/// packed one, so there is no first walk to repeat).
+/// walk, each prompt a run of it taking its cuts inside (cache ON). Prompt
+/// walks are batch-invariant (`DenseStage::inv`): each prompt lands on its
+/// own cold walk's bits, its cuts are filed from inside the packed walk, an
+/// extended turn resumes at its deepest cut on the bits of its own cold walk,
+/// and an exact re-send resumes there on the cold walk's bits too. Under
+/// `PADDOCK_Q4X_NO_INV` the walk's dense and MoE planes see the walk's rows,
+/// another arithmetic class, and the gate falls back to that class's bar:
+/// its own argmax (where it is not a near-tie), nearer its own cold walk than
+/// any other prompt's.
 #[test]
 fn gguf_burst_finishes_in_one_walk_with_its_cuts() {
     if !common::heavy() {
@@ -484,14 +501,19 @@ fn gguf_burst_finishes_in_one_walk_with_its_cuts() {
     for (slot, l, _) in finished {
         burst[slot] = l;
     }
+    let inv = std::env::var_os("PADDOCK_Q4X_NO_INV").is_none();
     for (i, l) in burst.iter().enumerate() {
         let (own, other) = nearest(l, &refs, i);
+        let off = bits_off(l, &refs[i]);
         eprintln!(
-            "BURST: prompt {i} ({} rows) argmax {} vs {}; rel {own:.2e} (nearest other {other:.2e})",
+            "BURST: prompt {i} ({} rows) argmax {} vs {}; rel {own:.2e} (nearest other {other:.2e}), {off} logits off",
             ps[i].len(),
             argmax(l),
             argmax(&refs[i])
         );
+        if inv {
+            assert_eq!(off, 0, "prompt {i} parted from its own walk");
+        }
         assert_eq!(argmax(l), argmax(&refs[i]), "prompt {i} moved its argmax");
         assert!(own < other, "prompt {i} is nearer another prompt's walk");
     }
@@ -501,9 +523,11 @@ fn gguf_burst_finishes_in_one_walk_with_its_cuts() {
         let reused = m.take_prefill_reused(i);
         let (own, other) = nearest(&l, &ext_refs, i);
         let mg = margin(&ext_refs[i]);
+        let off = bits_off(&l, &ext_refs[i]);
         eprintln!(
             "PACKED CUTS: prompt {i}: the extended turn reused {reused} (deepest cut {b1}); \
-             argmax {} vs {} (margin {mg:.2}); rel {own:.2e} (nearest other {other:.2e})",
+             argmax {} vs {} (margin {mg:.2}); rel {own:.2e} (nearest other {other:.2e}), \
+             {off} logits off",
             argmax(&l),
             argmax(&ext_refs[i])
         );
@@ -511,6 +535,12 @@ fn gguf_burst_finishes_in_one_walk_with_its_cuts() {
             reused, b1,
             "prompt {i}'s deepest cut was not filed from the packed walk"
         );
+        if inv {
+            assert_eq!(
+                off, 0,
+                "prompt {i}'s resumed turn parted from its cold walk"
+            );
+        }
         assert!(
             own < other,
             "prompt {i}'s resumed turn is nearer another prompt's walk"
@@ -527,13 +557,17 @@ fn gguf_burst_finishes_in_one_walk_with_its_cuts() {
     let l = m.prefill_slot(0, &ps[0]).expect("re-send");
     let reused = m.take_prefill_reused(0);
     let (own, other) = nearest(&l, &refs, 0);
+    let off = bits_off(&l, &refs[0]);
     eprintln!(
-        "RE-SEND: prompt 0 reused {reused} (deepest cut {b1}); rel {own:.2e} (nearest other {other:.2e})"
+        "RE-SEND: prompt 0 reused {reused} (deepest cut {b1}); rel {own:.2e} (nearest other {other:.2e}), {off} logits off"
     );
     assert_eq!(
         reused, b1,
         "a packed prompt's exact re-send resumes at its deepest cut"
     );
+    if inv {
+        assert_eq!(off, 0, "the re-send parted from the prompt's cold walk");
+    }
     assert_eq!(argmax(&l), argmax(&refs[0]));
     assert!(own < other, "the re-send is nearer another prompt's walk");
 }

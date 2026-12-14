@@ -1059,3 +1059,330 @@ fn vision_encoder_cost_curve() {
         }
     }
 }
+
+/// Qwen4's 72-channel heads stored 80 wide (zero padding), 64-row query
+/// tiles over ragged pictures: the elected kernel (NAX on M5, the MPP
+/// template earlier) and the MPP template against the F32 GPU oracle.
+fn qwen4_attention72_planes(d: &MetalDevice, rows: usize) -> [(Buffer, Buffer); 3] {
+    let plane = |salt: usize| {
+        let values: Vec<f32> = (0..rows * 16 * 80)
+            .map(|i| {
+                if i % 80 >= 72 {
+                    0.0
+                } else {
+                    ((i * salt % 127) as f32 - 63.) / 32.
+                }
+            })
+            .collect();
+        let bytes =
+            |f: &dyn Fn(f32) -> [u8; 2]| values.iter().flat_map(|&v| f(v)).collect::<Vec<_>>();
+        (
+            d.upload(&bytes(&|v| half::bf16::from_f32(v).to_le_bytes()))
+                .unwrap(),
+            d.upload(&bytes(&|v| half::f16::from_f32(v).to_le_bytes()))
+                .unwrap(),
+        )
+    };
+    [plane(3), plane(7), plane(11)]
+}
+
+#[test]
+fn qwen4_vision_attention72_matches_oracle() {
+    let d = MetalDevice::new(Some(64 << 20)).unwrap();
+    let sizes = [1usize, 15, 16, 17, 31, 32, 33, 63, 64, 65, 96, 128, 132];
+    let rows: usize = sizes.iter().sum();
+    let [(q, qh), (k, kh), (v, vh)] = qwen4_attention72_planes(&d, rows);
+    let (mut tiles, mut bounds, mut first) = (Vec::<u32>::new(), Vec::<u32>::new(), 0);
+    for n in sizes {
+        for row in (0..n).step_by(64) {
+            tiles.extend([
+                (first + row) as u32,
+                (n - row).min(64) as u32,
+                first as u32,
+                n as u32,
+            ]);
+        }
+        bounds.extend((0..n).flat_map(|_| [first as u32, (first + n) as u32]));
+        first += n;
+    }
+    let upload = |v: &[u32]| {
+        d.upload(&v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>())
+            .unwrap()
+    };
+    let (tiles_buffer, bounds) = (upload(&tiles), upload(&bounds));
+    let width = 16 * 72;
+    let guarded = || {
+        d.upload(
+            &vec![f32::NAN; (rows + 32) * width]
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap()
+    };
+    let (elected, template) = (guarded(), guarded());
+    // BF16 planes (p = 30): one guard word holds two BF16 NaNs.
+    let (elected_h, template_h) = (guarded(), guarded());
+    let reference = d.alloc(rows * width * 4).unwrap();
+    let cmd = d.begin().unwrap();
+    for (kernel, out, mode) in [
+        ("qmlx_vis_attention72", &elected, 31),
+        ("qmlx_vis_attention72_mpp", &template, 31),
+        ("qmlx_vis_attention72", &elected_h, 30),
+        ("qmlx_vis_attention72_mpp", &template_h, 30),
+    ] {
+        cmd.dispatch(
+            kernel,
+            &[&q, &k, &v, out, &tiles_buffer],
+            &[mode],
+            [16, tiles.len() / 4, 1],
+            128,
+        );
+    }
+    cmd.dispatch(
+        "vis_attention_check",
+        &[&qh, &kh, &vh, &reference, &bounds],
+        &[72, 16, 80],
+        [16, rows, 1],
+        32,
+    );
+    cmd.finish().unwrap();
+    let reference = unsafe { reference.read_f32(0, rows * width) };
+    for (name, out) in [("elected", &elected), ("template", &template)] {
+        let actual = unsafe { out.read_f32(0, (rows + 32) * width) };
+        for (i, (&a, &r)) in actual.iter().zip(&reference).enumerate() {
+            assert!(
+                a.is_finite() && (a - r).abs() < 0.016,
+                "{name} element={i} actual={a} oracle={r}"
+            );
+            assert_eq!(
+                a,
+                half::bf16::from_f32(a).to_f32(),
+                "{name}: missing BF16 boundary"
+            );
+        }
+        assert!(
+            actual[rows * width..].iter().all(|v| v.is_nan()),
+            "{name}: tail guard overwritten"
+        );
+    }
+    // The BF16 planes carry exactly the F32 planes' values.
+    for (name, wide, narrow) in [
+        ("elected", &elected, &elected_h),
+        ("template", &template, &template_h),
+    ] {
+        let wide = unsafe { wide.read_f32(0, rows * width) };
+        let words = unsafe { narrow.read_u32((rows + 32) * width) };
+        let halves: Vec<f32> = words
+            .iter()
+            .flat_map(|w| {
+                let [a, b, c, e] = w.to_le_bytes();
+                [
+                    half::bf16::from_le_bytes([a, b]),
+                    half::bf16::from_le_bytes([c, e]),
+                ]
+            })
+            .map(half::bf16::to_f32)
+            .collect();
+        for i in 0..rows * width {
+            assert_eq!(
+                halves[i].to_bits(),
+                wide[i].to_bits(),
+                "{name} BF16 plane at {i}"
+            );
+        }
+        // Past the plane the F32 NaN guard words are untouched.
+        assert!(
+            words[rows * width / 2..]
+                .iter()
+                .all(|&w| w == f32::NAN.to_bits()),
+            "{name}: BF16 tail guard overwritten"
+        );
+    }
+}
+
+#[test]
+#[ignore = "isolated GPU cost; run alone, never beside another GPU measurement"]
+fn qwen4_vision_attention72_cost() {
+    let rows = std::env::var("PADDOCK_METAL_ATTENTION_ROWS")
+        .map_or(16384, |s| s.parse::<usize>().unwrap());
+    let d = MetalDevice::new(None).unwrap();
+    let [(q, _), (k, _), (v, _)] = qwen4_attention72_planes(&d, rows + 64);
+    let out = d.alloc(rows * 16 * 72 * 4).unwrap();
+    let tiles: Vec<u8> = (0..rows)
+        .step_by(64)
+        .flat_map(|row| [row as u32, (rows - row).min(64) as u32, 0, rows as u32])
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    let tiles = d.upload(&tiles).unwrap();
+    for kernel in ["qmlx_vis_attention72_mpp", "qmlx_vis_attention72"] {
+        let mut gpu_ms = Vec::new();
+        for rep in 0..7 {
+            let cmd = d.begin().unwrap();
+            cmd.dispatch(
+                kernel,
+                &[&q, &k, &v, &out, &tiles],
+                &[31],
+                [16, rows.div_ceil(64), 1],
+                128,
+            );
+            let gpu = cmd.finish().unwrap();
+            if rep >= 2 {
+                gpu_ms.push(gpu * 1000.);
+            }
+        }
+        let flops = rows as f64 * rows as f64 * 16. * 72. * 4.;
+        let best = gpu_ms.iter().cloned().fold(f64::INFINITY, f64::min);
+        eprintln!(
+            "ATTENTION72_COST {}",
+            serde_json::json!({"kernel":kernel,"rows":rows,"gpu_ms":gpu_ms,"tflops":flops / best / 1e9})
+        );
+    }
+}
+
+/// BF16-valued activations, the way the tower's norm/attention/GELU outputs
+/// leave them: the same values as F32 storage (reference kernel) and as BF16
+/// storage (the BF16-input kernels).
+fn qwen4_mm_planes(
+    d: &MetalDevice,
+    rows: usize,
+    k: usize,
+    n: usize,
+) -> (Buffer, Buffer, Buffer, Buffer) {
+    let value = |i: usize, salt: usize| {
+        half::bf16::from_f32(((i.wrapping_mul(salt) % 251) as f32 - 125.) / 97.)
+    };
+    let x: Vec<half::bf16> = (0..rows * k).map(|i| value(i, 31)).collect();
+    let w: Vec<half::bf16> = (0..n * k).map(|i| value(i, 17)).collect();
+    let bias: Vec<f32> = (0..n).map(|i| value(i, 7).to_f32() / 8.).collect();
+    (
+        d.upload(
+            &x.iter()
+                .flat_map(|v| v.to_f32().to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap(),
+        d.upload(&x.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
+            .unwrap(),
+        d.upload(&w.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>())
+            .unwrap(),
+        d.upload(
+            &bias
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>(),
+        )
+        .unwrap(),
+    )
+}
+
+/// The BF16-input tower GEMM gives the F32-input one's bits for every
+/// epilogue, ragged rows and columns included; its BF16-output form is the
+/// same value at the BF16 boundary every consumer already reads.
+#[test]
+fn qwen4_vision_bf16_input_gemm_matches_f32_input_bits() {
+    let d = MetalDevice::new(None).unwrap();
+    for (rows, k, n) in [
+        (1, 1152, 1152),
+        (33, 1152, 4304),
+        (130, 4304, 1152),
+        (257, 1152, 3456),
+    ] {
+        let (xf, xh, w, bias) = qwen4_mm_planes(&d, rows, k, n);
+        for epilogue in [1u32, 2, 3, 4] {
+            let seed: Vec<f32> = (0..rows * n)
+                .map(|i| half::bf16::from_f32((i % 13) as f32 / 4.).to_f32())
+                .collect();
+            let seed_bytes = seed
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>();
+            let reference = d.upload(&seed_bytes).unwrap();
+            let actual = d.upload(&seed_bytes).unwrap();
+            let half_out = d
+                .upload(
+                    &seed
+                        .iter()
+                        .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+                        .collect::<Vec<_>>(),
+                )
+                .unwrap();
+            let p = [k as u32, n as u32, rows as u32, epilogue];
+            let grid = [n.div_ceil(64), rows.div_ceil(64), 1];
+            let cmd = d.begin().unwrap();
+            cmd.dispatch("qmlx_vis_mm", &[&w, &xf, &reference, &bias], &p, grid, 128);
+            cmd.dispatch("qmlx_vis_mmh_f", &[&w, &xh, &actual, &bias], &p, grid, 128);
+            cmd.dispatch(
+                "qmlx_vis_mmh_h",
+                &[&w, &xh, &half_out, &bias],
+                &p,
+                grid,
+                128,
+            );
+            cmd.finish().unwrap();
+            let want = unsafe { reference.read_f32(0, rows * n) };
+            let got = unsafe { actual.read_f32(0, rows * n) };
+            let halves: Vec<u8> = unsafe { half_out.read_u32(rows * n / 2) }
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect();
+            for i in 0..rows * n {
+                assert_eq!(
+                    want[i].to_bits(),
+                    got[i].to_bits(),
+                    "rows {rows} k {k} n {n} epilogue {epilogue} at {i}"
+                );
+                let h = half::bf16::from_le_bytes([halves[2 * i], halves[2 * i + 1]]);
+                assert_eq!(
+                    h.to_f32().to_bits(),
+                    want[i].to_bits(),
+                    "BF16 output, rows {rows} n {n} epilogue {epilogue} at {i}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "isolated GPU cost; run alone, never beside another GPU measurement"]
+fn qwen4_vision_gemm_cost() {
+    let rows =
+        std::env::var("PADDOCK_METAL_GEMM_ROWS").map_or(16384, |s| s.parse::<usize>().unwrap());
+    let d = MetalDevice::new(None).unwrap();
+    for (k, n) in [(1152, 3456), (1152, 1152), (1152, 4304), (4304, 1152)] {
+        let (xf, xh, w, bias) = qwen4_mm_planes(&d, rows, k, n);
+        let out = d.alloc(rows * n * 4).unwrap();
+        for (kernel, tm, tn, threads) in [
+            ("qmlx_vis_mm", 64, 64, 128),
+            ("qmlx_vis_mmh_f", 64, 64, 128),
+            ("qmlx_vis_mmh_f_128x64", 128, 64, 128),
+            ("qmlx_vis_mmh_f_64x128", 64, 128, 128),
+            ("qmlx_vis_mmh_f_128x128", 128, 128, 256),
+            ("qmlx_vis_mmh_f_64x32", 64, 32, 128),
+            ("qmlx_vis_mmh_f_32x64", 32, 64, 128),
+        ] {
+            let x = if kernel == "qmlx_vis_mm" { &xf } else { &xh };
+            let mut gpu_ms = Vec::new();
+            for rep in 0..7 {
+                let cmd = d.begin().unwrap();
+                cmd.dispatch(
+                    kernel,
+                    &[&w, x, &out, &bias],
+                    &[k as u32, n as u32, rows as u32, 1],
+                    [n.div_ceil(tn), rows.div_ceil(tm), 1],
+                    threads,
+                );
+                let gpu = cmd.finish().unwrap();
+                if rep >= 2 {
+                    gpu_ms.push(gpu * 1000.);
+                }
+            }
+            let best = gpu_ms.iter().cloned().fold(f64::INFINITY, f64::min);
+            eprintln!(
+                "GEMM_COST {}",
+                serde_json::json!({"kernel":kernel,"rows":rows,"k":k,"n":n,"best_ms":best,
+                    "tflops":2. * rows as f64 * k as f64 * n as f64 / best / 1e9})
+            );
+        }
+    }
+}

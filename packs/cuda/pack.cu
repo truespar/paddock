@@ -19,6 +19,7 @@
 #include "src/gemm/f32_mv_staged.cuh"  // the f32 tile matvec with K staged in smem (cc 10, bit-identical); f32_mv_batch's launcher tries it first
 #include "src/gemm/f32_qkv.cuh"
 #include "src/gemm/f32_mv_batch.cuh"  // pd_matvec_f32_batch: the batch matvec launcher over f32_qkv.cuh's kernels
+#include "src/gemm/f32_kwin.cuh"  // one f32 association at every row count (slot 1090; f32_qkv's K-split kernel + part scratch)
 #include "src/gemm/f32_gemm.cuh"     // the f32 GEMM entries over f32_qkv.cuh's tiled kernel (pd_gemm_f32, slot 928)
 #include "src/sandwich_norm.cuh"  // sandwich post-norm + next norm (slot 777; elementwise + abi helpers)
 #include "src/attn/rows.cuh"        // split-K decode attention over runs of one slot's rows (spec verify + block drafter); needs decode's cpa/ldm/mma helpers + f32_qkv's pd_launch_status

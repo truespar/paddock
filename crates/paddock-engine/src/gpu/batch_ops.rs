@@ -658,6 +658,45 @@ impl GpuExecutor {
         })
     }
 
+    /// [`Self::matvec_f32_raw`] in one f32 association at every row count
+    /// (slot 1090): a row's bits are the same however many rows the call
+    /// carries, which a packed prompt walk needs. `Ok(false)` when the pack
+    /// lacks the slot or the shape is not one it takes (out_dim % 32,
+    /// in_dim % 256) - the caller keeps its own arm.
+    pub fn matvec_f32_kwin(
+        &self,
+        w: &CudaSlice<f32>,
+        in_dim: usize,
+        out_dim: usize,
+        x: &CudaSlice<f32>,
+        y: &mut CudaSlice<f32>,
+        batch: usize,
+    ) -> Result<bool, GpuError> {
+        let Some(f) = self.kernels.matvec_f32_kwin else {
+            return Ok(false);
+        };
+        if !out_dim.is_multiple_of(32) || in_dim == 0 || !in_dim.is_multiple_of(256) {
+            return Ok(false);
+        }
+        let (wp, _g1) = w.device_ptr(&self.stream);
+        let (xp, _g2) = x.device_ptr(&self.stream);
+        let (yp, _g3) = y.device_ptr_mut(&self.stream);
+        // SAFETY: ABI contract (slot 1090); caller sizes x [batch, in_dim],
+        // y [batch, out_dim], w [out_dim, in_dim]
+        check(unsafe {
+            f(
+                wp as *const _,
+                xp as *const _,
+                yp as *mut _,
+                in_dim as u32,
+                out_dim as u32,
+                batch as u32,
+                self.stream_ptr(),
+            )
+        })?;
+        Ok(true)
+    }
+
     /// [`Self::matvec_f32_batch`] over an f16 weight plane and f16 activations,
     /// accumulating in f32 - the tensor-core class. Same layout convention
     /// (dims[0] = in_dim), and the caller naming the precision keeps "which

@@ -183,7 +183,8 @@ impl Verify {
         let rows = (slots * VERIFY_MAX_CHUNK).min(max_tokens);
         let hv = c.gdn_v_heads;
         let (kdim, vdim, qr) = (hv * c.gdn_k_dim, hv * c.gdn_v_dim, c.gdn_qkv_rows());
-        let st = hv * c.gdn_k_dim * c.gdn_v_dim;
+        // a slot's state in plane words (the state class stores it)
+        let st = super::st_words(hv * c.gdn_k_dim * c.gdn_v_dim);
         let wl = (c.gdn_conv - 1) * qr;
         let per = |len: usize, gdn: bool| -> Result<Option<CudaSlice<f32>>, GpuError> {
             if gdn {
@@ -985,7 +986,7 @@ impl Qwen4ExpGpu {
             let sink = pc.ckpt_sink();
             let (hv, kd) = (c.gdn_v_heads, c.gdn_k_dim);
             let (kdim, vdim) = (hv * kd, hv * c.gdn_v_dim);
-            let st = hv * kd * c.gdn_v_dim;
+            let st = super::st_words(hv * kd * c.gdn_v_dim);
             let (qr, km1) = (c.gdn_qkv_rows(), c.gdn_conv - 1);
             let wl = km1 * qr;
             let keep_old = km1.saturating_sub(n);
@@ -1139,7 +1140,7 @@ impl Qwen4ExpGpu {
             ..
         } = self;
         let vf: &mut Verify = verify.as_mut().expect("built");
-        let st = c.gdn_v_heads * c.gdn_k_dim * c.gdn_v_dim;
+        let st = super::st_words(c.gdn_v_heads * c.gdn_k_dim * c.gdn_v_dim);
         for (s, d) in recur.iter().zip(vf.sh_state.iter_mut()).take(c.n_layer) {
             if let (Some(s), Some(d)) = (s.as_ref(), d.as_mut()) {
                 e.copy_region(s, slot * st, d, slot * st, st)?;
@@ -1161,7 +1162,7 @@ impl Qwen4ExpGpu {
             ..
         } = self;
         let vf: &mut Verify = verify.as_mut().expect("built");
-        let st = c.gdn_v_heads * c.gdn_k_dim * c.gdn_v_dim;
+        let st = super::st_words(c.gdn_v_heads * c.gdn_k_dim * c.gdn_v_dim);
         let wl = (c.gdn_conv - 1) * c.gdn_qkv_rows();
         let pl = (c.ple_conv - 1) * PLE_DILATION * c.hc_width();
         let mut cp = Copies::new(e);
@@ -1212,7 +1213,7 @@ impl Qwen4ExpGpu {
         let vf: &mut Verify = verify.as_mut().expect("built");
         let (hv, kd) = (c.gdn_v_heads, c.gdn_k_dim);
         let (kdim, vdim) = (hv * kd, hv * c.gdn_v_dim);
-        let st = hv * kd * c.gdn_v_dim;
+        let st = super::st_words(hv * kd * c.gdn_v_dim);
         let (qr, km1) = (c.gdn_qkv_rows(), c.gdn_conv - 1);
         let wl = km1 * qr;
         // pre-round rows the window keeps, and accepted rows it takes

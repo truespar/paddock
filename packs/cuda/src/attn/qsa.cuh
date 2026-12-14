@@ -527,6 +527,277 @@ __global__ void __launch_bounds__(128) pd_q4x_qsa_logits_mma_kernel(
 #endif
 }
 
+// The same scores for a prefill batch (from PD_QSA_LR_MIN rows, both
+// entries): a CTA keeps its query rows' A fragments for a run of
+// PD_QSA_LR_TILES 64-block key tiles streamed through a two-stage cp.async
+// ring, instead of restaging the queries (16 rows x 4 heads of f32) for every
+// tile it scores - at 736K depth a 4096-row walk restaged ~24 GB of them a
+// layer, and each one-tile CTA waited out its key load unhidden. A warp holds
+// MT 16-row tiles (4 query rows x 4 heads each), so every B fragment it loads
+// feeds MT MMAs and a staged key tile serves 16 * MT rows. Scores are staged
+// in shared memory and leave as whole float4 rows. The MMA walk and the
+// relu/head epilogue are the kernel's above, so every score is the same bits.
+// A CTA whose rows span two slots (a run boundary) scores each tile once a
+// slot, synchronously, as the kernel above does. With `gmax` (slot 1088) it
+// also writes the largest key of every 16 blocks of a row (below its nb) -
+// what lets the select read the scores once (slot 1089).
+#define PD_QSA_LR_TILES 16u
+#define PD_QSA_LR_MIN 64u
+#ifndef PD_QSA_LR_MT
+#define PD_QSA_LR_MT 2u   // 16-row tiles a warp: the measurement define
+#endif
+
+template <uint32_t MT>
+static __device__ __forceinline__ void pd_qsa_tile_mma(const __nv_bfloat16* s_b,
+                                                       const uint32_t (*af)[8][4], uint32_t nt,
+                                                       uint32_t lane, float (*d)[4]) {
+    constexpr uint32_t KP = 136u;
+#pragma unroll
+    for (uint32_t m = 0; m < MT; ++m) d[m][0] = d[m][1] = d[m][2] = d[m][3] = 0.0f;
+#pragma unroll
+    for (uint32_t ks = 0; ks < 8u; ++ks) {
+        uint32_t b0, b1;
+        const __nv_bfloat16* bp = s_b + (nt * 8u + (lane & 7u)) * KP + ks * 16u +
+                                  (((lane >> 3) & 1u) ? 8u : 0u);
+        asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];"
+                     : "=r"(b0), "=r"(b1)
+                     : "r"((unsigned)__cvta_generic_to_shared(bp)));
+#pragma unroll
+        for (uint32_t m = 0; m < MT; ++m) pd_qsa_mma_bf16(d[m], af[m][ks], b0, b1);
+    }
+#pragma unroll
+    for (uint32_t m = 0; m < MT; ++m) {
+#pragma unroll
+        for (uint32_t e = 0; e < 4u; ++e) {
+            float v = fmaxf(d[m][e], 0.0f);
+            v += __shfl_xor_sync(0xffffffffu, v, 4);
+            v += __shfl_xor_sync(0xffffffffu, v, 8);
+            d[m][e] = v;
+        }
+    }
+}
+
+template <bool PAGED, uint32_t MT>
+__global__ void __launch_bounds__(128) pd_q4x_qsa_logits_run_kernel(
+    const float* __restrict__ q, const __nv_bfloat16* __restrict__ cache,
+    const uint32_t* __restrict__ pos, const uint32_t* __restrict__ slots,
+    float* __restrict__ scores, uint32_t row0, uint32_t rows, uint32_t cap, uint32_t k,
+    const uint32_t* __restrict__ block_tables, uint32_t bps, uint32_t* __restrict__ gmax) {
+#if PD_FA_OK
+    constexpr uint32_t HD = 128u, H = 4u, KP = HD + 8u, KS = HD / 16u;
+    constexpr uint32_t NR = 16u * MT, NB = PD_QSA_LG_NB;
+    // two key stages; the queries stage through them before the run
+    __shared__ __align__(16) __nv_bfloat16 s_b[2 * NB * KP];
+    __shared__ __align__(16) float s_o[NR][NB + 4u];
+    __shared__ uint32_t s_nb[NR], s_slot[NR], s_cur, s_lim, s_uni, s_top;
+    static_assert(NR * H * KP <= 2u * NB * KP, "the queries fit the key stages");
+    static_assert(NR <= 32u, "a 32-bit row mask");
+    const uint32_t tid = threadIdx.x, warp = tid >> 5, lane = tid & 31u;
+    const uint32_t g0 = blockIdx.x * NR, t0 = blockIdx.y * PD_QSA_LR_TILES;
+    if (tid < NR) {
+        const uint32_t br = g0 + tid;
+        uint32_t nb = 0u, sl = 0u;
+        if (br < rows) {
+            nb = (pos[row0 + br] + 1u) >> 2;
+            sl = slots[row0 + br];
+            if (nb <= k) nb = 0u;   // selects everything: nothing to score
+        }
+        s_nb[tid] = nb;
+        s_slot[tid] = sl;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t top = 0u, s0 = 0xffffffffu, uni = 1u;
+        for (uint32_t i = 0; i < NR; ++i) {
+            if (!s_nb[i]) continue;
+            if (s0 == 0xffffffffu) s0 = s_slot[i];
+            else if (s_slot[i] != s0) uni = 0u;
+            top = max(top, s_nb[i]);
+        }
+        s_top = top;
+        s_uni = uni;
+        s_cur = s0;
+    }
+    __syncthreads();
+    const uint32_t top = min(s_top, cap);
+    if (top == 0u || t0 * NB >= top) return;   // uniform per CTA
+    const uint32_t t1 = min(t0 + PD_QSA_LR_TILES, (top + NB - 1u) / NB);
+    __nv_bfloat16* s_a = s_b;
+    for (uint32_t i = tid; i < NR * H * HD; i += 128u) {
+        const uint32_t ra = i / HD, d = i % HD, br = g0 + ra / H;
+        const float v = br < rows ? q[((size_t)(row0 + br) * H + ra % H) * HD + d] : 0.0f;
+        s_a[ra * KP + d] = __float2bfloat16_rn(v);
+    }
+    __syncthreads();
+    // warp w's tile m: query rows 4 (MT w + m) .. +4, as the kernel above
+    uint32_t af[MT][KS][4];
+#pragma unroll
+    for (uint32_t m = 0; m < MT; ++m) {
+#pragma unroll
+        for (uint32_t ks = 0; ks < KS; ++ks) {
+            pd_ldm_x4(af[m][ks],
+                      (const unsigned char*)(s_a + ((warp * MT + m) * 16u + (lane & 15u)) * KP +
+                                             ks * 16u + ((lane >> 4) ? 8u : 0u)));
+        }
+    }
+    __syncthreads();   // the key stages from here
+    // one tile of slot `sl` (blocks below `lim`) into stage `st`
+    auto stage = [&](uint32_t t, uint32_t st, uint32_t sl, uint32_t lim) {
+        for (uint32_t i = tid; i < NB * (HD / 8u); i += 128u) {
+            const uint32_t j = i / (HD / 8u), l = i % (HD / 8u), b = t * NB + j;
+            __nv_bfloat16* dst = s_b + st * NB * KP + j * KP + l * 8u;
+            if (b < lim) {
+                const size_t row = PAGED ? (size_t)block_tables[(size_t)sl * bps + (b >> 2)] * 4u + (b & 3u)
+                                         : (size_t)sl * cap + b;
+                pd_attn_cpa16(dst, cache + row * HD + l * 8u);
+            } else {
+                *(uint4*)dst = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+    };
+    // tile t's scores out of s_o: whole float4 rows (a row's blocks past its
+    // own nb are never read), and each row's group maxima below its nb
+    auto emit = [&](uint32_t t) {
+        const uint32_t b0 = t * NB;
+        for (uint32_t i = tid; i < NR * (NB / 4u); i += 128u) {
+            const uint32_t r = i / (NB / 4u), c4 = i % (NB / 4u), b = b0 + 4u * c4;
+            if (s_nb[r] && b < s_nb[r]) {
+                float* o = scores + (size_t)(g0 + r) * cap + b;
+                if (b + 4u <= cap) {
+                    *(float4*)o = *(const float4*)&s_o[r][4u * c4];
+                } else {
+                    for (uint32_t e = 0; b + e < cap; ++e) o[e] = s_o[r][4u * c4 + e];
+                }
+            }
+        }
+        if (gmax != nullptr) {
+            const uint32_t gcap = (cap + 15u) / 16u;
+            for (uint32_t i = tid; i < NR * (NB / 16u); i += 128u) {
+                const uint32_t r = i / (NB / 16u), g = i % (NB / 16u), b = b0 + 16u * g;
+                const uint32_t nbr = s_nb[r];
+                if (nbr && b < nbr) {
+                    const uint32_t lim = min(16u, nbr - b);
+                    uint32_t best = 0u;
+                    for (uint32_t e = 0; e < lim; ++e) best = max(best, pd_qsa_key(s_o[r][16u * g + e]));
+                    gmax[(size_t)(g0 + r) * gcap + b / 16u] = best;
+                }
+            }
+        }
+    };
+    if (s_uni) {
+        const uint32_t sl = s_cur;
+        stage(t0, 0u, sl, top);
+        pd_attn_cpa_commit();
+        for (uint32_t t = t0; t < t1; ++t) {
+            const uint32_t cur = (t - t0) & 1u;
+            const bool more = t + 1u < t1;
+            if (more) {
+                stage(t + 1u, cur ^ 1u, sl, top);
+                pd_attn_cpa_commit();
+                pd_attn_cpa_wait1();
+            } else {
+                pd_attn_cpa_wait0();
+            }
+            __syncthreads();
+#pragma unroll
+            for (uint32_t nt = 0; nt < NB / 8u; ++nt) {
+                float d[MT][4];
+                pd_qsa_tile_mma<MT>(s_b + cur * NB * KP, af, nt, lane, d);
+                if (((lane >> 2) & 3u) == 0u) {
+                    const uint32_t c = nt * 8u + 2u * (lane & 3u);
+#pragma unroll
+                    for (uint32_t m = 0; m < MT; ++m) {
+                        const uint32_t qa = (warp * MT + m) * 4u + (lane >> 4), qb = qa + 2u;
+                        s_o[qa][c] = d[m][0];
+                        s_o[qa][c + 1u] = d[m][1];
+                        s_o[qb][c] = d[m][2];
+                        s_o[qb][c + 1u] = d[m][3];
+                    }
+                }
+            }
+            __syncthreads();
+            emit(t);
+            __syncthreads();   // s_o and stage `cur` are free again
+        }
+        return;
+    }
+    // rows of more than one slot: each tile once a slot, synchronously
+    for (uint32_t t = t0; t < t1; ++t) {
+        uint32_t done = 0u;
+        for (;;) {
+            if (tid == 0) {
+                s_cur = 0xffffffffu;
+                for (uint32_t i = 0; i < NR; ++i) {
+                    if (s_nb[i] && !(done >> i & 1u)) {
+                        s_cur = s_slot[i];
+                        uint32_t lim = 0u;
+                        for (uint32_t r = 0; r < NR; ++r)
+                            if (s_nb[r] && s_slot[r] == s_cur) lim = max(lim, s_nb[r]);
+                        s_lim = min(lim, cap);
+                        break;
+                    }
+                }
+            }
+            __syncthreads();
+            const uint32_t sl = s_cur;
+            if (sl == 0xffffffffu) break;
+            stage(t, 0u, sl, s_lim);
+            pd_attn_cpa_commit();
+            pd_attn_cpa_wait0();
+            __syncthreads();
+#pragma unroll
+            for (uint32_t nt = 0; nt < NB / 8u; ++nt) {
+                float d[MT][4];
+                pd_qsa_tile_mma<MT>(s_b, af, nt, lane, d);
+                if (((lane >> 2) & 3u) == 0u) {
+                    const uint32_t c = nt * 8u + 2u * (lane & 3u);
+#pragma unroll
+                    for (uint32_t m = 0; m < MT; ++m) {
+                        const uint32_t qa = (warp * MT + m) * 4u + (lane >> 4), qb = qa + 2u;
+                        if (s_nb[qa] && s_slot[qa] == sl) {
+                            s_o[qa][c] = d[m][0];
+                            s_o[qa][c + 1u] = d[m][1];
+                        }
+                        if (s_nb[qb] && s_slot[qb] == sl) {
+                            s_o[qb][c] = d[m][2];
+                            s_o[qb][c + 1u] = d[m][3];
+                        }
+                    }
+                }
+            }
+#pragma unroll
+            for (uint32_t i = 0; i < NR; ++i) done |= (uint32_t)(s_nb[i] && s_slot[i] == sl) << i;
+            __syncthreads();
+        }
+        emit(t);   // every live row's scores of this tile are in s_o now
+        __syncthreads();
+    }
+#endif
+}
+
+template <bool PAGED, uint32_t MT = PD_QSA_LR_MT>
+static int pd_qsa_logits_run_launch(const void* q, const void* cache, const void* pos,
+                                    const void* slots, const void* block_tables,
+                                    uint32_t bps, void* scores, uint32_t row0, uint32_t rows,
+                                    uint32_t cap, uint32_t k, cudaStream_t stream,
+                                    uint32_t* gmax = nullptr) {
+    const uint32_t tiles = (cap + PD_QSA_LG_NB - 1u) / PD_QSA_LG_NB;
+    dim3 grid((rows + 16u * MT - 1u) / (16u * MT),
+              (tiles + PD_QSA_LR_TILES - 1u) / PD_QSA_LR_TILES);
+    pd_q4x_qsa_logits_run_kernel<PAGED, MT><<<grid, 128, 0, stream>>>(
+        (const float*)q, (const __nv_bfloat16*)cache, (const uint32_t*)pos,
+        (const uint32_t*)slots, (float*)scores, row0, rows, cap, k,
+        (const uint32_t*)block_tables, bps, gmax);
+    return pd_launch_status();
+}
+
+// PADDOCK_QSA_LG_TILE=1 pins the one-tile kernel at every width (A/B; the
+// same scores either way)
+static bool pd_qsa_lr_on(uint32_t rows, uint32_t cap) {
+    static const bool off = pd_env("PADDOCK_QSA_LG_TILE") != nullptr;
+    return !off && rows >= PD_QSA_LR_MIN && (cap & 3u) == 0u;   // float4 rows
+}
+
 PD_EXPORT
 int pd_q4x_qsa_logits_mma(const void* q, const void* cache, const void* pos, const void* slots,
                           void* scores, uint32_t row0, uint32_t rows, uint32_t heads,
@@ -534,6 +805,9 @@ int pd_q4x_qsa_logits_mma(const void* q, const void* cache, const void* pos, con
     if (rows == 0 || cap == 0) return 0;
     // the model's indexer: 4 heads x 128, 4-token blocks
     if (heads != 4u || hd != 128u || cr != 4u) return -1;
+    if (pd_qsa_lr_on(rows, cap))
+        return pd_qsa_logits_run_launch<false>(q, cache, pos, slots, nullptr, 0u, scores, row0,
+                                               rows, cap, k, (cudaStream_t)stream);
     dim3 grid((rows + PD_QSA_LG_ROWS - 1u) / PD_QSA_LG_ROWS,
               (cap + PD_QSA_LG_NB - 1u) / PD_QSA_LG_NB);
     pd_q4x_qsa_logits_mma_kernel<false><<<grid, 128, 0, (cudaStream_t)stream>>>(
@@ -552,6 +826,9 @@ int pd_q4x_qsa_logits_mma_paged(const void* q, const void* cache, const void* po
                                 uint32_t cr, uint32_t k, void* stream) {
     if (rows == 0 || cap == 0) return 0;
     if (heads != 4u || hd != 128u || cr != 4u) return -1;
+    if (pd_qsa_lr_on(rows, cap))
+        return pd_qsa_logits_run_launch<true>(q, cache, pos, slots, block_tables, blocks_per_slot,
+                                              scores, row0, rows, cap, k, (cudaStream_t)stream);
     dim3 grid((rows + PD_QSA_LG_ROWS - 1u) / PD_QSA_LG_ROWS,
               (cap + PD_QSA_LG_NB - 1u) / PD_QSA_LG_NB);
     pd_q4x_qsa_logits_mma_kernel<true><<<grid, 128, 0, (cudaStream_t)stream>>>(
@@ -559,6 +836,23 @@ int pd_q4x_qsa_logits_mma_paged(const void* q, const void* cache, const void* po
         (const uint32_t*)slots, (float*)scores, row0, rows, cap, k,
         (const uint32_t*)block_tables, blocks_per_slot);
     return pd_launch_status();
+}
+
+// slot 1088: slot 694 on the streaming kernel at any row count, also
+// writing each row's group maxima: gmax[br * ceil(cap/16) + g] = the largest
+// order-preserving key among blocks [16 g, 16 g + 16) below the row's nb
+// (rows that select everything write none). Slot 1089 reads them.
+PD_EXPORT
+int pd_q4x_qsa_logits_gmax_paged(const void* q, const void* cache, const void* pos,
+                                 const void* slots, const void* block_tables,
+                                 uint32_t blocks_per_slot, void* scores, void* gmax,
+                                 uint32_t row0, uint32_t rows, uint32_t heads, uint32_t hd,
+                                 uint32_t cap, uint32_t cr, uint32_t k, void* stream) {
+    if (rows == 0 || cap == 0) return 0;
+    if (heads != 4u || hd != 128u || cr != 4u || (cap & 3u) != 0u || gmax == nullptr) return -1;
+    return pd_qsa_logits_run_launch<true>(q, cache, pos, slots, block_tables, blocks_per_slot,
+                                          scores, row0, rows, cap, k, (cudaStream_t)stream,
+                                          (uint32_t*)gmax);
 }
 
 // ---------------------------------------------------------------- top-k
@@ -569,8 +863,11 @@ int pd_q4x_qsa_logits_mma_paged(const void* q, const void* cache, const void* po
 // every key > T and the first wanted keys == T, in ascending block order
 // (block-wide scans give each its slot) - so the list comes out sorted, the
 // order the attention gather walks the cache in. sel[r*k ..], cnt[r].
+// Since 2026-12-11 this is the fallback and A/B arm of the two-read select
+// below, which picks the same blocks in the same order.
 #define PD_QSA_TOPK_THREADS 256u
 
+template <uint32_t NT = PD_QSA_TOPK_THREADS>
 static __device__ __forceinline__ uint32_t pd_qsa_scan_excl(uint32_t v, uint32_t* ws,
                                                             uint32_t* total) {
     const uint32_t lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
@@ -584,18 +881,41 @@ static __device__ __forceinline__ uint32_t pd_qsa_scan_excl(uint32_t v, uint32_t
     __syncthreads();
     if (threadIdx.x == 0) {
         uint32_t run = 0;
-        for (uint32_t w = 0; w < PD_QSA_TOPK_THREADS / 32u; ++w) {
+        for (uint32_t w = 0; w < NT / 32u; ++w) {
             const uint32_t t = ws[w];
             ws[w] = run;
             run += t;
         }
-        ws[PD_QSA_TOPK_THREADS / 32u] = run;
+        ws[NT / 32u] = run;
     }
     __syncthreads();
     const uint32_t r = ws[warp] + x - v;
-    *total = ws[PD_QSA_TOPK_THREADS / 32u];
+    *total = ws[NT / 32u];
     __syncthreads();
     return r;
+}
+
+// The ordered pass: every key > `t` and the first `want` keys == `t`, in
+// ascending block order, into out[0, k).
+template <uint32_t NT>
+static __device__ void pd_qsa_select_ordered(const float* __restrict__ sc, uint32_t nb,
+                                             uint32_t t, uint32_t want, uint32_t* __restrict__ out,
+                                             uint32_t* ws) {
+    const uint32_t tid = threadIdx.x;
+    uint32_t base = 0, eq_seen = 0;
+    for (uint32_t c0 = 0; c0 < nb; c0 += NT) {
+        const uint32_t i = c0 + tid;
+        const uint32_t u = i < nb ? pd_qsa_key(sc[i]) : 0u;
+        const uint32_t gt = (i < nb && u > t) ? 1u : 0u;
+        const uint32_t eq = (i < nb && u == t) ? 1u : 0u;
+        uint32_t eq_total, take_total;
+        const uint32_t eq_rank = eq_seen + pd_qsa_scan_excl<NT>(eq, ws, &eq_total);
+        const uint32_t take = gt | ((eq && eq_rank < want) ? 1u : 0u);
+        const uint32_t slot = base + pd_qsa_scan_excl<NT>(take, ws, &take_total);
+        if (take) out[slot] = i;
+        base += take_total;
+        eq_seen += eq_total;
+    }
 }
 
 __global__ __launch_bounds__(PD_QSA_TOPK_THREADS) void pd_q4x_qsa_topk_kernel(
@@ -643,19 +963,328 @@ __global__ __launch_bounds__(PD_QSA_TOPK_THREADS) void pd_q4x_qsa_topk_kernel(
         __syncthreads();
     }
     // prefix = the k-th largest key; `want` of the keys equal to it are taken
-    uint32_t base = 0, eq_seen = 0;
-    for (uint32_t c0 = 0; c0 < nb; c0 += PD_QSA_TOPK_THREADS) {
-        const uint32_t i = c0 + tid;
-        const uint32_t u = i < nb ? pd_qsa_key(sc[i]) : 0u;
-        const uint32_t gt = (i < nb && u > prefix) ? 1u : 0u;
-        const uint32_t eq = (i < nb && u == prefix) ? 1u : 0u;
-        uint32_t eq_total, take_total;
-        const uint32_t eq_rank = eq_seen + pd_qsa_scan_excl(eq, ws, &eq_total);
-        const uint32_t take = gt | ((eq && eq_rank < want) ? 1u : 0u);
-        const uint32_t slot = base + pd_qsa_scan_excl(take, ws, &take_total);
-        if (take) out[slot] = i;
-        base += take_total;
-        eq_seen += eq_total;
+    pd_qsa_select_ordered<PD_QSA_TOPK_THREADS>(sc, nb, prefix, want, out, ws);
+    if (tid == 0) cnt[r] = k;
+}
+
+// ---------------------------------------------------------------- top-k, two reads
+//
+// The same selection reading a row's scores twice instead of five times -
+// the scores of a deep walk are the plane's whole width (at 1M context a
+// row is 737 KB of them, 64 rows to a batch: far past L2), so the radix
+// select above streamed ~15 GB a layer of a 4096-row walk at 736K and was
+// 60% of its QSA cost. Read 1: a 12-bit histogram of the keys (lanes that
+// share a bin add once, `__match_any_sync` - the keys of a row crowd a few
+// dozen bins). The bin holding the k-th largest key, `b`, and what lies
+// above it are then known; while that bin plus what is above would overflow
+// the shared buffer, another read refines it by 8 more bits. Read 2: every
+// key at or above the bin is appended to shared memory with its block id
+// (~k of them plus the bin's). The rest happens there: the remaining bits
+// pick the exact k-th key T and how many keys == T are wanted (the lowest
+// ids among them, as the radix select's ordered pass), the k taken ids sort
+// ascending (bitonic), and they are written. Same blocks, same order, bit
+// for bit. A row whose ties overflow even with every bit fixed (masses of
+// equal scores) finishes on the ordered pass instead.
+#define PD_QSA_SEL_THREADS 512u
+#define PD_QSA_SEL_BINS 4096u   // the first digit: the keys' top 12 bits
+#define PD_QSA_SEL_CAP 3072u    // (key, id) pairs a row holds in shared memory
+#define PD_QSA_SEL_SORT 512u    // the taken ids' bitonic width: k <= this
+
+static __device__ __forceinline__ void pd_qsa_hist_add(uint32_t* hist, uint32_t bin, bool on) {
+    const uint32_t act = __ballot_sync(0xffffffffu, on);
+    if (!on) return;
+    const uint32_t peers = __match_any_sync(act, bin);
+    if ((uint32_t)(__ffs(peers) - 1) == (threadIdx.x & 31u)) atomicAdd(&hist[bin], __popc(peers));
+}
+
+// The bin of `hist[0, nbins)` (from the top) where `want` more keys are
+// reached: *bin, and how many keys lie in the bins above it. Every thread
+// returns the same answer.
+template <uint32_t NT>
+static __device__ void pd_qsa_bin_from_top(const uint32_t* hist, uint32_t nbins, uint32_t want,
+                                           uint32_t* ws, uint32_t* s_bin, uint32_t* s_above) {
+    const uint32_t tid = threadIdx.x, per = (nbins + NT - 1u) / NT;
+    // thread t owns bins counted from the top: [t*per, t*per + per)
+    uint32_t mine = 0;
+    for (uint32_t j = 0; j < per; ++j) {
+        const uint32_t q = tid * per + j;
+        if (q < nbins) mine += hist[nbins - 1u - q];
+    }
+    uint32_t total;
+    uint32_t run = pd_qsa_scan_excl<NT>(mine, ws, &total);
+    if (run < want && run + mine >= want) {
+        for (uint32_t j = 0; j < per; ++j) {
+            const uint32_t q = tid * per + j;
+            const uint32_t h = hist[nbins - 1u - q];
+            if (run + h >= want) {
+                *s_bin = nbins - 1u - q;
+                *s_above = run;
+                break;
+            }
+            run += h;
+        }
+    }
+    __syncthreads();
+}
+
+// A select CTA's shared state.
+struct PdQsaSel {
+    uint32_t hist[PD_QSA_SEL_BINS];
+    uint32_t ekey[PD_QSA_SEL_CAP], eid[PD_QSA_SEL_CAP];
+    uint32_t ws[PD_QSA_SEL_THREADS / 32u + 1u];
+    uint32_t bin, above, n, m;
+};
+
+// The k taken of a row's collected keys, into out[0, k). sm.ekey / sm.eid
+// [0, n) hold every key whose bits above `shift` are >= `prefix`: those
+// above it are taken, `want` more come from those equal to it - the rest of
+// their key picks the exact k-th key T, the lowest ids win its ties, and
+// the taken ids leave sorted. shift == 32: every collected key is a
+// candidate. Masses of exact ties at T finish on the ordered pass over the
+// row's scores `sc[0, nb)`.
+static __device__ void pd_qsa_sel_finish(PdQsaSel& sm, uint32_t n, uint32_t prefix,
+                                         uint32_t shift, uint32_t want, uint32_t k,
+                                         const float* __restrict__ sc, uint32_t nb,
+                                         uint32_t* __restrict__ out) {
+    constexpr uint32_t NT = PD_QSA_SEL_THREADS;
+    const uint32_t tid = threadIdx.x;
+    while (shift > 0) {
+        const uint32_t step = shift >= 8u ? 8u : shift;
+        const uint32_t nd = 1u << step;
+        for (uint32_t i = tid; i < nd; i += NT) sm.hist[i] = 0;
+        __syncthreads();
+        for (uint32_t j = tid; j < n; j += NT) {
+            const uint32_t u = sm.ekey[j];
+            if (shift >= 32u || (u >> shift) == prefix)
+                atomicAdd(&sm.hist[(u >> (shift - step)) & (nd - 1u)], 1u);
+        }
+        __syncthreads();
+        pd_qsa_bin_from_top<NT>(sm.hist, nd, want, sm.ws, &sm.bin, &sm.above);
+        want -= sm.above;
+        prefix = (prefix << step) | sm.bin;
+        shift -= step;
+        __syncthreads();
+    }
+    // prefix = T, the k-th largest key; take every key > T and the `want`
+    // keys == T of the lowest ids
+    const uint32_t t = prefix;
+    if (tid == 0) sm.m = 0;
+    __syncthreads();
+    for (uint32_t j = tid; j < n; j += NT) {
+        if (sm.ekey[j] == t) atomicAdd(&sm.m, 1u);
+    }
+    __syncthreads();
+    const uint32_t m = sm.m;
+    if (m > want && m > 64u) {
+        // many exact ties at T: the ordered pass ranks them by id
+        pd_qsa_select_ordered<NT>(sc, nb, t, want, out, sm.ws);
+        return;
+    }
+    // the taken ids, compacted (exactly k) - hist doubles as the sort buffer
+    uint32_t* srt = sm.hist;
+    if (tid == 0) sm.n = 0;
+    __syncthreads();
+    for (uint32_t j = tid; j < n; j += NT) {
+        const uint32_t u = sm.ekey[j];
+        bool take = u > t;
+        if (u == t) {
+            uint32_t rank = 0;   // ties at T below this id
+            for (uint32_t q = 0; q < n; ++q) rank += (sm.ekey[q] == t && sm.eid[q] < sm.eid[j]) ? 1u : 0u;
+            take = rank < want;
+        }
+        if (take) srt[atomicAdd(&sm.n, 1u)] = sm.eid[j];
+    }
+    __syncthreads();
+    for (uint32_t i = k + tid; i < PD_QSA_SEL_SORT; i += NT) srt[i] = 0xffffffffu;
+    __syncthreads();
+    // ascending block ids: bitonic over PD_QSA_SEL_SORT
+    for (uint32_t size = 2; size <= PD_QSA_SEL_SORT; size <<= 1) {
+        for (uint32_t stride = size >> 1; stride > 0; stride >>= 1) {
+            for (uint32_t i = tid; i < PD_QSA_SEL_SORT / 2u; i += NT) {
+                const uint32_t lo = 2u * i - (i & (stride - 1u));
+                const uint32_t hi2 = lo + stride;
+                const bool up = (lo & size) == 0;
+                const uint32_t a = srt[lo], b2 = srt[hi2];
+                if ((a > b2) == up) {
+                    srt[lo] = b2;
+                    srt[hi2] = a;
+                }
+            }
+            __syncthreads();
+        }
+    }
+    for (uint32_t i = tid; i < k; i += NT) out[i] = srt[i];
+}
+
+// The two-read select of one row (nb > k): see the comment above.
+static __device__ void pd_qsa_sel_row(PdQsaSel& sm, const float* __restrict__ sc, uint32_t nb,
+                                      uint32_t k, uint32_t* __restrict__ out) {
+    constexpr uint32_t NT = PD_QSA_SEL_THREADS;
+    const uint32_t tid = threadIdx.x;
+    const bool vec = (((uintptr_t)sc) & 15u) == 0;
+    const uint32_t n4 = vec ? nb / 4u : 0u;
+    // Read 1 (and refinements): the keys matching `prefix` above `shift`
+    // counted by their next digit. Level 0 is the top 12 bits.
+    uint32_t prefix = 0, shift = 20, bits = 12, want = k, above = 0;
+    for (;;) {
+        const uint32_t digits = 1u << bits;
+        for (uint32_t i = tid; i < digits; i += NT) sm.hist[i] = 0;
+        __syncthreads();
+        const uint32_t hi = shift + bits;   // prefix holds the key above hi
+        auto count = [&](uint32_t u, bool on) {
+            const bool match = on && (hi >= 32u || (u >> hi) == prefix);
+            pd_qsa_hist_add(sm.hist, (u >> shift) & (digits - 1u), match);
+        };
+        for (uint32_t c = 0; c < n4; c += NT) {
+            const uint32_t i = c + tid;
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (i < n4) v = reinterpret_cast<const float4*>(sc)[i];
+            const bool on = i < n4;
+            count(pd_qsa_key(v.x), on);
+            count(pd_qsa_key(v.y), on);
+            count(pd_qsa_key(v.z), on);
+            count(pd_qsa_key(v.w), on);
+        }
+        for (uint32_t c = 4u * n4; c < nb; c += NT) {
+            const uint32_t i = c + tid;
+            count(i < nb ? pd_qsa_key(sc[i]) : 0u, i < nb);
+        }
+        __syncthreads();
+        pd_qsa_bin_from_top<NT>(sm.hist, digits, want, sm.ws, &sm.bin, &sm.above);
+        const uint32_t b = sm.bin;
+        const uint32_t in_bin = sm.hist[b];
+        above += sm.above;
+        want -= sm.above;
+        prefix = (hi >= 32u ? 0u : prefix << (hi - shift)) | b;
+        __syncthreads();
+        if (above + in_bin <= PD_QSA_SEL_CAP) break;
+        if (shift == 0) {
+            // every bit fixed and the ties still overflow: the key is T
+            pd_qsa_select_ordered<NT>(sc, nb, prefix, want, out, sm.ws);
+            return;
+        }
+        bits = shift >= 8u ? 8u : shift;
+        shift -= bits;
+    }
+    // Read 2: every key above the bin (taken) or in it (a candidate).
+    if (tid == 0) sm.n = 0;
+    __syncthreads();
+    auto keep = [&](uint32_t u, uint32_t i) {
+        if ((u >> shift) >= prefix) {
+            const uint32_t at = atomicAdd(&sm.n, 1u);
+            sm.ekey[at] = u;
+            sm.eid[at] = i;
+        }
+    };
+    for (uint32_t c = 0; c < n4; c += NT) {
+        const uint32_t i = c + tid;
+        if (i < n4) {
+            const float4 v = reinterpret_cast<const float4*>(sc)[i];
+            keep(pd_qsa_key(v.x), 4u * i);
+            keep(pd_qsa_key(v.y), 4u * i + 1u);
+            keep(pd_qsa_key(v.z), 4u * i + 2u);
+            keep(pd_qsa_key(v.w), 4u * i + 3u);
+        }
+    }
+    for (uint32_t i = 4u * n4 + tid; i < nb; i += NT) keep(pd_qsa_key(sc[i]), i);
+    __syncthreads();
+    const uint32_t n = sm.n;
+    __syncthreads();
+    pd_qsa_sel_finish(sm, n, prefix, shift, want, k, sc, nb, out);
+}
+
+__global__ __launch_bounds__(PD_QSA_SEL_THREADS) void pd_q4x_qsa_select_kernel(
+    const float* __restrict__ scores, const uint32_t* __restrict__ pos,
+    uint32_t* __restrict__ sel, uint32_t* __restrict__ cnt, uint32_t row0, uint32_t cap,
+    uint32_t cr, uint32_t k) {
+    __shared__ PdQsaSel sm;
+    const uint32_t br = blockIdx.x, r = row0 + br, tid = threadIdx.x;
+    const uint32_t nb = (pos[r] + 1u) / cr;
+    uint32_t* out = sel + (size_t)r * k;
+    if (nb <= k) {   // everything is selected
+        for (uint32_t i = tid; i < nb; i += PD_QSA_SEL_THREADS) out[i] = i;
+        if (tid == 0) cnt[r] = nb;
+        return;
+    }
+    pd_qsa_sel_row(sm, scores + (size_t)br * cap, nb, k, out);
+    if (tid == 0) cnt[r] = k;
+}
+
+// ---------------------------------------------------------------- top-k, one read
+//
+// With the scorer's group maxima (slot 1088: the largest key of every 16
+// blocks of a row, `gmax[br * ceil(cap/16) + g]`) the select reads a row's
+// scores once. The k-th largest maximum's 12-bit bin `lo` bounds T from
+// below: at least k groups reach it, each by its own largest key, so at
+// least k keys lie in bins >= lo, and the k largest are among them. One read
+// appends every such key to shared memory and the rest is
+// `pd_qsa_sel_finish` over all of them - exact by construction. The maxima
+// are 1/16 of the scores; a row that collects more than the buffer holds
+// (a long stretch of uniformly high scores) or has fewer than k groups takes
+// the two-read select.
+__global__ __launch_bounds__(PD_QSA_SEL_THREADS) void pd_q4x_qsa_select_gmax_kernel(
+    const float* __restrict__ scores, const uint32_t* __restrict__ gmax,
+    const uint32_t* __restrict__ pos, uint32_t* __restrict__ sel, uint32_t* __restrict__ cnt,
+    uint32_t row0, uint32_t cap, uint32_t cr, uint32_t k) {
+    constexpr uint32_t NT = PD_QSA_SEL_THREADS;
+    __shared__ PdQsaSel sm;
+    const uint32_t br = blockIdx.x, r = row0 + br, tid = threadIdx.x;
+    const uint32_t nb = (pos[r] + 1u) / cr;
+    uint32_t* out = sel + (size_t)r * k;
+    if (nb <= k) {   // everything is selected
+        for (uint32_t i = tid; i < nb; i += NT) out[i] = i;
+        if (tid == 0) cnt[r] = nb;
+        return;
+    }
+    const float* sc = scores + (size_t)br * cap;
+    const uint32_t m = (nb + 15u) / 16u;
+    if (m < k) {
+        pd_qsa_sel_row(sm, sc, nb, k, out);
+        if (tid == 0) cnt[r] = k;
+        return;
+    }
+    const uint32_t* gm = gmax + (size_t)br * ((cap + 15u) / 16u);
+    for (uint32_t i = tid; i < PD_QSA_SEL_BINS; i += NT) sm.hist[i] = 0;
+    if (tid == 0) sm.n = 0;
+    __syncthreads();
+    for (uint32_t c = 0; c < m; c += NT) {
+        const uint32_t i = c + tid;
+        const bool on = i < m;
+        pd_qsa_hist_add(sm.hist, on ? gm[i] >> 20 : 0u, on);
+    }
+    __syncthreads();
+    pd_qsa_bin_from_top<NT>(sm.hist, PD_QSA_SEL_BINS, k, sm.ws, &sm.bin, &sm.above);
+    const uint32_t lo = sm.bin;
+    // the one read: every key in a bin >= lo
+    auto keep = [&](uint32_t u, uint32_t i) {
+        if ((u >> 20) >= lo) {
+            const uint32_t at = atomicAdd(&sm.n, 1u);
+            if (at < PD_QSA_SEL_CAP) {
+                sm.ekey[at] = u;
+                sm.eid[at] = i;
+            }
+        }
+    };
+    const bool vec = (((uintptr_t)sc) & 15u) == 0;
+    const uint32_t n4 = vec ? nb / 4u : 0u;
+    for (uint32_t c = 0; c < n4; c += NT) {
+        const uint32_t i = c + tid;
+        if (i < n4) {
+            const float4 v = reinterpret_cast<const float4*>(sc)[i];
+            keep(pd_qsa_key(v.x), 4u * i);
+            keep(pd_qsa_key(v.y), 4u * i + 1u);
+            keep(pd_qsa_key(v.z), 4u * i + 2u);
+            keep(pd_qsa_key(v.w), 4u * i + 3u);
+        }
+    }
+    for (uint32_t i = 4u * n4 + tid; i < nb; i += NT) keep(pd_qsa_key(sc[i]), i);
+    __syncthreads();
+    const uint32_t n = sm.n;
+    __syncthreads();
+    if (n > PD_QSA_SEL_CAP) {
+        pd_qsa_sel_row(sm, sc, nb, k, out);
+    } else {
+        pd_qsa_sel_finish(sm, n, 0u, 32u, k, k, sc, nb, out);
     }
     if (tid == 0) cnt[r] = k;
 }
@@ -665,9 +1294,36 @@ int pd_q4x_qsa_topk(const void* scores, const void* pos, void* sel, void* cnt, u
                     uint32_t rows, uint32_t cap, uint32_t cr, uint32_t k, void* stream) {
     if (rows == 0) return 0;
     if (cr == 0 || k == 0) return -1;
+    // PADDOCK_QSA_SEL_RADIX=1 pins the five-read radix select (A/B; the
+    // same blocks either way)
+    static const bool radix = pd_env("PADDOCK_QSA_SEL_RADIX") != nullptr;
+    if (!radix && k <= PD_QSA_SEL_SORT && k <= PD_QSA_SEL_CAP) {
+        pd_q4x_qsa_select_kernel<<<rows, PD_QSA_SEL_THREADS, 0, (cudaStream_t)stream>>>(
+            (const float*)scores, (const uint32_t*)pos, (uint32_t*)sel, (uint32_t*)cnt, row0, cap,
+            cr, k);
+        return pd_launch_status();
+    }
     pd_q4x_qsa_topk_kernel<<<rows, PD_QSA_TOPK_THREADS, 0, (cudaStream_t)stream>>>(
         (const float*)scores, (const uint32_t*)pos, (uint32_t*)sel, (uint32_t*)cnt, row0, cap,
         cr, k);
+    return pd_launch_status();
+}
+
+// slot 1089: slot 665 with the scorer's group maxima (slot 1088's `gmax`):
+// the one-read select, the same blocks in the same order. The radix pin and
+// a k past the shared buffers take slot 665's kernels as they are.
+PD_EXPORT
+int pd_q4x_qsa_topk_gmax(const void* scores, const void* gmax, const void* pos, void* sel,
+                         void* cnt, uint32_t row0, uint32_t rows, uint32_t cap, uint32_t cr,
+                         uint32_t k, void* stream) {
+    if (rows == 0) return 0;
+    if (cr == 0 || k == 0) return -1;
+    static const bool radix = pd_env("PADDOCK_QSA_SEL_RADIX") != nullptr;
+    if (radix || k > PD_QSA_SEL_SORT || k > PD_QSA_SEL_CAP)
+        return pd_q4x_qsa_topk(scores, pos, sel, cnt, row0, rows, cap, cr, k, stream);
+    pd_q4x_qsa_select_gmax_kernel<<<rows, PD_QSA_SEL_THREADS, 0, (cudaStream_t)stream>>>(
+        (const float*)scores, (const uint32_t*)gmax, (const uint32_t*)pos, (uint32_t*)sel,
+        (uint32_t*)cnt, row0, cap, cr, k);
     return pd_launch_status();
 }
 

@@ -124,7 +124,7 @@ impl FlashNext {
                 "resident"
             },
             ple_checkpoint_bytes = source.plan.ple_bytes,
-            "native affine text graph: BF16 KV/activations, F32 recurrent state; vision/MTP unavailable on this path; generation/performance qualification pending"
+            "native affine graph: BF16 KV/activations, F32 recurrent state; the bundled vision tower attaches separately; no MTP on this path; complete-generation parity pending"
         );
         Ok(Self {
             device,
@@ -149,6 +149,7 @@ impl FlashNext {
             cache_bytes,
             poisoned: false,
             pipe: None,
+            pictures: Default::default(),
             last_gpu_seconds: 0.,
         })
     }
