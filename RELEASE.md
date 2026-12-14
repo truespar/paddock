@@ -1,31 +1,27 @@
-# Paddock 0.1.24
+# Paddock 0.1.25
 
-A faster Qwen 4. Many concurrent Qwen 4 replies now run up to about 60% faster each on the DGX Spark, a burst of prompts streams its first tokens as each one is ready, and a few NVFP4 checkpoints now run their activations the way they were calibrated.
+Qwen 4 on the Mac, and steadier Qwen 4 everywhere. The Mac app can now download and run Qwen 4 with pictures, and on NVIDIA GPUs a Qwen 4 prompt reads the same alone or batched, reads very long prompts faster, and keeps a smaller recurrent state.
 
 Builds for Windows x64, Linux x64 and the DGX Spark, on NVIDIA GPUs with driver 580 or newer. The macOS pre-release is built from the same commit.
 
+## New
+
+- Qwen 4 35B-A3B in the Mac catalog, from mlx-community's 4-bit MLX build, with its own picture tower. It runs natively on Metal, reads pictures, reuses the prompt cache for picture conversations, and serves four 32K conversations by default.
+
 ## Improved
 
-- Qwen 4 is much faster with many replies at once. It now speculates with its own draft layer at every width, its 8-bit layers decode on the tensor cores, and its recurrent state crosses memory once per round instead of twice. On the DGX Spark with 32 replies at once each runs at about 11.5 tokens/s instead of 7, and with 16 at about 16.7 instead of 10. Fixed-length requests (`ignore_eos`) now speculate too.
-- A burst of Qwen 4 prompts streams each first token as soon as its prompt is read, instead of all of them at the end, and short prompts start a little sooner.
-- Concurrent Qwen 4 picture prompts no longer wait for each other's pictures: a picture goes through the image reader when its own prompt is about to be read, and a prompt resumed from the prompt cache skips it.
-- Qwen 4's official FP8 checkpoint reads pictures with its own built-in tower, so it needs no separate picture download.
+- Qwen 4 keeps its recurrent state in 16-bit. Its checkpoints are half the size, and on the DGX Spark 32 replies at once run at about 12.7 tokens/s each instead of 11.7, with perplexity unchanged.
+- Qwen 4 reads very long prompts faster. On the DGX Spark a cold 756K-token prompt now takes about 208 s instead of 298 s, with identical output.
 
 ## Fixed
 
-- Nemotron 3.5 Lightning's NVFP4 build quantized its prompt activations to 4 bits, though the checkpoint declares them 16-bit. They now stay 16-bit, as NVIDIA calibrated them. On the DGX Spark a 28K-word prompt gets its first token in about 5.4 s, against 4.8 s with the old shortcut.
-- The NVFP4 builds of Qwen 3.8 Flash-Next quantized their 4-bit activations with block scales alone and ignored the input scales the checkpoint calibrates. They now use them.
-- Some Qwen 4 prompts ran 5-27% slow at random, when the model's load had pushed its n-gram table out of the file cache. The table is now kept warm after loading.
-
-## macOS (pre-release)
-
-- Qwen 4 35B-A3B runs natively on Metal from its MLX 4-bit build, text only for now.
+- A Qwen 4 or Qwen 3.8 Flash-Next prompt could read slightly differently depending on what else was being read beside it, how it was split into chunks, or whether it resumed from the prompt cache. Every prompt now gives the same result in all of those cases, and its perplexity on long prompts improved a little as a side effect.
 
 ## Known issues
 
-- Qwen 4, Kolibri 1.1, Faces, Ripple 65B Preview, Inkling 2 Mini, Flint, Unlimited-OCR 2, Nemotron 3.5 Transcribe, Super VL, Parse, Embed, Rerank and ASR Streaming, and Gemma 4 12B, run on NVIDIA GPUs only for now. Qwen 4's official FP8 build and Flint need Ada or newer. Ripple, Inkling, Transcribe and Super VL need an RTX 50-series or RTX PRO Blackwell card or the DGX Spark, and don't run on the B200 yet.
+- Kolibri 1.1, Faces, Ripple 65B Preview, Inkling 2 Mini, Flint, Unlimited-OCR 2, Nemotron 3.5 Transcribe, Super VL, Parse, Embed, Rerank and ASR Streaming, and Gemma 4 12B, run on NVIDIA GPUs only for now. Qwen 4's official FP8 build and Flint need Ada or newer. Ripple, Inkling, Transcribe and Super VL need an RTX 50-series or RTX PRO Blackwell card or the DGX Spark, and don't run on the B200 yet.
 - Qwen 4 reads its 22 GB n-gram embedding from the file on every token, so keep its weights on fast local storage, not a network mount. Video input isn't served yet.
-- On the Mac, Qwen 4 is text only, and matches the reference on 7 of 8 test prompts so far.
+- On the Mac, Qwen 4 has no draft layer and no video input, and its text matches the reference on 7 of 8 test prompts so far.
 - Each Faces recognizer makes its own kind of embedding, so a gallery enrolled under one recognizer has to be enrolled again after switching to another; until then it answers `collection_model_mismatch`.
 - Inkling 2 Mini still reasons at its lowest thinking effort, and in long reasoning it can get stuck re-checking its own work, so set output and turn limits. Prompts with pictures don't use its prompt cache yet.
 - Ripple 65B Preview is text only.
