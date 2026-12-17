@@ -331,6 +331,13 @@ impl DecodeLane {
         Ok(Some(me))
     }
 
+    /// The lane's room for the reads of the output head's copy, once the head
+    /// has one (`DensePlane::best`).
+    pub(super) fn seat_best(&mut self, lm_head: &DensePlane) -> Result<(), GpuModelError> {
+        self.stage.best = lm_head.best_room(&self.exec)?;
+        Ok(())
+    }
+
     /// The lane's own block table and descriptor plane, once the pool and the
     /// prefix cache exist.
     pub(super) fn bind(

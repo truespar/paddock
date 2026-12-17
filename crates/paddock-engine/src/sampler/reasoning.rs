@@ -659,12 +659,15 @@ pub fn pick_verify_row(
 /// that) - or None, with the sampler untouched, where the head cannot decide
 /// the draw and the caller reads the row and picks with [`pick_verify_row`].
 ///
-/// What the row's draw reads, and where the head has it: the row's max (the
-/// head holds the argmax); the block's stop pressure, each stop's logit
+/// What the row's draw reads, and where the head has it (but for an id that a
+/// copy put under its reach, as rare as `Sampler::draw_head` says): the row's
+/// max (the head holds the argmax); the block's stop pressure, each stop's logit
 /// against that max - a stop outside the head sits at or under the head's
 /// least value, so it decides "no pressure" whenever that value does, and
 /// declines otherwise; the masked row's best top_k, which are the head's
-/// best outside the stops while the head keeps top_k of those. Declines too
+/// best outside the stops while the head keeps top_k of those. A head owes
+/// what lies within [`Sampler::head_reach`] of the row's best, though: under
+/// a masked stop the draw goes deeper, and the head declines. Declines too
 /// for a sampler [`Sampler::head_ok`] refuses, a head entry that is not a
 /// finite logit of the row (NaN orders differently in the head than in the
 /// row's max), and a constraint that leaves the nucleus empty.
@@ -703,7 +706,7 @@ pub fn pick_verify_head(
                 None => open |= (least - m) * inv_t >= PRESSURE_GAP,
             }
         }
-        if open && !press {
+        if open && !press || head.iter().any(|e| e.1 == m && stops.contains(&e.0)) {
             return None;
         }
         press &= constraint.is_none_or(|c| c.may_stop());
@@ -1371,6 +1374,27 @@ mod tests {
             }
             assert!(edge > 0, "no draw landed on the edge at top_k {top_k}");
         }
+    }
+
+    /// Inside the block a stop that leads the row hides how deep the draw
+    /// goes, so its head declines, the sampler as it was; outside it, or
+    /// with the stop second, the head picks.
+    #[test]
+    fn a_head_under_a_masked_stop_declines() {
+        let mut s = Sampler::new(SamplingParams {
+            top_k: 2,
+            ..policy(1.0, 1).params
+        });
+        let head = |eos: f32| [(EOS, eos), (1, 4.0), (2, 3.0), (7, 0.0)];
+        assert_eq!(pick_verify_head(&mut s, &head(9.0), 8, None, &[EOS]), None);
+        assert!(s.in_reasoning() && s.forced_exit().is_none());
+        assert!(pick_verify_head(&mut s, &head(3.5), 8, None, &[EOS]).is_some());
+        let mut free = Sampler::new(SamplingParams {
+            temperature: 1.0,
+            top_k: 2,
+            ..SamplingParams::default()
+        });
+        assert!(pick_verify_head(&mut free, &head(9.0), 8, None, &[EOS]).is_some());
     }
 
     /// The head-sampled round's pick is the row's: runs of rows through two

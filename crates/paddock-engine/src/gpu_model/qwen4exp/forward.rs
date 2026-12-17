@@ -1271,6 +1271,12 @@ impl Qwen4ExpGpu {
         self.band.is_some()
     }
 
+    /// Whether the output head has its copy in two bits
+    /// (`load::seat_head_copy`), which comes with the draft head.
+    pub fn head_copied(&self) -> bool {
+        matches!(&self.lm_head, DensePlane::Dual { copy: Some(_), .. })
+    }
+
     /// Prefill a fresh prompt: resets every carried state, runs all prompt
     /// tokens, and leaves the cursor, conv windows, GDN recurrence and KV
     /// ready for [`Self::decode_step`]. Returns the FINAL position's logits.
@@ -2884,8 +2890,10 @@ impl Qwen4ExpGpu {
             lm_head.matmul(e, &sc.d_bi, &mut sc.d_out, n, stage)?;
         } else if let Some(vf) = verify.as_mut().filter(|v| v.active) {
             // a verify round: every row is a position the round compares
-            lm_head.matmul(e, &sc.d_bi, &mut vf.logits, n, stage)?;
-            dump.put(e, usize::MAX, "vlogits", &vf.logits, n * c.vocab)?;
+            if !vf.read_best(e, lm_head, &sc.d_bi, c.vocab, stage)? {
+                lm_head.matmul(e, &sc.d_bi, &mut vf.logits, n, stage)?;
+                dump.put(e, usize::MAX, "vlogits", &vf.logits, n * c.vocab)?;
+            }
         } else if matches!(phase, Phase::PrefillRuns) {
             // one row per RUN - its own last position - so the head runs once
             // over `runs.len()` rows instead of once per prompt

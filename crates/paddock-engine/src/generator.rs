@@ -898,14 +898,20 @@ pub trait Generator: Send {
     /// the same verify as [`Self::forward_spec_verify_into`], but `heads`
     /// gets every row's [`crate::sampler::SPEC_HEAD_K`] best entries as (id,
     /// raw logit) pairs - [rows, K] flat in request order, a row's in any
-    /// order - which is all `pick_verify_head` reads. The round stays open
-    /// as the rows round leaves it: [`Self::spec_verify_row`] reads a row
-    /// whole where a head cannot decide its draw, `spec_commit` closes it.
+    /// order - which is all `pick_verify_head` reads. `reach[i]` is how many
+    /// logits below a row's best an entry of request i still counts
+    /// (`Sampler::head_reach`): a backend that finds the best by an estimate
+    /// owes those, the rest of the K as it has them, and a reach it cannot
+    /// take - an infinite one is a draw that no nucleus bounds - owes the
+    /// row's K best. The round stays open as the rows round leaves it:
+    /// [`Self::spec_verify_row`] reads a row whole where a head cannot decide
+    /// its draw, `spec_commit` closes it.
     /// `Ok(false)` declines (the service falls back to the dense tick, as
     /// for the rows round).
     fn forward_spec_verify_heads(
         &mut self,
         _reqs: &[(usize, usize, Vec<u32>)],
+        _reach: &[f32],
         _heads: &mut Vec<(u32, f32)>,
     ) -> Result<bool, GenError> {
         Ok(false)

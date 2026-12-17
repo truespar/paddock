@@ -87,6 +87,29 @@ fn reply_cut(row0: usize, c: usize, every: usize) -> Option<usize> {
     (cut > row0).then_some(cut)
 }
 
+/// The copy's allowance, in logits: how much further below a row's best than
+/// its sampler reaches the output head's copy is asked for ids
+/// ([`copy_margin`]), for the copy's own error. A measured rate, not a bound:
+/// of 8192 recorded rows of replies and agent requests, at temperature 1, top-k
+/// 20 and top-p 0.95, one lost the last token of its nucleus, 1.2 % of its
+/// draw. An id below the nucleus went unread, and it is the whole top-k's mass
+/// that says where a nucleus ends.
+const COPY_SCREEN_ERROR: f32 = 2.0;
+/// The widest margin the copy takes, in whole logits (`head_pick`: 127 bins of
+/// a quarter logit).
+const COPY_MARGIN_MAX: f32 = 31.0;
+
+/// How far below a row's best the output head's copy is asked for its ids, in
+/// whole logits (`GpuExecutor::head_pick`): as far as the row's sampler reaches
+/// (`Sampler::head_reach`), and [`COPY_SCREEN_ERROR`] for the copy's own
+/// error. None where that is no margin the copy takes - a reach with no end
+/// (top-p 1, whatever the min-p), past [`COPY_MARGIN_MAX`] or no number: the
+/// round's rows then come off their logits (`pd_topk_rows`' heads).
+fn copy_margin(reach: f32) -> Option<u8> {
+    let m = (reach + COPY_SCREEN_ERROR).ceil();
+    (m <= COPY_MARGIN_MAX).then(|| m.max(COPY_SCREEN_ERROR) as u8)
+}
+
 /// Verify rows agree with the decode tick bit for bit - the default.
 /// `PADDOCK_Q38FN_VERIFY_EXACT=0` keeps the batched kernel classes (A/B only).
 pub(crate) fn verify_exact_on() -> bool {
@@ -136,6 +159,15 @@ pub(crate) struct Verify {
     /// The head-sampled round's plane (`verify_open_heads`): a row's device
     /// top-`SPEC_HEAD_K` as (id, raw logit bits) pairs, `[rows, 2K]`.
     head: CudaSlice<u32>,
+    /// Its walk's margins, a row each, where the output head's copy may find
+    /// them (`DensePlane::best`): empty for every other round.
+    margins: Vec<u8>,
+    /// They came so: `logits` holds none of the open round's rows
+    /// (`round_logits`).
+    picked: bool,
+    /// the rounds that came so, and those of them with a row the copy could
+    /// not tell
+    off_copy: (u64, u64),
     // per GDN layer, [rows_cap, width]: what a rejecting commit replays
     cap_q: Vec<Option<CudaSlice<f32>>>,
     cap_k: Vec<Option<CudaSlice<f32>>>,
@@ -231,6 +263,9 @@ impl Verify {
             samp_par: e.alloc_u32(rows * 4)?,
             samp_tpar: e.alloc_u32(rows * 4)?,
             head: e.alloc_u32(rows * 2 * crate::sampler::SPEC_HEAD_K)?,
+            margins: Vec::new(),
+            picked: false,
+            off_copy: (0, 0),
             cap_q: Vec::with_capacity(c.n_layer),
             cap_k: Vec::with_capacity(c.n_layer),
             cap_v: Vec::with_capacity(c.n_layer),
@@ -322,6 +357,22 @@ impl Verify {
             c_len: &self.c_len,
         });
         (&mut self.rows, carry)
+    }
+
+    /// The best of a head-sampled round's rows `x`, off the output head's copy
+    /// where it has one. `Ok(false)`: the walk's logits are wanted, by this
+    /// round or any other.
+    pub(crate) fn read_best(
+        &mut self,
+        e: &GpuExecutor,
+        lm_head: &DensePlane,
+        x: &CudaSlice<f32>,
+        vocab: usize,
+        stage: &mut DenseStage,
+    ) -> Result<bool, GpuModelError> {
+        self.picked = !self.margins.is_empty()
+            && lm_head.best(e, x, vocab, &self.margins, &mut self.head, stage)?;
+        Ok(self.picked)
     }
 
     /// Stage the captures of a verify walk over `n` rows: every GDN layer's
@@ -552,7 +603,7 @@ impl Qwen4ExpGpu {
     ) -> Result<Option<Vec<u32>>, GpuModelError> {
         let timing = std::env::var_os("PADDOCK_Q38FN_TIMING").is_some();
         let t0 = std::time::Instant::now();
-        let Some(runs) = self.verify_walk(reqs, plans)? else {
+        let Some(runs) = self.verify_walk(reqs, plans, Vec::new())? else {
             return Ok(None);
         };
         let total: usize = runs.iter().map(|r| r.len).sum();
@@ -701,7 +752,7 @@ impl Qwen4ExpGpu {
                 "verify: the previous sampled round was never committed".into(),
             ));
         }
-        let Some(runs) = self.verify_walk(reqs, None)? else {
+        let Some(runs) = self.verify_walk(reqs, None, Vec::new())? else {
             return Ok(false);
         };
         let total: usize = runs.iter().map(|r| r.len).sum();
@@ -724,11 +775,18 @@ impl Qwen4ExpGpu {
     /// slot 434 selects every row's top `SPEC_HEAD_K` in place and only
     /// those come back - (id, raw logit) pairs, `[rows, K]` in request
     /// order, where the rows round reads 993 KB a row back and walks each on
-    /// one core with the GPU idle. The logits stay in the round's
-    /// plane for [`Self::verify_row`] until the commit.
+    /// one core with the GPU idle. Where the output head has its
+    /// copy in two bits the walk makes no logits at all: the copy finds the
+    /// ids within `reach[i]` logits of the best of request i's rows, and more
+    /// for its own error, and those are read (`DensePlane::best`) - where
+    /// every request's reach is a margin the copy takes (`copy_margin`). A
+    /// round with one that is not makes its logits, and so does a round with a
+    /// row that the copy cannot tell, behind it. A row is still there whole
+    /// for [`Self::verify_row`] until the commit.
     pub(super) fn verify_open_heads(
         &mut self,
         reqs: &[(usize, usize, Vec<u32>)],
+        reach: &[f32],
         heads: &mut Vec<(u32, f32)>,
     ) -> Result<bool, GpuModelError> {
         const K: usize = crate::sampler::SPEC_HEAD_K;
@@ -737,31 +795,51 @@ impl Qwen4ExpGpu {
                 "verify: the previous sampled round was never committed".into(),
             ));
         }
-        let Some(runs) = self.verify_walk(reqs, None)? else {
+        if reach.len() != reqs.len() {
+            return Err(GpuModelError::Unsupported(format!(
+                "verify: {} reaches for {} requests",
+                reach.len(),
+                reqs.len()
+            )));
+        }
+        let margins = match reach
+            .iter()
+            .map(|&far| copy_margin(far))
+            .collect::<Option<Vec<_>>>()
+        {
+            Some(m) => reqs
+                .iter()
+                .zip(m)
+                .flat_map(|(r, m)| std::iter::repeat_n(m, r.2.len()))
+                .collect(),
+            None => Vec::new(),
+        };
+        let Some(runs) = self.verify_walk(reqs, None, margins)? else {
             return Ok(false);
         };
         let total: usize = runs.iter().map(|r| r.len).sum();
-        {
-            let Self {
-                exec, verify, cfg, ..
-            } = self;
-            let vf: &mut Verify = verify.as_mut().expect("built");
-            // every row a head row (mode 4): the kernel reads the mode word only
-            let par: Vec<u32> = (0..total).flat_map(|_| [0, 0, 4, 0]).collect();
-            {
-                let mut v = vf
-                    .samp_par
-                    .try_slice_mut(0..total * 4)
-                    .ok_or_else(|| GpuError::Driver("verify samp_par slice".into()))?;
-                exec.stream
-                    .memcpy_htod(&par, &mut v)
-                    .map_err(crate::gpu::from_driver)?;
+        let mut raw = self.read_heads(total)?;
+        let vf = self.verify.as_mut().expect("built");
+        if vf.picked {
+            // (a row it cannot tell: `GpuExecutor::head_pick`)
+            let rows = raw.as_chunks::<{ 2 * K }>().0;
+            let untold = rows.iter().any(|row| row[0] == u32::MAX);
+            vf.off_copy.0 += 1;
+            vf.off_copy.1 += u64::from(untold);
+            if vf.off_copy.0.is_multiple_of(1024) {
+                let (rounds, untold) = vf.off_copy;
+                tracing::debug!(
+                    "[head-pick] {untold} of {rounds} rounds off the output head's copy had a row \
+                     it could not tell"
+                );
             }
-            exec.topk_rows(&vf.logits, &vf.samp_par, &mut vf.head, total, cfg.vocab, K)?;
+            // one such row is as dear as all: the logits after all, and every
+            // row's best off them
+            if untold {
+                self.round_logits(total)?;
+                raw = self.read_heads(total)?;
+            }
         }
-        self.turn_while_walking()?;
-        let head = &self.verify.as_ref().expect("built").head;
-        let raw = self.exec.to_host_u32_len(head, total * 2 * K)?;
         heads.clear();
         heads.extend(
             raw.as_chunks::<2>()
@@ -777,7 +855,55 @@ impl Qwen4ExpGpu {
         Ok(true)
     }
 
-    /// Row `row` of the open head-sampled round, whole, into `out`.
+    /// The best `SPEC_HEAD_K` of each of the round's `total` rows, `[rows,
+    /// 2K]`: as its walk read them off the output head's copy, or off its
+    /// logits.
+    fn read_heads(&mut self, total: usize) -> Result<Vec<u32>, GpuModelError> {
+        const K: usize = crate::sampler::SPEC_HEAD_K;
+        let Self {
+            exec, verify, cfg, ..
+        } = self;
+        let vf: &mut Verify = verify.as_mut().expect("built");
+        if !vf.picked {
+            // every row a head row (mode 4): the kernel reads the mode word only
+            let par: Vec<u32> = (0..total).flat_map(|_| [0, 0, 4, 0]).collect();
+            {
+                let mut v = vf
+                    .samp_par
+                    .try_slice_mut(0..total * 4)
+                    .ok_or_else(|| GpuError::Driver("verify samp_par slice".into()))?;
+                exec.stream
+                    .memcpy_htod(&par, &mut v)
+                    .map_err(crate::gpu::from_driver)?;
+            }
+            exec.topk_rows(&vf.logits, &vf.samp_par, &mut vf.head, total, cfg.vocab, K)?;
+        }
+        self.turn_while_walking()?;
+        let head = &self.verify.as_ref().expect("built").head;
+        Ok(self.exec.to_host_u32_len(head, total * 2 * K)?)
+    }
+
+    /// The logits of a round whose walk made none ([`DensePlane::best`]), off
+    /// the inputs it left in this lane's scratch: nothing walks on it before
+    /// the commit.
+    fn round_logits(&mut self, total: usize) -> Result<(), GpuModelError> {
+        let Self {
+            exec,
+            verify,
+            lm_head,
+            sc,
+            stage,
+            ..
+        } = self;
+        let vf: &mut Verify = verify.as_mut().expect("built");
+        if std::mem::take(&mut vf.picked) {
+            lm_head.matmul(exec, &sc.d_bi, &mut vf.logits, total, stage)?;
+        }
+        Ok(())
+    }
+
+    /// Row `row` of the open head-sampled round, whole, into `out`. Of a round
+    /// without its logits the first such row makes every row's.
     pub(super) fn verify_row(
         &mut self,
         row: usize,
@@ -796,13 +922,10 @@ impl Qwen4ExpGpu {
                 "verify_row: row {row} of a {total}-row round"
             )));
         }
+        self.round_logits(total)?;
         let v = self.cfg.vocab;
-        self.exec.to_host_range_into(
-            &self.verify.as_ref().expect("built").logits,
-            row * v,
-            v,
-            out,
-        )?;
+        let logits = &self.verify.as_ref().expect("built").logits;
+        self.exec.to_host_range_into(logits, row * v, v, out)?;
         Ok(())
     }
 
@@ -839,6 +962,7 @@ impl Qwen4ExpGpu {
         &mut self,
         reqs: &[(usize, usize, Vec<u32>)],
         plans: Option<&[crate::sampler::DevicePlan]>,
+        margins: Vec<u8>,
     ) -> Result<Option<Vec<Run>>, GpuModelError> {
         if reqs.is_empty() {
             return Ok(None);
@@ -936,6 +1060,7 @@ impl Qwen4ExpGpu {
         }
         let vf = self.verify.as_mut().expect("built");
         vf.stage_captures(&self.exec, &self.cfg, &self.sc, total)?;
+        vf.margins = margins;
         vf.active = true;
         let walked = self.device_walk(total, Phase::PrefillRuns);
         let vf = self.verify.as_mut().expect("built");
@@ -1770,4 +1895,22 @@ pub(super) fn verify_gdn_rows(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::copy_margin;
+
+    /// A reach the copy cannot take - one with no end, past the copy's widest
+    /// margin, no number - is no margin: the round makes its logits.
+    #[test]
+    fn a_margin_is_a_reach_the_copy_takes() {
+        assert_eq!(copy_margin(0.7 * 400f32.ln()), Some(7));
+        assert_eq!(copy_margin(0.0), Some(2));
+        assert_eq!(copy_margin(f32::NEG_INFINITY), Some(2));
+        assert_eq!(copy_margin(29.0), Some(31));
+        assert_eq!(copy_margin(29.5), None);
+        assert_eq!(copy_margin(f32::INFINITY), None);
+        assert_eq!(copy_margin(f32::NAN), None);
+    }
 }

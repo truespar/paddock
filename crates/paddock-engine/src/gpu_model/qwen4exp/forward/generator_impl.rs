@@ -535,10 +535,13 @@ impl crate::generator::Generator for Qwen4ExpGpu {
     fn forward_spec_verify_heads(
         &mut self,
         reqs: &[(usize, usize, Vec<u32>)],
+        reach: &[f32],
         heads: &mut Vec<(u32, f32)>,
     ) -> Result<bool, crate::generator::GenError> {
-        self.lane_round(round_rows(reqs), |m| m.verify_open_heads(reqs, heads))
-            .map_err(q4x_gen_err)
+        self.lane_round(round_rows(reqs), |m| {
+            m.verify_open_heads(reqs, reach, heads)
+        })
+        .map_err(q4x_gen_err)
     }
 
     fn spec_verify_row(
