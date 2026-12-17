@@ -30,6 +30,10 @@
 //! than the lane's planes hold rows: the round that follows, beside a span on
 //! the lane load, must draft for all of them (`behind`).
 //!
+//! The long prompt is in spans of 1,024 rows there. Once more, as far as the
+//! lone ticks, slot 0 reads one that is little more than one walk of 8,192
+//! rows, the widest span there is beside a lane.
+//!
 //! Bisection switches: `QWEN4_LANE_NO_ADMIT=1` (no slot 3) and
 //! `QWEN4_LANE_NO_MTP=1` (no MTP head).
 //!
@@ -67,6 +71,25 @@ const SHORT: usize = 128;
 const SPANS: usize = 8;
 const ROUNDS: usize = 64;
 
+/// Slot 0's prompt, in repeats of `TEXT`, the rows of its spans, and the
+/// context that holds it.
+#[derive(Clone, Copy)]
+struct Long {
+    repeats: usize,
+    span: usize,
+    ctx: usize,
+}
+const IN_SPANS: Long = Long {
+    repeats: 100,
+    span: BUDGET,
+    ctx: 8192,
+};
+const IN_A_WALK: Long = Long {
+    repeats: 180,
+    span: 8192,
+    ctx: 16384,
+};
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Sched {
     Lane,
@@ -99,6 +122,8 @@ struct Walked {
     per_span: Vec<usize>,
     /// slots 1 and 2's rows, per tick
     ticks: Vec<Vec<Vec<f32>>>,
+    /// where slot 0's cursor stood in its long prompt, a span further each time
+    cursor: Vec<usize>,
     /// slot 0's and slot 3's last prompt logits
     a: Vec<f32>,
     d: Vec<f32>,
@@ -273,10 +298,22 @@ fn by_heads(m: &mut Qwen4ExpGpu, reqs: &[(usize, usize, Vec<u32>)], far: bool) -
     out
 }
 
+/// Note where slot 0's cursor stands, if it has moved: a span that lands within
+/// a round moves it there.
+fn look(m: &Qwen4ExpGpu, w: &mut Walked) {
+    let long = m.prefill_queue().into_iter().find(|q| q.0 == 0);
+    if let Some((_, at, _)) = long
+        && w.cursor.last() != Some(&at)
+    {
+        w.cursor.push(at);
+    }
+}
+
 /// Slots 1 and 2's next tick.
 fn step(m: &mut Qwen4ExpGpu, w: &mut Walked, live: &mut [(usize, u32, u32)]) {
     let rows = tick(m, w.ticks.len(), live);
     w.beside[w.ticks.len() % 4] += usize::from(m.unified_span_live());
+    look(m, w);
     for ((r, text), (_, took)) in live.iter_mut().zip(&mut w.text).zip(&rows) {
         *r = fed(*r, took);
         text.extend(took);
@@ -461,8 +498,9 @@ fn walk(
     tok: &GgufTokenizer,
     sched: Sched,
     plan: &[usize],
+    long: Long,
 ) -> Option<Walked> {
-    let mut m = Qwen4ExpGpu::load_with_slots(exec, dir, 8192, SLOTS).expect("load checkpoint");
+    let mut m = Qwen4ExpGpu::load_with_slots(exec, dir, long.ctx, SLOTS).expect("load checkpoint");
     if !lane_load(&m) {
         return None;
     }
@@ -485,7 +523,8 @@ fn walk(
         "Write a short poem about the sea. {}",
         TEXT.repeat(3)
     ));
-    let a = enc(&TEXT.repeat(100));
+    let a = enc(&TEXT.repeat(long.repeats));
+    assert!(a.len() > long.span, "a prompt of {} tokens", a.len());
     let mut d = b.clone();
     d.extend(enc("\n\nNow answer the same in Swedish, in one sentence."));
     let admit = !on("QWEN4_LANE_NO_ADMIT");
@@ -498,6 +537,7 @@ fn walk(
     ];
     w.text = live.map(|r| vec![r.1]);
     m.prefill_begin(0, a.clone()).expect("admit slot 0");
+    look(&m, &mut w);
     let mut admitted = !admit;
     while w.a.is_empty() || (admit && w.d.is_empty()) {
         let before = w.ticks.len();
@@ -505,7 +545,7 @@ fn walk(
             if !m.unified_span_live() {
                 w.launched[0] += 1;
                 assert!(
-                    m.unified_span_launch(BUDGET, &[]).expect("launch"),
+                    m.unified_span_launch(long.span, &[]).expect("launch"),
                     "nothing to launch"
                 );
             }
@@ -527,7 +567,7 @@ fn walk(
                 })
                 .collect()
         } else {
-            let (_, fins) = m.forward_mixed(&[], BUDGET).expect("mixed tick");
+            let (_, fins) = m.forward_mixed(&[], long.span).expect("mixed tick");
             if !admitted {
                 m.prefill_begin(3, d.clone()).expect("admit slot 3");
                 admitted = true;
@@ -543,6 +583,7 @@ fn walk(
             }
             fins.into_iter().map(|(s, l, _)| (s, l)).collect()
         };
+        look(&m, &mut w);
         w.per_span.push(w.ticks.len() - before);
         for (s, l) in fins {
             match s {
@@ -553,6 +594,8 @@ fn walk(
         }
         assert!(w.per_span.len() < 64, "the prompts never finished");
     }
+    let first = w.cursor.get(1).map(|at| at - w.cursor[0]);
+    assert_eq!(first, Some(long.span), "the rows of slot 0's first span");
     assert!(
         !admit || m.take_prefill_reused(3) > 0,
         "slot 3's prompt did not resume off slot 1's"
@@ -572,6 +615,9 @@ fn walk(
             row = fed(row, &took);
             w.after.push(out);
         }
+    }
+    if long.span > BUDGET {
+        return Some(w); // (what follows does not hang on a span's width)
     }
     for (i, prompt) in [&b, &c].into_iter().enumerate() {
         let mut turn = prompt.clone();
@@ -673,28 +719,47 @@ fn lane_ticks_beside_a_span_are_the_serial_ticks() {
     // reads it at load, on this thread
     unsafe { std::env::set_var("PADDOCK_Q4X_REPLY_CKPT_PAGES", "1") };
     let tok = GgufTokenizer::from_hf_dir(&dir).expect("tokenizer");
-    let Some(lane) = walk(&exec, &dir, &tok, Sched::Lane, &[]) else {
-        return;
+    for long in [IN_SPANS, IN_A_WALK] {
+        if !same_three_ways(&exec, &dir, &tok, long) {
+            return;
+        }
+        exec.trim_mem_pool();
+    }
+}
+
+/// The three loads over `long`, bit for bit; false where the load is not the
+/// gate's.
+fn same_three_ways(
+    exec: &Arc<GpuExecutor>,
+    dir: &std::path::Path,
+    tok: &GgufTokenizer,
+    long: Long,
+) -> bool {
+    let Some(lane) = walk(exec, dir, tok, Sched::Lane, &[], long) else {
+        return false;
     };
     exec.trim_mem_pool();
-    let inter = walk(&exec, &dir, &tok, Sched::Interleave, &lane.per_span)
+    let inter = walk(exec, dir, tok, Sched::Interleave, &lane.per_span, long)
         .expect("the load the first walk took");
     exec.trim_mem_pool();
-    let after = walk(&exec, &dir, &tok, Sched::After, &[]).expect("the load the first walk took");
+    let after =
+        walk(exec, dir, tok, Sched::After, &[], long).expect("the load the first walk took");
     let turned = [0, 1].map(|i| inter.launched[i].saturating_sub(lane.launched[i]));
     eprintln!(
-        "lane: {} spans, {} launched within a round, {:?} of {TICKS} ticks beside one, by face, \
-         per launch from here {:?} (interleaved {:?})",
-        inter.launched[0], turned[0], lane.beside, lane.per_span, inter.per_span,
+        "lane, spans of {} rows: {} spans, {} launched within a round, {:?} of {TICKS} ticks \
+         beside one, by face, per launch from here {:?} (interleaved {:?})",
+        long.span, inter.launched[0], turned[0], lane.beside, lane.per_span, inter.per_span,
     );
-    eprintln!(
-        "lane: {} short spans, {} launched within a round, {} of {ROUNDS} rounds beside one; next \
-         turns resumed at {:?}",
-        inter.launched[1],
-        turned[1],
-        lane.beside_short,
-        lane.resumed.iter().map(|r| r.0).collect::<Vec<_>>()
-    );
+    if long.span == BUDGET {
+        eprintln!(
+            "lane: {} short spans, {} launched within a round, {} of {ROUNDS} rounds beside one; \
+             next turns resumed at {:?}",
+            inter.launched[1],
+            turned[1],
+            lane.beside_short,
+            lane.resumed.iter().map(|r| r.0).collect::<Vec<_>>()
+        );
+    }
     let li = parted(&lane, &inter);
     let ia = parted(&inter, &after);
     let verdict = |p: &[String]| match p {
@@ -717,7 +782,8 @@ fn lane_ticks_beside_a_span_are_the_serial_ticks() {
         lane.beside
     );
     assert!(
-        turned[1] > 0,
+        turned[1] > 0 || long.span > BUDGET,
         "no span was launched within a round: that went untested"
     );
+    true
 }
