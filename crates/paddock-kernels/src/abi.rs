@@ -10846,6 +10846,14 @@ pub struct KernelTableV1 {
     /// scratch for the routing's columns, `1 + batch * k` u32 pairs. 801
     /// where that kernel does not serve or `batch * k > 256`.
     pub q4x_moe_gu_swiglu_grp: Option<Q4xMoeGuSwigluGrpFn>,
+    /// Slot 1178: `pd_bf16ks_lane` - (stream, on): give a stream that runs
+    /// beside another a bf16 K-split partial plane of its own (`on != 0`;
+    /// allocates, so never mid-capture; -1 where eight streams have one
+    /// already), or free it (`on == 0`; the stream
+    /// drained and every graph captured on it dropped, before the stream is
+    /// destroyed). Streams without one share the process plane, which two
+    /// concurrent launches would interleave their partials in.
+    pub bf16ks_lane: Option<Bf16ksLaneFn>,
 }
 
 /// See [`KernelTableV1::qkv_norm_rope_batch_q16i`] (slot 1122).
@@ -16079,7 +16087,7 @@ pub type AddRmsnormQ8XnFn = unsafe extern "C" fn(
 /// the copy to the smaller of declared and expected, so an old pack against a
 /// new engine (or the reverse) reads missing entries as None rather than a
 /// shifted slot.
-pub const KERNEL_TABLE_SLOTS: usize = 1163;
+pub const KERNEL_TABLE_SLOTS: usize = 1164;
 
 const _: () = assert!(
     core::mem::size_of::<KernelTableV1>() == 8 + KERNEL_TABLE_SLOTS * 8,
@@ -17975,6 +17983,9 @@ pub type Q4xMoeGuSwigluFn = unsafe extern "C" fn(
     batch: u32,
     stream: *mut core::ffi::c_void,
 ) -> KernelStatus;
+
+/// A stream's own bf16 K-split plane (see `KernelTableV1::bf16ks_lane`).
+pub type Bf16ksLaneFn = unsafe extern "C" fn(stream: *mut core::ffi::c_void, on: i32) -> i32;
 
 /// The expert-grouped gate|up (see `KernelTableV1::q4x_moe_gu_swiglu_grp`):
 /// [`Q4xMoeGuSwigluFn`]'s arguments and a `cols` scratch plane after `y`.
