@@ -28,6 +28,13 @@
 //! stream keeps the greatest priority it has in every other family, and
 //! outside a flight nothing runs on the span's.
 //!
+//! The two lanes' blocks share the SMs as well as the memory (the pack's
+//! `lanes.cuh`). Over half the SMs a decode round's launches that the
+//! memory paces still get most of their bytes a second, so beside a span
+//! those of them that ask take that many (`lane_sms`) and leave the span's
+//! products the rest; and the span's stream says after how many tasks a
+//! block of a launch that asks gives its SM back (`SPAN_STAY`).
+//!
 //! Three waits order what is left. The span starts behind everything the
 //! main lane queued (`start`). The lane waits for everything queued before
 //! the span's first kernel (`lane_fence`, at its first device walk): the
@@ -86,6 +93,22 @@ pub(super) fn lane_on(exec: &GpuExecutor, cfg: &Qwen4ExpConfig, layers: &[Qwen4E
         && dense_class_from_env() != DenseClass::F16
         && paddock_models::dev_var!("PADDOCK_Q4X_LANE").as_deref() != Ok("0")
 }
+
+/// The SMs that a decode round's launches take beside a span where the memory
+/// paces them: half the device's `sms`, which on GB10 (24 of 48) bring most
+/// of the bytes that all of them do (lanes.cuh). In a development build
+/// `PADDOCK_Q4X_LANE_SMS` sets another count for an A/B (0: all).
+fn lane_sms(sms: usize) -> usize {
+    paddock_models::dev_var!("PADDOCK_Q4X_LANE_SMS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(sms / 2)
+}
+
+/// What the span's stream says of its long launches (slot 1180's `stay`):
+/// the tasks after which a block of one that asks leaves its SM (0: not
+/// before the launch is done).
+const SPAN_STAY: usize = 1;
 
 /// Which lane's blocks win dispatch while a span is in flight
 /// (`PADDOCK_Q4X_LANE_PRIO`, an A/B switch): the decode lane's (the
@@ -264,17 +287,7 @@ impl DecodeLane {
         let event = |e: &GpuExecutor| e.stream.record_event(None).map_err(from_driver);
         let (start, fence, done) = (event(exec)?, event(&span)?, event(&span)?);
         let (tail, walked) = (event(&lane)?, event(&lane)?);
-        // last: from here the lane owns the planes, and its drop frees them
-        lane.bf16ks_own_planes(true)?;
-        let mib = match (before, lane.process_mem_used()) {
-            (Some(a), Some(b)) => format!("{} MiB", b.saturating_sub(a) >> 20),
-            _ => "size unknown".into(),
-        };
-        tracing::info!(
-            "qwen4exp: decode lane forked ({rows} rows a walk; {mib} that the KV pool goes \
-             without; {prio:?} wins dispatch)"
-        );
-        Ok(Some(Self {
+        let me = Self {
             exec: lane,
             sc,
             stage,
@@ -295,7 +308,27 @@ impl DecodeLane {
             walked,
             done,
             census: Census::default(),
-        }))
+        };
+        // last: from here the lane owns the planes and the shares, and its
+        // drop gives them back - a failed take's drop too
+        me.exec.bf16ks_own_planes(true)?;
+        if !me.exec.has_lane_share() {
+            tracing::warn!(
+                "qwen4exp decode lane: the pack keeps no shares of the SMs (slot 1180): the \
+                 two lanes take the device as it comes"
+            );
+        }
+        me.exec.lane_share(lane_sms(me.exec.sm_count()), 0, true)?;
+        me.span.lane_share(0, SPAN_STAY, false)?;
+        let mib = match (before, me.exec.process_mem_used()) {
+            (Some(a), Some(b)) => format!("{} MiB", b.saturating_sub(a) >> 20),
+            _ => "size unknown".into(),
+        };
+        tracing::info!(
+            "qwen4exp: decode lane forked ({rows} rows a walk; {mib} that the KV pool goes \
+             without; {prio:?} wins dispatch)"
+        );
+        Ok(Some(me))
     }
 
     /// The lane's own block table and descriptor plane, once the pool and the
@@ -330,6 +363,14 @@ impl Drop for DecodeLane {
         for e in [&self.exec, &self.span] {
             if let Err(e) = e.synchronize() {
                 tracing::warn!("qwen4exp decode lane: drain at drop failed: {e}");
+            }
+        }
+        // (the streams' handles may be another's later)
+        for (e, side) in [(&self.exec, true), (&self.span, false)] {
+            if let Err(e) = e.lane_share(0, 0, side) {
+                tracing::warn!(
+                    "qwen4exp decode lane: giving back its share of the SMs failed: {e}"
+                );
             }
         }
         if let Err(e) = self.exec.bf16ks_own_planes(false) {
