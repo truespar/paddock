@@ -136,6 +136,8 @@ mod nvf4_dense;
 mod nvf4_gs;
 mod nvf4_hc_chain;
 pub use nvf4_hc_chain::{HcBlock, HcShape, Nvf4HcChain, Nvf4HcMix, Nvf4HcWords};
+mod nvf4_stream;
+pub use nvf4_stream::{StreamPlane, StreamRooms};
 mod nvpf;
 mod nvpf_r2;
 mod ternary;
