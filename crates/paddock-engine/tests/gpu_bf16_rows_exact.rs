@@ -8,14 +8,16 @@
 //!   `bf16_gemv_nk_mr`.
 //!
 //! Widths cover each launch shape: the narrow-K twin's staged groups over the
-//! deep, wide planes (16, 24 and 32 rows, full and ragged, and past 32 a
-//! second group), over a plane one step deep the transposed-tail warps from 9
-//! to 16 rows and the WR groups past them (with PADDOCK_NK_MRT=0 the WR groups
-//! from 9 rows on: their 16-row group runs nowhere else on GB10), and the 8-row
-//! groups everywhere else, the exact arm's batch tiers (two 8-row groups at
-//! 9..16), and the K walks - a last step that ends inside a stride (the staged
-//! groups' too), a K the exact arm's 16-wide step cannot take (its scalar
-//! fallback), and one neither vector walk can.
+//! deep, wide planes (16 and 24 rows, from 25 to 32 two side-by-side groups of
+//! 16 on GB10 and one of 32 elsewhere, full and ragged, past 32 groups of 32),
+//! over a plane one step deep the transposed-tail warps from 9 to 16 rows, on
+//! GB10 to 32 in two 16-row groups, and the WR groups past them (with
+//! PADDOCK_NK_MRT=0 the WR groups from 9 rows on: their 16- and 24-row groups
+//! run nowhere else on GB10), and the 8-row groups everywhere else, the exact
+//! arm's batch tiers (two 8-row groups at 9..16), and the K walks - a last step
+//! that ends inside a stride (the staged groups' too), a K the exact arm's
+//! 16-wide step cannot take (its scalar fallback), and one neither vector walk
+//! can.
 //!
 //! And a row segment on the tile (`bf16_gemm_rows_tile`), which is exact in
 //! another sense: the plane the segment would be alone, bit for bit.
