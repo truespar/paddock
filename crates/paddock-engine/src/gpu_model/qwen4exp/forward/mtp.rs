@@ -487,6 +487,8 @@ impl Qwen4ExpGpu {
             )?;
             done += len;
         }
+        // the walk's next prompt, if it has one, is read where this one was
+        self.sc.h16 = trunk16;
         let m = self.mtp.as_mut().expect("tracked above");
         m.end[slot] = from + known;
         m.stash_n[slot] = to - from - known;
