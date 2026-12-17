@@ -65,7 +65,7 @@ mod inkling2_vision;
 mod spec_ops;
 mod spec_tree;
 pub use attention::PfQ;
-pub use b8::{B8Plane, b8_to_bf16, bf16_to_b8};
+pub use b8::{B8Plane, PlaneWords, b8_to_bf16, bf16_to_b8};
 pub use canvas::CanvasStatus;
 pub use hadamard::HadamardGdnHeads;
 pub use inkling2::{
@@ -134,6 +134,8 @@ pub use stop_mask::StopMaskLane;
 mod muse_tower;
 mod nvf4_dense;
 mod nvf4_gs;
+mod nvf4_hc_chain;
+pub use nvf4_hc_chain::{HcBlock, HcShape, Nvf4HcChain, Nvf4HcMix, Nvf4HcWords};
 mod nvpf;
 mod nvpf_r2;
 mod ternary;

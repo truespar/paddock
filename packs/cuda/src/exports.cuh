@@ -741,6 +741,9 @@ extern "C" int pd_q4x_moe_gu_swiglu(const void*, const void*, const void*, const
 extern "C" int pd_q4x_moe_gu_swiglu_grp(const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_bf16ks_lane(void*, int);
 extern "C" int pd_q4x_route_front(const void*, int, const void*, void*, const void*, uint32_t, uint32_t, uint32_t, uint32_t, void*, void*, void*, void*, void*);
+extern "C" unsigned long long pd_nvf4_hc_chain_size(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+extern "C" int pd_nvf4_hc_chain_pack(const void*, const void*, const void*, const void*, const void*, const void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+extern "C" int pd_nvf4_hc_chain(void*, const void*, const void*, const void*, uint32_t, const void*, const void*, float, float, void*, uint32_t, void*, void*, float, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_lane_share(const void*, uint32_t, uint32_t);
 extern "C" int pd_q4x_combine_norm(void*, const void*, const void*, const void*, void*, uint32_t, uint32_t, uint32_t, float, void*, void*);
 extern "C" int pd_bf16_gemv_nk_f32(const void*, const void*, const void*, void*, uint32_t, uint32_t, void*);
@@ -2346,6 +2349,9 @@ static const KernelTableV1 PD_KERNELS = {
     pd_bf16ks_lane,
     pd_q4x_route_front,
     pd_lane_share,
+    pd_nvf4_hc_chain_size,
+    pd_nvf4_hc_chain_pack,
+    pd_nvf4_hc_chain,
 };
 
 PD_EXPORT const PackInfo* paddock_pack_info(void) {

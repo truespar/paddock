@@ -10875,6 +10875,29 @@ pub struct KernelTableV1 {
     pub lane_share: Option<
         unsafe extern "C" fn(stream: *const core::ffi::c_void, sms: u32, stay: u32) -> KernelStatus,
     >,
+    /// Slot 1181: `pd_nvf4_hc_chain_size` - `(what, hc, hidden, lr, bits)`:
+    /// what slot 1183 wants, 0 the bytes of a mix's planes, 1 the u32 words of
+    /// its scratch, 2 the rows a launch takes at most, 3 the parts of a block's
+    /// output it sums. 0 where the device does not elect it or the shape is
+    /// not its own.
+    pub nvf4_hc_chain_size: Option<unsafe extern "C" fn(u32, u32, u32, u32, u32) -> u64>,
+    /// Slot 1182: `pd_nvf4_hc_chain_pack` - a mix's planes in the order slot
+    /// 1183 reads them, out of its images (`bits` as slot 1181's), its inject
+    /// rows in f16 (null: it injects nothing) and its grouped norm's weight.
+    /// Once, at load.
+    pub nvf4_hc_chain_pack: Option<Nvf4HcChainPackFn>,
+    /// Slot 1183: `pd_nvf4_hc_chain` - a decode walk's hyper-connection mix
+    /// in one launch over the f32 state: the block's output (null: none)
+    /// added by the logits `inj`, the grouped norm, the down with the mix's
+    /// own logits into `inj_out` (null: dropped), the silu, the up and the
+    /// gated mix into `bi`. With `more` the output is yet to be summed: `out`
+    /// `[rows, parts, hidden]` and `more` `[rows, hidden]` times the sigmoid
+    /// of `open[row * open_stride]` on top. A row's bits do not depend on the
+    /// rows beside it.
+    /// `ws` is slot 1181's words, zero between launches; `turn` counts the
+    /// launches over it, which may overlap by one. -1 where slot 1181 says 0,
+    /// or above its rows.
+    pub nvf4_hc_chain: Option<Nvf4HcChainFn>,
 }
 
 /// See [`KernelTableV1::qkv_norm_rope_batch_q16i`] (slot 1122).
@@ -16108,7 +16131,7 @@ pub type AddRmsnormQ8XnFn = unsafe extern "C" fn(
 /// the copy to the smaller of declared and expected, so an old pack against a
 /// new engine (or the reverse) reads missing entries as None rather than a
 /// shifted slot.
-pub const KERNEL_TABLE_SLOTS: usize = 1166;
+pub const KERNEL_TABLE_SLOTS: usize = 1169;
 
 const _: () = assert!(
     core::mem::size_of::<KernelTableV1>() == 8 + KERNEL_TABLE_SLOTS * 8,
@@ -18023,6 +18046,48 @@ pub type Q4xRouteFrontFn = unsafe extern "C" fn(
     out_w: *mut core::ffi::c_void,
     cols: *mut core::ffi::c_void,
     tickets: *mut core::ffi::c_void,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// A mix's planes for the decode walk's chain (see
+/// `KernelTableV1::nvf4_hc_chain_pack`).
+pub type Nvf4HcChainPackFn = unsafe extern "C" fn(
+    down: *const core::ffi::c_void,
+    down_scale: *const core::ffi::c_void,
+    inject: *const core::ffi::c_void,
+    up: *const core::ffi::c_void,
+    up_scale: *const core::ffi::c_void,
+    norm_w: *const core::ffi::c_void,
+    plane: *mut core::ffi::c_void,
+    hc: u32,
+    hidden: u32,
+    lr: u32,
+    bits: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// A decode walk's hyper-connection mix in one launch (see
+/// `KernelTableV1::nvf4_hc_chain`).
+pub type Nvf4HcChainFn = unsafe extern "C" fn(
+    h: *mut core::ffi::c_void,
+    out: *const core::ffi::c_void,
+    more: *const core::ffi::c_void,
+    open: *const core::ffi::c_void,
+    open_stride: u32,
+    inj: *const core::ffi::c_void,
+    plane: *const core::ffi::c_void,
+    scale_down: f32,
+    scale_up: f32,
+    ws: *mut core::ffi::c_void,
+    turn: u32,
+    inj_out: *mut core::ffi::c_void,
+    bi: *mut core::ffi::c_void,
+    eps: f32,
+    rows: u32,
+    hc: u32,
+    hidden: u32,
+    lr: u32,
+    bits: u32,
     stream: *mut core::ffi::c_void,
 ) -> KernelStatus;
 

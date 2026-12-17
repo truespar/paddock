@@ -5151,6 +5151,31 @@ struct KernelTableV1 {
     // tasks. 0 and 0: the device to itself, as a stream has of which nothing was said. No value
     // depends on either. -1: too many streams
     int (*lane_share)(const void*, uint32_t, uint32_t);
+    // 1181 nvf4_hc_chain_size: (what, hc, hidden, lr, bits) - what slot 1183 wants: 0 the bytes of
+    // a mix's planes (slot 1182), 1 the 32-bit words of its scratch, 2 the rows a launch takes at
+    // most, 3 the parts of a block's output it sums. bits: the images' format, 4 NVFP4 or 8 B8
+    // (gemm/b8.cuh). 0 where the device does not elect it or the shape is not its own (hc 4,
+    // hidden 2048, lr 256)
+    unsigned long long (*nvf4_hc_chain_size)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+    // 1182 nvf4_hc_chain_pack: (down, down_scale, inject, up, up_scale, norm_w, plane, hc, hidden,
+    // lr, bits, stream) - a mix's planes in the order slot 1183 reads them, out of its images (the
+    // down [lr][hc * hidden], the up [hc * hidden][lr]; bits as slot 1181's), its inject rows in
+    // f16 (null: it injects nothing) and its grouped norm's f32 weight. Once, at load
+    int (*nvf4_hc_chain_pack)(const void*, const void*, const void*, const void*, const void*,
+                              const void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+    // 1183 nvf4_hc_chain: (h, out, more, open, open_stride, inj, plane, scale_down, scale_up, ws,
+    // turn, inj_out, bi, eps, rows, hc, hidden, lr, bits, stream) - a decode walk's
+    // hyper-connection mix in one launch (gemm/nvf4_hc_chain.cuh): the block's output `out` (null:
+    // none) added to the f32 state by the logits `inj`, the grouped norm, the down with the mix's
+    // own logits into inj_out (null: dropped), the silu, the up and the gated mix into bi. With
+    // `more` the output is yet to be summed: out [rows][slot 1181's parts][hidden] in order, and
+    // more [rows][hidden] times the sigmoid of open[row * open_stride] on top - slots 485's init
+    // twin and 595's bits. A row's bits do not depend on the rows beside it: one class for the
+    // tick, a verify row and a batch. ws: slot 1181's words, zero between launches; `turn` counts
+    // the launches over it, which may overlap by one. -1 as slot 1181's 0, or above its rows
+    int (*nvf4_hc_chain)(void*, const void*, const void*, const void*, uint32_t, const void*,
+                         const void*, float, float, void*, uint32_t, void*, void*, float, uint32_t,
+                         uint32_t, uint32_t, uint32_t, uint32_t, void*);
 };
 
 } // extern "C"
@@ -5581,6 +5606,9 @@ static inline void pd_pdl_go(K kern, dim3 grid, dim3 block, uint32_t smem,
 // carries the cc 12.1 images (build.sh and build.ps1 define it with them),
 // and a 12.1 die then runs one of them (pd_dev_bs_sass's note). A pack
 // without them keeps GB10 on plain launches, as every other die.
+//
+// The same two halves keep a launch that GB10 alone elects out of the other
+// images: its body is in PD_GB10_OK, and its launcher asks pd_pdl_gb10.
 static inline bool pd_pdl_gb10() {
 #ifdef PD_BS_SM121
     static const bool v = [] {
@@ -5609,6 +5637,7 @@ static inline void pd_pdl_go_gb10(K kern, dim3 grid, dim3 block, uint32_t smem,
 #define PD_PDL_WAIT_GB10() PD_PDL_ARM_WAIT()
 #define PD_PDL_RELEASE_GB10() PD_PDL_RELEASE()
 #define PD_PDL_AFTER_GB10(p) pd_pdl_after(p)
+#define PD_GB10_OK 1
 #else
 // The pointer as written, not an identity function inlined over it: that
 // one already renumbered values in five kernel instances of the sm_89
@@ -5617,4 +5646,5 @@ static inline void pd_pdl_go_gb10(K kern, dim3 grid, dim3 block, uint32_t smem,
 #define PD_PDL_WAIT_GB10() do { } while (0)
 #define PD_PDL_RELEASE_GB10() do { } while (0)
 #define PD_PDL_AFTER_GB10(p) (p)
+#define PD_GB10_OK 0
 #endif

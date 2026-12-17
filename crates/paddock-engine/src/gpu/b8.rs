@@ -7,7 +7,7 @@
 use cudarc::driver::CudaSlice;
 
 use super::error::drv;
-use super::{GpuError, GpuExecutor};
+use super::{GpuError, GpuExecutor, Nvf4Layout, Nvf4Plane};
 
 /// Weights an exponent.
 pub const B8_BLOCK: usize = 32;
@@ -26,9 +26,46 @@ pub struct B8Plane {
     pub in_dim: usize,
 }
 
+/// A dense plane's words as the launches that bring them in a stream read
+/// them: one shape for the two formats they know.
+#[derive(Clone, Copy)]
+pub struct PlaneWords<'a> {
+    pub(super) data: &'a CudaSlice<u8>,
+    pub(super) scale: &'a CudaSlice<u8>,
+    pub(super) scale2: f32,
+    pub(super) out_dim: usize,
+    pub(super) in_dim: usize,
+    pub(super) bits: u32,
+}
+
 impl B8Plane {
+    pub fn words(&self) -> PlaneWords<'_> {
+        PlaneWords {
+            data: &self.data,
+            scale: &self.scale,
+            scale2: self.scale2,
+            out_dim: self.out_dim,
+            in_dim: self.in_dim,
+            bits: 8,
+        }
+    }
+
     pub fn bytes(&self) -> usize {
         self.data.len() + self.scale.len()
+    }
+}
+
+impl Nvf4Plane {
+    /// `None` where the plane's rows do not lie one behind another.
+    pub fn words(&self) -> Option<PlaneWords<'_>> {
+        (self.layout == Nvf4Layout::Row && !self.gu_pairs).then_some(PlaneWords {
+            data: &self.data,
+            scale: &self.scale,
+            scale2: self.scale2,
+            out_dim: self.out_dim,
+            in_dim: self.in_dim,
+            bits: 4,
+        })
     }
 }
 
