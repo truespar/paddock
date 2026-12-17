@@ -17,8 +17,11 @@
 //! A plane's leading rows read alone (`nvf4_gemv_batch_rows`, a head of fewer
 //! rows than its plane) must be the full read's rows, at one row and several.
 //!
-//! The ring twin takes 2 to 4 rows and the staged body the rows past four:
-//! the same assertions hold both to the one-row read.
+//! The ring twin's tiles of 5 to 32 rows serve on GB10 (or where
+//! `PADDOCK_NV4_MRS_ROWS` raises the count), and only there does the gate
+//! walk them: elsewhere the rows past four take the staged body, and the
+//! same assertions hold that body to the one-row read. The gate has run on
+//! GB10 alone.
 //!
 //! Synthetic planes, real-valued activations (an integer lattice would sum
 //! exactly in any order and hide the difference).
@@ -125,8 +128,9 @@ fn a_batched_row_is_the_one_row_read() {
             )
             .expect("plane");
         let mut d_one = exec.alloc(n).expect("one-row out");
-        // every tile the launcher elects: the ring twin's of four rows, and
-        // the staged body's past it and on the planes the ring does not take
+        // every tile the launcher elects on GB10: the ring twin's (exactly
+        // the rows to 16, two tiles of half the rows to 32) and the staged
+        // body's past it and on the planes the ring does not take
         for bt in (2usize..=17).chain([20, 24, 31, 32, 33]) {
             let xs = acts(seed + 2 + bt as u64, bt * k);
             let d_xs = exec.to_device(&xs).expect("xs");

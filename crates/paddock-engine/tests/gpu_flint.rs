@@ -1181,8 +1181,9 @@ fn flint_decode_planes_fuse_bit_exactly() {
     println!("927: q|k|v and gate|up bit-identical to their GEMVs at 2 / 4 / 8 rows");
 
     // 2..4 rows ride the cp.async ring twin of the multi-row body, 5..8 the
-    // body itself: every row of a 2 / 3 / 4-row call must be that row of an
-    // 8-row call, per plane and through 927 (o's 4096-wide K included)
+    // body itself, on GB10 the ring too, in tiles of their rows: every row of
+    // a call of 2 to 7 rows must be that row of an 8-row call, per plane and
+    // through 927 (o's 4096-wide K included)
     let o = {
         let (c, s) = nv_bytes(2048, 4096, &mut seed);
         exec.nvf4_upload(&c, &s, s2(&mut seed), 2048, 4096)
@@ -1200,7 +1201,7 @@ fn flint_decode_planes_fuse_bit_exactly() {
     };
     for (w, n) in [(&q, "q"), (&g, "gate"), (&o, "o")] {
         let want = run(w, 8);
-        for rows in [2usize, 3, 4] {
+        for rows in 2usize..8 {
             assert!(
                 same_bits(&want[..rows * w.out_dim], &run(w, rows)),
                 "{n} at {rows} rows differs from the 8-row body's rows"
@@ -1208,7 +1209,7 @@ fn flint_decode_planes_fuse_bit_exactly() {
         }
     }
     let (wq, wk, wv) = (run(&q, 8), run(&k, 8), run(&v, 8));
-    for rows in [2usize, 3, 4] {
+    for rows in 2usize..8 {
         let dx = exec.to_device(&x8[..rows * 2048]).expect("x");
         let (mut yq, mut yk, mut yv) = (
             exec.alloc(rows * 4096).expect("y"),
@@ -1229,7 +1230,7 @@ fn flint_decode_planes_fuse_bit_exactly() {
             );
         }
     }
-    println!("2..4-row ring: every row the 8-row body's, per plane and through 927");
+    println!("2..7 rows: every row the 8-row call's, per plane and through 927");
 
     // 931: the prefill tile's q|k|v in one grid against three 920 launches
     if !exec.has_nvf4_pf() {
