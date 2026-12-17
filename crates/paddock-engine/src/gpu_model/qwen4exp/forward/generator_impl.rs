@@ -298,6 +298,16 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         self.span_lane_ready()
     }
 
+    /// Measured on GB10 only, with Qwen 4: there the memory bounds a span and
+    /// a decode round alike. Side by side each goes at a part of its own
+    /// speed, and the two parts come to 1.08 beside 4 streams and 1.05 beside
+    /// 8 (the recorded agent request's rate against its rate alone, a cold
+    /// 16.7K-token prompt's first token alone against beside it). Other boards
+    /// keep a round beside every span until measured.
+    fn span_stands_aside(&self) -> bool {
+        self.cfg.qwen4 && self.exec.compute_capability() == (12, 1)
+    }
+
     fn unified_span_launch(
         &mut self,
         budget: usize,

@@ -235,6 +235,14 @@ pub trait Generator: Send {
         false
     }
 
+    /// Beside a decode lane, the decoding rows stand aside while a span walks,
+    /// a while at a time (`service::span_lane::Aside`): where the two lanes
+    /// share one bound, so that side by side one loses what the other gains.
+    /// False: a round runs beside every span, all the time.
+    fn span_stands_aside(&self) -> bool {
+        false
+    }
+
     /// `decode_pipe_begin` over an ARBITRARY slot set: row i drives
     /// `slots[i]` (the overlap scheduler's churn-phase decode set - never
     /// contiguous). Same contract otherwise.

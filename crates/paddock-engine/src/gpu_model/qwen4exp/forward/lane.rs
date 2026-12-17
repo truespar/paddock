@@ -8,7 +8,8 @@
 //! their own, and finishes the span once its walk is done (`span_finish`). The
 //! memory paces both walks: side by side each is slower than by itself, and
 //! what the decoding sequences gain while a prompt is being read, the
-//! prompt pays for.
+//! prompt pays for. So the service holds the rounds back while a span walks and
+//! runs one beside it now and then (`Generator::span_stands_aside`).
 //!
 //! The two walks write disjoint slots of the per-slot state - KV pages, GDN
 //! recurrence and conv windows, PLE rings, index caches - and everything else

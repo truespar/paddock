@@ -240,6 +240,12 @@ struct Failing {
     spans: usize,
     /// a span in flight, and whether it is over
     span: Option<bool>,
+    /// the rows stand aside for a span (`Generator::span_stands_aside`)
+    aside: bool,
+    /// when the span in flight was launched, and how long after their
+    /// launches the spans had a tick beside them
+    launched: Option<std::time::Instant>,
+    beside: Vec<std::time::Duration>,
 }
 
 /// Logits with `t` alone in them.
@@ -270,6 +276,11 @@ impl Generator for Failing {
         panic!("one stream at a time")
     }
     fn forward_batch(&mut self, tokens: &[u32], _: &[u32]) -> Result<Vec<f32>, GenError> {
+        if self.span == Some(false)
+            && let Some(t) = self.launched.take()
+        {
+            self.beside.push(t.elapsed());
+        }
         self.span = self.span.map(|_| self.hangs_up.take().is_none());
         if let Some((tx, req)) = self.held.take() {
             tx.send(req).unwrap();
@@ -350,6 +361,9 @@ impl Generator for Failing {
     fn supports_span_lane(&self) -> bool {
         self.lane
     }
+    fn span_stands_aside(&self) -> bool {
+        self.aside
+    }
     fn unified_span_launch(
         &mut self,
         _: usize,
@@ -360,6 +374,7 @@ impl Generator for Failing {
         }
         self.span = (!self.queue.is_empty()).then_some(false);
         self.spans += usize::from(self.span.is_some());
+        self.launched = self.span.map(|_| std::time::Instant::now());
         Ok(self.span.is_some())
     }
     fn unified_span_done(&self) -> bool {
@@ -713,6 +728,101 @@ fn a_span_short_of_pool_pages_takes_the_replys() {
     assert_eq!(read_in_spans(&mut g, false), Some((vec![1; 2], false)));
     let again = g.begun.iter().filter(|p| p[0] == 2).count();
     assert_eq!(again, 2, "{:?}", g.begun);
+}
+
+/// The rows stand aside for a span until the time is up, then one round runs
+/// beside it, and the time begins anew.
+#[test]
+fn the_rows_stand_aside_for_a_while_at_a_time() {
+    let span = Failing {
+        span: Some(false),
+        ..Failing::default()
+    };
+    let alone = std::time::Duration::from_millis(20);
+    let mut aside = span_lane::Aside::new(alone);
+    for _ in 0..2 {
+        let t = std::time::Instant::now();
+        while aside.stands(&span) {}
+        assert!(t.elapsed() >= alone, "a round after {:?}", t.elapsed());
+    }
+    assert!(!span_lane::Aside::new(std::time::Duration::ZERO).stands(&span));
+    // a backend that does not say its lanes stand aside keeps a round beside
+    // every span
+    if paddock_models::dev_var_os!("PADDOCK_SPAN_ALONE_MS").is_none() {
+        assert!(!span_lane::Aside::elect(&span).stands(&span));
+    }
+}
+
+/// While a span walks a live prompt the decoding rows stand aside until the
+/// time is up, then go on: the reply beside it and the prompt both finish.
+#[test]
+fn rows_that_stood_aside_go_on() {
+    if paddock_models::dev_var_os!("PADDOCK_SPAN_ALONE_MS").is_some() {
+        eprintln!("skip: PADDOCK_SPAN_ALONE_MS is set");
+        return;
+    }
+    let (send, requests) = std::sync::mpsc::channel();
+    let (decoding, mut rx_decoding) = request(vec![2], 6, false);
+    let (reading, mut rx_reading) = request(vec![1; 4], 2, false);
+    send.send(decoding).unwrap();
+    send.send(reading).unwrap();
+    drop(send);
+    let mut g = Failing {
+        lane: true,
+        aside: true,
+        ..Failing::default()
+    };
+    run_batched(
+        &mut g,
+        &requests,
+        2,
+        4,
+        &Arc::new(EngineMetrics::default()),
+        &ShutdownCtl::new(),
+        None,
+    );
+    assert_eq!(
+        outcome(&mut rx_decoding),
+        (6, true),
+        "the reply beside the spans"
+    );
+    assert_eq!(
+        outcome(&mut rx_reading),
+        (2, true),
+        "the prompt the spans read"
+    );
+    assert!(!g.beside.is_empty(), "no tick ran beside a span");
+    for t in &g.beside {
+        assert!(
+            *t >= std::time::Duration::from_millis(100),
+            "a tick beside a span after {t:?}"
+        );
+    }
+}
+
+/// A span that walks only background prompts does not hold a live reply; a
+/// live prompt's span, or a background one beside background replies, does.
+#[test]
+fn a_background_span_does_not_hold_a_live_reply() {
+    let slot = |background: bool, prefilled: bool| {
+        let (req, _rx) = request(vec![1; 4], 2, background);
+        let mut s = Slot::new(req, Arc::new(EngineMetrics::default()));
+        s.prefilled = prefilled;
+        Some(s)
+    };
+    let chunking = |ks: &[usize]| ks.iter().copied().collect::<std::collections::HashSet<_>>();
+    // a live reply decodes beside a background prompt
+    let slots = [slot(false, true), slot(true, false)];
+    assert!(!span_lane::aside_for(&slots, &chunking(&[1])));
+    // and beside a live one
+    let slots = [slot(false, true), slot(false, false)];
+    assert!(span_lane::aside_for(&slots, &chunking(&[1])));
+    // beside both
+    let slots = [slot(false, true), slot(true, false), slot(false, false)];
+    assert!(span_lane::aside_for(&slots, &chunking(&[1, 2])));
+    // background replies beside a background prompt
+    let slots = [slot(true, true), slot(true, false)];
+    assert!(span_lane::aside_for(&slots, &chunking(&[1])));
 }
 
 /// Decodes token 1 forever and logs what the scheduler asked of it; on the
