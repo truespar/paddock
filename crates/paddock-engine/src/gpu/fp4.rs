@@ -1512,6 +1512,36 @@ impl GpuExecutor {
         })
     }
 
+    /// [`Self::nvf4_gemv`] for a plane whose rows other widths read too and
+    /// must land the same bits whichever read serves them - a decode tick
+    /// against a verify walk's rows. `pd_nvf4_gemv` hands the planes its
+    /// staged kernel owns (a row-major plane of up to 4096 rows whose K the
+    /// 512-element stage divides) to that kernel, which sums a lane's 16
+    /// elements before their block's scale; the plain kernel and every
+    /// multi-row twin scale each 4. Same weights, another order, and so other
+    /// last bits. Those planes take the row-batched kernel at one row, which
+    /// the twins are held to (`gpu_nvf4_dense_rows`); the others the one-row
+    /// GEMV as it is.
+    pub fn nvf4_gemv_row_exact(
+        &self,
+        w: &Nvf4Plane,
+        x: &CudaSlice<f32>,
+        y: &mut CudaSlice<f32>,
+        bias: Option<&CudaSlice<f32>>,
+    ) -> Result<(), GpuError> {
+        if Self::nvf4_gemv_staged(w) {
+            self.nvf4_gemv_batch(w, x, y, bias, 1)
+        } else {
+            self.nvf4_gemv(w, x, y, bias)
+        }
+    }
+
+    /// Whether [`Self::nvf4_gemv`] reads `w` with the staged kernel
+    /// (`pd_nvf4_gemv`'s election, restated: the pack has no query for it).
+    pub fn nvf4_gemv_staged(w: &Nvf4Plane) -> bool {
+        w.layout == Nvf4Layout::Row && w.in_dim.is_multiple_of(512) && w.out_dim <= 4096
+    }
+
     /// True when the row-batched GEMV is loadable (the batch lane's lm_head
     /// consumer - `enable_batch` gates on it).
     /// True when the pack carries the merged q|k|v NVFP4 GEMV (slot 492).
@@ -2560,6 +2590,30 @@ impl GpuExecutor {
         bias: Option<&CudaSlice<f32>>,
         batch: usize,
     ) -> Result<(), GpuError> {
+        self.nvf4_gemv_batch_rows(w, w.out_dim, x, y, bias, batch)
+    }
+
+    /// [`Self::nvf4_gemv_batch`] over the plane's first `out_rows` output rows
+    /// only, landed `[batch, out_rows]`: a row-major plane's leading rows are
+    /// the same pointers with a shorter `out_dim`, and each row is its own
+    /// K walk, so every row read is the full launch's bit for bit. A tiled or
+    /// fragment plane serves only its whole self. No rows launch nothing, as
+    /// the launchers take them.
+    pub fn nvf4_gemv_batch_rows(
+        &self,
+        w: &Nvf4Plane,
+        out_rows: usize,
+        x: &CudaSlice<f32>,
+        y: &mut CudaSlice<f32>,
+        bias: Option<&CudaSlice<f32>>,
+        batch: usize,
+    ) -> Result<(), GpuError> {
+        if out_rows > w.out_dim || (out_rows != w.out_dim && w.layout != Nvf4Layout::Row) {
+            return Err(GpuError::Unsupported(format!(
+                "nvf4_gemv_batch_rows: {out_rows} rows of a {:?} plane of {}",
+                w.layout, w.out_dim
+            )));
+        }
         // Prefer the multi-row twin (slot 419): same per-row math
         // bit-exact, but the weight plane streams ceil(batch/16) times
         // instead of `batch` times - the c32 ledger had the per-row kernel
@@ -2593,12 +2647,11 @@ impl GpuExecutor {
                     .ok_or(GpuError::MissingOp("nvf4_gemv_batch"))?,
             },
         };
-        if x.len() < batch * w.in_dim || y.len() < batch * w.out_dim {
+        if x.len() < batch * w.in_dim || y.len() < batch * out_rows {
             return Err(GpuError::Unsupported(format!(
-                "nvf4_gemv_batch x {} / y {} too small for {batch} x [{}, {}]",
+                "nvf4_gemv_batch x {} / y {} too small for {batch} x [{out_rows}, {}]",
                 x.len(),
                 y.len(),
-                w.out_dim,
                 w.in_dim
             )));
         }
@@ -2623,7 +2676,7 @@ impl GpuExecutor {
                 yp as *mut _,
                 w.scale2,
                 w.in_dim as u32,
-                w.out_dim as u32,
+                out_rows as u32,
                 batch as u32,
                 self.stream_ptr(),
             )
