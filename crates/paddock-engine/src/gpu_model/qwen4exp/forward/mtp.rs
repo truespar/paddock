@@ -2060,8 +2060,9 @@ fn head_block(
         _ => wide,
     };
     let next = NextMix::mixer(&w.head_mix);
-    moe_pass(e, c, &l.moe, sc, stage, n, false, n == 1, Some(wide))?;
-    combine(e, sc, mlp_inj, next, n, hc, h, eps, stage)
+    let leave = mix_sums(e, sc, mlp_inj, next, n, hc, h, c.n_active, stage);
+    let parts = moe_pass(e, c, &l.moe, sc, stage, n, false, n == 1, leave, Some(wide))?;
+    combine(e, sc, mlp_inj, next, n, hc, h, eps, stage)?.with_parts(parts)
 }
 
 /// The head's picks for `rows` rows of `x` (the head mixer's output): the

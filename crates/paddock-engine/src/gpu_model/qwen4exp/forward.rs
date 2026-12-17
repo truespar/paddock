@@ -51,9 +51,12 @@ use attn::{ChainSee, attn_pass};
 use bi_q::{attn_gate_out, bi_matmul, bi_preq, gdn_norm_out, qg_split};
 use gdn_state::alloc_recur;
 pub(super) use gdn_state::st_words;
-use hc::{Combined, Left, NextMix, combine, dump_inj, final_mix_pass, hc_mix_pass, hs, tick_chain};
+use hc::{
+    Combined, Left, NextMix, combine, dump_inj, final_mix_pass, hc_mix_pass, hs, mix_sums,
+    tick_chain,
+};
 use moe_kq::kq_moe_routed;
-use moe_layer::moe_pass;
+use moe_layer::{GateAt, moe_pass};
 pub(super) use ple::ple_row_bytes;
 use ple::{ple_device_table, warm_ple_table};
 use ple_layer::ple_pass;
@@ -519,6 +522,9 @@ struct Scratch {
     /// one token range and land its partials here), and the dispatch reads the
     /// wave width off this length.
     d_nvf4_part: CudaSlice<f32>,
+    /// What a decode walk's experts work in as one launch
+    /// ([`GpuExecutor::moe_band`]), where they run so
+    moe_band: Option<crate::gpu::MoeBandRoom>,
     d_srow32: CudaSlice<u32>,
     d_sslot32: CudaSlice<u32>,
     d_bexp32: CudaSlice<u32>,
@@ -2784,11 +2790,12 @@ impl Qwen4ExpGpu {
                 Some(l) => NextMix::block(&l.attn_hc, 2 * (li + 1)),
                 None => NextMix::mixer(final_mix),
             };
-            // ORDER: (.., fork_ok, decode). These two were swapped once, which
+            // ORDER: (.., fork_ok, decode, ..). Those two were swapped once, which
             // pinned `decode` false for the whole batch band - the folded
             // router, the fused shared gate|up and the low-M dense arms all
             // sat behind it.
-            let _fused = moe_pass(
+            let leave = !dump.on() && mix_sums(e, sc, mlp_inj, next, n, hc, h, c.n_active, stage);
+            let parts = moe_pass(
                 e,
                 c,
                 &layer.moe,
@@ -2797,12 +2804,13 @@ impl Qwen4ExpGpu {
                 n,
                 moe_fork_ok,
                 matches!(phase, Phase::Decode | Phase::DecodeBatch),
+                leave,
                 trunk_wide.as_mut(),
             )?;
             pm_lap(e, "moe-tail");
             pm.lap(e, "moe");
             dump.put(e, li, "moe_out", &sc.d_mix, n * h)?;
-            pre = combine(e, sc, mlp_inj, next, n, hc, h, eps, stage)?;
+            pre = combine(e, sc, mlp_inj, next, n, hc, h, eps, stage)?.with_parts(parts)?;
             pm_lap(e, "combine");
             pm.lap(e, "combine");
             dump.put(e, li, "h_out", &sc.d_h, n * hw)?;
@@ -3851,8 +3859,9 @@ impl Scratch {
             // slot 596's norms take 2 floats a (token, head), slot 604's
             // pre-pass 4 ({exp(g), beta, q norm, k norm})
             d_dnrn: e.alloc(t * c.gdn_v_heads * 4)?,
-            // down z-split partials: [rows<=64][ceil(k/2)][embd]
-            d_moe_part: e.alloc(64 * c.n_active.div_ceil(2) * c.hidden)?,
+            // down z-split partials: [rows<=64][ceil(k/2)][embd], or those of
+            // a one-launch walk: [rows<=64][k][embd]
+            d_moe_part: e.alloc(crate::gpu::MOE_BAND_ROWS * c.n_active * c.hidden)?,
             // decode-only scratch: 64 rows x heads x S<=16 x (256+2) ~ 25 MB
             d_fmha_part: e.alloc(64 * c.n_heads * 16 * (256 + 2))?,
             // slot-544 contract: the low-M kernel's first cluster launch
@@ -3934,6 +3943,12 @@ impl Scratch {
             } else {
                 1
             })?,
+            // (whatever the trunk's seats: a draft head's may be FP8)
+            moe_band: if super::moe_band_on() {
+                e.moe_band_room((h, c.moe_ff, c.n_expert, c.n_active))?
+            } else {
+                None
+            },
             d_srow32: e.alloc_u32(if q8_experts || nvf4_lane {
                 grp_align_blocks(t * c.n_active, c.n_expert, 32) * 32
             } else {

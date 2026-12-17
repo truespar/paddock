@@ -5193,6 +5193,29 @@ struct KernelTableV1 {
                             uint32_t, void*);
     // 1186 nvf4_gemm_stream_room: the bytes of the room slot 1185's launches on one stream share
     unsigned long long (*nvf4_gemm_stream_room)(void);
+    // 1187 moe_band_room: (embd, ff, experts, k) - the bytes of the room slots 1188 and 1189 work
+    // in, 0 where the device does not elect them or the experts' shape is not their own
+    unsigned long long (*moe_band_room)(uint32_t, uint32_t, uint32_t, uint32_t);
+    // 1188 nvf4_moe_band: (gate, gate_scale, gate_scale2, up, up_scale, up_scale2, down,
+    // down_scale, down_scale2, idx, topk_w, x, rows, act, part, room, turn, stream) - a decode
+    // walk's routed experts in one launch (moe/band.cuh): part[rows k][embd] = topk_w * (silu(gate
+    // x) * up x) down^T for 1 to 64 f32 rows x[rows][embd] and their picks idx[rows][k], each
+    // expert read once for up to eight of them; the sum over a row's picks is the caller's (slot
+    // 485). act[rows k][ff]: what lies between, in an order of its own. A pick's bits depend
+    // neither on the rows beside it nor on their number. `room`: slot 1187's bytes, zero at first,
+    // then this slot's and slot 1189's alone; `turn`: one more from launch to launch. The experts'
+    // shape is the one slot 1187 was asked with: the launch takes none. -1: declined, nothing
+    // touched
+    int (*nvf4_moe_band)(const void*, const void*, const void*, const void*, const void*,
+                         const void*, const void*, const void*, const void*, const void*,
+                         const void*, const void*, uint32_t, void*, void*, void*, uint32_t, void*);
+    // 1189 f8g_moe_band: (gate, gate_scale, up, up_scale, down, down_scale, idx, topk_w, x, rows,
+    // act, part, room, turn, stream) - slot 1188 over FP8 experts as slots 1056-1058 take them:
+    // e4m3 codes [expert][output][K], an f32 scale a 128 x 128. The rows stay in f16, where those
+    // take them to e4m3
+    int (*f8g_moe_band)(const void*, const void*, const void*, const void*, const void*,
+                        const void*, const void*, const void*, const void*, uint32_t, void*, void*,
+                        void*, uint32_t, void*);
 };
 
 } // extern "C"

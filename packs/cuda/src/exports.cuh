@@ -747,6 +747,9 @@ extern "C" int pd_nvf4_hc_chain(void*, const void*, const void*, const void*, ui
 extern "C" uint32_t pd_nvf4_gemm_stream_takes(uint32_t, uint32_t);
 extern "C" int pd_nvf4_gemm_stream(const void*, const void*, float, void*, uint32_t, const void*, const void*, float, void*, uint32_t, const void*, const void*, float, void*, uint32_t, const void*, uint32_t, uint32_t, uint32_t, void*, uint32_t, void*);
 extern "C" unsigned long long pd_nvf4_gemm_stream_room(void);
+extern "C" unsigned long long pd_moe_band_room(uint32_t, uint32_t, uint32_t, uint32_t);
+extern "C" int pd_f8g_moe_band(const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, uint32_t, void*, void*, void*, uint32_t, void*);
+extern "C" int pd_nvf4_moe_band(const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, uint32_t, void*, void*, void*, uint32_t, void*);
 extern "C" int pd_lane_share(const void*, uint32_t, uint32_t);
 extern "C" int pd_q4x_combine_norm(void*, const void*, const void*, const void*, void*, uint32_t, uint32_t, uint32_t, float, void*, void*);
 extern "C" int pd_bf16_gemv_nk_f32(const void*, const void*, const void*, void*, uint32_t, uint32_t, void*);
@@ -2358,6 +2361,9 @@ static const KernelTableV1 PD_KERNELS = {
     pd_nvf4_gemm_stream_takes,
     pd_nvf4_gemm_stream,
     pd_nvf4_gemm_stream_room,
+    pd_moe_band_room,
+    pd_nvf4_moe_band,
+    pd_f8g_moe_band,
 };
 
 PD_EXPORT const PackInfo* paddock_pack_info(void) {
