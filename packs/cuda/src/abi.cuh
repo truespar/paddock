@@ -5239,6 +5239,23 @@ struct KernelTableV1 {
     // nothing touched
     int (*gdn_band_leave)(const void*, const void*, const void*, uint32_t, void*, void*, uint32_t,
                           uint32_t, uint32_t, void*);
+    // 1193 q4x_qsa_append: (k, v, iqk, k_norm, iq_norm, ik_norm, pos, mpos, bpos, slots,
+    // block_tables, blocks_per_slot, pool_k, pool_v, keys, ring, ring_len, idx_q, rows, run, nkv,
+    // hd, idx_heads, idx_hd, block, n_rot, theta_scale, s0, s1, s2, eps, kv_dtype, stream) - what a
+    // decode walk's rows leave in an attention layer's caches and what their indexer asks with, in
+    // one launch off the projections (attn/qsa_append.cuh): k[rows][512] normed, turned and, as v,
+    // in e4m3 at its place in the pools; the index queries idx_q[rows][4][128], normed and turned;
+    // the raw keys of iqk[rows][640] in the slots' rings and the pooled key of every block a row
+    // closes in `keys`. k_norm carries its one, iq_norm and ik_norm do not. mpos[4][rows]: the
+    // rotary positions by axis; bpos those of the first token of each row's block. The turn is
+    // pd_imrope's at freq_scale 1, ext_factor 0 and mscale 1: the launch takes none of the three.
+    // Rows of one slot are neighbours at consecutive positions, at most `run` of them. -1:
+    // declined, nothing touched
+    int (*q4x_qsa_append)(const void*, const void*, const void*, const void*, const void*,
+                          const void*, const void*, const void*, const void*, const void*,
+                          const void*, uint32_t, void*, void*, void*, void*, uint32_t, void*,
+                          uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                          uint32_t, float, uint32_t, uint32_t, uint32_t, float, uint32_t, void*);
 };
 
 } // extern "C"

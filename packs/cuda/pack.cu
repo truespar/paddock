@@ -110,6 +110,7 @@
 #include "src/moe/q8_xm.cuh"   // expert-major twins of the token-batched Q8_0 routed pair (1050-1051): per-pair math verbatim, each expert read once a block (the row-exact verify); needs moe/q8 + decode's PD_MOE_PAD
 #include "src/moe/q8_pm.cuh"   // the sorted Q8_0 pair at prefill widths on the dense mmq_pipe tile (1053-1054): 128-row expert blocks gathered from the mmq-layout activations, the pipe's 32x64 warp tiles; needs gemm/mmq + moe/q8 + decode's PD_MOE_PAD
 #include "src/moe/f8g.cuh"   // routed experts of a 128x128 block-scaled FP8 checkpoint, W8A8 with per-token 128-wide groups (1056-1058): one e4m3 mma.sync tile at every width (decode / verify / prefill bit-identical per token); needs gemm/mmq (pd_cpa16p) + decode's PD_MOE_PAD
+#include "src/attn/qsa_append.cuh" // what a decode walk's rows leave in an attention layer's caches and what their indexer asks with, in one launch off the projections (1193; needs attn/qsa's rounding)
 #include "src/norm/add_rmsnorm.cuh"     // fused residual add + RMSNorm rows (pd_add_rmsnorm_batch; moved from moe/q8.cuh)
 #include "src/norm/add_norm16.cuh"      // prefill residual tails + next norm with bf16 rows (slot 924; elementwise + abi helpers)
 #include "src/moe/q8_relu2.cuh"
