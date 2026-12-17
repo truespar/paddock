@@ -1096,13 +1096,22 @@ int pd_bf16_gemv_mrow_f32(const void* w, const void* bias, const void* x,
 // one-row kernel's tid*16 walk, 16-product step expression, shuffle tree and
 // serial cross-warp sum (warps 0..3 in order), so its value depends on
 // neither WR, BT nor the batch width: it is pd_bf16_gemv_f32's, bit for bit
-// (crates/paddock-engine/tests/gpu_bf16_rows_exact.rs). PF as the one-row
-// kernel elects it (pd_bf16_gemv_pf): thread 0 hands the block's rows to L2
-// ahead of the PDL wait, the weights being no predecessor's output; x is
-// read only after the wait, through pd_pdl_after. Rows from `split` on land
-// in y2 ([batch, out_dim - split]) and the rows before it in y ([batch,
-// split]), through pd_q4x_scale_silu's scale + silu where silu_inv != 0
-// (slot 1175); split = out_dim, silu_inv = 0 is the plain plane (slot 1059).
+// (crates/paddock-engine/tests/gpu_bf16_rows_exact.rs). PF to 4 rows as the
+// one-row kernel elects it (pd_bf16_gemv_pf), past them on GB10 as the other
+// multi-row arms do (pd_bf16_mr_pf, off unless PADDOCK_BF16_MR_PF=1; other
+// dies keep the one-row kernel's election at every width until measured):
+// thread 0 hands the block's rows to L2 ahead of the PDL wait, the weights
+// being no predecessor's output; x is read only after the wait, through
+// pd_pdl_after. On GB10 the prefetch moves a plane's read under the kernel
+// before it - the hyper-connection down's 4.26 MB under the combine + norm.
+// At 4 rows, a round of one slot, that shortens the pair; at 9 and more, a
+// round of four or eight, it costs the norm more than it saves the down, and
+// the launch's other planes take no longer without it. The election is the
+// launch's, for every plane slots 1059 and 1175 serve on GB10. Rows from
+// `split` on land in y2 ([batch, out_dim - split]) and the rows before it in y
+// ([batch, split]), through pd_q4x_scale_silu's scale + silu where silu_inv
+// != 0 (slot 1175); split = out_dim, silu_inv = 0 is the plain plane (slot
+// 1059).
 //
 // grid = (ceil(out_dim / WR), ceil(batch / BT)).
 template <uint32_t BT, uint32_t WR, bool PF>
@@ -1198,7 +1207,7 @@ static void pd_bf16_gemv_mrow_x_go(const void* w, const void* x, void* y, void* 
                                    uint32_t in_dim, uint32_t out_dim, uint32_t split,
                                    float silu_inv, uint32_t batch, cudaStream_t st) {
     const dim3 grid((out_dim + WR - 1u) / WR, (batch + BT - 1u) / BT);
-    if (pd_bf16_gemv_pf())
+    if ((batch <= 4u || !pd_bf16_gb10()) ? pd_bf16_gemv_pf() : pd_bf16_mr_pf())
         pd_pdl_go(pd_bf16_gemv_mrow_x_kernel<BT, WR, true>, grid, 128u, 0u, st,
                   (const __nv_bfloat16*)w, (const float*)x, (float*)y, (float*)y2, in_dim,
                   out_dim, split, silu_inv, batch);
