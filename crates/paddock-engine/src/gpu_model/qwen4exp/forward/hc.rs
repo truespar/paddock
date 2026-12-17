@@ -5,7 +5,7 @@
 //! [`hs`] / [`hs_mut`]); the passes take whichever plane the walk keeps.
 
 use super::*;
-use crate::gpu::{HcPlane, HcPlaneMut};
+use crate::gpu::{HcBlock, HcPlane, HcPlaneMut, Nvf4HcChain};
 
 /// `PADDOCK_Q4X_HC_F32` keeps every walk's hc state in f32 (A/B).
 pub(super) fn hc_h16_enabled() -> bool {
@@ -36,34 +36,95 @@ pub(super) fn hs_mut<'a>(
     }
 }
 
-/// Apply the combine against whichever place the mix left its inject, FUSING
-/// the grouped norm that consumes the result when there is one - which is
-/// every combine except the one whose output a PLE layer modifies before the
-/// next mix reads it. Returns whether `d_xn` now holds that mix's normalized
-/// state.
+/// What a [`combine`] left the next mix ([`combine_leaves`]).
+#[derive(Clone, Copy, Default)]
+pub(super) struct Combined {
+    /// `d_xn` holds that mix's normalized state
+    pub(super) normed: bool,
+    /// ...and `d_hcq` its down plane's mmq rows (slot 602)
+    pub(super) preq: bool,
+    /// no normalized state was stored (slot 606): the inject and the up + mix
+    /// rebuild it from h off `d_hcaux[rn.0]` (slots 607 / 608) - or, with
+    /// `rn.1`, the combine already folded the inject into `d_inj` (slot 609)
+    pub(super) rn: Option<(usize, bool)>,
+    /// whether the combine itself ran
+    pub(super) left: Left,
+}
+
+/// Whether a combine ran, or is the mix's to launch with its own passes: that
+/// mix reads nothing but the state ([`tick_chain_runs`]), and nothing reads the
+/// state or the block's output between the two.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum Left {
+    #[default]
+    Ran,
+    /// a decode walk's, all of them in one launch ([`tick_chain`])
+    Tick,
+}
+
+/// What reads the state a combine writes, as far as the combine can fuse it.
+#[derive(Clone, Copy, Default)]
+pub(super) struct NextMix<'a> {
+    /// the grouped norm of whoever reads the state next
+    norm: Option<&'a DeviceTensor>,
+    /// the mix that norm belongs to and its `d_hcaux` index; None where it is
+    /// the final mixer's or the MTP head's, whose planes take the normalized
+    /// state alone
+    mix: Option<(&'a HcW, usize)>,
+    /// that mix whichever it is: what a decode walk runs in one launch
+    /// ([`tick_chain_runs`])
+    w: Option<&'a HcW>,
+}
+
+impl<'a> NextMix<'a> {
+    /// A block's mix.
+    pub(super) fn block(w: &'a HcW, idx: usize) -> Self {
+        Self {
+            norm: Some(&w.norm),
+            mix: Some((w, idx)),
+            w: Some(w),
+        }
+    }
+
+    /// The final mixer's or an MTP head's, whose planes take the normalized
+    /// state alone.
+    pub(super) fn mixer(w: &'a HcW) -> Self {
+        Self {
+            norm: Some(&w.norm),
+            mix: None,
+            w: Some(w),
+        }
+    }
+}
+
+/// What a [`combine`] leaves the mix behind it. The widths, the planes and the
+/// device decide that, none of the rows.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn combine(
+fn combine_leaves(
     e: &GpuExecutor,
-    sc: &mut Scratch,
+    sc: &Scratch,
     inj: Inj,
-    next_norm: Option<&DeviceTensor>,
-    // the down plane that reads the normalized state next (None where nothing
-    // may take mmq rows): when it takes the pre-quantized pipe rung the norm
-    // pass emits them too (slot 602), and the second flag says it did
-    next_down: Option<&DensePlane>,
-    // the mix that reads the state next and its `d_hcaux` index: when its
-    // inject and up + mix both rebuild the state from h (slots 607 / 608) and
-    // the down takes the rows above, no state is stored at all (slot 606) and
-    // the third return names the aux plane the 1/rms went to
-    next_rn: Option<(&HcW, usize)>,
+    next: NextMix<'_>,
     n: usize,
     hc: usize,
     hidden: usize,
-    eps: f32,
-    stage: &mut DenseStage,
-) -> Result<(bool, bool, Option<(usize, bool)>), GpuModelError> {
-    let preq = next_norm.is_some()
-        && next_down.is_some_and(|p| p.takes_preq_mmq(e, n, stage))
+    stage: &DenseStage,
+) -> Combined {
+    if next.norm.is_none() {
+        return Combined::default();
+    }
+    // a decode walk's mix takes the combine with it
+    if matches!(inj, Inj::Separate) && next.w.is_some_and(|w| tick_chain_runs(w, sc, n, stage)) {
+        return Combined {
+            left: Left::Tick,
+            ..Combined::default()
+        };
+    }
+    // when the mix's down plane takes the pre-quantized pipe rung the norm
+    // pass emits its rows too (slot 602)
+    let preq = next
+        .mix
+        .is_some_and(|(w, _)| w.down.takes_preq_mmq(e, n, stage))
         && sc.d_hcq.len() >= super::super::hc_preq_bytes(hc * hidden, n);
     // REBUILD (slots 606 - 608): with the down on the pre-quantized rows, the
     // next mix's inject and up + mix are the state's only readers; when both
@@ -72,7 +133,8 @@ pub(super) fn combine(
     // us, every output byte-identical)
     // ...and when the pack folds the next mix's inject into this pass (slot
     // 609), the second field says the logits are already in `d_inj`
-    let rn = next_rn
+    let rn = next
+        .mix
         .filter(|(w, idx)| {
             preq && *idx < sc.d_hcaux.len() && hc_takes_rn(e, w, n, hc, hidden, stage)
         })
@@ -80,13 +142,40 @@ pub(super) fn combine(
             let fold = hc_inj_fold_ok(e, w, n, hc, hidden, sc.d_injp.len());
             (idx, fold)
         });
+    Combined {
+        normed: true,
+        preq,
+        rn,
+        left: Left::Ran,
+    }
+}
+
+/// Apply the combine against whichever place the mix left its inject, FUSING
+/// the grouped norm that consumes the result when there is one - which is
+/// every combine except the one whose output a PLE layer modifies before the
+/// next mix reads it. Says what it left for that mix ([`combine_leaves`]).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn combine(
+    e: &GpuExecutor,
+    sc: &mut Scratch,
+    inj: Inj,
+    next: NextMix<'_>,
+    n: usize,
+    hc: usize,
+    hidden: usize,
+    eps: f32,
+    stage: &mut DenseStage,
+) -> Result<Combined, GpuModelError> {
+    let leaves = combine_leaves(e, sc, inj, next, n, hc, hidden, stage);
+    let Combined { preq, rn, left, .. } = leaves;
+    let next_rn = next.mix;
     // xn's bf16 MIRROR: this kernel is the only writer of d_xn on the decode
     // path, so mirroring at the store retires the per-consumer cast (the hc
     // down plane's TGV arm cast a [n, 10240] plane every layer). Any path
     // below that does not mirror invalidates, since d_xn is one buffer.
     // d_h, d_mix, d_m/d_inj and d_xn are disjoint fields, so the borrows below
     // are all simultaneous without any shuffling.
-    match (inj, next_norm) {
+    match (inj, next.norm) {
         (Inj::InM(off), Some(nw)) => {
             if let (Some((idx, true)), Some((w, _))) = (rn, next_rn) {
                 let wi = w.inject.as_ref().expect("a folded inject has its weight");
@@ -153,10 +242,11 @@ pub(super) fn combine(
                     eps,
                 )?;
             }
-            Ok((true, preq, rn))
         }
         (Inj::Separate, Some(nw)) => {
-            if let (Some((idx, true)), Some((w, _))) = (rn, next_rn) {
+            if left != Left::Ran {
+                // the mix's
+            } else if let (Some((idx, true)), Some((w, _))) = (rn, next_rn) {
                 // this combine's logits are read from d_inj before the fold
                 // writes the next mix's there (one buffer, stream order)
                 let wi = w.inject.as_ref().expect("a folded inject has its weight");
@@ -223,7 +313,6 @@ pub(super) fn combine(
                     eps,
                 )?;
             }
-            Ok((true, preq, rn))
         }
         (Inj::InM(off), None) => {
             e.q4x_hc_combine_at(
@@ -235,7 +324,6 @@ pub(super) fn combine(
                 hc,
                 hidden,
             )?;
-            Ok((false, false, None))
         }
         (Inj::Separate, None) => {
             e.q4x_hc_combine(
@@ -246,9 +334,9 @@ pub(super) fn combine(
                 hc,
                 hidden,
             )?;
-            Ok((false, false, None))
         }
     }
+    Ok(leaves)
 }
 
 /// Triage dump of the inject logits, wherever the fold put them.
@@ -283,16 +371,23 @@ pub(super) fn hc_mix_pass(
     sc: &mut Scratch,
     stage: &mut DenseStage,
     n: usize,
-    pre_normed: bool,
-    // the preceding combine also left this pass's down plane its mmq rows in
-    // `d_hcq` (slot 602) - consumed here, never kept
-    preq: bool,
-    // ...and stored no normalized state (slot 606): the inject and the up +
-    // mix rebuild it from h off `d_hcaux[rn.0]` (slots 607 / 608) - or, with
-    // rn.1, the combine already folded the inject into `d_inj` (slot 609)
-    rn: Option<(usize, bool)>,
+    // what the preceding combine left for this pass - consumed here, never
+    // kept
+    pre: Combined,
 ) -> Result<Inj, GpuModelError> {
     let (h, hc, lr) = (c.hidden, c.hc_count, c.hc_lowrank);
+    let Combined {
+        normed: pre_normed,
+        preq,
+        rn,
+        left,
+    } = pre;
+    if left == Left::Tick || (!pre_normed && tick_chain_runs(w, sc, n, stage)) {
+        // (the state a walk's first mix reads is complete, as behind a PLE)
+        tick_chain(e, c, w, sc, stage, n, pre)?;
+        pm_lap(e, "hc-tick");
+        return Ok(Inj::Separate);
+    }
     // `pre_normed`: the preceding combine already produced this mix's
     // normalized state as part of its own single pass (slot 517).
     if !pre_normed {
@@ -312,7 +407,26 @@ pub(super) fn hc_mix_pass(
     }
     pm_lap(e, "hc-norm");
     let mut silu_done = false;
-    let inj = if w.inject_rows > 0 && n == 1 && !stage.inv && !stage.exact_band {
+    // The NVFP4 class (`HcW::down4`): the decode band reads the low-rank
+    // rows' image as it reads the class's wide planes (`DensePlane::matmul`)
+    // - the tick, every row of a row-exact walk, the narrow walks beside
+    // them, one kernel family - and the inject rows off the folded plane,
+    // where they are the checkpoint's. The scale + silu follows on its own.
+    let down4 = w
+        .down4
+        .as_deref()
+        .filter(|_| rn.is_none() && stage.band_rows(n));
+    let inj = if let Some(p4) = down4 {
+        if n == 1 {
+            e.nvf4_gemv_row_exact(p4, &sc.d_xn, &mut sc.d_m, None)?;
+        } else {
+            e.nvf4_gemv_batch(p4, &sc.d_xn, &mut sc.d_m, None, n)?;
+        }
+        w.down
+            .matmul_rows(e, lr, hc, &sc.d_xn, &mut sc.d_inj, n, stage)?;
+        pm_lap(e, "hc-down");
+        Inj::Separate
+    } else if w.inject_rows > 0 && n == 1 && !stage.inv && !stage.exact_band {
         // One launch for both projections: the inject logits come out as the
         // tail of the low-rank output and are read there, so folding the
         // launch does not cost a copy back. The scale+silu that follows is
@@ -433,7 +547,11 @@ pub(super) fn hc_mix_pass(
     // 22 ms of the c8 prefill burst ran a 144 us bf16 tile where the f16 lane
     // does the same rows in ~20 us. Above the band the plain matmul below
     // takes the Dual election and the separate q4x_hc_mix launch is noise.
-    let fused = rn.is_none()
+    // ...but not over a plane the band reads its NVFP4 image of
+    // (`DensePlane::reads_image`): there the plain pair below runs
+    let plain = rn.is_none() && w.up.reads_image(stage, n);
+    let fused = !plain
+        && rn.is_none()
         && !stage.inv
         && !stage.exact_band
         && match (
@@ -446,7 +564,8 @@ pub(super) fn hc_mix_pass(
             _ => false,
         };
     if !fused {
-        let upmix = n == 1
+        let upmix = !plain
+            && n == 1
             && !stage.inv
             && !stage.exact_band
             && super::super::fuse_upmix_on()
@@ -487,7 +606,8 @@ pub(super) fn hc_mix_pass(
                 ));
             }
         } else if !upmix
-            && (stage.exact_band
+            && (plain
+                || stage.exact_band
                 || !w
                     .up
                     .matmul_hcmix(e, &sc.d_m, &sc.d_xn, &mut sc.d_bi, n, hc, h, stage)?)
@@ -498,6 +618,121 @@ pub(super) fn hc_mix_pass(
     }
     pm_lap(e, "hc-up");
     Ok(inj)
+}
+
+/// The final mixer over the walk's state, its output rows in `d_bi`: what
+/// [`hc_mix_pass`] does for a block's mix, with no inject logits and on the
+/// silu arms its own planes take.
+pub(super) fn final_mix_pass(
+    e: &GpuExecutor,
+    c: &Qwen4ExpConfig,
+    w: &HcW,
+    sc: &mut Scratch,
+    stage: &mut DenseStage,
+    n: usize,
+    pre: Combined,
+) -> Result<(), GpuModelError> {
+    let (h, hc, lr) = (c.hidden, c.hc_count, c.hc_lowrank);
+    if pre.left == Left::Tick {
+        return tick_chain(e, c, w, sc, stage, n, pre);
+    }
+    if !pre.normed {
+        // mirror at the store across the whole low-M band, not just n==1:
+        // the HC island reads xn as bf16, and an UNMIRRORED write here
+        // would leave mir_xn aimed at this same buffer with stale bytes.
+        e.q4x_group_norm_1p_hc(
+            hs(&sc.d_h, &sc.d_h16, sc.h16),
+            &w.norm.buf,
+            &mut sc.d_xn,
+            None,
+            n,
+            hc,
+            h,
+            c.eps,
+        )?;
+    }
+    // same scale+silu epilogue fold as hc_mix_pass; `lr` rows, no inject
+    let fm_done = !stage.exact_band && !stage.inv && {
+        let done = w
+            .down
+            .matmul_silu(e, &sc.d_xn, &mut sc.d_m, None, n, lr, 1.0 / hc as f32)?;
+        // record only when the silu path actually wrote the mirror
+        done
+    };
+    if !fm_done {
+        w.down.matmul(e, &sc.d_xn, &mut sc.d_m, n, stage)?;
+        e.q4x_scale_silu(&mut sc.d_m, n * lr, 1.0 / hc as f32)?;
+    }
+    let upmix = n == 1
+        && !stage.inv
+        && !stage.exact_band
+        && super::super::fuse_upmix_on()
+        // a plane the band reads its NVFP4 image of takes `matmul`
+        && !w.up.reads_image(stage, n)
+        && match super::super::plane_bytes(&w.up) {
+            Some(wp) => {
+                e.bf16_gemv_up_hcmix(wp, &sc.d_m, &sc.d_xn, &mut sc.d_bi, None, h, hc)?
+            }
+            None => false,
+        };
+    if !upmix {
+        w.up.matmul(e, &sc.d_m, &mut sc.d_gate, n, stage)?;
+        e.q4x_hc_mix(&sc.d_xn, &sc.d_gate, &mut sc.d_bi, None, n, hc, h)?;
+    }
+    Ok(())
+}
+
+/// Whether a walk of `n` rows runs the mix `w` in one launch ([`tick_chain`]):
+/// the rows whose planes the decode band reads as NVFP4 images
+/// ([`DensePlane::reads_image`]) - the tick, every row of a verify walk, a batch
+/// and the narrow passes beside them. All of those, or a tick and a verify
+/// row would part: the launch is a class of its own. `PADDOCK_NV4_HC_CHAIN=0`
+/// is the pack's A/B arm.
+pub(super) fn tick_chain_runs(w: &HcW, sc: &Scratch, n: usize, stage: &DenseStage) -> bool {
+    w.chain4.is_some() && sc.hc_words.is_some() && !sc.h16 && stage.band_rows(n)
+}
+
+/// A decode walk's mix in one launch (slot 1183): the block's output into the
+/// f32 state where the combine `pre` left that to it ([`Left::Tick`]), the
+/// grouped norm, the down with the mix's inject logits, the silu, the up and
+/// the gated mix. The state, `d_inj` and `d_bi` hold what the combine's and the
+/// mix's own passes leave there; the planes between them (`d_xn`, `d_m`) are
+/// not written.
+///
+/// Those passes are launches of 35.0 us together at four rows on GB10 and 46.8
+/// at eight, where the two 4-bit planes are 10 us of its memory: here a warp
+/// of each block keeps their words coming from the launch's first instruction,
+/// behind whatever launch still runs, and the products are the tensor cores',
+/// eight rows for the time of one (12.3 us).
+pub(super) fn tick_chain(
+    e: &GpuExecutor,
+    c: &Qwen4ExpConfig,
+    w: &HcW,
+    sc: &mut Scratch,
+    stage: &mut DenseStage,
+    n: usize,
+    pre: Combined,
+) -> Result<(), GpuModelError> {
+    let (Some(mix), Some(words)) = (w.chain4.as_ref(), sc.hc_words.as_mut()) else {
+        return Err(GpuModelError::Unsupported(
+            "a combine left its launch to a mix without the planes for it".into(),
+        ));
+    };
+    e.nvf4_hc_chain(
+        Nvf4HcChain {
+            mix,
+            words,
+            state: &mut sc.d_h,
+            block: (pre.left == Left::Tick).then_some(HcBlock::Rows(&sc.d_mix)),
+            inject: &mut sc.d_inj,
+            out: &mut sc.d_bi,
+        },
+        n,
+        super::super::hc_shape(c),
+        c.eps,
+    )?;
+    stage.bi_q_ready = false;
+    Ok(())
 }
 
 /// Where a mix pass left its inject logits: folded into the tail of the
