@@ -178,16 +178,15 @@ pub struct Qwen4ExpGpu {
     /// GGUF mmap) and any host-mapped experts, which is why the honest figure
     /// is far under the download size.
     weights_bytes: Option<u64>,
-    st: PleSource,
+    st: Arc<PleSource>,
     /// per layer: the host lane's view of its PLE table (None on the device
     /// lane, and on layers without a table)
-    ple_host: Vec<Option<ple::PleHostTable>>,
+    ple_host: Vec<Option<Arc<ple::PleHostTable>>>,
     /// the host lane's raw rows as staged, and their device plane (slot 697)
     ple_stage: Vec<u8>,
-    /// the next walk's host-lane rows, gathered while this walk ran
-    /// (`ple_prefetch`): (layer, what they are a function of - the runs and
-    /// a hash of their streams - and the rows)
-    ple_pre: Option<PlePrefetch>,
+    /// the next walk's host-lane rows, gathered while this walk runs
+    /// (`ple_prefetch`)
+    ple_pre: Option<ple::PlePrefetch>,
     ple_raw: CudaSlice<u8>,
     /// decode the staged rows on the host (`set_ple_host_decode`, a gate
     /// instrument; slot 697 serves)
@@ -1024,7 +1023,7 @@ impl Qwen4ExpGpu {
             .transpose()?;
         // the host lane's view of each PLE table it reads (see forward/ple.rs),
         // and the staging plane of one walk's raw rows
-        let mut ple_host: Vec<Option<ple::PleHostTable>> = (0..cfg.n_layer).map(|_| None).collect();
+        let mut ple_host: Vec<Option<Arc<ple::PleHostTable>>> = vec![None; cfg.n_layer];
         for (li, layer) in layers.iter_mut().enumerate() {
             let Some(p) = layer.ple.as_mut().filter(|p| p.table.is_none()) else {
                 continue;
@@ -1046,7 +1045,7 @@ impl Qwen4ExpGpu {
             };
             // the bound the n-gram hash checks every row id against
             p.table_rows = host.rows();
-            ple_host[li] = Some(host);
+            ple_host[li] = Some(Arc::new(host));
         }
         let raw_row = ple_host.iter().flatten().map(|h| h.row_bytes()).max();
         let ple_raw = exec.alloc_u8((raw_row.unwrap_or(0) * walk_rows * cfg.ple_heads()).max(1))?;
@@ -1112,7 +1111,7 @@ impl Qwen4ExpGpu {
             exec: exec.clone(),
             cfg,
             weights_bytes,
-            st,
+            st: Arc::new(st),
             ple_host,
             ple_stage: Vec::new(),
             ple_pre: None,
@@ -2869,9 +2868,6 @@ pub(crate) struct Run {
     /// after `row0` tokens (a prefix-cache resume, or the span after a cut)
     pub row0: usize,
 }
-
-/// See `Qwen4ExpGpu::ple_pre`.
-type PlePrefetch = (usize, (Vec<(usize, usize, usize)>, u64), Vec<u8>);
 
 /// Graph capture is on unless killed, and never while the triage dump is
 /// armed - the dump reads device memory back mid-walk, which is
