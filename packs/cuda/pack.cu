@@ -100,8 +100,9 @@
 #include "src/moe/nvf4_w16.cuh"    // W4A16 expert pair on tensor cores over the tiled plane, batch-invariant (needs nvf4_st's layout, decode.cuh's PD_MOE_PAD)
 #include "src/moe/nvf4_w16r.cuh"   // the same pair over row-major planes, SwiGLU gate|up (needs nvf4_w16's tile + mma helpers)
 #include "src/gemm/nvf4_pf.cuh"    // W4A16 prefill tile: NVFP4 row planes x bf16 rows, dense + MoE (needs decode.cuh's PD_MOE_PAD; helpers its own)
-#include "src/gemm/b8.cuh"            // B8: a dense plane in eight bits a weight, exact in bf16 and f16; read by the one below
+#include "src/gemm/b8.cuh"            // B8: a dense plane in eight bits a weight, exact in bf16 and f16; read by the two below
 #include "src/gemm/nvf4_hc_chain.cuh"  // a decode walk's hyper-connection mix in one launch, a warp of each block bringing the NVFP4 or B8 planes' words for the others (1181-1183; needs qwen4exp's sigmoid, f16_dense's product)
+#include "src/gemm/nvf4_stream.cuh"  // the dense NVFP4 and B8 planes of a decode walk at the rate the memory brings them, 1 to 64 rows a launch (1184-1186; needs nvf4_hc_chain's PdStream)
 #include "src/moe/q8.cuh"
 #include "src/moe/q8_pf.cuh"   // the sorted Q8_0 pair's prefill bodies (async-staged gate|up, resident-activation down) and its exported launchers that route wide walks to them; needs moe/q8
 #include "src/moe/q8_xm.cuh"   // expert-major twins of the token-batched Q8_0 routed pair (1050-1051): per-pair math verbatim, each expert read once a block (the row-exact verify); needs moe/q8 + decode's PD_MOE_PAD

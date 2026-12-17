@@ -10898,6 +10898,24 @@ pub struct KernelTableV1 {
     /// launches over it, which may overlap by one. -1 where slot 1181 says 0,
     /// or above its rows.
     pub nvf4_hc_chain: Option<Nvf4HcChainFn>,
+    /// Slot 1184: `pd_nvf4_gemm_stream_takes` - `(in, out)`: the rows a
+    /// launch of slot 1185 takes at most over a plane of that shape. 0 where
+    /// the device does not elect it or the plane is not its own: too small
+    /// for a stream, K not 512, 1024, 2048 or 4096, or no whole tiles of 16
+    /// outputs.
+    pub nvf4_gemm_stream_takes: Option<unsafe extern "C" fn(u32, u32) -> u32>,
+    /// Slot 1185: `pd_nvf4_gemm_stream` - up to three row-major planes
+    /// `(data, scale, global scale, y, rows)`, all NVFP4 (`bits` 4) or all B8
+    /// (8: a byte code a weight, an exponent a 32), over the same f32 rows
+    /// `x [rows, in]`, each into its `y [rows, rows of the plane]`, which may
+    /// be a prefix of the plane's rows, a multiple of 16 (0: no such plane).
+    /// A row's bits do not depend on the rows beside it. `room`: slot 1186's
+    /// bytes, zero at first, then this stream's launches'; `turn`: one more
+    /// from launch to launch. -1 where slot 1184 says 0, or above its rows.
+    pub nvf4_gemm_stream: Option<Nvf4GemmStreamFn>,
+    /// Slot 1186: `pd_nvf4_gemm_stream_room` - the bytes of the room that slot
+    /// 1185's launches on one stream share.
+    pub nvf4_gemm_stream_room: Option<unsafe extern "C" fn() -> u64>,
 }
 
 /// See [`KernelTableV1::qkv_norm_rope_batch_q16i`] (slot 1122).
@@ -16131,7 +16149,7 @@ pub type AddRmsnormQ8XnFn = unsafe extern "C" fn(
 /// the copy to the smaller of declared and expected, so an old pack against a
 /// new engine (or the reverse) reads missing entries as None rather than a
 /// shifted slot.
-pub const KERNEL_TABLE_SLOTS: usize = 1169;
+pub const KERNEL_TABLE_SLOTS: usize = 1172;
 
 const _: () = assert!(
     core::mem::size_of::<KernelTableV1>() == 8 + KERNEL_TABLE_SLOTS * 8,
@@ -18088,6 +18106,33 @@ pub type Nvf4HcChainFn = unsafe extern "C" fn(
     hidden: u32,
     lr: u32,
     bits: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// Up to three dense planes over the same rows, streamed (see
+/// `KernelTableV1::nvf4_gemm_stream`).
+pub type Nvf4GemmStreamFn = unsafe extern "C" fn(
+    data0: *const core::ffi::c_void,
+    scale0: *const core::ffi::c_void,
+    global0: f32,
+    y0: *mut core::ffi::c_void,
+    rows0: u32,
+    data1: *const core::ffi::c_void,
+    scale1: *const core::ffi::c_void,
+    global1: f32,
+    y1: *mut core::ffi::c_void,
+    rows1: u32,
+    data2: *const core::ffi::c_void,
+    scale2: *const core::ffi::c_void,
+    global2: f32,
+    y2: *mut core::ffi::c_void,
+    rows2: u32,
+    x: *const core::ffi::c_void,
+    in_dim: u32,
+    batch: u32,
+    bits: u32,
+    room: *mut core::ffi::c_void,
+    turn: u32,
     stream: *mut core::ffi::c_void,
 ) -> KernelStatus;
 

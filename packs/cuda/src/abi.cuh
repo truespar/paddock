@@ -5176,6 +5176,23 @@ struct KernelTableV1 {
     int (*nvf4_hc_chain)(void*, const void*, const void*, const void*, uint32_t, const void*,
                          const void*, float, float, void*, uint32_t, void*, void*, float, uint32_t,
                          uint32_t, uint32_t, uint32_t, uint32_t, void*);
+    // 1184 nvf4_gemm_stream_takes: (in, out) - the rows a launch of slot 1185 takes at most over a
+    // plane of this shape, 0 where the device does not elect it or the plane is not its own: too
+    // small for a stream, K not 512, 1024, 2048 or 4096, or no whole tiles of 16 outputs
+    uint32_t (*nvf4_gemm_stream_takes)(uint32_t, uint32_t);
+    // 1185 nvf4_gemm_stream: (d0, s0, f0, y0, n0, d1, .. n1, d2, .. n2, x, in, rows, bits, room,
+    // turn, stream) - y_p[rows][n_p] = x[rows][in] * W_p^T for up to three row-major planes over
+    // the same f32 rows (gemm/nvf4_stream.cuh; n_p 0: none), all NVFP4 (bits 4) or all B8 (8,
+    // gemm/b8.cuh), n_p a whole plane's rows or its first ones, a multiple of 16. A row's bits do
+    // not depend on the rows beside it: one class for the tick, a verify row and a batch. `room`:
+    // slot 1186's bytes, zero at first, then this stream's launches'; `turn`: one more from launch
+    // to launch. -1: declined, nothing touched
+    int (*nvf4_gemm_stream)(const void*, const void*, float, void*, uint32_t, const void*,
+                            const void*, float, void*, uint32_t, const void*, const void*, float,
+                            void*, uint32_t, const void*, uint32_t, uint32_t, uint32_t, void*,
+                            uint32_t, void*);
+    // 1186 nvf4_gemm_stream_room: the bytes of the room slot 1185's launches on one stream share
+    unsigned long long (*nvf4_gemm_stream_room)(void);
 };
 
 } // extern "C"

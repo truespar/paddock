@@ -9,7 +9,7 @@
 // scale, itself a power of two. Such a weight has seven significant bits at
 // most. bf16 and f16 hold it exactly, so a plane's other readers take its
 // numbers off either; what reads the codes are the launches that the bytes
-// cost, those of a decode walk (nvf4_hc_chain.cuh).
+// cost, those of a decode walk (nvf4_stream.cuh, nvf4_hc_chain.cuh).
 
 struct PdB8 {
     static constexpr uint32_t BLOCK = 32u;  // weights an exponent
