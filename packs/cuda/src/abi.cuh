@@ -5366,6 +5366,27 @@ struct KernelTableV1 {
                          const void*, const void*, const void*, const void*, const void*,
                          const void*, void*, void*, const void*, const void*, uint32_t, void*,
                          void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+    // 1208 q4x_qsa_walk_room: (groups, nh, nkv, hd, n_rot, k, kv_dtype) - the bytes of the room
+    // slot 1209 wants for walks of up to `groups` groups; 0 where the attention is not its own:
+    // the device, the shape, the pools' type. Asked at load
+    unsigned long long (*q4x_qsa_walk_room)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                                            uint32_t, uint32_t);
+    // 1209 q4x_qsa_walk: (grp, pos, mpos, slots, block_tables, blocks_per_slot, sel, cnt, qg,
+    // q_norm, pool_k, pool_v, out, room, groups, rows, nh, nkv, hd, n_rot, k, theta_scale, s0, s1,
+    // s2, eps, scale, kv_dtype, stream) - a prompt walk's sparse attention by groups of eight
+    // positions (attn/qsa_group.cuh), from the projection's q | gate halves [rows][nh][2 hd] to out
+    // [rows][nh hd] halves: slot 1055's softmax with the q norm and the rotary positions before it
+    // and the sigmoid gate behind. grp [groups][2]: a group's first row and its rows, consecutive
+    // positions of one slot with the same position / 8. mpos [4][rows]: the rotary positions by
+    // axis (sections s0 + s1 + s2 = 32 pairs). sel [rows][k] / cnt: the blocks of four tokens of
+    // each row that sees more than k of them whole; the others' are not read. Queries and weights
+    // in e4m3 as the pools are. A row's bits depend on its group alone, not on the order of its
+    // picks. room: slot 1208's bytes, any content. -1 as slot 1208's 0
+    int (*q4x_qsa_walk)(const void*, const void*, const void*, const void*, const void*, uint32_t,
+                        const void*, const void*, const void*, const void*, const void*,
+                        const void*, void*, void*, uint32_t, uint32_t, uint32_t, uint32_t,
+                        uint32_t, uint32_t, uint32_t, float, uint32_t, uint32_t, uint32_t, float,
+                        float, uint32_t, void*);
 };
 
 } // extern "C"

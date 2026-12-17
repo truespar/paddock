@@ -80,7 +80,7 @@ pub(super) fn takes(
     .then_some(run)
 }
 
-fn shape(c: &Qwen4ExpConfig) -> QsaShape {
+pub(super) fn shape(c: &Qwen4ExpConfig) -> QsaShape {
     let [t, h, w, _] = MROPE_SECTIONS;
     QsaShape {
         heads: c.n_heads,

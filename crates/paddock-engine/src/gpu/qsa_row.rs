@@ -58,7 +58,7 @@ pub struct QsaAt<'a> {
 }
 
 impl QsaAt<'_> {
-    fn holds(&self) -> bool {
+    pub(super) fn holds(&self) -> bool {
         self.pos.len() >= self.rows
             && self.rope.len() >= 4 * self.rows
             && self.slots.len() >= self.rows

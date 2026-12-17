@@ -11128,6 +11128,24 @@ pub struct KernelTableV1 {
     /// `out` in f16. `room`: slot 1206's bytes, zero at first and then this
     /// slot's alone. -1 as slot 1206's 0.
     pub nvf4_moe_walk: Option<Nvf4MoeWalkFn>,
+    /// Slot 1208: `pd_q4x_qsa_walk_room` - `(groups, nh, nkv, hd, n_rot, k,
+    /// kv_dtype)`: the bytes of the room slot 1209 wants for walks of up to
+    /// `groups` groups. 0 where the attention is not its own: the device, the
+    /// shape, the pools' type. Asked at load.
+    pub q4x_qsa_walk_room: Option<unsafe extern "C" fn(u32, u32, u32, u32, u32, u32, u32) -> u64>,
+    /// Slot 1209: `pd_q4x_qsa_walk` - a prompt walk's sparse attention by
+    /// groups of eight positions, from the projection's q | gate halves
+    /// `[rows][nh][2 hd]` to `out` `[rows][nh hd]` halves: slot 1055's softmax
+    /// with the q norm and the rotary positions before it and the sigmoid gate
+    /// behind. `grp` `[groups][2]`: a group's first row and its rows,
+    /// consecutive positions of one slot with the same position / 8. `mpos`
+    /// `[4][rows]`: the rotary positions by axis, `s0 + s1 + s2` = 32 pairs.
+    /// `sel` `[rows][k]` / `cnt`: the blocks of four tokens of each row that
+    /// sees more than `k` of them whole; the others' are not read. Queries and
+    /// weights in e4m3 as the pools are. A row's bits depend on its group
+    /// alone, not on the order of its picks. `room`: slot 1208's bytes, any
+    /// content. -1 as slot 1208's 0.
+    pub q4x_qsa_walk: Option<Q4xQsaWalkFn>,
 }
 
 /// See [`KernelTableV1::qkv_norm_rope_batch_q16i`] (slot 1122).
@@ -16361,7 +16379,7 @@ pub type AddRmsnormQ8XnFn = unsafe extern "C" fn(
 /// the copy to the smaller of declared and expected, so an old pack against a
 /// new engine (or the reverse) reads missing entries as None rather than a
 /// shifted slot.
-pub const KERNEL_TABLE_SLOTS: usize = 1193;
+pub const KERNEL_TABLE_SLOTS: usize = 1195;
 
 const _: () = assert!(
     core::mem::size_of::<KernelTableV1>() == 8 + KERNEL_TABLE_SLOTS * 8,
@@ -18545,6 +18563,40 @@ pub type HeadPickFn = unsafe extern "C" fn(
     margin: *const u8,
     out: *mut core::ffi::c_void,
     room: *mut core::ffi::c_void,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// A prompt walk's sparse attention by groups (see
+/// `KernelTableV1::q4x_qsa_walk`).
+pub type Q4xQsaWalkFn = unsafe extern "C" fn(
+    grp: *const core::ffi::c_void,
+    pos: *const core::ffi::c_void,
+    mpos: *const core::ffi::c_void,
+    slots: *const core::ffi::c_void,
+    block_tables: *const core::ffi::c_void,
+    blocks_per_slot: u32,
+    sel: *const core::ffi::c_void,
+    cnt: *const core::ffi::c_void,
+    qg: *const core::ffi::c_void,
+    q_norm: *const core::ffi::c_void,
+    pool_k: *const core::ffi::c_void,
+    pool_v: *const core::ffi::c_void,
+    out: *mut core::ffi::c_void,
+    room: *mut core::ffi::c_void,
+    groups: u32,
+    rows: u32,
+    nh: u32,
+    nkv: u32,
+    hd: u32,
+    n_rot: u32,
+    k: u32,
+    theta_scale: f32,
+    s0: u32,
+    s1: u32,
+    s2: u32,
+    eps: f32,
+    scale: f32,
+    kv_dtype: u32,
     stream: *mut core::ffi::c_void,
 ) -> KernelStatus;
 
