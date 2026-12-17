@@ -141,6 +141,8 @@ mod gdn_band;
 pub use gdn_band::{GDN_BAND_RUN, GdnBandRun, GdnShape, GdnWeights};
 mod gdn_walk;
 pub use gdn_walk::{GdnRows, GdnSpan};
+mod moe_walk;
+pub use moe_walk::{MoeWalkRoom, MoeWalkRows};
 mod moe_band;
 pub use moe_band::{BandExperts, MOE_BAND_ROWS, MoeBandRoom};
 mod muse_tower;

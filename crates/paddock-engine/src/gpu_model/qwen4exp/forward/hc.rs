@@ -59,24 +59,29 @@ pub(super) struct Combined {
 }
 
 /// What the block behind a mix reads its input as. A mix in one launch lands
-/// either; the passes land the f32 rows whoever reads them, and the halves are
-/// made of those.
+/// each of them; the passes land the f32 rows whoever reads them, and the
+/// halves are made of those.
 #[derive(Clone, Copy)]
 pub(super) struct BiReads {
     /// `d_bi`
     pub(super) wide: bool,
     /// the block input of [`Halves`]
     pub(super) h16: bool,
+    /// NVFP4 rows against this scale: of a mix in one launch alone, which says
+    /// so in `Scratch::xq4_ready`
+    pub(super) nvf4: Option<f32>,
 }
 
 impl BiReads {
     pub(super) const WIDE: Self = Self {
         wide: true,
         h16: false,
+        nvf4: None,
     };
     pub(super) const HALVES: Self = Self {
         wide: false,
         h16: true,
+        nvf4: None,
     };
 }
 
@@ -942,13 +947,14 @@ fn walk_chain(
             out: MixedRows {
                 f32: reads.wide.then_some(&mut sc.d_bi),
                 f16: reads.h16.then_some(bi),
-                ..MixedRows::default()
+                nvf4: reads.nvf4.map(|gs| (&mut sc.d_xq4, &mut sc.d_xs4, gs)),
             },
         },
         n,
         super::super::hc_shape(c),
         c.eps,
     )?;
+    sc.xq4_ready = reads.nvf4.is_some();
     stage.bi_q_ready = false;
     Ok(())
 }

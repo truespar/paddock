@@ -11114,6 +11114,20 @@ pub struct KernelTableV1 {
     /// v_dim, taps)`: whether slot 1204 walks such heads on this device, in
     /// this state class. Asked once, at load.
     pub q4x_gdn_seg_blk_takes: Option<unsafe extern "C" fn(u32, u32, u32, u32, u32) -> i32>,
+    /// Slot 1206: `pd_nvf4_moe_walk_room` - `(rows, embd, ff, np)`: the bytes
+    /// of the room slot 1207 wants for walks of up to `rows` tokens, the same
+    /// for every one. 0 where the experts are not its own: the device, their
+    /// shape. Asked at load.
+    pub nvf4_moe_walk_room: Option<unsafe extern "C" fn(u32, u32, u32, u32) -> u64>,
+    /// Slot 1207: `pd_nvf4_moe_walk` - the routed experts of a prompt walk and
+    /// the layer's tail, over `moe_align_bm(64)` blocks: gate and up into `fq`
+    /// / `fs`, slot 1084's bytes for a token's pick, then `out[t]` = the sum of
+    /// `t`'s picks' outputs (slot 408's, summed on the chip in fixed point) +
+    /// `shared[t] * sigmoid(gates[t * srs])`. A row depends neither on the
+    /// order the blocks come in nor on the walk's other tokens. `shared` and
+    /// `out` in f16. `room`: slot 1206's bytes, zero at first and then this
+    /// slot's alone. -1 as slot 1206's 0.
+    pub nvf4_moe_walk: Option<Nvf4MoeWalkFn>,
 }
 
 /// See [`KernelTableV1::qkv_norm_rope_batch_q16i`] (slot 1122).
@@ -16347,7 +16361,7 @@ pub type AddRmsnormQ8XnFn = unsafe extern "C" fn(
 /// the copy to the smaller of declared and expected, so an old pack against a
 /// new engine (or the reverse) reads missing entries as None rather than a
 /// shifted slot.
-pub const KERNEL_TABLE_SLOTS: usize = 1191;
+pub const KERNEL_TABLE_SLOTS: usize = 1193;
 
 const _: () = assert!(
     core::mem::size_of::<KernelTableV1>() == 8 + KERNEL_TABLE_SLOTS * 8,
@@ -18531,6 +18545,40 @@ pub type HeadPickFn = unsafe extern "C" fn(
     margin: *const u8,
     out: *mut core::ffi::c_void,
     room: *mut core::ffi::c_void,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// The routed experts of a prompt walk and the layer's tail (see
+/// `KernelTableV1::nvf4_moe_walk`).
+pub type Nvf4MoeWalkFn = unsafe extern "C" fn(
+    gate: *const core::ffi::c_void,
+    gate_scale: *const core::ffi::c_void,
+    gate_scale2: *const core::ffi::c_void,
+    up: *const core::ffi::c_void,
+    up_scale: *const core::ffi::c_void,
+    up_scale2: *const core::ffi::c_void,
+    gs_mid: *const core::ffi::c_void,
+    down: *const core::ffi::c_void,
+    down_scale: *const core::ffi::c_void,
+    down_scale2: *const core::ffi::c_void,
+    sorted_row: *const core::ffi::c_void,
+    sorted_slot: *const core::ffi::c_void,
+    block_expert: *const core::ffi::c_void,
+    xq: *const core::ffi::c_void,
+    xs: *const core::ffi::c_void,
+    topk_w: *const core::ffi::c_void,
+    fq: *mut core::ffi::c_void,
+    fs: *mut core::ffi::c_void,
+    shared: *const core::ffi::c_void,
+    gates: *const core::ffi::c_void,
+    srs: u32,
+    out: *mut core::ffi::c_void,
+    room: *mut core::ffi::c_void,
+    embd: u32,
+    ff: u32,
+    np: u32,
+    rows: u32,
+    nb: u32,
     stream: *mut core::ffi::c_void,
 ) -> KernelStatus;
 

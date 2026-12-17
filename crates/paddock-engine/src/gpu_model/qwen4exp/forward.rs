@@ -542,6 +542,12 @@ struct Scratch {
     /// stages these - the decode GEMV eats f32 straight.
     d_xq4: CudaSlice<i8>,
     d_xs4: CudaSlice<u8>,
+    /// They hold the block input already: the mix in front of the experts
+    /// landed them ([`BiReads`]). Set by that launch, taken by the experts.
+    xq4_ready: bool,
+    /// What the experts of a walk over halves work in (moe_walk.rs); `None` as
+    /// `hc_room` is, and where the pack does not take them
+    moe_walk: Option<crate::gpu::MoeWalkRoom>,
     /// the W4A4 pair's intermediate: SwiGLU output requantized to nvf4,
     /// sorted-position indexed, which is nvf4_moe_down_bs's direct B input
     d_nfq: CudaSlice<u8>,
@@ -1067,6 +1073,13 @@ impl Qwen4ExpGpu {
         let nvf4_experts = layers
             .iter()
             .any(|l| matches!(l.moe.seats, ExpertSeats::Nvf4 { .. }));
+        // a prompt walk's rows stay in the L2 while a layer's experts pass
+        // through it (an A/B: PADDOCK_Q4X_L2_STAY=0)
+        if layers.iter().any(|l| l.moe.walk.is_some())
+            && !paddock_models::dev_var!("PADDOCK_Q4X_L2_STAY").is_ok_and(|v| v == "0")
+        {
+            exec.l2_stay_half();
+        }
         // The PUBLISHED resident-weight line, stamped exactly here: every
         // plane is uploaded, and the scratch below is the first pool-sized
         // claim. The moe slot cache the runner seats afterwards is a CACHE
@@ -2682,9 +2695,11 @@ impl Qwen4ExpGpu {
         let dump = Dump::arm(n);
         let mut pm = PhaseMs::arm(phase);
         PHASE_MS.with(|p| *p.borrow_mut() = pm.on.then(|| PhaseMs::arm(phase)));
-        // where a block over halves left its output for the next combine: this
-        // walk's alone (one that failed between the two would leave it set)
+        // where a block over halves left its output for the next combine, and
+        // whether the mix landed the experts' rows: this walk's alone (one
+        // that failed between the two would leave them set)
         sc.out_h16 = false;
+        sc.xq4_ready = false;
         // a prompt walk keeps its hc state in f16 (hc.rs); a decode tick, a
         // verify round and a mixed tick's leading decode rows keep f32 - each
         // must stay the decode tick's class
@@ -2931,7 +2946,9 @@ impl Qwen4ExpGpu {
             pm.lap(e, "combine");
             dump.put(e, li, "h_mid", &sc.d_h, n * hw)?;
 
-            let reads = BiReads::WIDE;
+            // ...and its MoE layers do (moe_walk.rs)
+            let walked = moe_walk::reads(&layer.moe, sc, stage);
+            let reads = walked.unwrap_or(BiReads::WIDE);
             let mlp_inj = hc_mix_pass(e, c, &layer.mlp_hc, sc, stage, n, mlp_pre, reads)?;
             pm.lap(e, "hc_mlp");
             dump.put(e, li, "hc_bi_mlp", &sc.d_bi, n * h)?;
@@ -2956,18 +2973,23 @@ impl Qwen4ExpGpu {
             // router, the fused shared gate|up and the low-M dense arms all
             // sat behind it.
             let leave = !dump.on() && mix_sums(e, sc, mlp_inj, next, n, hc, h, c.n_active, stage);
-            let parts = moe_pass(
-                e,
-                c,
-                &layer.moe,
-                sc,
-                stage,
-                n,
-                moe_fork_ok,
-                matches!(phase, Phase::Decode | Phase::DecodeBatch),
-                leave,
-                trunk_wide.as_mut(),
-            )?;
+            let parts = if walked.is_some() {
+                moe_walk::run(e, c, &layer.moe, sc, stage, n)?;
+                None
+            } else {
+                moe_pass(
+                    e,
+                    c,
+                    &layer.moe,
+                    sc,
+                    stage,
+                    n,
+                    moe_fork_ok,
+                    matches!(phase, Phase::Decode | Phase::DecodeBatch),
+                    leave,
+                    trunk_wide.as_mut(),
+                )?
+            };
             pm_lap(e, "moe-tail");
             pm.lap(e, "moe");
             dump.put(e, li, "moe_out", &sc.d_mix, n * h)?;
@@ -3999,6 +4021,11 @@ impl Scratch {
         } else {
             None
         };
+        let moe_walk = if nvf4_lane && hc_room.is_some() {
+            e.nvf4_moe_walk_room(t, super::moe_shape(c))?
+        } else {
+            None
+        };
         let halves = match &hc_room {
             Some(_) => Some(Halves::new(e, c, t)?),
             None => None,
@@ -4142,6 +4169,8 @@ impl Scratch {
             // so a k-quant lane pays one byte each.
             d_xq4: e.alloc_i8(if nvf4_lane { t * c.hidden / 2 } else { 1 })?,
             d_xs4: e.alloc_u8(if nvf4_lane { t * c.hidden / 16 } else { 1 })?,
+            xq4_ready: false,
+            moe_walk,
             d_nfq: e.alloc_u8(if nvf4_lane {
                 grp_align_blocks(t * c.n_active, c.n_expert, 32) * 32 * (c.moe_ff / 2)
             } else {
@@ -4280,6 +4309,7 @@ mod lane;
 mod moe_kq;
 mod moe_layer;
 mod moe_q8;
+mod moe_walk;
 mod mtp;
 mod multimodal;
 mod ple;

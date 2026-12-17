@@ -1514,6 +1514,68 @@ fn gdn_ab_f16(
     Ok(taken.then(|| exec.f16_to_device(&h16)).transpose()?)
 }
 
+/// What the prompt walks over halves read of a MoE layer beside its experts
+/// and the shared one's down (`MoeW::walk`): where the pack's launches take
+/// the experts, calibrated NVFP4 ones, and every plane's values are halves.
+/// Only where a walk's mixes run in one launch too: the walk has its room
+/// beside theirs and nowhere else (`Scratch::moe_walk`), and a device without
+/// it needs neither the twins nor the L2's share that follows them. A router
+/// (`name`) with a weight that is not finite in f16 keeps the passes, and says
+/// so.
+fn moe_walk_planes(
+    exec: &GpuExecutor,
+    c: &Qwen4ExpConfig,
+    name: &str,
+    (experts, [gate, up, sh_down]): (&super::ExpertSeats, [&DensePlane; 3]),
+    router: &[f32],
+) -> Result<Option<super::MoeWalkW>, GpuModelError> {
+    /// the rows of one of the two in a turn
+    const TURN: usize = 8;
+    let (h, ff) = (c.hidden, c.shared_ff);
+    // (the draft head's layer has no prompt walks, and the A/B that leaves the
+    // experts' calibration out is the passes')
+    if name.starts_with("mtp.")
+        || paddock_models::dev_var_os!("PADDOCK_Q4X_NVF4_NO_CAL").is_some()
+        || !matches!(experts, super::ExpertSeats::Nvf4 { cal: Some(_), .. })
+        || !exec.nvf4_moe_walk_takes(super::moe_shape(c))
+        || !exec.f16_hc_chain_takes(super::hc_shape(c))
+        || !exec
+            .kernels()
+            .is_ok_and(|k| k.f16_gemm_h_swiglu.is_some() && k.f16_gemm_inv.is_some())
+        || !sh_down.lands_f16(exec)
+        || !ff.is_multiple_of(TURN)
+        || ff > c.hc_width()
+    {
+        return Ok(None);
+    }
+    // off the planes and not off the checkpoint: a dense class may round them
+    let halves = |p: &DensePlane| match p {
+        DensePlane::Dual { w16, .. } => exec.to_host_f16_len(w16, ff * h).map(Some),
+        _ => Ok(None),
+    };
+    let (Some(gate), Some(up)) = (halves(gate)?, halves(up)?) else {
+        return Ok(None);
+    };
+    let turns = gate.chunks(TURN * h).zip(up.chunks(TURN * h));
+    let gate_up: Vec<half::f16> = turns.flat_map(|(g, u)| [g, u].concat()).collect();
+    let in_f16 = |v: &f32| half::f16::from_f32(*v);
+    let router: Vec<half::f16> = router.iter().map(in_f16).collect();
+    if !router.iter().all(|v| v.is_finite()) {
+        tracing::warn!(
+            "qwen4exp: {name}: a router weight is not finite in f16: this layer's prompt walks \
+             keep the passes"
+        );
+        return Ok(None);
+    }
+    Ok(Some(super::MoeWalkW {
+        router: exec.f16_to_device(&router)?,
+        gate_up: crate::gpu::HalfTensor {
+            buf: exec.f16_to_device(&gate_up)?,
+            dims: vec![h, 2 * ff],
+        },
+    }))
+}
+
 /// `load_layer` with the tensor prefix and the mixer kind given explicitly.
 ///
 /// The decoder's own layers are `model.language_model.layers.{i}` and take
@@ -1748,6 +1810,21 @@ pub fn load_layer_named(
         &router_v,
         (h, 2 * c.shared_ff),
     )?;
+    let sh_down = dense(
+        exec,
+        st,
+        &format!("{p}.mlp.shared_expert.down_proj.weight"),
+        h,
+        c.shared_ff,
+    )?;
+    let shared = |role: &str| {
+        let name = format!("{p}.mlp.shared_expert.{role}.weight");
+        dense(exec, st, &name, c.shared_ff, h)
+    };
+    let (sh_gate, sh_up) = (shared("gate_proj")?, shared("up_proj")?);
+    let planes = [&sh_gate, &sh_up, &sh_down];
+    let router_name = format!("{p}.mlp.gate.weight");
+    let walk = moe_walk_planes(exec, c, &router_name, (&seats, planes), &router_v)?;
     let moe = MoeW {
         // the shared expert's scalar gate rides as row n_expert
         router: dt(exec, router_v, vec![c.n_expert + 1, h])?,
@@ -1755,13 +1832,7 @@ pub fn load_layer_named(
         router_b16,
         router_b8,
         seats,
-        sh_gate: dense(
-            exec,
-            st,
-            &format!("{p}.mlp.shared_expert.gate_proj.weight"),
-            c.shared_ff,
-            h,
-        )?,
+        sh_gate,
         // the gate|up row concat is a byte concat of two bf16 planes; an
         // MXFP8 pair has a scale plane beside each payload, so there is
         // nothing to concatenate and the two-call path is correct
@@ -1786,20 +1857,9 @@ pub fn load_layer_named(
         } else {
             None
         },
-        sh_up: dense(
-            exec,
-            st,
-            &format!("{p}.mlp.shared_expert.up_proj.weight"),
-            c.shared_ff,
-            h,
-        )?,
-        sh_down: dense(
-            exec,
-            st,
-            &format!("{p}.mlp.shared_expert.down_proj.weight"),
-            h,
-            c.shared_ff,
-        )?,
+        sh_up,
+        sh_down,
+        walk,
     };
     Ok(Qwen4ExpLayer {
         attn_hc: hc_weights(exec, st, c, &format!("{p}.attn_hyper_connection"), true)?,

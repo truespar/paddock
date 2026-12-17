@@ -630,6 +630,8 @@ extern "C" int pd_q4x_ple_add(void*, const void*, const void*, const void*, cons
 extern "C" int pd_q4x_ple_source(const void*, const void*, const void*, void*, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_q4x_gdn_seg_blk(const void*, const void*, const void*, const void*, const void*, void*, const void*, const void*, void*, float, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_q4x_gdn_seg_blk_takes(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+extern "C" unsigned long long pd_nvf4_moe_walk_room(uint32_t, uint32_t, uint32_t, uint32_t);
+extern "C" int pd_nvf4_moe_walk(const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, void*, void*, const void*, const void*, uint32_t, void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_q4x_conv_dil(const void*, const void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_q4x_conv_dil_step(const void*, const void*, const void*, void*, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_q4x_gdn_gated_norm(const void*, const void*, const void*, void*, void*, uint32_t, uint32_t, float, void*);
@@ -2396,6 +2398,8 @@ static const KernelTableV1 PD_KERNELS = {
     pd_q4x_ple_source,
     pd_q4x_gdn_seg_blk,
     pd_q4x_gdn_seg_blk_takes,
+    pd_nvf4_moe_walk_room,
+    pd_nvf4_moe_walk,
 };
 
 PD_EXPORT const PackInfo* paddock_pack_info(void) {
