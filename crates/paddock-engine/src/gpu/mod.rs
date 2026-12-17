@@ -23,7 +23,7 @@ mod attn_paged;
 mod attn_rows;
 mod attn_verify;
 mod b12;
-pub use b12::B12Plane;
+pub use b12::{B12_MAX_ROWS, B12Plane};
 mod basic_ops;
 mod batch_ops;
 mod bf16;

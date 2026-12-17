@@ -676,6 +676,48 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         (self.cfg.qwen4 && self.nvf4_lane).then(|| (32 / rows).min(self.spec_live_cap()))
     }
 
+    /// The NVFP4 lane's verify walks keep every row on the tick's numerics up
+    /// to `VERIFY_BAND_ROWS`: the routed experts stay on the GEMV band and the
+    /// dense planes on the verify twins, which reduce each row as the one-row
+    /// tick does. Gated by `gpu_qwen4_verify_exact`'s checkpoint leg inside
+    /// the band: by default at 1:3 and 8:1, and with copy chunks of 7 drafts
+    /// at 1:3:1:7 and, beside drafted slots, at 4:2:1:7 and 8:1:2:7; by hand
+    /// (`QWEN4_VERIFY_WIDTHS`) at 1:2, 3:3 and 16:1. The leg's 32:1 is a
+    /// round of 64 rows, past the band.
+    /// The GGUF lane makes its own promise row by row and states no band.
+    fn spec_exact_rows(&self) -> Option<usize> {
+        (self.cfg.qwen4 && self.nvf4_lane && spec::verify_exact_on())
+            .then_some(moe_layer::VERIFY_BAND_ROWS)
+    }
+
+    /// The dense planes' 12-bit copies serve a verify walk up to
+    /// `gpu::B12_MAX_ROWS` rows; from the next row every plane that has one
+    /// reads bf16, 29 % more bytes. `gpu_qwen4_verify_exact`'s cost leg on
+    /// GB10 (greedy verify walks, ms a round, the lower of two medians): 4
+    /// slots at 12 / 14 / 16 / 17 / 22 rows 40.3 / 45.4 / 48.7 / 58.0 / 64.2,
+    /// 8 slots at 16 / 17 / 22 rows 46.2 / 57.3 / 66.4 - at 4 slots 2 ms a row
+    /// up to the knee, and 9 for the first row past it.
+    /// `None` on a load whose planes have no such copies: of the planes a
+    /// verify reads, the lm_head gets its copy last (`mtp.rs`, `seat_b12`).
+    fn spec_row_knee(&self) -> Option<usize> {
+        let copied = matches!(&self.lm_head, DensePlane::Dual { b12: Some(_), .. });
+        (self.cfg.qwen4 && self.nvf4_lane && copied).then_some(crate::gpu::B12_MAX_ROWS)
+    }
+
+    /// Elected on the exact NVFP4 lane, where the verify rows the copies add
+    /// are bit-identical to the tick's. Measured on GB10 (without copies /
+    /// with them, tok/s a stream, the mean over two servers, sampled at their
+    /// own settings): a rewrite of a 2.5K-token source file 112.2 / 180.5 at 1
+    /// stream, 48.3 / 62.4 at 4, 26.9 / 36.4 at 8; a recorded 16.7K-token
+    /// agent request 87.8 / 88.4, 53.0 / 53.7 and 33.3 / 33.5. The second
+    /// needs the knee (`spec_row_knee`): an earlier build, whose copies began
+    /// at six tokens of evidence and passed it at will, lost 7 % there at 8
+    /// streams. This build's copies on 32 or more tokens of evidence kept
+    /// 99.8 % of their drafts (2834 chunks).
+    fn spec_copy_drafts(&self) -> bool {
+        self.cfg.qwen4 && self.nvf4_lane && spec::verify_exact_on()
+    }
+
     /// Widths Qwen4 speculates at: every width its 64-row depth-1 round holds
     /// (`PADDOCK_Q4X_SPEC_LIVE_MAX`, default 32). The cap used to be 8, on
     /// measurements that never had the head warm past it - the prefill warm

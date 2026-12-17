@@ -20,6 +20,11 @@ use cudarc::driver::{CudaSlice, DevicePtr, DevicePtrMut};
 use super::error::{check, drv};
 use super::{GpuError, GpuExecutor, QuantTensor};
 
+/// Rows a 12-bit plane's GEMV serves. Past them the unpack costs more than
+/// the bytes save and the caller reads the bf16 plane - so a plane that has a
+/// copy costs up to a third more bytes from the next row on.
+pub const B12_MAX_ROWS: usize = 16;
+
 /// One bf16 plane `[out_dim, in_dim]` in the 12-bit layout.
 pub struct B12Plane {
     /// sign << 7 | mantissa, a byte a weight
@@ -201,7 +206,7 @@ impl GpuExecutor {
         let Some(f) = self.kernels.b12_gemv_nk_mr_f32 else {
             return Ok(false);
         };
-        if !(2..=16).contains(&batch) || out_rows == 0 {
+        if !(2..=B12_MAX_ROWS).contains(&batch) || out_rows == 0 {
             return Ok(false);
         }
         if out_rows > p.out_dim || x.len() < batch * p.in_dim || y.len() < batch * out_rows {
