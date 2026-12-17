@@ -56,6 +56,7 @@
 #include "src/deltanet/stop_mask.cuh"    // reasoning stop mask, run on the logits before the samplers
 #include "src/deltanet/spec_rs.cuh"   // canonical spec rejection sampling (sampled drafts + full-q verify)
 #include "src/deltanet/slots_runs.cuh"  // row-exact verify GDN walk: slot 564's decode body over a run's rows (needs stage2_sample's slots env + abi's state helpers)
+#include "src/deltanet/seg_blk.cuh"     // a prompt run's GDN off its projections in f16, sixteen tokens at a time on the tensor cores, the gated norm with it (1204-1205; needs core's staging copies, f16_dense's device test)
 #include "src/gemm/q8_rows.cuh"        // row-exact multi-row twins of the batch-1 Q8_0 GEMVs + the K-split Q8_0 GEMV (abi.cuh helpers only)
 #include "src/lanes.cuh"                 // what a launch on one stream leaves the other's, of two walks side by side (1180)
 #include "src/deltanet/band.cuh"        // a decode walk's GDN from the projections to the out projection's rows in one launch, its state written once in sixteen tokens (1190-1192; needs f16_dense's product and device test)

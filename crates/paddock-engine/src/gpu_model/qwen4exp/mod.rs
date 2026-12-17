@@ -3583,6 +3583,10 @@ pub struct GdnW {
     pub ab: DeviceTensor,
     /// bf16 twin of the folded a||b plane for the TGV lane (slot 547).
     pub ab16: Option<CudaSlice<u8>>,
+    /// f16 twin of the same, where a prompt walk runs the layer over halves
+    /// (forward/gdn_walk.rs); `None` where the device, the layer's shape or
+    /// one of its planes does not.
+    pub ab_f16: Option<CudaSlice<half::f16>>,
     /// conv1d [10240, 4] f32 (checkpoint [10240,1,4] squeezed); silu act
     pub conv: DeviceTensor,
     /// RAW A_log [48] f32 - the g = -exp(A_log)*softplus(a+dt_bias) fold is

@@ -494,6 +494,7 @@ pub(super) fn load_layer(
                 zqkv: None,
                 ab: super::load::dt(exec, ab_v, vec![2 * hv, h])?,
                 ab16: None,
+                ab_f16: None,
                 conv: {
                     want_dims(
                         map,

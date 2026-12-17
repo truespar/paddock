@@ -53,6 +53,31 @@ pub(super) struct Combined {
     /// output in parts ([`mix_sums`]) instead of summed in `d_mix`, and where
     /// its shared expert's gate logits lie
     pub(super) parts: Option<GateAt>,
+    /// With [`Left::Walk`]: the block before left its output in halves
+    /// ([`Halves`]) instead of `d_mix`
+    h16: bool,
+}
+
+/// What the block behind a mix reads its input as. A mix in one launch lands
+/// either; the passes land the f32 rows whoever reads them, and the halves are
+/// made of those.
+#[derive(Clone, Copy)]
+pub(super) struct BiReads {
+    /// `d_bi`
+    pub(super) wide: bool,
+    /// the block input of [`Halves`]
+    pub(super) h16: bool,
+}
+
+impl BiReads {
+    pub(super) const WIDE: Self = Self {
+        wide: true,
+        h16: false,
+    };
+    pub(super) const HALVES: Self = Self {
+        wide: false,
+        h16: true,
+    };
 }
 
 impl Combined {
@@ -176,7 +201,7 @@ fn combine_leaves(
         preq,
         rn,
         left: Left::Ran,
-        parts: None,
+        ..Combined::default()
     }
 }
 
@@ -225,8 +250,15 @@ pub(super) fn combine(
     eps: f32,
     stage: &mut DenseStage,
 ) -> Result<Combined, GpuModelError> {
-    let leaves = combine_leaves(e, sc, inj, next, n, hc, hidden, stage);
+    let mut leaves = combine_leaves(e, sc, inj, next, n, hc, hidden, stage);
     let Combined { preq, rn, left, .. } = leaves;
+    if std::mem::take(&mut sc.out_h16) {
+        // a block over halves: the mix in one launch reads them as they are
+        leaves.h16 = left == Left::Walk;
+        if let Some(h) = sc.halves.as_ref().filter(|_| !leaves.h16) {
+            e.q4x_hc_widen_h16(&h.out, 0, &mut sc.d_mix, 0, n * hidden)?;
+        }
+    }
     let next_rn = next.mix;
     // xn's bf16 MIRROR: this kernel is the only writer of d_xn on the decode
     // path, so mirroring at the store retires the per-consumer cast (the hc
@@ -420,8 +452,8 @@ pub(super) fn dump_inj(
 }
 
 /// One hyper-connection mix: grouped (1+w) norm -> low-rank down -> scale+silu
-/// -> up -> gated reduce, plus the raw inject logits. Leaves `d_bi` = block
-/// input and `d_inj` = inject logits.
+/// -> up -> gated reduce, plus the raw inject logits. Leaves the block input as
+/// the block behind it `reads` it and `d_inj` = inject logits.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn hc_mix_pass(
     e: &GpuExecutor,
@@ -433,6 +465,7 @@ pub(super) fn hc_mix_pass(
     // what the preceding combine left for this pass - consumed here, never
     // kept
     pre: Combined,
+    reads: BiReads,
 ) -> Result<Inj, GpuModelError> {
     let (h, hc, lr) = (c.hidden, c.hc_count, c.hc_lowrank);
     let Combined {
@@ -450,7 +483,7 @@ pub(super) fn hc_mix_pass(
     }
     if left == Left::Walk || (!pre_normed && walk_chain_runs(w, sc, stage)) {
         // (likewise)
-        walk_chain(e, c, w, sc, stage, n, left)?;
+        walk_chain(e, c, w, sc, stage, n, pre, reads)?;
         pm_lap(e, "hc-walk");
         return Ok(Inj::Separate);
     }
@@ -682,6 +715,9 @@ pub(super) fn hc_mix_pass(
             e.q4x_hc_mix(&sc.d_xn, &sc.d_gate, &mut sc.d_bi, None, n, hc, h)?;
         }
     }
+    if let Some(h) = sc.halves.as_mut().filter(|_| reads.h16) {
+        e.convert_f32_f16(&sc.d_bi, &mut h.bi, n * c.hidden)?;
+    }
     pm_lap(e, "hc-up");
     Ok(inj)
 }
@@ -864,11 +900,13 @@ fn walk_chain_runs(w: &HcW, sc: &Scratch, stage: &DenseStage) -> bool {
 /// A prompt walk's mix in one launch over its f16 state (slot 1199): the
 /// block's output where the combine left that to it, the grouped norm, the down
 /// with the mix's inject logits, the silu, the up and the gated mix, each group
-/// of rows through all of them while its state is in the L2. The state,
-/// `d_inj` and `d_bi` hold what the passes leave there.
+/// of rows through all of them while its state is in the L2. The state and
+/// `d_inj` hold what the passes leave there, and the mixed rows land as the
+/// block behind `reads` them.
 ///
 /// The passes go over the state or a normalized f32 copy of it at the memory's
 /// rate: the combine and the norm, the two projections' rows, the mix.
+#[allow(clippy::too_many_arguments)]
 fn walk_chain(
     e: &GpuExecutor,
     c: &Qwen4ExpConfig,
@@ -876,11 +914,15 @@ fn walk_chain(
     sc: &mut Scratch,
     stage: &mut DenseStage,
     n: usize,
-    left: Left,
+    pre: Combined,
+    reads: BiReads,
 ) -> Result<(), GpuModelError> {
-    let (Some(mix), Some(room), Some(state)) =
-        (w.chain16.as_ref(), sc.hc_room.as_mut(), sc.d_h16.as_mut())
-    else {
+    let (Some(mix), Some(room), Some(state), Some(Halves { bi, out, .. })) = (
+        w.chain16.as_ref(),
+        sc.hc_room.as_mut(),
+        sc.d_h16.as_mut(),
+        sc.halves.as_mut(),
+    ) else {
         return Err(GpuModelError::Unsupported(
             "a combine left its launch to a mix without the planes for it".into(),
         ));
@@ -890,11 +932,16 @@ fn walk_chain(
             mix,
             room,
             state,
-            block: (left == Left::Walk).then_some(HcPlane::F32(&sc.d_mix)),
+            block: (pre.left == Left::Walk).then_some(if pre.h16 {
+                HcPlane::F16(out)
+            } else {
+                HcPlane::F32(&sc.d_mix)
+            }),
             inject: &mut sc.d_inj,
             low: &mut stage.x16,
             out: MixedRows {
-                f32: Some(&mut sc.d_bi),
+                f32: reads.wide.then_some(&mut sc.d_bi),
+                f16: reads.h16.then_some(bi),
                 ..MixedRows::default()
             },
         },

@@ -127,15 +127,17 @@ fn walk_halves(
     runs: &[Run],
     cuts: &[(usize, u32)],
 ) -> Result<bool, GpuModelError> {
-    // the embedding's halves and the values land in the walk's two planes of
-    // halves; the two numbers a stream where the next mix leaves its inject
-    // logits and in a plane of the f32 passes
+    // the embedding's halves and the values land in the planes the blocks'
+    // output and input are in, which nobody reads before the next mix; the two
+    // numbers a stream where that mix leaves its inject logits and in a plane
+    // of the f32 passes
     let Scratch {
         h16: true,
         d_h16: Some(state),
         halves: Some(Halves {
             out: emb,
             bi: value,
+            ..
         }),
         d_inj: gate,
         d_pgv: scale,
