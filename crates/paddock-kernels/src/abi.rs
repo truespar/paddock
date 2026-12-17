@@ -10959,6 +10959,19 @@ pub struct KernelTableV1 {
     /// `win`). No run is `fresh`: the launch has no state to take one from.
     /// The band stays as it is. -1: declined, nothing touched.
     pub gdn_band_leave: Option<GdnBandLeaveFn>,
+    /// Slot 1193: `pd_q4x_qsa_append` - what a decode walk's rows leave in an
+    /// attention layer's caches and what their indexer asks with, in one
+    /// launch off the projections: `k [rows, 512]` normed, turned and, as
+    /// `v`, in e4m3 at its place in the pools; the index queries `idx_q
+    /// [rows, 4, 128]`, normed and turned; the raw keys of `iqk [rows, 640]`
+    /// in the slots' rings and the pooled key of every block a row closes in
+    /// `keys`. `k_norm` carries its one, `iq_norm` and `ik_norm` do not.
+    /// `mpos [4, rows]`: the rotary positions by axis; `bpos` those of the
+    /// first token of each row's block. The turn is `pd_imrope`'s at
+    /// `freq_scale` 1, `ext_factor` 0 and `mscale` 1: the launch takes none
+    /// of the three. Rows of one slot are neighbours at consecutive
+    /// positions, at most `run` of them. -1: declined, nothing touched.
+    pub q4x_qsa_append: Option<Q4xQsaAppendFn>,
 }
 
 /// See [`KernelTableV1::qkv_norm_rope_batch_q16i`] (slot 1122).
@@ -16192,7 +16205,7 @@ pub type AddRmsnormQ8XnFn = unsafe extern "C" fn(
 /// the copy to the smaller of declared and expected, so an old pack against a
 /// new engine (or the reverse) reads missing entries as None rather than a
 /// shifted slot.
-pub const KERNEL_TABLE_SLOTS: usize = 1178;
+pub const KERNEL_TABLE_SLOTS: usize = 1179;
 
 const _: () = assert!(
     core::mem::size_of::<KernelTableV1>() == 8 + KERNEL_TABLE_SLOTS * 8,
@@ -18235,6 +18248,44 @@ pub type F8gMoeBandFn = unsafe extern "C" fn(
     part: *mut core::ffi::c_void,
     room: *mut core::ffi::c_void,
     turn: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// What a decode walk's rows leave in an attention layer's caches (see
+/// `KernelTableV1::q4x_qsa_append`).
+pub type Q4xQsaAppendFn = unsafe extern "C" fn(
+    k: *const core::ffi::c_void,
+    v: *const core::ffi::c_void,
+    iqk: *const core::ffi::c_void,
+    k_norm: *const core::ffi::c_void,
+    iq_norm: *const core::ffi::c_void,
+    ik_norm: *const core::ffi::c_void,
+    pos: *const core::ffi::c_void,
+    mpos: *const core::ffi::c_void,
+    bpos: *const core::ffi::c_void,
+    slots: *const core::ffi::c_void,
+    block_tables: *const core::ffi::c_void,
+    blocks_per_slot: u32,
+    pool_k: *mut core::ffi::c_void,
+    pool_v: *mut core::ffi::c_void,
+    keys: *mut core::ffi::c_void,
+    ring: *mut core::ffi::c_void,
+    ring_len: u32,
+    idx_q: *mut core::ffi::c_void,
+    rows: u32,
+    run: u32,
+    nkv: u32,
+    hd: u32,
+    idx_heads: u32,
+    idx_hd: u32,
+    block: u32,
+    n_rot: u32,
+    theta_scale: f32,
+    s0: u32,
+    s1: u32,
+    s2: u32,
+    eps: f32,
+    kv_dtype: u32,
     stream: *mut core::ffi::c_void,
 ) -> KernelStatus;
 
