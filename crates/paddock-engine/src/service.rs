@@ -3144,6 +3144,7 @@ fn run_batched(
     // the plain ticks, between its launch and its finish
     let span_lane = chunk_ok && generator.supports_span_lane();
     let mut span_live = false;
+    let mut aside = span_lane::Aside::elect(&*generator);
     if span_lane {
         tracing::info!("serve: prompt spans walk beside a decode lane");
     }
@@ -5341,6 +5342,13 @@ fn run_batched(
         }
 
         ph_mixed = tick_t0.elapsed();
+        // Beside a span the decoding rows stand aside for a while at a time.
+        if !span_live || !span_lane::aside_for(&slots, &chunking) {
+            aside.over();
+        } else if aside.stands(generator) {
+            metrics.phase.store(PHASE_PREFILL, Relaxed);
+            continue;
+        }
         // Phase 2a - speculative round: when every active slot samples pure
         // greedy and the backend verifies drafts, run one ragged multi-slot
         // pass (per slot: pending token + n-gram drafts) instead of the

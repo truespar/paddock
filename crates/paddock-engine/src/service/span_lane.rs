@@ -11,10 +11,86 @@
 //! while it waited for a round (`Generator::unified_span_live`): then a turn
 //! takes the finished prompts alone. The mixed tick stands down while a span is
 //! in flight; the plain decode path - its speculative rounds
-//! included - runs beside it.
+//! included - runs beside it, though not all the time where the backend says
+//! so (`Generator::span_stands_aside`): the decoding rows stand aside while
+//! the span has the device to itself, up to a limit (`Aside`), unless the span
+//! walks only background prompts beside a live reply (`aside_for`).
 
 use super::*;
 use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+/// Who has the device while a prompt span is in flight: the span, alone, until
+/// the decoding rows have stood for `alone`; then a round runs beside it, and
+/// the span is alone again.
+///
+/// On GB10 the memory bounds both lanes, so that side by side one loses what
+/// the other gains. But the prompt takes longer, its reply joins the rounds
+/// that much later, and until then the rounds are narrow, where a token costs
+/// more.
+pub(super) struct Aside {
+    alone: Duration,
+    /// since when the rows have stood
+    since: Option<Instant>,
+}
+
+/// The longest wait for the span at a time: in between the loop takes in the
+/// requests that came, for the next span.
+const ASIDE_TURN: Duration = Duration::from_millis(5);
+
+impl Aside {
+    /// 0: a round beside every span, all the time.
+    pub(super) fn new(alone: Duration) -> Self {
+        Self { alone, since: None }
+    }
+
+    /// 100 ms where the backend's lanes stand aside
+    /// (`Generator::span_stands_aside`), else none. In a development build
+    /// `PADDOCK_SPAN_ALONE_MS` sets it on any backend (0: none).
+    pub(super) fn elect(generator: &dyn Generator) -> Self {
+        let stands = generator.span_stands_aside();
+        let ms = paddock_models::dev_var!("PADDOCK_SPAN_ALONE_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(if stands { 100 } else { 0 });
+        Self::new(Duration::from_millis(ms))
+    }
+
+    /// A span is in flight: do the decoding rows stand aside this turn? Waits
+    /// for the span if so, a moment.
+    pub(super) fn stands(&mut self, generator: &dyn Generator) -> bool {
+        if self.since.get_or_insert_with(Instant::now).elapsed() >= self.alone {
+            self.since = None;
+            return false;
+        }
+        let turn = Instant::now();
+        while !generator.unified_span_done() && turn.elapsed() < ASIDE_TURN {
+            std::thread::sleep(Duration::from_micros(50));
+        }
+        true
+    }
+
+    /// No span is in flight: the rounds go on.
+    pub(super) fn over(&mut self) {
+        self.since = None;
+    }
+}
+
+/// Whether the decoding rows stand aside for the span in flight at all: not
+/// where every prompt it may walk is background work (`GenRequest::background`)
+/// and a live reply decodes. A live reply goes before the batch queue's
+/// prompts, as it does where they would start (`hold_bg`).
+pub(super) fn aside_for(slots: &[Option<Slot>], chunking: &HashSet<usize>) -> bool {
+    let live = |s: &Slot| !s.background;
+    let walks_live = chunking
+        .iter()
+        .any(|&k| slots[k].as_ref().is_some_and(live));
+    let decodes_live = slots
+        .iter()
+        .enumerate()
+        .any(|(k, s)| s.as_ref().is_some_and(|s| s.prefilled && live(s)) && !chunking.contains(&k));
+    walks_live || !decodes_live
+}
 
 /// A prefilled slot outside the chunk queue: a row the lane can tick.
 pub(super) fn lane_rows(slots: &[Option<Slot>], chunking: &HashSet<usize>) -> bool {
