@@ -5130,6 +5130,11 @@ struct KernelTableV1 {
     int (*q4x_moe_gu_swiglu_grp)(const void*, const void*, const void*, const void*,
                                  const void*, const void*, const void*, const void*, void*,
                                  void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+    // 1178 bf16ks_lane: (stream, on) - give a stream that runs beside another a bf16 K-split
+    // partial plane of its own (on != 0, never mid-capture; -1: eight streams have one), or
+    // free it (on == 0; the stream drained, its graphs dropped). Streams without one share the
+    // process plane (gemm/bf16_dense.cuh, pd_bf16ks_lanes).
+    int (*bf16ks_lane)(void*, int);
 };
 
 } // extern "C"

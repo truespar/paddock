@@ -2421,13 +2421,76 @@ static uint32_t pd_bf16ks_nz(uint32_t blocks2d, uint32_t in_dim,
     return (nb + per - 1u) / per;   // every slab non-empty
 }
 
-static float* pd_bf16ks_scr() {
+// The process plane: `pd_bf16ks_part` itself.
+static float* pd_bf16ks_global() {
     static float* p = [] {
         void* d = nullptr;
         if (cudaGetSymbolAddress(&d, pd_bf16ks_part) != cudaSuccess) d = nullptr;
         return (float*)d;
     }();
     return p;
+}
+
+// Per-STREAM K-split planes. `pd_bf16ks_part` was one plane for the
+// process, which holds while one stream runs the dense planes. Where two
+// streams run them side by side both reach this arm, a prompt walk on its
+// narrow planes too (a 1024-row walk over a 4- to 320-row plane still
+// underfills the die), and the two launches' partials interleave in one
+// plane: wrong rows on both. The cure is the tc5 lanes' and
+// part_scratch's: a stream owns its plane. A stream that runs beside another
+// takes one with `pd_bf16ks_lane` before it captures anything - the plane is
+// allocated there and nowhere else, so a capture never meets a missing plane
+// and never falls to the unsplit arm's other bits - and every stream that
+// took none keeps the process plane, as before. Host bookkeeping on the
+// launching thread, like the lane tables above it.
+struct PdBf16KsLane { cudaStream_t st; float* p; };
+#define PD_BF16KS_LANES 8
+static PdBf16KsLane pd_bf16ks_lanes[PD_BF16KS_LANES] = {};
+
+static float* pd_bf16ks_scr(cudaStream_t st) {
+    for (const PdBf16KsLane& l : pd_bf16ks_lanes)
+        if (l.p && l.st == st) return l.p;
+    return pd_bf16ks_global();
+}
+
+// Give `stream` a K-split plane of its own (on != 0) or let it go (on == 0).
+// Taking one allocates, so the stream must not be capturing; taking it twice
+// keeps the first. Letting go frees the plane, so the caller has drained the
+// stream and dropped every graph captured on it - before the stream itself
+// is destroyed, whose handle a later stream may reuse. -1: the table is full
+// (PD_BF16KS_LANES streams have one), which is no allocation's failure.
+PD_EXPORT int pd_bf16ks_lane(void* stream, int on) {
+    cudaStream_t st = (cudaStream_t)stream;
+    PdBf16KsLane* have = nullptr;
+    PdBf16KsLane* free_entry = nullptr;
+    for (PdBf16KsLane& l : pd_bf16ks_lanes) {
+        if (l.p && l.st == st) have = &l;
+        if (!l.p && !free_entry) free_entry = &l;
+    }
+    if (!on) {
+        if (have) {
+            const cudaError_t err = cudaFree(have->p);
+            *have = PdBf16KsLane{};
+            if (err != cudaSuccess) {
+                cudaGetLastError();
+                return (int)err;
+            }
+        }
+        return 0;
+    }
+    if (have) return 0;
+    cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(st, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone)
+        return (int)cudaErrorStreamCaptureUnsupported;
+    if (!free_entry) return -1;
+    float* p = nullptr;
+    const cudaError_t err = cudaMalloc((void**)&p, (size_t)PD_BF16KS_ELEMS * sizeof(float));
+    if (err != cudaSuccess) {
+        cudaGetLastError();
+        return (int)err;
+    }
+    *free_entry = PdBf16KsLane{st, p};
+    return 0;
 }
 
 #if defined(PD_BS_HOST) || defined(PD_TC5_HOST)
@@ -2513,7 +2576,7 @@ static int pd_bf16_mma_cfg(const __nv_bfloat16* w, const float* x,
     // tile, grid.z K-slabs into the static partials plane, fixed-order
     // combine applies the bias. Self-gates on grid fill / slab depth / fit.
     const uint32_t nz = pd_bf16ks_nz(grid.x * grid.y, in_dim, out_dim, batch);
-    float* part = nz >= 2u ? pd_bf16ks_scr() : nullptr;
+    float* part = nz >= 2u ? pd_bf16ks_scr(st) : nullptr;
     if (part) {
         dim3 gz(grid.x, grid.y, nz);
         // FUSED ARM - REFUTED, default off, kept only so the claim stays
@@ -2536,7 +2599,9 @@ static int pd_bf16_mma_cfg(const __nv_bfloat16* w, const float* x,
         // free by moving to fewer blocks. Fusing only pays when the folded
         // work is O(tile), not when it is O(whole output) like a reduction.
         static const bool fuse = pd_env("PADDOCK_BF16_KSFUSE") != nullptr;
-        if (fuse && (size_t)grid.x * grid.y <= PD_BF16KS_TILES) {
+        // (it addresses the process plane and its counters by symbol, so a
+        // stream with a plane of its own keeps the standalone combine)
+        if (fuse && part == pd_bf16ks_global() && (size_t)grid.x * grid.y <= PD_BF16KS_TILES) {
             pd_bf16_gemm_mma_kernel<BM, BN, NW, ST, KT, RG, CG, false, false, true>
                 <<<gz, NW * 32u, smem, st>>>(w, x, bias, y, in_dim, out_dim,
                                              batch, nullptr, nullptr, 0u, 0u);
@@ -2585,7 +2650,7 @@ static int pd_bf16_qkv_cfg(const __nv_bfloat16* w, const float* x, float* yq,
     // put() would have done. The partial kernel keeps the PDL arm - it is
     // the tick-cascade member; the combine is stream-ordered behind it.
     const uint32_t nz = pd_bf16ks_nz(grid.x * grid.y, in_dim, m, batch);
-    float* part = nz >= 2u ? pd_bf16ks_scr() : nullptr;
+    float* part = nz >= 2u ? pd_bf16ks_scr(st) : nullptr;
     if (part) {
         dim3 gz(grid.x, grid.y, nz);
         pd_pdl_go(pd_bf16_gemm_mma_kernel<BM, BN, NW, ST, KT, RG, CG, true, true>,
@@ -2664,12 +2729,12 @@ static int pd_bf16_seg2_cfg(const __nv_bfloat16* w, const float* x, float* ya,
     const uint32_t m = oq + ob;
     dim3 grid((m + BM - 1u) / BM, (batch + BN - 1u) / BN);
     const uint32_t nz = pd_bf16ks_nz(grid.x * grid.y, in_dim, m, batch);
-    float* part = nz >= 2u ? pd_bf16ks_scr() : nullptr;
+    float* part = nz >= 2u ? pd_bf16ks_scr(st) : nullptr;
     if (part) {
         dim3 gz(grid.x, grid.y, nz);
         // same refutation as the plain arm above; default off
         static const bool fuse2 = pd_env("PADDOCK_BF16_KSFUSE") != nullptr;
-        if (fuse2 && (size_t)grid.x * grid.y <= PD_BF16KS_TILES) {
+        if (fuse2 && part == pd_bf16ks_global() && (size_t)grid.x * grid.y <= PD_BF16KS_TILES) {
             pd_pdl_go(pd_bf16_gemm_mma_kernel<BM, BN, NW, ST, KT, RG, CG, true, false, true>,
                       gz, dim3(NW * 32u), smem, st, w, x, (const float*)nullptr,
                       ya, in_dim, m, batch, yb, yb, oq, ob);
