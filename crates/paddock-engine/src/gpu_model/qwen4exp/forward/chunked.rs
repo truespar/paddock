@@ -56,12 +56,6 @@ use super::{Phase, Qwen4ExpGpu, Run};
 use crate::gpu_model::gpt_oss::GpuModelError;
 use crate::gpu_model::prefix_cache::BLOCK_TOKENS;
 
-/// The GDN state class is narrow (f16): it settles every page of a walk, so
-/// a prompt's spans end on pages to walk its unchunked walk's bits.
-fn narrow_spans() -> bool {
-    crate::gpu::GpuExecutor::dn_state_esz() == 2
-}
-
 /// Fewest rows a second prompt's span brings into a walk on a pack without
 /// the runs walk's own GDN lane (see `mixed_walk_rest`).
 const RUNS_MIN_ROWS: usize = 1024;
@@ -286,6 +280,15 @@ impl Qwen4ExpGpu {
         (one, one && super::gdn_runs::cuts_ok(&self.exec, &self.cfg))
     }
 
+    /// Whether a prompt walk takes the rows of a page together, so that a
+    /// row's bits hang on which of them the walk holds: a narrow (f16) GDN
+    /// state settles at every page's end, and a walk over halves
+    /// ([`super::Halves`]) takes the recurrence sixteen rows at a time in
+    /// either class of the state.
+    fn walks_by_pages(&self) -> bool {
+        crate::gpu::GpuExecutor::dn_state_esz() == 2 || self.sc.halves.is_some()
+    }
+
     /// Where `slot`'s span may end this tick, and whether it takes its cuts
     /// in the walk: at most `room` rows past its cursor, never past its
     /// walk's bound (`piece_bound`: the single-slot walk splits there, so
@@ -295,17 +298,15 @@ impl Qwen4ExpGpu {
     /// again, `walk_origin`) - never past its next checkpoint cut. With the
     /// cache on, a span the room ends early ends on a page boundary, so the
     /// span after it can take its cuts in the walk too. Returns (end, the end
-    /// is a cut, cuts taken inside). A narrow (f16) GDN state ends such a
-    /// span on a page boundary with the cache off too: a walk settles that
-    /// state every page from its start, so page-aligned spans walk the
-    /// unchunked walk's settle points and a prompt's bits do not depend on
-    /// how the room cut it (`narrow_spans`).
+    /// is a cut, cuts taken inside). Where a walk takes the rows of a page
+    /// together it ends there with the cache off too: a prompt's bits do not
+    /// depend on how the room cut it then (`walks_by_pages`).
     fn span_end(&self, qi: usize, room: usize, inwalk: bool, blobs: usize) -> (usize, bool, usize) {
         let c = &self.chunked[qi];
         let len = c.tokens.len();
         let bound = self.piece_bound(c.cursor);
         let mut to = (c.cursor + room).min(len).min(bound);
-        if (self.prefix.is_some() || narrow_spans()) && to < len && to < bound {
+        if (self.prefix.is_some() || self.walks_by_pages()) && to < len && to < bound {
             let paged = to / BLOCK_TOKENS * BLOCK_TOKENS;
             if paged > c.cursor {
                 to = paged;
@@ -547,10 +548,13 @@ impl Qwen4ExpGpu {
             let c = &self.chunked[qi];
             let finishes = to == c.tokens.len();
             // a sliver under a page behind another span waits for a tick
-            // with room: ending off a page would settle a narrow state where
-            // the prompt's own walk does not (the head walks one regardless,
-            // so a prompt always moves)
-            if !spans.is_empty() && !finishes && narrow_spans() && !to.is_multiple_of(BLOCK_TOKENS)
+            // with room: ending off a page would part rows that the prompt's
+            // own walk takes together (the head walks one regardless, so a
+            // prompt always moves)
+            if !spans.is_empty()
+                && !finishes
+                && self.walks_by_pages()
+                && !to.is_multiple_of(BLOCK_TOKENS)
             {
                 break;
             }

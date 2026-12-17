@@ -2108,6 +2108,7 @@ fn head_block(
     })?;
     sc.rows.clear();
     stage.narrow_gathered(e, &sc.d_bi, n)?;
+    let reads = BiReads::WIDE;
     // Fed rows (a prompt's seed, a stash drain) are written for their K / V
     // and index keys alone: one block, so a row's cache entry is its own
     // input's projection and nothing past the appends reads it. A 28K
@@ -2145,7 +2146,7 @@ fn head_block(
     tp_sum(e, sc, n * h)?;
     let next = NextMix::mixer(&l.mlp_hc);
     let mlp_pre = combine(e, sc, attn_inj, next, n, hc, h, eps, stage)?;
-    let mlp_inj = hc_mix_pass(e, c, &l.mlp_hc, sc, stage, n, mlp_pre)?;
+    let mlp_inj = hc_mix_pass(e, c, &l.mlp_hc, sc, stage, n, mlp_pre, reads)?;
     let wide = match trunk_wide {
         Some(tw) if n > wide.max_rows && n <= tw.max_rows => tw,
         _ => wide,
@@ -2219,7 +2220,8 @@ fn head_input(
     )?;
 
     // the block's first mix - the trunk's own pass, on the head's weights
-    hc_mix_pass(e, c, &w.layer.attn_hc, sc, stage, n, Combined::default())
+    let reads = BiReads::WIDE;
+    hc_mix_pass(e, c, &w.layer.attn_hc, sc, stage, n, Combined::default(), reads)
 }
 
 /// The head's picks for `rows` rows of `x` (the head mixer's output): the

@@ -27,7 +27,7 @@ pub struct GdnShape {
 
 impl GdnShape {
     /// The conv's channels: q and k of every key head, v of every value head.
-    fn channels(&self) -> usize {
+    pub(super) fn channels(&self) -> usize {
         (2 * self.k_heads + self.v_heads) * self.head_dim
     }
     /// A slot's state in its own plane, in f32 words: the plane is in the
@@ -36,7 +36,8 @@ impl GdnShape {
         let values = self.v_heads * self.head_dim * self.head_dim;
         (values * GpuExecutor::dn_state_esz() as usize).div_ceil(4)
     }
-    fn window(&self) -> usize {
+    /// The conv's inputs before a row, in values.
+    pub(super) fn window(&self) -> usize {
         (self.taps - 1) * self.channels()
     }
 }

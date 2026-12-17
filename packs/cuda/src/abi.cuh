@@ -5466,6 +5466,22 @@ struct KernelTableV1 {
     // f32
     int (*q4x_ple_source)(const void*, const void*, const void*, void*, uint32_t, uint32_t,
                           uint32_t, void*);
+    // 1235 q4x_gdn_seg_blk: (qkv, conv_w, win, g, beta, state, z, norm_w, out, eps, row0, lead,
+    // n_tokens, taps, k_heads, v_heads, k_dim, v_dim, tiled, stream) - rows [row0, row0 +
+    // n_tokens) of a prompt's run through the linear attention (slot 1060's input pass, slot
+    // 1061's walk, slot 513's gated norm), sixteen tokens at a time, a value head a block, the
+    // products with the state on the tensor cores (deltanet/run_blk.cuh). The run's planes, all
+    // f16 but the gates: qkv, pre-conv, z and out, the normed rows, which may be z. win: the
+    // taps - 1 raw rows before the run, f32, null for a fresh one. state: one slot's, in the state
+    // class. lead: the place of row row0 in its sequence, mod 16; a run cut where that is 0 keeps
+    // its bits. Not slot 1061's bits. -1 where slot 1236 does not take the shape
+    int (*q4x_gdn_seg_blk)(const void*, const void*, const void*, const void*, const void*,
+                           void*, const void*, const void*, void*, float, uint32_t, uint32_t,
+                           uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                           uint32_t, void*);
+    // 1236 q4x_gdn_seg_blk_takes: (k_heads, v_heads, k_dim, v_dim, taps) - whether slot 1235 walks
+    // such heads on this device, in this state class. Asked once, at load
+    int (*q4x_gdn_seg_blk_takes)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 };
 
 } // extern "C"

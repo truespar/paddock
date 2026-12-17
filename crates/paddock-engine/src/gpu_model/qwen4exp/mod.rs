@@ -3653,6 +3653,10 @@ pub struct GdnW {
     /// The same rows in the checkpoint's bf16, for a prompt walk's narrowed
     /// activations (`narrow::twin`).
     pub ab16: Option<DensePlane>,
+    /// f16 twin of the folded a||b plane, where a prompt walk runs the layer over halves
+    /// (forward/gdn_walk.rs); `None` where the device, the layer's shape or
+    /// one of its planes does not.
+    pub ab_f16: Option<CudaSlice<half::f16>>,
     /// conv1d [10240, 4] f32 (checkpoint [10240,1,4] squeezed); silu act
     pub conv: DeviceTensor,
     /// RAW A_log [48] f32 - the g = -exp(A_log)*softplus(a+dt_bias) fold is

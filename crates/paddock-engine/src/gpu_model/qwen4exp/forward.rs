@@ -53,8 +53,8 @@ use gdn_layer::gdn_pass;
 use gdn_state::alloc_recur;
 pub(super) use gdn_state::st_words;
 use hc::{
-    Combined, Left, NextMix, combine, dump_inj, final_mix_pass, final_mix_rows, hc_mix_pass, hs,
-    mix_sums, tick_chain, tp_sum,
+    BiReads, Combined, Left, NextMix, combine, dump_inj, final_mix_pass, final_mix_rows,
+    hc_mix_pass, hs, mix_sums, tick_chain, tp_sum,
 };
 use moe_kq::kq_moe_routed;
 use moe_layer::{GateAt, moe_pass};
@@ -393,13 +393,15 @@ fn sk_split() -> u32 {
     })
 }
 
-/// Two planes of halves a prompt walk has beside its f16 state, for walks of
-/// up to `t` rows: what the n-gram layer works in (`ple_layer::walk_halves`).
+/// The planes of a prompt walk whose blocks run over halves, in f16 from one
+/// mix to the next, for walks of up to `t` rows.
 struct Halves {
-    /// `[t, hidden]` the layer's values
+    /// `[t, hidden]` a block's input
     bi: CudaSlice<half::f16>,
-    /// `[t, hidden]` the embedding's halves
+    /// `[t, hidden]` ...and its output
     out: CudaSlice<half::f16>,
+    /// `[t, z rows]` a GDN layer's output gate, then the rows it gated
+    zg: CudaSlice<half::f16>,
 }
 
 impl Halves {
@@ -407,6 +409,7 @@ impl Halves {
         Ok(Self {
             bi: e.alloc_f16(t * c.hidden)?,
             out: e.alloc_f16(t * c.hidden)?,
+            zg: e.alloc_f16(t * c.gdn_z_rows())?,
         })
     }
 }
@@ -468,6 +471,8 @@ struct Scratch {
     hc_room: Option<crate::gpu::F16HcRoom>,
     /// What the blocks of such a walk take and leave; `None` as `hc_room` is
     halves: Option<Halves>,
+    /// the block's output the next combine reads is in `halves`, not `d_mix`
+    out_h16: bool,
     /// What the launches of a decode walk's mixes meet in ([`tick_chain`]);
     /// `None` where no walk runs them so: in a class without images, off the
     /// device's election, on the GGUF lanes, and under a dump, which reads a
@@ -2562,6 +2567,18 @@ impl Qwen4ExpGpu {
             0
         };
         let seq_runs = &cur_runs[lead..];
+        // the prompts of a walk that has nothing else, one in a single-slot walk
+        let one = [Run {
+            slot: cur_slots.first().copied().unwrap_or(0),
+            off: 0,
+            len: n,
+            row0,
+        }];
+        let prompts = if matches!(phase, Phase::PrefillRuns) {
+            seq_runs
+        } else {
+            &one[..]
+        };
         // a decode tick's and a verify walk's GDN layers run on the band, its
         // table staged by their callers
         let verifying = verify.as_ref().is_some_and(|v| v.active);
@@ -2711,6 +2728,9 @@ impl Qwen4ExpGpu {
         let dump = Dump::arm(n);
         let mut pm = PhaseMs::arm(phase);
         PHASE_MS.with(|p| *p.borrow_mut() = pm.on.then(|| PhaseMs::arm(phase)));
+        // where a block over halves left its output for the next combine: this
+        // walk's alone (one that failed between the two would leave it set)
+        sc.out_h16 = false;
         // a prompt walk keeps its hc state in f16 (hc.rs); a decode tick, a
         // verify round and a mixed tick's leading decode rows keep f32 - each
         // must stay the decode tick's class
@@ -2839,10 +2859,22 @@ impl Qwen4ExpGpu {
             }
             // the state's own rows on this rank
             let m = hc::state_rows(e, sc, n);
+            // a prompt walk's GDN layers run over halves (gdn_walk.rs) - not
+            // one whose mix a turn already ran (`hc::turn` leaves no halves)
+            let over_halves = ahead.is_none()
+                && match &layer.mixer {
+                    MixerW::Gdn(w) => gdn_walk::takes(w, sc, stage),
+                    MixerW::Attn(_) => false,
+                };
+            let reads = if over_halves {
+                BiReads::HALVES
+            } else {
+                BiReads::WIDE
+            };
             let attn_inj = match ahead.take() {
                 Some(inj) => inj,
                 None => hc::mixed(e, sc, n, h, |sc, m| {
-                    hc_mix_pass(e, c, &layer.attn_hc, sc, stage, m, pre)
+                    hc_mix_pass(e, c, &layer.attn_hc, sc, stage, m, pre, reads)
                 })?,
             };
             pm.lap(e, "hc_attn");
@@ -2867,34 +2899,53 @@ impl Qwen4ExpGpu {
                             "gdn layer has an attn mixer".into(),
                         ));
                     };
-                    gdn_pass(
-                        e,
-                        c,
-                        w,
-                        sc,
-                        stage,
-                        recur[li].as_mut().expect("gdn state"),
-                        gdn_win[li].as_mut().expect("gdn conv window"),
-                        n,
-                        phase,
-                        cur_slots.first().copied().unwrap_or(0),
-                        seq_runs,
-                        lead,
-                        mix_fork_ok || prompt_fork,
-                        row0,
-                        band.as_deref_mut().map(|band| gdn_band::Walk {
-                            band,
-                            li,
-                            n_runs: band_runs,
-                        }),
-                        verify
-                            .as_mut()
-                            .filter(|v| v.active && spec::verify_exact_on())
-                            .map(|v| v.walk_parts(li)),
-                        walk_cuts,
-                        sink.as_mut(),
-                        gdn_ord,
-                    )?;
+                    let state = recur[li].as_mut().expect("gdn state");
+                    let win = gdn_win[li].as_mut().expect("gdn conv window");
+                    if over_halves {
+                        gdn_walk::run(
+                            e,
+                            c,
+                            w,
+                            sc,
+                            stage,
+                            state,
+                            win,
+                            n,
+                            prompts,
+                            walk_cuts,
+                            sink.as_mut(),
+                            gdn_ord,
+                        )?;
+                    } else {
+                        gdn_pass(
+                            e,
+                            c,
+                            w,
+                            sc,
+                            stage,
+                            state,
+                            win,
+                            n,
+                            phase,
+                            cur_slots.first().copied().unwrap_or(0),
+                            seq_runs,
+                            lead,
+                            mix_fork_ok || prompt_fork,
+                            row0,
+                            band.as_deref_mut().map(|band| gdn_band::Walk {
+                                band,
+                                li,
+                                n_runs: band_runs,
+                            }),
+                            verify
+                                .as_mut()
+                                .filter(|v| v.active && spec::verify_exact_on())
+                                .map(|v| v.walk_parts(li)),
+                            walk_cuts,
+                            sink.as_mut(),
+                            gdn_ord,
+                        )?;
+                    }
                     if let Some(sk) = sink.as_mut() {
                         // this layer's part of every in-walk cut into its
                         // checkpoint, before the next GDN layer reuses the slots
@@ -2975,7 +3026,7 @@ impl Qwen4ExpGpu {
                 dump.put(e, li, "h_mid", &sc.d_h, m * hw)?;
 
                 hc::mixed(e, sc, n, h, |sc, m| {
-                    hc_mix_pass(e, c, &layer.mlp_hc, sc, stage, m, mlp_pre)
+                    hc_mix_pass(e, c, &layer.mlp_hc, sc, stage, m, mlp_pre, BiReads::WIDE)
                 })?
             };
             pm.lap(e, "hc_mlp");
@@ -3573,6 +3624,7 @@ impl Scratch {
             )?,
             d_xn: e.alloc(t * hw)?,
             halves,
+            out_h16: false,
             hc_room,
             hc_words: if kq_lanes
                 || !super::dense_class_from_env().images()
@@ -3818,6 +3870,7 @@ mod gdn_in;
 mod gdn_layer;
 mod gdn_runs;
 mod gdn_state;
+mod gdn_walk;
 mod hc;
 mod inv;
 mod lane;

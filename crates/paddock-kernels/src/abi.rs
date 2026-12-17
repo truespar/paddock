@@ -11252,6 +11252,23 @@ pub struct KernelTableV1 {
             stream: *mut core::ffi::c_void,
         ) -> KernelStatus,
     >,
+    /// Slot 1235: `pd_q4x_gdn_seg_blk` - rows `[row0, row0 + n_tokens)` of a
+    /// prompt's run through the linear attention, off its projections' rows:
+    /// slot 1060's input pass, slot 1061's walk and slot 513's gated norm,
+    /// sixteen tokens at a time, a value head a block, the products with the
+    /// state on the tensor cores. The run's planes are f16 but for the gates:
+    /// `qkv` before the conv, `z`, and `out`, the normed rows, which may be
+    /// `z`. `win`: the `taps - 1` raw rows before the run in f32, null for a
+    /// fresh one. `state`: one slot's, in the state class. `lead`: the place
+    /// of row `row0` in its sequence, mod 16; the sixteens end at multiples of
+    /// 16 of the position, so a run cut there keeps its bits. A
+    /// re-association of slot 1061 at f16 operands, not its bits. -1 where
+    /// slot 1236 does not take the shape.
+    pub q4x_gdn_seg_blk: Option<Q4xGdnSegBlkFn>,
+    /// Slot 1236: `pd_q4x_gdn_seg_blk_takes` - `(k_heads, v_heads, k_dim,
+    /// v_dim, taps)`: whether slot 1235 walks such heads on this device, in
+    /// this state class. Asked once, at load.
+    pub q4x_gdn_seg_blk_takes: Option<unsafe extern "C" fn(u32, u32, u32, u32, u32) -> i32>,
 }
 
 /// Bytes of scratch slot 1188 needs.
@@ -17021,7 +17038,7 @@ pub type AddRmsnormQ8XnFn = unsafe extern "C" fn(
 /// the copy to the smaller of declared and expected, so an old pack against a
 /// new engine (or the reverse) reads missing entries as None rather than a
 /// shifted slot.
-pub const KERNEL_TABLE_SLOTS: usize = 1220;
+pub const KERNEL_TABLE_SLOTS: usize = 1222;
 
 const _: () = assert!(
     core::mem::size_of::<KernelTableV1>() == 8 + KERNEL_TABLE_SLOTS * 8,
@@ -18936,6 +18953,31 @@ pub type Q4xRouteFrontFn = unsafe extern "C" fn(
     out_w: *mut core::ffi::c_void,
     cols: *mut core::ffi::c_void,
     tickets: *mut core::ffi::c_void,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// A prompt's run through the linear attention, sixteen tokens at a time (see
+/// [`KernelTableV1::q4x_gdn_seg_blk`]).
+pub type Q4xGdnSegBlkFn = unsafe extern "C" fn(
+    qkv: *const core::ffi::c_void,
+    conv_w: *const core::ffi::c_void,
+    win: *const core::ffi::c_void,
+    g: *const core::ffi::c_void,
+    beta: *const core::ffi::c_void,
+    state: *mut core::ffi::c_void,
+    z: *const core::ffi::c_void,
+    norm_w: *const core::ffi::c_void,
+    out: *mut core::ffi::c_void,
+    eps: f32,
+    row0: u32,
+    lead: u32,
+    n_tokens: u32,
+    taps: u32,
+    k_heads: u32,
+    v_heads: u32,
+    k_dim: u32,
+    v_dim: u32,
+    tiled: u32,
     stream: *mut core::ffi::c_void,
 ) -> KernelStatus;
 

@@ -1441,6 +1441,35 @@ pub fn load_mtp_st(
     })
 }
 
+/// A GDN layer's folded `ab` in f16 (`GdnW::ab_f16`), where its prompt walks
+/// run over halves: the pack's launch takes the layer's shape and its three
+/// other projections land f16 rows. A bf16 checkpoint's values are f16 values
+/// wherever f16 has their exponent; a layer (`name`) with one that is not
+/// keeps the walk by tokens, and says so.
+fn gdn_ab_f16(
+    exec: &GpuExecutor,
+    c: &Qwen4ExpConfig,
+    name: &str,
+    planes: [&DensePlane; 3],
+    ab: &[f32],
+) -> Result<Option<CudaSlice<half::f16>>, GpuModelError> {
+    let h16: Vec<half::f16> = ab.iter().map(|&v| half::f16::from_f32(v)).collect();
+    let shaped = exec.gdn_walk_takes(super::gdn_shape(c, false))
+        // (a walk over halves has its room beside the mixes' one launch)
+        && exec.f16_hc_chain_takes(super::hc_shape(c))
+        && planes.iter().all(|p| p.lands_f16(exec))
+        // (the qkv rows land in the staging plane, as wide as the state)
+        && c.gdn_qkv_rows() <= c.hc_width();
+    let taken = shaped && h16.iter().all(|v| v.is_finite());
+    if shaped && !taken {
+        tracing::warn!(
+            "qwen4exp: {name}: a folded gate weight is not finite in f16: this layer's prompt \
+             walks keep the walk by tokens"
+        );
+    }
+    Ok(taken.then(|| exec.f16_to_device(&h16)).transpose()?)
+}
+
 /// `load_layer` with the tensor prefix and the mixer kind given explicitly.
 ///
 /// The decoder's own layers are `model.language_model.layers.{i}` and take
@@ -1479,21 +1508,25 @@ pub fn load_layer_named(
                 c.gdn_v_heads * h,
             )?);
             let ab16 = super::narrow::twin(exec, &ab_v, 2 * c.gdn_v_heads, h)?;
+            let qkv = dense(
+                exec,
+                st,
+                &format!("{g}.in_proj_qkv.weight"),
+                c.gdn_qkv_rows(),
+                h,
+            )?;
+            let z = dense(
+                exec,
+                st,
+                &format!("{g}.in_proj_z.weight"),
+                c.gdn_z_rows(),
+                h,
+            )?;
+            let out = dense(exec, st, &format!("{g}.out_proj.weight"), h, c.gdn_z_rows())?;
+            let ab_f16 = gdn_ab_f16(exec, c, &g, [&qkv, &z, &out], &ab_v)?;
             MixerW::Gdn(GdnW {
-                qkv: dense(
-                    exec,
-                    st,
-                    &format!("{g}.in_proj_qkv.weight"),
-                    c.gdn_qkv_rows(),
-                    h,
-                )?,
-                z: dense(
-                    exec,
-                    st,
-                    &format!("{g}.in_proj_z.weight"),
-                    c.gdn_z_rows(),
-                    h,
-                )?,
+                qkv,
+                z,
                 // byte concat - refused on MXFP8, see `is_mxfp8`
                 zqkv: if super::fuse_gdn_zq_on()
                     && bf16_concat_ok(exec, st, &format!("{g}.in_proj_z.weight"))
@@ -1512,6 +1545,7 @@ pub fn load_layer_named(
                 },
                 ab: dt(exec, ab_v, vec![2 * c.gdn_v_heads, h])?,
                 ab16,
+                ab_f16,
                 conv: conv_plane(
                     exec,
                     st,
@@ -1534,7 +1568,7 @@ pub fn load_layer_named(
                 )?,
                 dt_bias: f32_dt(exec, st, &format!("{g}.dt_bias"), vec![c.gdn_v_heads])?,
                 norm: f32_dt(exec, st, &format!("{g}.norm.weight"), vec![c.gdn_v_dim])?,
-                out: dense(exec, st, &format!("{g}.out_proj.weight"), h, c.gdn_z_rows())?,
+                out,
                 tiled_heads: false,
             })
         }
