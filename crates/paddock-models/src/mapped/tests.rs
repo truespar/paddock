@@ -148,6 +148,37 @@ fn released_pages_read_back_and_warm_counts_the_tensor() {
     ));
 }
 
+/// A family whose first shard is metadata alone (how the larger public GGUFs
+/// are split): the kept tensor's index is into its own shard's tensors.
+#[test]
+fn a_family_with_a_shard_of_no_tensors_releases_the_others() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut w = Writer::new(0, 4);
+    w.kv_str("general.architecture", "llama");
+    w.kv_i32("split.tensors.count", 2);
+    w.kv_u16("split.no", 0);
+    w.kv_u16("split.count", 3);
+    let first = write_family(
+        dir.path(),
+        "m",
+        &[
+            w.finish_with_data(0),
+            shard_bytes(1, 3, 2, "blk.0.w"),
+            shard_bytes(2, 3, 2, "ple.table"),
+        ],
+    );
+    let m = MappedGguf::open(&first).expect("split model opens");
+    let released = m.release_except(&["ple.table"]);
+    #[cfg(unix)]
+    assert!(released > 0, "shard 1 has bytes to release");
+    #[cfg(not(unix))]
+    assert_eq!(released, 0);
+    for (shard, name) in [(1u8, "blk.0.w"), (2, "ple.table")] {
+        let (_, bytes) = m.tensor_bytes(name).expect(name);
+        assert!(bytes.iter().all(|&b| b == shard + 1), "{name}");
+    }
+}
+
 #[test]
 fn opening_a_later_shard_names_the_first() {
     let dir = tempfile::tempdir().expect("tempdir");
