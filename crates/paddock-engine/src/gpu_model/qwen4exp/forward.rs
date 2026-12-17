@@ -246,6 +246,8 @@ pub struct Qwen4ExpGpu {
     /// the per-run arms; everything row-parallel runs once over all rows.
     /// 0 outside a mixed tick.
     walk_lead: usize,
+    /// The walk in flight ends inside its prompts: nobody reads a row's logits
+    walk_mid: bool,
     /// QSA sparse attention serves the next walk - set by each walk's caller
     /// from its rows' positions (`qsa_for`), read by `device_walk`
     walk_qsa: bool,
@@ -1215,6 +1217,7 @@ impl Qwen4ExpGpu {
             cur_slots: vec![0usize],
             cur_runs: Vec::new(),
             walk_lead: 0,
+            walk_mid: false,
             walk_qsa: false,
             qsa_ready,
             // NVFP4 pools are read by the QSA kernels only (see `KV4`)
@@ -1393,19 +1396,20 @@ impl Qwen4ExpGpu {
         from: usize,
         to: usize,
     ) -> Result<Vec<f32>, GpuModelError> {
-        self.walk_span_dev(slot, ids, from, to)?;
+        self.walk_span_dev(slot, ids, from, to, true)?;
         Ok(self.exec.to_host_len(&self.sc.d_out, self.cfg.vocab)?)
     }
 
     /// [`Self::walk_span`] without the logits readback: the span's last row
-    /// is left in `d_out` row 0 (a mid-prompt span of the mixed tick has no
-    /// use for it).
+    /// is left in `d_out` row 0 where `reads` says somebody has a use for it
+    /// (a span that ends inside its prompt has none).
     fn walk_span_dev(
         &mut self,
         slot: usize,
         ids: &[u32],
         from: usize,
         to: usize,
+        reads: bool,
     ) -> Result<(), GpuModelError> {
         self.gdn_settle_for(&[slot])?;
         let n = to - from;
@@ -1424,7 +1428,9 @@ impl Qwen4ExpGpu {
         self.walk_row0 = from;
         self.walk_qsa = self.qsa_for(to - 1);
         self.walk_splice = multimodal::splices(self.mm[slot].as_deref(), from, to);
+        self.walk_mid = !reads;
         let walked = self.device_walk(n, Phase::Prefill);
+        self.walk_mid = false;
         self.walk_splice.clear();
         self.walk_row0 = 0;
         walked
@@ -1733,7 +1739,7 @@ impl Qwen4ExpGpu {
             let walked = if b == to {
                 self.walk_span(slot, ids, a, b).map(Some)
             } else {
-                self.walk_span_dev(slot, ids, a, b).map(|()| None)
+                self.walk_span_dev(slot, ids, a, b, false).map(|()| None)
             };
             self.walk_cuts.clear();
             let logits = match walked {
@@ -2481,6 +2487,7 @@ impl Qwen4ExpGpu {
             cur_slots,
             cur_runs,
             walk_lead,
+            walk_mid,
             walk_qsa,
             walk_row0,
             walk_cuts,
@@ -2642,6 +2649,12 @@ impl Qwen4ExpGpu {
             && lead == 0
             && !verify.as_ref().is_some_and(|v| v.active)
             && !dump.on();
+
+        // A prompt walk that ends inside its prompts has no row whose logits
+        // somebody reads: it skips the final mixer and the head, on every
+        // board (where its planes are read in one association at every row
+        // count, inv.rs).
+        let mid = stage.inv && !dump.on() && *walk_mid;
 
         // ---- embed -> the 4-stream hyper-connection state -----------------
         match embed {
@@ -2849,6 +2862,8 @@ impl Qwen4ExpGpu {
             let next = match layers.get(li + 1) {
                 Some(l) if l.ple.is_some() => NextMix::default(),
                 Some(l) => NextMix::block(&l.attn_hc, 2 * (li + 1)),
+                // (no final mixer follows)
+                None if mid => NextMix::default(),
                 None => NextMix::mixer(final_mix),
             };
             // ORDER: (.., fork_ok, decode, ..). Those two were swapped once, which
@@ -2883,9 +2898,13 @@ impl Qwen4ExpGpu {
         drop(sink);
 
         // ---- final mixer (no inject) -> lm_head on the last position -----
-        final_mix_pass(e, c, final_mix, sc, stage, n, pre)?;
+        if !mid {
+            final_mix_pass(e, c, final_mix, sc, stage, n, pre)?;
+        }
         pm.lap(e, "final_mix");
-        if matches!(phase, Phase::DecodeBatch) {
+        if mid {
+            // nobody reads a logit of this walk
+        } else if matches!(phase, Phase::DecodeBatch) {
             // every row is a live sequence's next-token distribution
             lm_head.matmul(e, &sc.d_bi, &mut sc.d_out, n, stage)?;
         } else if let Some(vf) = verify.as_mut().filter(|v| v.active) {

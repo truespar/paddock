@@ -762,7 +762,9 @@ impl Qwen4ExpGpu {
                         sp
                     })
                     .collect();
+                self.walk_mid = nd == 0 && spans.iter().all(|s| !s.finishes);
                 let w = self.device_walk(rows, Phase::PrefillRuns);
+                self.walk_mid = false;
                 self.walk_splice.clear();
                 self.walk_lead = 0;
                 self.cur_runs.clear();
@@ -892,7 +894,7 @@ impl Qwen4ExpGpu {
         } else {
             self.walk_origin(s.slot, &ids, s.from)
         }
-        .and_then(|()| self.walk_span_dev(s.slot, &ids, s.from, s.to));
+        .and_then(|()| self.walk_span_dev(s.slot, &ids, s.from, s.to, s.finishes));
         self.chunked[qi].tokens = ids;
         self.walk_cuts.clear();
         let walked = walked.and_then(|()| self.commit_walk_cuts());
