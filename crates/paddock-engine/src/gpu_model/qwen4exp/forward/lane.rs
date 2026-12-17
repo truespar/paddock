@@ -105,9 +105,9 @@ fn lane_sms(sms: usize) -> usize {
         .unwrap_or(sms / 2)
 }
 
-/// What the span's stream says of its long launches (slot 1211's `stay`):
-/// the tasks after which a block of one that asks leaves its SM (0: not
-/// before the launch is done).
+/// The tasks after which a block of a span's long launches - the mixes, the
+/// experts, the attention - leaves its SM (0: not before the launch is done).
+/// The linear attention's have one task each, a head's whole run, and stay.
 const SPAN_STAY: usize = 1;
 
 /// Which lane's blocks win dispatch while a span is in flight
@@ -616,6 +616,10 @@ impl Qwen4ExpGpu {
     /// `span_launch`'s walk, on the span's stream: an early finisher, the
     /// span's device walk and the decode lane's fence before it, then the
     /// `done` the finish waits for.
+    ///
+    /// The span is a whole walk wide (`span_rows`): the decode lane wins
+    /// dispatch, a kernel in flight runs out, but the long ones of a walk
+    /// give an SM back with every task (`SPAN_STAY`).
     fn span_walk(&mut self, budget: usize) -> Result<chunked::MixedWalk, GpuModelError> {
         let (early, room) = self.mixed_walk_early(0, budget.min(self.span_room()))?;
         self.lane_fence_due = true;
@@ -639,7 +643,7 @@ impl Qwen4ExpGpu {
 
     /// The rows a span takes at most.
     fn span_room(&self) -> usize {
-        super::super::chunk_rows(self.cfg.qwen4, self.walk_rows)
+        super::super::span_rows(self.cfg.qwen4, self.walk_rows)
     }
 
     /// Swap the span's executor in for its launch (and back): the walk's

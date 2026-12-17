@@ -1427,24 +1427,42 @@ pub(crate) fn q8_launch_rows(in_dim: usize, yq_len: usize) -> usize {
 /// its span (the pacer's knee and depth trims still apply from there): a
 /// burst's prompts ingest at the walk's rate instead of 1024-row ticks at ~2/3
 /// of it. The span stays there where the walk itself is wider ([`walk_rows`]):
-/// it is the time a row in a mixed tick is held. A riderless tick takes the
-/// whole walk.
+/// it is the time a row in a mixed tick is held. Beside a decode lane it holds
+/// nobody for long ([`span_rows`]), and a riderless tick takes the whole walk
+/// either way.
 /// `PADDOCK_Q38FN_CHUNK_ROWS` overrides (A/B sweeps).
 const CHUNK_ROWS_DEFAULT: usize = 1024;
 const CHUNK_ROWS_QWEN4: usize = 4096;
 pub(crate) fn chunk_rows(qwen4: bool, walk_rows: usize) -> usize {
+    chunk_rows_pin().unwrap_or(if qwen4 {
+        walk_rows.min(CHUNK_ROWS_QWEN4)
+    } else {
+        CHUNK_ROWS_DEFAULT
+    })
+}
+
+/// Prompt rows of a span that runs beside a decode lane (forward/lane.rs): a
+/// whole walk's on Qwen4. The lane's launches wait for an SM and not for the
+/// span's, since the blocks of the span's long launches leave theirs after a
+/// task each (`SPAN_STAY`; the linear attention's stay, on 32 SMs), so a wide
+/// span costs the streams little and its prompts the walk's fixed part once
+/// for twice the rows. Whoever needs the span done first waits longer: a prompt
+/// that comes in meanwhile, a forward call the lane does not serve. That was
+/// measured on GB10, the one board whose walk is wider than 4096 rows
+/// ([`walk_rows`]): elsewhere a whole walk is the span a mixed tick takes.
+/// [`chunk_rows`]' override is this one's too.
+pub(crate) fn span_rows(qwen4: bool, walk_rows: usize) -> usize {
+    chunk_rows_pin().unwrap_or(if qwen4 { walk_rows } else { CHUNK_ROWS_DEFAULT })
+}
+
+fn chunk_rows_pin() -> Option<usize> {
     use std::sync::OnceLock;
     static V: OnceLock<Option<usize>> = OnceLock::new();
-    V.get_or_init(|| {
+    *V.get_or_init(|| {
         paddock_models::dev_var!("PADDOCK_Q38FN_CHUNK_ROWS")
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|&n: &usize| (16..=8192).contains(&n))
-    })
-    .unwrap_or(if qwen4 {
-        walk_rows.min(CHUNK_ROWS_QWEN4)
-    } else {
-        CHUNK_ROWS_DEFAULT
     })
 }
 
@@ -1464,8 +1482,9 @@ pub(crate) fn chunk_rows(qwen4: bool, walk_rows: usize) -> usize {
 /// Qwen4 35B-A3B over NVFP4 experts on GB10 (`wide`) walks the tick's whole
 /// row budget (the service's `prefill_tick_rows`, 8192): a walk streams every
 /// touched expert's planes once however many rows ride it, and half the walks
-/// is half that traffic. Beside riders the span stays 4096 rows
-/// ([`chunk_rows`]). Measured on GB10 alone, so the load asks for the wide
+/// is half that traffic. Beside riders a mixed tick's span stays 4096 rows
+/// ([`chunk_rows`]); beside a decode lane it is the walk ([`span_rows`]).
+/// Measured on GB10 alone, so the load asks for the wide
 /// walk there only: other boards keep 4096 until measured, and so does a load
 /// over a GGUF's k-quant experts, which the wide walk read slower. A load whose
 /// KV pool needs the memory of the wider walk's planes has 4096 too.

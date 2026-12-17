@@ -27,8 +27,11 @@ const TEXT: &str = "The Roman Empire was the post-Republican state of ancient Ro
     Octavian's assumption of sole rule under the Principate in 27 BC. Explain, step by step, \
     how its provinces were governed and taxed.";
 
-/// Prompt rows a span takes: a walk of them runs for a good part of a second.
-const SPAN: usize = 4096;
+/// Prompt rows a span takes beside a lane: a walk of them runs for a good part
+/// of a second.
+const SPAN: usize = 8192;
+/// A context that holds more.
+const CTX: usize = 16384;
 
 /// One load at a time: each plans its KV pool against what the device has
 /// left, and the pack's tables of streams are the process's.
@@ -161,10 +164,10 @@ fn a_load_dropped_mid_span_waits_for_its_walk() {
         return;
     };
     let tok = GgufTokenizer::from_hf_dir(&dir).expect("tokenizer");
-    let prompt = tok.encode(&TEXT.repeat(100)).expect("encode");
+    let prompt = tok.encode(&TEXT.repeat(180)).expect("encode");
     assert!(prompt.len() > SPAN, "a prompt of {} tokens", prompt.len());
     for round in 0..2 {
-        let mut m = Qwen4ExpGpu::load_with_slots(&exec, &dir, 8192, 2).expect("load checkpoint");
+        let mut m = Qwen4ExpGpu::load_with_slots(&exec, &dir, CTX, 2).expect("load checkpoint");
         if !lane_load(&m) {
             return;
         }
