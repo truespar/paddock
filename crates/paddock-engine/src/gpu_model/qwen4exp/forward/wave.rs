@@ -34,9 +34,12 @@ impl Qwen4ExpGpu {
         items: &[(usize, Vec<u32>)],
         plans: &[Option<Arc<multimodal::MmPlan>>],
     ) -> Result<Vec<Vec<f32>>, GpuModelError> {
-        self.gdn_settle()?; // the fold's pending commits (spec.rs) land before any read
         if items.is_empty() {
             return Ok(Vec::new());
+        }
+        // (what the band holds of these slots is over: `prefix_resume` drops it)
+        if self.band.is_none() {
+            self.gdn_settle()?;
         }
         if items.len() == 1 {
             // one run is the single-sequence walk, and that one is captured,

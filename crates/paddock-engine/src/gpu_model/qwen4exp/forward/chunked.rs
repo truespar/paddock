@@ -682,7 +682,13 @@ impl Qwen4ExpGpu {
         spans: Vec<Span>,
         off: usize,
     ) -> Result<MixedWalk, GpuModelError> {
-        self.gdn_settle()?; // the fold's pending commits (spec.rs) land before any read
+        // the walk moves the state planes of its own slots (gdn_band.rs)
+        let walking: Vec<usize> = decodes
+            .iter()
+            .map(|d| d.0)
+            .chain(spans.iter().map(|s| s.slot))
+            .collect();
+        self.gdn_settle_for(&walking)?;
         let nd = decodes.len();
         let mut reserved: Vec<(usize, usize, u32)> = Vec::new();
         for s in spans.iter().filter(|s| s.inwalk) {

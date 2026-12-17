@@ -207,6 +207,9 @@ pub struct Qwen4ExpGpu {
     sc: Scratch,
     /// per-layer GDN recurrent state `[v_heads][k_dim][v_dim]`, None on attn layers
     recur: Vec<Option<CudaSlice<f32>>>,
+    /// where decode walks keep that state (forward/gdn_band.rs): a slot in it
+    /// has `recur` and `gdn_win` as of its first decode walk, until it leaves
+    band: Option<Box<gdn_band::GdnBand>>,
     /// per attention layer, the K and V pool planes `[pool blocks, 16,
     /// kv_dim]` (`pages` addresses them), None on GDN layers
     kv_k: Vec<Option<CudaSlice<u8>>>,
@@ -952,6 +955,7 @@ impl Qwen4ExpGpu {
         // the GDN state's class (f16 for Qwen4) before any plane is sized
         gdn_state::elect_class(&cfg);
         let recur = alloc_recur(exec, &cfg, slots)?;
+        let band = gdn_band::GdnBand::new(exec, &cfg, &layers, slots)?.map(Box::new);
         // QSA indexer state beside every attention layer's KV (tiny: 64 B a
         // token a layer, plus a 16-deep raw ring per slot). Written on every
         // walk, dense or not, so a sequence crossing the dense-exact window
@@ -1196,6 +1200,7 @@ impl Qwen4ExpGpu {
             walk_rows,
             sc,
             recur,
+            band,
             kv_k,
             kv_v,
             idx_cache,
@@ -1257,6 +1262,12 @@ impl Qwen4ExpGpu {
         &self.cfg
     }
 
+    /// Whether decode walks keep the GDN state in the band (forward/gdn_band.rs),
+    /// which holds it in f16: never under another state class.
+    pub fn gdn_state_banded(&self) -> bool {
+        self.band.is_some()
+    }
+
     /// Prefill a fresh prompt: resets every carried state, runs all prompt
     /// tokens, and leaves the cursor, conv windows, GDN recurrence and KV
     /// ready for [`Self::decode_step`]. Returns the FINAL position's logits.
@@ -1281,7 +1292,6 @@ impl Qwen4ExpGpu {
     /// GDN recurrence, both conv windows, the KV cache and the position
     /// cursor all pick up where the prefill (or the previous step) left them.
     pub fn decode_step(&mut self, id: u32) -> Result<Vec<f32>, GpuModelError> {
-        self.gdn_settle()?; // the fold's pending commits (spec.rs) land before any read
         if self.pos[0] == 0 {
             return Err(GpuModelError::Unsupported(
                 "decode_step before any prompt - call forward_prompt first".into(),
@@ -1297,6 +1307,7 @@ impl Qwen4ExpGpu {
         let t_stage = std::time::Instant::now();
         self.stream[0].push(id as i64);
         self.stage_inputs(&[id])?;
+        self.gdn_tick(&[(0, id)])?;
         let d_stage = t_stage.elapsed();
         self.walk_qsa = self.qsa_for(self.pos[0]);
         let mode = self.walk_qsa as usize;
@@ -1331,6 +1342,9 @@ impl Qwen4ExpGpu {
 
     /// Zero just one slot's carried state, leaving every other slot alone.
     fn reset_slot(&mut self, slot: usize) -> Result<(), GpuModelError> {
+        if let Some(b) = self.band.as_mut() {
+            b.forget(slot);
+        }
         self.gdn_settle_slot(slot)?; // this slot's pending commit (spec.rs) first
         self.reply_track[slot] = false;
         self.reply_ckpt[slot] = None;
@@ -1384,7 +1398,7 @@ impl Qwen4ExpGpu {
         from: usize,
         to: usize,
     ) -> Result<(), GpuModelError> {
-        self.gdn_settle()?; // the fold's pending commits (spec.rs) land before any read
+        self.gdn_settle_for(&[slot])?;
         let n = to - from;
         self.back_rows([(slot, to)])?;
         // the PLE rows first: their host gather overlaps whatever the device
@@ -1413,6 +1427,9 @@ impl Qwen4ExpGpu {
     /// conversation resumes the same way wherever its last turn ran: the
     /// radix holds that turn's pages and its reply checkpoint.
     fn prefix_resume(&mut self, slot: usize, ids: &[u32]) -> Result<usize, GpuModelError> {
+        if let Some(b) = self.band.as_mut() {
+            b.forget(slot);
+        }
         self.gdn_settle_slot(slot)?; // this slot's pending commit (spec.rs) first
         let Some(pc) = self.prefix.as_mut() else {
             return Ok(0);
@@ -1493,7 +1510,9 @@ impl Qwen4ExpGpu {
         upto: usize,
         snapshot: bool,
     ) -> Result<Option<u32>, GpuModelError> {
-        self.gdn_settle_slot(slot)?; // this slot's pending commit (spec.rs) first
+        if snapshot {
+            self.gdn_settle_slot(slot)?; // this slot's pending commit (spec.rs) first
+        }
         let ids = multimodal::keyed(self.mm[slot].as_deref(), ids);
         let Some(pc) = self.prefix.as_mut() else {
             return Ok(None);
@@ -1530,14 +1549,13 @@ impl Qwen4ExpGpu {
     //
     // Four pages, not one: a snapshot moves the slot's whole carried state
     // (~35 MB on Qwen4: 30 GDN layers' recurrence in f16, and their conv
-    // window), and one a verify round ran past is first rebuilt layer by
-    // layer (`reply_snapshot_mid`). At every page that is a snapshot nearly
-    // every round at eight streams, and the round's commit waits for it. Only
-    // the newest checkpoint (and the one a tool call holds) is kept, so the
-    // cadence costs only the reply tail the next turn re-walks: up to 48 rows
-    // more, in the walk that prefills its new message anyway. Measured with
-    // Qwen4 on GB10's NVFP4 lane: Flash-Next, other lanes and other boards
-    // keep every page.
+    // window), a launch a layer off the band's rows (`reply_snapshot_mid`). At
+    // every page that is a snapshot nearly every round at eight streams, and
+    // the round's commit waits for it. Only the newest checkpoint (and the one
+    // a tool call holds) is kept, so the cadence costs only the reply tail the
+    // next turn re-walks: up to 48 rows more, in the walk that prefills its new
+    // message anyway. Measured with Qwen4 on GB10's NVFP4 lane: Flash-Next,
+    // other lanes and other boards keep every page.
 
     /// Admission: the prompt just landed in `slot`. Track its reply when the
     /// cache is on and the sequence is long enough to be worth a checkpoint.
@@ -1575,13 +1593,26 @@ impl Qwen4ExpGpu {
     /// slot's previous reply checkpoint is dropped. The prompt's own cuts
     /// stay - the prefill filed those, not this.
     fn reply_snapshot(&mut self, slot: usize) -> Result<(), GpuModelError> {
-        self.gdn_settle_slot(slot)?; // this slot's pending commit (spec.rs) first
         let cut = self.pos[slot];
+        let banded = self.band.as_ref().is_some_and(|b| b.holds(slot));
+        if !banded {
+            self.gdn_settle_slot(slot)?; // this slot's pending commit (spec.rs) first
+        }
         if self.stream[slot].len() != cut + 2 {
             // the stream and the position parted (a reset the tracking did
             // not see): stop rather than file a mismatched sequence
             self.reply_track[slot] = false;
             return Ok(());
+        }
+        if banded {
+            // past no row of a round: the slot's live n-gram ring is the record's
+            let run = Run {
+                slot,
+                off: 0,
+                len: 0,
+                row0: cut,
+            };
+            return self.reply_snapshot_mid(&run, cut);
         }
         let tokens: Vec<u32> = self.stream[slot][2..].iter().map(|&t| t as u32).collect();
         let tokens = multimodal::keyed(self.mm[slot].as_deref(), &tokens).into_owned();
@@ -1639,6 +1670,9 @@ impl Qwen4ExpGpu {
             // (it reads the stream that is cleared below)
             self.mtp_clear(slot);
             self.pages.release(slot);
+            if let Some(b) = self.band.as_mut() {
+                b.forget(slot);
+            }
             self.pos[slot] = 0;
             self.stream[slot].clear();
         }
@@ -1811,7 +1845,6 @@ impl Qwen4ExpGpu {
         &mut self,
         rows: &[(usize, u32)],
     ) -> Result<Vec<Vec<f32>>, GpuModelError> {
-        self.gdn_settle()?; // the fold's pending commits (spec.rs) land before any read
         if rows.is_empty() {
             return Ok(Vec::new());
         }
@@ -1854,6 +1887,7 @@ impl Qwen4ExpGpu {
             self.stream[sl].push(id as i64);
         }
         self.stage_inputs_rows(rows)?;
+        self.gdn_tick(rows)?;
         let d_stage = t_stage.elapsed();
         let n = rows.len();
         // One capture per WIDTH serves every slot set: since the PLE window
@@ -1905,7 +1939,6 @@ impl Qwen4ExpGpu {
     /// first serving measurement (27.6 ms/tok through the server against 7.9
     /// in a bare loop).
     fn decode_batch_walk(&mut self, rows: &[(usize, u32)]) -> Result<(), GpuModelError> {
-        self.gdn_settle()?; // the fold's pending commits (spec.rs) land before any read
         self.main_lane_free("decode tick")?;
         if rows.len() > self.walk_rows {
             return Err(GpuModelError::Unsupported(format!(
@@ -1944,6 +1977,7 @@ impl Qwen4ExpGpu {
             self.stream[sl].push(id as i64);
         }
         self.stage_inputs_rows(rows)?;
+        self.gdn_tick(rows)?;
         let n = rows.len();
         // One capture per WIDTH serves every slot set: since the PLE window
         // became a position-indexed ring (slot 533) nothing in the batched
@@ -2314,11 +2348,14 @@ impl Qwen4ExpGpu {
     /// Drop every per-sequence state. The allocations stay - a later capture
     /// rung bakes these addresses.
     fn reset(&mut self) -> Result<(), GpuModelError> {
-        self.gdn_settle()?; // the fold's pending commits (spec.rs) land before any read
         // fresh sequences write their own pages (see `reset_slot`)
         for slot in 0..self.slots {
             self.pages.release(slot);
+            if let Some(b) = self.band.as_mut() {
+                b.forget(slot);
+            }
         }
+        self.gdn_settle()?; // the fold's pending commits (spec.rs) land before any read
         let state_len =
             st_words(self.slots * self.cfg.gdn_v_heads * self.cfg.gdn_k_dim * self.cfg.gdn_v_dim);
         for r in self.recur.iter_mut().flatten() {
@@ -2351,7 +2388,7 @@ impl Qwen4ExpGpu {
     /// same arithmetic as a prefill of n+k (that equality is the gate in
     /// `tests/gpu_qwen4exp_forward.rs`).
     fn walk(&mut self, ids: &[u32], phase: Phase) -> Result<Vec<f32>, GpuModelError> {
-        self.gdn_settle()?; // the fold's pending commits (spec.rs) land before any read
+        self.gdn_settle_for(&[0])?;
         self.stage_inputs(ids)?;
         self.walk_qsa = self.qsa_for(self.pos[0] + ids.len().max(1) - 1);
         self.device_walk(ids.len(), phase)?;
@@ -2424,6 +2461,7 @@ impl Qwen4ExpGpu {
             max_tokens,
             sc,
             recur,
+            band,
             kv_k,
             kv_v,
             idx_cache,
@@ -2453,6 +2491,13 @@ impl Qwen4ExpGpu {
             0
         };
         let seq_runs = &cur_runs[lead..];
+        // a decode tick's and a verify walk's GDN layers run on the band, its
+        // table staged by their callers
+        let verifying = verify.as_ref().is_some_and(|v| v.active);
+        let band_runs = if verifying { cur_runs.len() } else { n };
+        let mut band = band
+            .as_deref_mut()
+            .filter(|_| verifying || matches!(phase, Phase::Decode | Phase::DecodeBatch));
         let n_gdn = c
             .blocks
             .iter()
@@ -2698,6 +2743,11 @@ impl Qwen4ExpGpu {
                         lead,
                         mix_fork_ok,
                         row0,
+                        band.as_deref_mut().map(|band| gdn_band::Walk {
+                            band,
+                            li,
+                            n_runs: band_runs,
+                        }),
                         verify
                             .as_mut()
                             .filter(|v| v.active && spec::verify_exact_on())
@@ -2712,17 +2762,19 @@ impl Qwen4ExpGpu {
                         sk.commit_layer(e, gdn_ord)?;
                     }
                     gdn_ord += 1;
-                    if let Some(vf) = verify.as_mut().filter(|v| v.active) {
+                    if let Some(vf) = verify.as_mut().filter(|v| v.active && band.is_none()) {
                         // a verify round keeps what a rejecting commit replays
                         vf.capture_gdn(e, c, sc, li, n)?;
                     }
                     pm_lap(e, "gdn-tail");
                     pm.lap(e, "gdn");
                     if dump.on() {
-                        let (hv, vdim) = (c.gdn_v_heads, c.gdn_v_heads * c.gdn_v_dim);
                         dump.put(e, li, "gdn_qkv", &sc.d_qkv, n * c.gdn_qkv_rows())?;
-                        dump.put(e, li, "gdn_conv", &sc.d_conv, n * c.gdn_qkv_rows())?;
                         dump.put(e, li, "gdn_z", &sc.d_zg, n * c.gdn_z_rows())?;
+                    }
+                    if dump.on() && band.is_none() {
+                        let (hv, vdim) = (c.gdn_v_heads, c.gdn_v_heads * c.gdn_v_dim);
+                        dump.put(e, li, "gdn_conv", &sc.d_conv, n * c.gdn_qkv_rows())?;
                         dump.put(e, li, "gdn_ab", &sc.d_ab, n * 2 * hv)?;
                         dump.put(e, li, "gdn_g", &sc.d_g, n * hv)?;
                         dump.put(e, li, "gdn_beta", &sc.d_beta, n * hv)?;
@@ -2933,6 +2985,9 @@ fn gdn_pass(
     // the sequence position of the span's first row (`walk_row0`): a
     // continued sequence re-stages its conv window in front of the span
     row0: usize,
+    // a decode tick or a verify walk on the band (gdn_band.rs): all between
+    // the projections in one launch
+    band: Option<gdn_band::Walk<'_>>,
     // a decode-exact verify walk's one-row staging and, when folding, the
     // layer's carries (see `spec::verify_gdn_rows`)
     vrows: Option<(&mut spec::VerifyRows, Option<spec::GdnCarry<'_>>)>,
@@ -2978,10 +3033,25 @@ fn gdn_pass(
             )?,
             None => false,
         };
+    // ...or both off one stream of words, where a decode walk reads them so
+    let fused_zq = fused_zq
+        || band.is_some()
+            && DensePlane::matmul_together(
+                e,
+                &mut [(&w.qkv, &mut sc.d_qkv), (&w.z, &mut sc.d_zg)],
+                &sc.d_bi,
+                n,
+                stage,
+            )?;
     // a row-exact walk forks only where both branches' planes run their
     // multi-row twins (a one-row fallback stages through `stage`)
     let twins = !stage.row_exact || (w.z.exact_twin(e) && w.qkv.exact_twin(e));
-    let forked = fork_ok && twins && super::gdn_fork_enabled() && e.side_fork().is_ok();
+    // (the band's side branch is z alone)
+    let forked = fork_ok
+        && twins
+        && super::gdn_fork_enabled()
+        && !(band.is_some() && fused_zq)
+        && e.side_fork().is_ok();
     // until the join no plane may stage rows one at a time (`DenseStage::forked`)
     stage.forked = forked;
     let bq = !forked && !fused_zq && bi_preq(e, sc, &[&w.z, &w.qkv], h, n, stage)?;
@@ -3004,7 +3074,7 @@ fn gdn_pass(
         pm_lap(e, "gdn-z");
         // one plane, one launch: rows [0,h) are alpha and [h,2h) beta, which is
         // delta_gate_ab's own layout
-        {
+        if band.is_none() {
             // [in=2560, out=96] is 96 blocks on a 148-SM die under the
             // one-block-per-row matvec; split-K refills the wave.
             let sp = sk_split();
@@ -3032,7 +3102,7 @@ fn gdn_pass(
         if !fused_zq {
             w.z.matmul(e, &sc.d_bi, &mut sc.d_zg, n, stage)?;
         }
-        {
+        if band.is_none() {
             // [in=2560, out=96] is 96 blocks on a 148-SM die under the
             // one-block-per-row matvec; split-K refills the wave.
             //
@@ -3065,15 +3135,17 @@ fn gdn_pass(
         }
         // g = ssm_a * softplus(a + dt_bias), beta = sigmoid(b) - depends only
         // on d_ab, so it belongs on this branch, not after the join.
-        e.delta_gate_ab(
-            &sc.d_ab,
-            &w.ssm_a.buf,
-            &w.dt_bias.buf,
-            &mut sc.d_g,
-            &mut sc.d_beta,
-            n,
-            hv,
-        )?;
+        if band.is_none() {
+            e.delta_gate_ab(
+                &sc.d_ab,
+                &w.ssm_a.buf,
+                &w.dt_bias.buf,
+                &mut sc.d_g,
+                &mut sc.d_beta,
+                n,
+                hv,
+            )?;
+        }
         e.side_end()?;
     }
     // Without this the qkv matmul's lap swallowed the z + ab work too, and
@@ -3090,6 +3162,18 @@ fn gdn_pass(
             n,
             stage,
         )?;
+    }
+    if let Some(b) = band {
+        if forked {
+            e.side_join()?;
+            stage.forked = false;
+        }
+        pm_lap(e, "gdn-proj");
+        b.run(e, c, w, sc, (&*state, &*win), n)?;
+        pm_lap(e, "gdn-recur");
+        gdn_norm_out(e, sc, &w.norm.buf, &w.out, false, n, hv, vd, c.eps, stage)?;
+        pm_lap(e, "gdn-out");
+        return Ok(());
     }
     let mut split_done = false;
     // slot 1060 wrote the operands and the walk's records (gdn_in.rs)
@@ -4055,6 +4139,7 @@ impl Scratch {
 mod attn;
 mod bi_q;
 mod chunked;
+mod gdn_band;
 mod gdn_in;
 mod gdn_runs;
 mod gdn_state;

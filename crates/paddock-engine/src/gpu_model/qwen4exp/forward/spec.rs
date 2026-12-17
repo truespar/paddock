@@ -11,15 +11,17 @@
 //! state through all of a chunk's rows - all but the GDN recurrence, which it
 //! holds (below) - so a rejecting round puts back what the rejected rows
 //! changed:
-//! - GDN recurrence: the walk reads it and leaves it as it was (slot 1080),
+//! - GDN layers on the band (gdn_band.rs): nothing. Their rows are in a ring
+//!   by position, and the next walk writes over those the round gave back.
+//! - GDN recurrence without it: the walk reads it and leaves it as it was (slot 1080),
 //!   and the commit advances every slot over the rows it kept in one launch a
 //!   layer, from the q/k/v/g/beta the walk captured (`verify_advance`). The
 //!   recurrence is token-serial, so that is the state an accepted-length walk
 //!   leaves. Without slot 1080 (or with `PADDOCK_Q4X_VERIFY_SAVE`) the walk
 //!   advances it and a rejecting round restores the copy taken before the
 //!   walk, then re-advances it over the accepted rows.
-//! - GDN conv window: rebuilt as the last k-1 rows of [pre-round window ;
-//!   accepted conv-input rows].
+//! - GDN conv window, likewise: rebuilt as the last k-1 rows of [pre-round
+//!   window ; accepted conv-input rows].
 //! - PLE conv ring: the ring slots the rejected positions overwrote come back
 //!   from the pre-round copy. A chunk never exceeds the ring, so no accepted
 //!   position shares a slot with a rejected one.
@@ -31,7 +33,8 @@
 //! checkpoint a decode tick takes there (`reply_after_spec`), at the exact
 //! closing row: when the round ends on the boundary the committed state is
 //! the checkpoint's, and when it runs past it the state at the boundary is
-//! rebuilt from the same planes a rollback reads (`reply_snapshot_mid`).
+//! rebuilt from the same planes a rollback reads (`reply_snapshot_mid`). The
+//! band gives a GDN layer's off its rows in either case.
 //!
 //! Rows are decode-exact on the GGUF lane (`verify_exact_on`): every
 //! row-count-sensitive op that lane runs - its `Kq` planes and attention -
@@ -66,7 +69,7 @@
 //! and the commit's pass. A round that runs past a reply checkpoint boundary
 //! still copies the pre-round state of that slot first, for the checkpoint
 //! there (`reply_snapshot_mid`, at most once per `reply_ckpt_every` of
-//! reply).
+//! reply). The band does without all of it.
 
 use super::*;
 use crate::gpu::GpuError;
@@ -204,6 +207,8 @@ impl Verify {
         c: &Qwen4ExpConfig,
         slots: usize,
         max_tokens: usize,
+        // the GDN layers walk on the band: nothing of them to save or replay
+        band: bool,
     ) -> Result<Self, GpuModelError> {
         let rows = (slots * VERIFY_MAX_CHUNK).min(max_tokens);
         let hv = c.gdn_v_heads;
@@ -244,7 +249,7 @@ impl Verify {
             cap_desc: e.alloc_u64(3 * CAP_COPIES * c.n_layer)?,
             cap_at: vec![None; c.n_layer],
             cap_rows: None,
-            snap_state: e.alloc(st)?,
+            snap_state: e.alloc(if band { 1 } else { st })?,
             c_slot: e.alloc_u32(slots)?,
             c_off: e.alloc_u32(slots)?,
             c_len: e.alloc_u32(slots)?,
@@ -262,7 +267,8 @@ impl Verify {
                 run_len: e.alloc_u32(1)?,
                 // the walk's held form (with its norm) and the commit's
                 // replay form must both run, or neither is taken
-                hold: verify_exact_on()
+                hold: !band
+                    && verify_exact_on()
                     && std::env::var_os("PADDOCK_Q4X_VERIFY_SAVE").is_none()
                     && e.runs_slots_hold_ok(true, hv, c.gdn_k_dim)
                     && e.runs_slots_hold_ok(false, hv, c.gdn_k_dim),
@@ -282,7 +288,7 @@ impl Verify {
         v.fold = v.rows.hold && gdn_fold_enabled() && e.runs_slots_carry_ok(hv, c.gdn_k_dim);
         e.upload_u32(&vec![0u32; slots], &mut v.s_zero)?;
         for li in 0..c.n_layer {
-            let g = c.blocks[li] == Qwen4ExpBlock::Gdn;
+            let g = c.blocks[li] == Qwen4ExpBlock::Gdn && !band;
             v.cap_q.push(per(rows * kdim, g)?);
             v.cap_k.push(per(rows * kdim, g)?);
             v.cap_v.push(per(rows * vdim, g)?);
@@ -894,7 +900,8 @@ impl Qwen4ExpGpu {
             }
         }
         if self.verify.is_none() {
-            let v = Verify::new(&self.exec, &self.cfg, self.slots, self.max_tokens)?;
+            let band = self.band.is_some();
+            let v = Verify::new(&self.exec, &self.cfg, self.slots, self.max_tokens, band)?;
             self.verify = Some(Box::new(v));
         }
         if total > self.verify.as_ref().expect("built").rows_cap {
@@ -921,6 +928,12 @@ impl Qwen4ExpGpu {
         self.cur_runs = runs.clone();
         self.walk_qsa = self.qsa_for_runs(&runs);
         self.gdn_fold_begin(&runs)?;
+        if let Some(b) = self.band.as_mut() {
+            b.stage(
+                &self.exec,
+                runs.iter().map(|r| (r.slot, r.off, r.len, r.row0)),
+            )?;
+        }
         let vf = self.verify.as_mut().expect("built");
         vf.stage_captures(&self.exec, &self.cfg, &self.sc, total)?;
         vf.active = true;
@@ -1019,6 +1032,9 @@ impl Qwen4ExpGpu {
     }
 
     fn gdn_settle_where(&mut self, pick: impl Fn(usize) -> bool) -> Result<(), GpuModelError> {
+        if self.band_settle(&pick)? {
+            return Ok(());
+        }
         let Self {
             exec: e,
             cfg: c,
@@ -1164,7 +1180,9 @@ impl Qwen4ExpGpu {
     }
 
     /// The reply checkpoint at `cut`, a boundary run `r` committed
-    /// `cut - r.row0` rows into and then passed. The state there is rebuilt
+    /// `cut - r.row0` rows into and then passed. On the band each GDN layer's
+    /// state there is one launch off its rows (`GdnBand::leave_into`), also
+    /// for a run that ends at `cut`. Without it the state is rebuilt
     /// in the prefix cache's staging blob from what the round keeps for a
     /// rollback, and committed into a reserved checkpoint's pages: each GDN
     /// recurrence is the pre-round copy re-advanced over those rows through
@@ -1173,9 +1191,8 @@ impl Qwen4ExpGpu {
     /// live one with the slots of the positions past `cut` taken back from
     /// the pre-round copy (a chunk never exceeds the ring, so every such slot
     /// held a position before the round). The live state is not touched.
-    fn reply_snapshot_mid(&mut self, r: &Run, cut: usize) -> Result<(), GpuModelError> {
-        let (slot, pos0, off) = (r.slot, r.row0, r.off);
-        let n = cut - pos0;
+    pub(super) fn reply_snapshot_mid(&mut self, r: &Run, cut: usize) -> Result<(), GpuModelError> {
+        let (slot, pos0) = (r.slot, r.row0);
         if self.stream[slot].len() < cut + 2 {
             self.reply_track[slot] = false;
             return Ok(());
@@ -1184,132 +1201,41 @@ impl Qwen4ExpGpu {
             let Self {
                 exec: e,
                 cfg: c,
+                layers,
+                recur,
+                gdn_win,
+                band,
                 ple_win,
                 sc,
                 verify,
                 prefix,
+                lane_swapped,
                 ..
             } = self;
             let Some(pc) = prefix.as_mut() else {
                 return Ok(());
             };
-            let vf: &mut Verify = verify.as_mut().expect("a round just ran");
-            let sink = pc.ckpt_sink();
-            let (hv, kd) = (c.gdn_v_heads, c.gdn_k_dim);
-            let (kdim, vdim) = (hv * kd, hv * c.gdn_v_dim);
-            let st = super::st_words(hv * kd * c.gdn_v_dim);
-            let (qr, km1) = (c.gdn_qkv_rows(), c.gdn_conv - 1);
-            let wl = km1 * qr;
-            let keep_old = km1.saturating_sub(n);
-            let take_new = km1 - keep_old;
-            if verify_exact_on() {
-                // the replay's one-run table: this run's first n rows, onto
-                // the scratch plane's only slot
-                e.upload_u32(&[0], &mut vf.rows.slot)?;
-                e.upload_u32(&[off as u32], &mut vf.rows.run_off)?;
-                e.upload_u32(&[n as u32], &mut vf.rows.run_len)?;
-            }
-            let mut ord = 0usize;
-            for li in 0..c.n_layer {
-                if vf.sh_state[li].is_none() {
-                    continue;
+            let mut sink = pc.ckpt_sink();
+            let ord = match band.as_mut() {
+                Some(b) => {
+                    let run = (usize::from(*lane_swapped), slot, cut);
+                    b.leave_into(e, c, layers, recur, gdn_win, run, &mut sink)?
                 }
-                e.copy_region(
-                    gdn_plane(&vf.sh_state, li),
-                    slot * st,
-                    &mut vf.snap_state,
-                    0,
-                    st,
-                )?;
-                if verify_exact_on() {
-                    let walked = e.gated_delta_recurrent_runs_slots(
-                        gdn_plane(&vf.cap_q, li),
-                        gdn_plane(&vf.cap_k, li),
-                        gdn_plane(&vf.cap_v, li),
-                        gdn_plane(&vf.cap_g, li),
-                        gdn_plane(&vf.cap_b, li),
-                        &mut vf.snap_state,
-                        &mut sc.d_dattn,
-                        &vf.rows.run_off,
-                        &vf.rows.run_len,
-                        &vf.rows.slot,
-                        None,
-                        1,
-                        hv,
-                        kd,
-                    )?;
-                    for t in 0..if walked { 0 } else { n } {
-                        let rw = &mut vf.rows;
-                        let row = off + t;
-                        e.copy_region(gdn_plane(&vf.cap_q, li), row * kdim, &mut rw.q, 0, kdim)?;
-                        e.copy_region(gdn_plane(&vf.cap_k, li), row * kdim, &mut rw.k, 0, kdim)?;
-                        e.copy_region(gdn_plane(&vf.cap_v, li), row * vdim, &mut rw.v, 0, vdim)?;
-                        e.copy_region(gdn_plane(&vf.cap_g, li), row * hv, &mut rw.g, 0, hv)?;
-                        e.copy_region(gdn_plane(&vf.cap_b, li), row * hv, &mut rw.b, 0, hv)?;
-                        e.gated_delta_recurrent_slots(
-                            &rw.q,
-                            &rw.k,
-                            &rw.v,
-                            &rw.g,
-                            &rw.b,
-                            &rw.slot,
-                            &mut vf.snap_state,
-                            &mut rw.attn,
-                            1,
-                            hv,
-                            kd,
-                        )?;
-                    }
-                } else {
-                    let plane = |v| gdn_plane(v, li);
-                    e.copy_region(plane(&vf.cap_q), off * kdim, &mut sc.d_dq, 0, n * kdim)?;
-                    e.copy_region(plane(&vf.cap_k), off * kdim, &mut sc.d_dk, 0, n * kdim)?;
-                    e.copy_region(plane(&vf.cap_v), off * vdim, &mut sc.d_dv, 0, n * vdim)?;
-                    e.copy_region(plane(&vf.cap_g), off * hv, &mut sc.d_g, 0, n * hv)?;
-                    e.copy_region(plane(&vf.cap_b), off * hv, &mut sc.d_beta, 0, n * hv)?;
-                    e.gated_delta_recurrent_at(
-                        &sc.d_dq,
-                        &sc.d_dk,
-                        &sc.d_dv,
-                        &sc.d_g,
-                        &sc.d_beta,
-                        &mut vf.snap_state,
-                        0,
-                        &mut sc.d_dattn,
-                        n,
-                        hv,
-                        kd,
-                    )?;
+                None => {
+                    let vf = verify.as_mut().expect("a round just ran");
+                    replay_into(e, c, sc, vf, r, cut - pos0, &mut sink)?
                 }
-                let so = sink.state_off(0, ord);
-                e.copy_region(&vf.snap_state, 0, &mut *sink.pool, so, st)?;
-                let wo = sink.win_off(0, ord);
-                for j in 0..keep_old {
-                    e.copy_region(
-                        gdn_plane(&vf.sh_win, li),
-                        slot * wl + (n + j) * qr,
-                        &mut *sink.pool,
-                        wo + j * qr,
-                        qr,
-                    )?;
-                }
-                e.copy_region(
-                    gdn_plane(&vf.cap_qkv, li),
-                    (off + n - take_new) * qr,
-                    &mut *sink.pool,
-                    wo + keep_old * qr,
-                    take_new * qr,
-                )?;
-                ord += 1;
-            }
-            if let (Some(ring), Some(sh)) = (ple_win.as_ref(), vf.sh_ring.as_ref()) {
+            };
+            if let Some(ring) = ple_win.as_ref() {
                 let hw = c.hc_width();
                 let wrows = (c.ple_conv - 1) * PLE_DILATION;
                 let pbase = slot * wrows * hw;
                 let po = sink.ple_off(0, ord);
                 e.copy_region(ring, pbase, &mut *sink.pool, po, wrows * hw)?;
+                let sh = verify.as_ref().and_then(|v| v.sh_ring.as_ref());
                 for q in cut..pos0 + r.len {
                     let ri = q % wrows;
+                    let sh = sh.expect("a round just ran");
                     e.copy_region(sh, pbase + ri * hw, &mut *sink.pool, po + ri * hw, hw)?;
                 }
             }
@@ -1424,6 +1350,7 @@ impl Qwen4ExpGpu {
             sc,
             verify,
             stream,
+            band,
             ..
         } = self;
         let vf: &mut Verify = verify.as_mut().expect("built");
@@ -1435,7 +1362,10 @@ impl Qwen4ExpGpu {
         // pre-round rows the window keeps, and accepted rows it takes
         let keep_old = km1.saturating_sub(acc);
         let take_new = km1 - keep_old;
-        for li in 0..c.n_layer {
+        // (the band's rows stay where they are: the next walk writes over those
+        // the round gave back)
+        let replayed = if band.is_some() { 0 } else { c.n_layer };
+        for li in 0..replayed {
             let (Some(state), Some(win)) = (recur[li].as_mut(), gdn_win[li].as_mut()) else {
                 continue;
             };
@@ -1562,6 +1492,131 @@ impl Qwen4ExpGpu {
         stream[slot].truncate(2 + pos + acc);
         Ok(())
     }
+}
+
+/// Run `r`'s GDN layers at the state after its first `n` rows, rebuilt into
+/// `sink`'s record from what a round without the band keeps for a rollback:
+/// each recurrence is the pre-round copy re-advanced over those rows through
+/// the rollback's decode-exact replay, each conv window the last k-1 rows of
+/// [pre-round window ; those rows' conv inputs]. How many layers there were.
+fn replay_into(
+    e: &GpuExecutor,
+    c: &Qwen4ExpConfig,
+    sc: &mut Scratch,
+    vf: &mut Verify,
+    r: &Run,
+    n: usize,
+    sink: &mut super::super::prefix::CkptSink<'_>,
+) -> Result<usize, GpuModelError> {
+    let (slot, off) = (r.slot, r.off);
+    let (hv, kd) = (c.gdn_v_heads, c.gdn_k_dim);
+    let (kdim, vdim) = (hv * kd, hv * c.gdn_v_dim);
+    let st = super::st_words(hv * kd * c.gdn_v_dim);
+    let (qr, km1) = (c.gdn_qkv_rows(), c.gdn_conv - 1);
+    let wl = km1 * qr;
+    let keep_old = km1.saturating_sub(n);
+    let take_new = km1 - keep_old;
+    if verify_exact_on() {
+        // the replay's one-run table: this run's first n rows, onto
+        // the scratch plane's only slot
+        e.upload_u32(&[0], &mut vf.rows.slot)?;
+        e.upload_u32(&[off as u32], &mut vf.rows.run_off)?;
+        e.upload_u32(&[n as u32], &mut vf.rows.run_len)?;
+    }
+    let mut ord = 0usize;
+    for li in 0..c.n_layer {
+        if vf.sh_state[li].is_none() {
+            continue;
+        }
+        e.copy_region(
+            gdn_plane(&vf.sh_state, li),
+            slot * st,
+            &mut vf.snap_state,
+            0,
+            st,
+        )?;
+        if verify_exact_on() {
+            let walked = e.gated_delta_recurrent_runs_slots(
+                gdn_plane(&vf.cap_q, li),
+                gdn_plane(&vf.cap_k, li),
+                gdn_plane(&vf.cap_v, li),
+                gdn_plane(&vf.cap_g, li),
+                gdn_plane(&vf.cap_b, li),
+                &mut vf.snap_state,
+                &mut sc.d_dattn,
+                &vf.rows.run_off,
+                &vf.rows.run_len,
+                &vf.rows.slot,
+                None,
+                1,
+                hv,
+                kd,
+            )?;
+            for t in 0..if walked { 0 } else { n } {
+                let rw = &mut vf.rows;
+                let row = off + t;
+                e.copy_region(gdn_plane(&vf.cap_q, li), row * kdim, &mut rw.q, 0, kdim)?;
+                e.copy_region(gdn_plane(&vf.cap_k, li), row * kdim, &mut rw.k, 0, kdim)?;
+                e.copy_region(gdn_plane(&vf.cap_v, li), row * vdim, &mut rw.v, 0, vdim)?;
+                e.copy_region(gdn_plane(&vf.cap_g, li), row * hv, &mut rw.g, 0, hv)?;
+                e.copy_region(gdn_plane(&vf.cap_b, li), row * hv, &mut rw.b, 0, hv)?;
+                e.gated_delta_recurrent_slots(
+                    &rw.q,
+                    &rw.k,
+                    &rw.v,
+                    &rw.g,
+                    &rw.b,
+                    &rw.slot,
+                    &mut vf.snap_state,
+                    &mut rw.attn,
+                    1,
+                    hv,
+                    kd,
+                )?;
+            }
+        } else {
+            let plane = |v| gdn_plane(v, li);
+            e.copy_region(plane(&vf.cap_q), off * kdim, &mut sc.d_dq, 0, n * kdim)?;
+            e.copy_region(plane(&vf.cap_k), off * kdim, &mut sc.d_dk, 0, n * kdim)?;
+            e.copy_region(plane(&vf.cap_v), off * vdim, &mut sc.d_dv, 0, n * vdim)?;
+            e.copy_region(plane(&vf.cap_g), off * hv, &mut sc.d_g, 0, n * hv)?;
+            e.copy_region(plane(&vf.cap_b), off * hv, &mut sc.d_beta, 0, n * hv)?;
+            e.gated_delta_recurrent_at(
+                &sc.d_dq,
+                &sc.d_dk,
+                &sc.d_dv,
+                &sc.d_g,
+                &sc.d_beta,
+                &mut vf.snap_state,
+                0,
+                &mut sc.d_dattn,
+                n,
+                hv,
+                kd,
+            )?;
+        }
+        let so = sink.state_off(0, ord);
+        e.copy_region(&vf.snap_state, 0, &mut *sink.pool, so, st)?;
+        let wo = sink.win_off(0, ord);
+        for j in 0..keep_old {
+            e.copy_region(
+                gdn_plane(&vf.sh_win, li),
+                slot * wl + (n + j) * qr,
+                &mut *sink.pool,
+                wo + j * qr,
+                qr,
+            )?;
+        }
+        e.copy_region(
+            gdn_plane(&vf.cap_qkv, li),
+            (off + n - take_new) * qr,
+            &mut *sink.pool,
+            wo + keep_old * qr,
+            take_new * qr,
+        )?;
+        ord += 1;
+    }
+    Ok(ord)
 }
 
 /// A verify walk's GDN rows through the decode tick's own recurrence entry,

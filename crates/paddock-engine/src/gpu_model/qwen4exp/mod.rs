@@ -3453,6 +3453,22 @@ pub(crate) fn hc_shape(c: &paddock_models::qwen4exp::Qwen4ExpConfig) -> crate::g
     }
 }
 
+/// The shape of every GDN layer of `c`, whose planes have the value heads
+/// tiled over the key heads or not ([`GdnW::tiled_heads`]).
+pub(crate) fn gdn_shape(
+    c: &paddock_models::qwen4exp::Qwen4ExpConfig,
+    tiled: bool,
+) -> crate::gpu::GdnShape {
+    crate::gpu::GdnShape {
+        hidden: c.hidden,
+        k_heads: c.gdn_k_heads,
+        v_heads: c.gdn_v_heads,
+        head_dim: c.gdn_k_dim,
+        taps: c.gdn_conv,
+        tiled,
+    }
+}
+
 /// GDN (gated DeltaNet) mixer - split planes, sigmoid output gate.
 pub struct GdnW {
     /// in_proj_qkv [10240, hidden] (rows: q 2048 | k 2048 | v 6144)

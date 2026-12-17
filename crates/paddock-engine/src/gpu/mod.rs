@@ -131,6 +131,8 @@ pub use sam3_video::{Sam3Resize, pil_ksize};
 mod sampling;
 mod stop_mask;
 pub use stop_mask::StopMaskLane;
+mod gdn_band;
+pub use gdn_band::{GDN_BAND_RUN, GdnBandRun, GdnShape, GdnWeights};
 mod moe_band;
 pub use moe_band::{BandExperts, MOE_BAND_ROWS, MoeBandRoom};
 mod muse_tower;
