@@ -98,10 +98,23 @@ pub(super) fn attn_pass(
     let attn_forked = fork_ok && twins && super::super::gdn_fork_enabled() && e.side_fork().is_ok();
     // until the join no plane may stage rows one at a time (`DenseStage::forked`)
     stage.forked = attn_forked;
+    // the launch over the narrow planes projected the indexer's rows too
+    let mut indexed = false;
     if attn_forked {
         if !fused_qkv {
-            w.k.matmul(e, &sc.d_bi, &mut sc.d_k, n, stage)?;
-            w.v.matmul(e, &sc.d_bi, &mut sc.d_v, n, stage)?;
+            // the three narrow planes in one launch, where a stream takes them
+            let three = &mut [
+                (&w.k, &mut sc.d_k),
+                (&w.v, &mut sc.d_v),
+                (&w.idx_qk, &mut sc.d_idx_qk),
+            ];
+            let planes = if idx.is_some() { 3 } else { 2 };
+            if DensePlane::matmul_together(e, &mut three[..planes], &sc.d_bi, n, stage)? {
+                indexed = idx.is_some();
+            } else {
+                w.k.matmul(e, &sc.d_bi, &mut sc.d_k, n, stage)?;
+                w.v.matmul(e, &sc.d_bi, &mut sc.d_v, n, stage)?;
+            }
         }
         // k_norm carries the +1 already (Gemma (1+w), folded at load)
         e.rmsnorm_batch(&sc.d_k, &w.k_norm.buf, &mut sc.d_kn, hd, c.eps, n * nkv)?;
@@ -270,7 +283,7 @@ pub(super) fn attn_pass(
     // fed-rows walk writes them too before it stops
     let cache = match idx {
         Some((cache, ring)) => {
-            qsa_index(e, c, w, sc, stage, cache, ring, tab, bps, n)?;
+            qsa_index(e, c, w, sc, stage, cache, ring, tab, bps, n, indexed)?;
             pm_lap(e, "attn-qsa-index");
             Some(cache)
         }

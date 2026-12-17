@@ -414,6 +414,8 @@ pub(super) fn hc_weights(
         // stored (1+w); the group-norm kernel adds the 1
         norm: f32_dt_m1(exec, map, &format!("{pfx}_norm.weight"), vec![hw])?,
         down,
+        down4: None,
+        chain4: None,
         lowrank: lr,
         inject_rows: 0,
         up: dense(exec, map, &format!("{pfx}_up.weight"), hw, lr)?,
@@ -642,6 +644,7 @@ pub(super) fn load_layer(
         router: super::load::dt(exec, router_v, vec![c.n_expert + 1, h])?,
         router16: None,
         router_b16,
+        router_b8: None,
         seats,
         sh_gate: dense(
             exec,

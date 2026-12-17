@@ -501,6 +501,11 @@ impl GpuExecutor {
         })
     }
 
+    /// Whether the pack carries [`Self::moe_topk_batch_s`].
+    pub fn has_moe_topk_batch_s(&self) -> bool {
+        self.kernels.moe_topk_batch_s.is_some()
+    }
+
     /// [`Self::q4x_add_gated_row`] reading the per-row gate at an ELEMENT
     /// offset inside `s` - the folded MoE router writes the shared expert's
     /// scalar gate as row `n_expert` of its own logits.

@@ -43,15 +43,15 @@ use paddock_models::qwen4exp::{Qwen4ExpBlock, Qwen4ExpConfig};
 use paddock_models::safetensors::ShardedSafetensors;
 
 use super::load::{
-    dense_head, experts_take_q8_seat, f8g_elected, hc_weights, load_layer, load_ple_projections,
-    load_ple_table,
+    dense_class_rounds, dense_class_served, dense_head, experts_take_q8_seat, f8g_elected,
+    hc_weights, load_layer, load_ple_projections, load_ple_table,
 };
 use super::{DensePlane, DenseStage, Embed, ExpertSeats, HcW, KqSeat, MixerW, PleW, Qwen4ExpLayer};
 use attn::{ChainSee, attn_pass};
 use bi_q::{attn_gate_out, bi_matmul, bi_preq, gdn_norm_out, qg_split};
 use gdn_state::alloc_recur;
 pub(super) use gdn_state::st_words;
-use hc::{combine, dump_inj, hc_mix_pass, hs};
+use hc::{Combined, Left, NextMix, combine, dump_inj, final_mix_pass, hc_mix_pass, hs, tick_chain};
 use moe_kq::kq_moe_routed;
 use moe_layer::moe_pass;
 pub(super) use ple::ple_row_bytes;
@@ -415,6 +415,11 @@ struct Scratch {
     /// the walk under way keeps its hc state in `d_h16`
     h16: bool,
     d_xn: CudaSlice<f32>,
+    /// What the launches of a decode walk's mixes meet in ([`tick_chain`]);
+    /// `None` where no walk runs them so: in a class without images, off the
+    /// device's election, on the GGUF lanes, and under a dump, which reads a
+    /// plane between two of a mix's passes
+    hc_words: Option<crate::gpu::Nvf4HcWords>,
     d_m: CudaSlice<f32>,
     d_gate: CudaSlice<f32>,
     d_bi: CudaSlice<f32>,
@@ -634,8 +639,10 @@ impl Qwen4ExpGpu {
         }
         let cfg = Qwen4ExpConfig::read(dir)
             .map_err(|e| GpuModelError::Unsupported(format!("qwen4exp config: {e}")))?;
+        dense_class_served(exec, &cfg)?;
         let st = ShardedSafetensors::open_dir(dir)
             .map_err(|e| GpuModelError::Unsupported(format!("qwen4exp shards: {e}")))?;
+        dense_class_rounds(&st, &cfg)?;
 
         let h = cfg.hidden;
         let mut layers = Vec::with_capacity(cfg.n_layer);
@@ -2207,11 +2214,16 @@ impl Qwen4ExpGpu {
     }
 
     /// The dense weight class this model actually loaded - for benchmarks and
-    /// the PPL gate, so the class is never implicit in a number.
+    /// the PPL gate, so the class is never implicit in a number. Read off the
+    /// first layer's mixer, whose planes every class seats in its own form: a
+    /// folded mix's down is a bf16 byte concat in the classes that round too.
     pub fn dense_class(&self) -> &'static str {
         self.layers
             .first()
-            .map(|l| l.attn_hc.down.class())
+            .map(|l| match &l.mixer {
+                MixerW::Gdn(g) => g.qkv.class(),
+                MixerW::Attn(a) => a.q.class(),
+            })
             .unwrap_or("none")
     }
 
@@ -2451,7 +2463,7 @@ impl Qwen4ExpGpu {
                 .map(|p| p.walk_sink(e, pages, walk_ckpts, n_gdn))
         };
         let mut gdn_ord = 0usize;
-        let (h, hw, hc, lr, eps) = (c.hidden, c.hc_width(), c.hc_count, c.hc_lowrank, c.eps);
+        let (h, hw, hc, eps) = (c.hidden, c.hc_width(), c.hc_count, c.eps);
         // Fork eligibility. The two branches both call `DensePlane::matmul`,
         // and only the F8Row class stages activations through the shared
         // `DenseStage` - the bf16 class never touches it, so its branches
@@ -2599,14 +2611,10 @@ impl Qwen4ExpGpu {
         pm.lap(e, "embed");
         dump.put(e, usize::MAX, "h_embed", &sc.d_h, n * hw)?;
 
-        // Carries whether the previous combine already left this mix's
-        // normalized state in d_xn. False at entry: the first mix reads the
-        // freshly broadcast embedding, which no combine produced.
-        let mut pre_normed = false;
-        // ...and whether it also left the next hc down its mmq rows (slot 602)
-        let mut pre_preq = false;
-        // ...and, when it stored no state at all, the aux plane its 1/rms went to
-        let mut pre_rn: Option<(usize, bool)> = None;
+        // What the previous combine left the next mix: nothing at entry - the
+        // first mix reads the freshly broadcast embedding, which no combine
+        // produced.
+        let mut pre = Combined::default();
         // A verify walk's rows are few and each is its slot's next position, so
         // the decode attention (per-row position and slot, KV appended before
         // it reads) is exact for them. It is also the class a decode tick
@@ -2642,7 +2650,7 @@ impl Qwen4ExpGpu {
                 pm_lap(e, "ple");
                 pm.lap(e, "ple");
                 debug_assert!(
-                    !pre_normed,
+                    !pre.normed,
                     "a PLE layer must never be handed a pre-normed state"
                 );
                 if dump.on() {
@@ -2652,17 +2660,7 @@ impl Qwen4ExpGpu {
                 }
             }
 
-            let attn_inj = hc_mix_pass(
-                e,
-                c,
-                &layer.attn_hc,
-                sc,
-                stage,
-                n,
-                pre_normed,
-                pre_preq,
-                pre_rn,
-            )?;
+            let attn_inj = hc_mix_pass(e, c, &layer.attn_hc, sc, stage, n, pre)?;
             pm.lap(e, "hc_attn");
             dump.put(e, li, "hc_bi_attn", &sc.d_bi, n * h)?;
             dump.put(e, li, "hc_m_attn", &sc.d_m, n * c.hc_lowrank)?;
@@ -2671,6 +2669,7 @@ impl Qwen4ExpGpu {
                 dump.put(e, li, "attn_bi", &sc.d_bi, n * h)?;
                 dump_inj(e, &dump, li, "attn_inj", sc, attn_inj, n, hc)?;
             }
+            let next = NextMix::block(&layer.mlp_hc, 2 * li + 1);
             match c.blocks[li] {
                 Qwen4ExpBlock::Gdn => {
                     let MixerW::Gdn(w) = &layer.mixer else {
@@ -2763,25 +2762,12 @@ impl Qwen4ExpGpu {
             }
             dump.put(e, li, "mix_out", &sc.d_mix, n * h)?;
             // the mlp mix always reads this combine's own output
-            let (mlp_pre, mlp_preq, mlp_rn) = combine(
-                e,
-                sc,
-                attn_inj,
-                Some(&layer.mlp_hc.norm),
-                Some(&layer.mlp_hc.down),
-                Some((&layer.mlp_hc, 2 * li + 1)),
-                n,
-                hc,
-                h,
-                eps,
-                stage,
-            )?;
+            let mlp_pre = combine(e, sc, attn_inj, next, n, hc, h, eps, stage)?;
             pm_lap(e, "combine");
             pm.lap(e, "combine");
             dump.put(e, li, "h_mid", &sc.d_h, n * hw)?;
 
-            let mlp_inj =
-                hc_mix_pass(e, c, &layer.mlp_hc, sc, stage, n, mlp_pre, mlp_preq, mlp_rn)?;
+            let mlp_inj = hc_mix_pass(e, c, &layer.mlp_hc, sc, stage, n, mlp_pre)?;
             pm.lap(e, "hc_mlp");
             dump.put(e, li, "hc_bi_mlp", &sc.d_bi, n * h)?;
             if dump.on() {
@@ -2789,29 +2775,15 @@ impl Qwen4ExpGpu {
                 dump_inj(e, &dump, li, "mlp_inj", sc, mlp_inj, n, hc)?;
             }
             // Whoever reads the state next: the following layer's attention
-            // mix, or the final mixer. Not fusable when the next layer carries
-            // a PLE - that layer ADDS to the state before its mix reads it, so
-            // a norm taken here would be of the wrong thing. Hoisted above the
-            // MoE pass: when the combine below will FUSE the DSL gather (slot
-            // 561), moe_dslfork skips its own combine and leaves C_dn.
-            let next_norm = if li + 1 < c.n_layer {
-                if layers[li + 1].ple.is_some() {
-                    None
-                } else {
-                    Some(&layers[li + 1].attn_hc.norm)
-                }
-            } else {
-                Some(&final_mix.norm)
+            // mix, or the final mixer, which projects the normalized state on
+            // its own silu arm. Not fusable when the next layer carries a PLE -
+            // that layer ADDS to the state before its mix reads it, so a norm
+            // taken here would be of the wrong thing.
+            let next = match layers.get(li + 1) {
+                Some(l) if l.ple.is_some() => NextMix::default(),
+                Some(l) => NextMix::block(&l.attn_hc, 2 * (li + 1)),
+                None => NextMix::mixer(final_mix),
             };
-            // the plane that reads that state's mmq rows when the combine may
-            // emit them: the next layer's attention hc down, never the final
-            // mixer (it projects d_xn on its own silu arm)
-            let next_down = (li + 1 < c.n_layer && layers[li + 1].ple.is_none())
-                .then(|| &layers[li + 1].attn_hc.down);
-            // ...and that mix itself with its aux plane, exactly where the down is
-            let next_rn = next_down
-                .is_some()
-                .then(|| (&layers[li + 1].attn_hc, 2 * (li + 1)));
             // ORDER: (.., fork_ok, decode). These two were swapped once, which
             // pinned `decode` false for the whole batch band - the folded
             // router, the fused shared gate|up and the low-M dense arms all
@@ -2830,9 +2802,7 @@ impl Qwen4ExpGpu {
             pm_lap(e, "moe-tail");
             pm.lap(e, "moe");
             dump.put(e, li, "moe_out", &sc.d_mix, n * h)?;
-            (pre_normed, pre_preq, pre_rn) = combine(
-                e, sc, mlp_inj, next_norm, next_down, next_rn, n, hc, h, eps, stage,
-            )?;
+            pre = combine(e, sc, mlp_inj, next, n, hc, h, eps, stage)?;
             pm_lap(e, "combine");
             pm.lap(e, "combine");
             dump.put(e, li, "h_out", &sc.d_h, n * hw)?;
@@ -2844,53 +2814,7 @@ impl Qwen4ExpGpu {
         drop(sink);
 
         // ---- final mixer (no inject) -> lm_head on the last position -----
-        if !pre_normed {
-            // mirror at the store across the whole low-M band, not just n==1:
-            // the HC island reads xn as bf16, and an UNMIRRORED write here
-            // would leave mir_xn aimed at this same buffer with stale bytes.
-            e.q4x_group_norm_1p_hc(
-                hs(&sc.d_h, &sc.d_h16, sc.h16),
-                &final_mix.norm.buf,
-                &mut sc.d_xn,
-                None,
-                n,
-                hc,
-                h,
-                eps,
-            )?;
-        }
-        // same scale+silu epilogue fold as hc_mix_pass; `lr` rows, no inject
-        let fm_done = !stage.exact_band && !stage.inv && {
-            let done = final_mix.down.matmul_silu(
-                e,
-                &sc.d_xn,
-                &mut sc.d_m,
-                None,
-                n,
-                lr,
-                1.0 / hc as f32,
-            )?;
-            // record only when the silu path actually wrote the mirror
-            done
-        };
-        if !fm_done {
-            final_mix.down.matmul(e, &sc.d_xn, &mut sc.d_m, n, stage)?;
-            e.q4x_scale_silu(&mut sc.d_m, n * lr, 1.0 / hc as f32)?;
-        }
-        let upmix = n == 1
-            && !stage.inv
-            && !stage.exact_band
-            && super::fuse_upmix_on()
-            && match super::plane_bytes(&final_mix.up) {
-                Some(wp) => {
-                    e.bf16_gemv_up_hcmix(wp, &sc.d_m, &sc.d_xn, &mut sc.d_bi, None, h, hc)?
-                }
-                None => false,
-            };
-        if !upmix {
-            final_mix.up.matmul(e, &sc.d_m, &mut sc.d_gate, n, stage)?;
-            e.q4x_hc_mix(&sc.d_xn, &sc.d_gate, &mut sc.d_bi, None, n, hc, h)?;
-        }
+        final_mix_pass(e, c, final_mix, sc, stage, n, pre)?;
         pm.lap(e, "final_mix");
         if matches!(phase, Phase::DecodeBatch) {
             // every row is a live sequence's next-token distribution
@@ -3778,6 +3702,9 @@ fn dense_stage(
     // Qwen4's bf16-plane lanes under the exact verify (not Flash-Next)
     stage.exact_band = cfg.qwen4 && !kq_lanes && spec::verify_exact_on();
     stage.wide_decode = super::wide_decode_lane(cfg.qwen4);
+    if super::dense_class_from_env().images() {
+        stage.rooms = exec.stream_rooms()?;
+    }
     Ok(stage)
 }
 
@@ -3884,6 +3811,14 @@ impl Scratch {
             },
             h16: false,
             d_xn: e.alloc(t * hw)?,
+            hc_words: if kq_lanes
+                || !super::dense_class_from_env().images()
+                || paddock_models::dev_var_os!("PADDOCK_Q38FN_DUMP").is_some()
+            {
+                None
+            } else {
+                e.nvf4_hc_chain_words(super::hc_shape(c))?
+            },
             // + hc: the folded inject rows land in this plane's tail at batch 1
             d_m: e.alloc(t * c.hc_lowrank + c.hc_count)?,
             d_gate: e.alloc(t * hw)?,
@@ -3911,7 +3846,8 @@ impl Scratch {
             d_attn: e.alloc(t * q_dim)?,
             d_sinks: e.alloc_no_sinks(c.n_heads)?,
             // + 1 row: the folded shared-expert gate
-            d_logits: e.alloc(t * (c.n_expert + 1))?,
+            // (a row's stride: the stream's whole tiles of 16)
+            d_logits: e.alloc(t * (c.n_expert + 1).next_multiple_of(16))?,
             // slot 596's norms take 2 floats a (token, head), slot 604's
             // pre-pass 4 ({exp(g), beta, q norm, k norm})
             d_dnrn: e.alloc(t * c.gdn_v_heads * 4)?,

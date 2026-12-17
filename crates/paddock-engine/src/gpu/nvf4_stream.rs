@@ -17,6 +17,16 @@ pub struct StreamRooms {
     turns: [u32; 2],
 }
 
+impl StreamRooms {
+    /// Those of a walk that streams no plane: a launch refuses them.
+    pub fn none(e: &GpuExecutor) -> Result<Self, GpuError> {
+        Ok(StreamRooms {
+            rooms: e.alloc_u8(1)?,
+            turns: [0; 2],
+        })
+    }
+}
+
 /// A plane of [`GpuExecutor::nvf4_gemm_stream`]: its first `rows` rows, and
 /// where `[batch, rows]` of them land.
 pub struct StreamPlane<'a> {
