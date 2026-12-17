@@ -119,6 +119,7 @@
 #include "src/moe/q8_xm.cuh"   // expert-major twins of the token-batched Q8_0 routed pair (1050-1051): per-pair math verbatim, each expert read once a block (the row-exact verify); needs moe/q8 + decode's PD_MOE_PAD
 #include "src/moe/q8_pm.cuh"   // the sorted Q8_0 pair at prefill widths on the dense mmq_pipe tile (1053-1054): 128-row expert blocks gathered from the mmq-layout activations, the pipe's 32x64 warp tiles; needs gemm/mmq + moe/q8 + decode's PD_MOE_PAD
 #include "src/moe/f8g.cuh"   // routed experts of a 128x128 block-scaled FP8 checkpoint, W8A8 with per-token 128-wide groups (1056-1058): one e4m3 mma.sync tile at every width (decode / verify / prefill bit-identical per token); needs gemm/mmq (pd_cpa16p) + decode's PD_MOE_PAD
+#include "src/attn/qsa_group.cuh"  // a prompt walk's sparse attention by groups of eight positions, the rows' norm, rotary positions and gate in it (1239-1240; needs attn/qsa_pair, nvf4_hc_chain's PdStream, nvf4_sorted's pd_nv4m_ms_sms, f8g's e4m3 pack)
 #include "src/attn/qsa_append.cuh" // what a decode walk's rows leave in an attention layer's caches and what their indexer asks with, in one launch off the projections (1224; needs attn/qsa's rounding)
 #include "src/attn/qsa_row.cuh"    // a decode walk's sparse attention, a row and a kv head a task, from the q | gate rows to the out projection's (1225-1226; needs decode_spec's tensor-core helpers, f16_dense's copies and lanes)
 #include "src/norm/add_rmsnorm.cuh"     // fused residual add + RMSNorm rows (pd_add_rmsnorm_batch; moved from moe/q8.cuh)

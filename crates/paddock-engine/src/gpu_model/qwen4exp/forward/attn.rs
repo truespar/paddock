@@ -145,44 +145,7 @@ pub(super) fn attn_pass(
                 bi_matmul(e, &w.v, &sc.d_bi, None, &mut sc.d_v, n, stage)?;
             }
         }
-        // k_norm carries the +1 already (Gemma (1+w), folded at load)
-        e.rmsnorm_batch(&sc.d_k, &w.k_norm.buf, &mut sc.d_kn, hd, c.eps, n * nkv)?;
-        e.imrope(
-            &mut sc.d_kn,
-            &sc.d_mrope,
-            n,
-            nkv,
-            hd,
-            c.rotary_dim,
-            yarn,
-            MROPE_SECTIONS,
-        )?;
-        kv_append(
-            e,
-            &sc.d_kn,
-            kc,
-            &sc.d_pos,
-            &sc.d_slots,
-            tab,
-            bps,
-            nkv,
-            hd,
-            n,
-            kv4,
-        )?;
-        kv_append(
-            e,
-            &sc.d_v,
-            vc,
-            &sc.d_pos,
-            &sc.d_slots,
-            tab,
-            bps,
-            nkv,
-            hd,
-            n,
-            kv4,
-        )?;
+        kv_rows(e, c, w, sc, (kc, vc), (tab, bps), n, kv4)?;
         e.side_end()?;
         if !kv_only {
             if !fused_qkv {
@@ -253,12 +216,9 @@ pub(super) fn attn_pass(
         // the cost decides whether the lever is a fused-QKV plane (concat_q8 +
         // one wide GEMM) or a fused post-pass (the slot-309 shape).
         pm_lap(e, "attn-proj");
-        // q_norm/k_norm carry the +1 already (Gemma (1+w), folded at load)
         if !kv_only {
+            // q_norm carries the +1 already (Gemma (1+w), folded at load)
             e.rmsnorm_batch(&sc.d_q, &w.q_norm.buf, &mut sc.d_qn, hd, c.eps, n * nh)?;
-        }
-        e.rmsnorm_batch(&sc.d_k, &w.k_norm.buf, &mut sc.d_kn, hd, c.eps, n * nkv)?;
-        if !kv_only {
             e.imrope(
                 &mut sc.d_qn,
                 &sc.d_mrope,
@@ -270,42 +230,7 @@ pub(super) fn attn_pass(
                 MROPE_SECTIONS,
             )?;
         }
-        e.imrope(
-            &mut sc.d_kn,
-            &sc.d_mrope,
-            n,
-            nkv,
-            hd,
-            c.rotary_dim,
-            yarn,
-            MROPE_SECTIONS,
-        )?;
-        kv_append(
-            e,
-            &sc.d_kn,
-            kc,
-            &sc.d_pos,
-            &sc.d_slots,
-            tab,
-            bps,
-            nkv,
-            hd,
-            n,
-            kv4,
-        )?;
-        kv_append(
-            e,
-            &sc.d_v,
-            vc,
-            &sc.d_pos,
-            &sc.d_slots,
-            tab,
-            bps,
-            nkv,
-            hd,
-            n,
-            kv4,
-        )?;
+        kv_rows(e, c, w, sc, (kc, vc), (tab, bps), n, kv4)?;
     }
     pm_lap(e, "attn-qkv");
     // the indexer's compressed keys are cache as much as K / V are, so a
@@ -453,6 +378,50 @@ fn dense_takes_below(e: &GpuExecutor, hd: usize) -> bool {
         && e.pack_version() >= [0, 25, 0]
         && super::super::attn_pf16_enabled()
         && e.has_attn_prefill_f16_paged()
+}
+
+/// The walk's K, normed and turned, and V behind the rows before them in the
+/// pool's pages (`kv4`: as NVFP4 head rows).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn kv_rows(
+    e: &GpuExecutor,
+    c: &Qwen4ExpConfig,
+    w: &super::super::AttnW,
+    sc: &mut Scratch,
+    (kc, vc): (&mut CudaSlice<u8>, &mut CudaSlice<u8>),
+    (tab, bps): (&CudaSlice<u32>, usize),
+    n: usize,
+    kv4: bool,
+) -> Result<(), GpuModelError> {
+    let (nkv, hd) = (c.n_kv_heads, c.head_dim);
+    // k_norm carries the +1 already (Gemma (1+w), folded at load)
+    e.rmsnorm_batch(&sc.d_k, &w.k_norm.buf, &mut sc.d_kn, hd, c.eps, n * nkv)?;
+    e.imrope(
+        &mut sc.d_kn,
+        &sc.d_mrope,
+        n,
+        nkv,
+        hd,
+        c.rotary_dim,
+        yarn_params(c),
+        MROPE_SECTIONS,
+    )?;
+    for (rows, pool) in [(&sc.d_kn, kc), (&sc.d_v, vc)] {
+        kv_append(
+            e,
+            rows,
+            pool,
+            &sc.d_pos,
+            &sc.d_slots,
+            tab,
+            bps,
+            nkv,
+            hd,
+            n,
+            kv4,
+        )?;
+    }
+    Ok(())
 }
 
 /// A batch-invariant prompt walk that attends through QSA: a row takes QSA

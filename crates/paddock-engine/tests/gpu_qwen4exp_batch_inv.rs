@@ -8,9 +8,13 @@
 //! unified-memory box also `QWEN38FN_MOE_DEVICE=1`. The prefix cache is off:
 //! this gate is about the rows beside a prompt, not about where it resumes.
 //!
-//! The KV class is the exact f16 one unless `PADDOCK_KV_CACHE_DTYPE` names
-//! another (`fp8`, `nvfp4`): each has its own attention kernels past the QSA
-//! line, so each is its own run.
+//! The pools: the class `PADDOCK_KV_CACHE_DTYPE` names (`fp8`, `nvfp4`) -
+//! each has its own attention kernels past the QSA line, so each is its own
+//! run. Without it: on GB10 the FP8 class a server keeps, the one a prompt
+//! walk's attention by groups (`attn_walk.rs`) reads there; elsewhere the
+//! exact f16 pools. `INV_KV8=1` or `INV_KV8=0` picks either anywhere. A
+//! process reads the class once, so a run covers one; on GB10 run the gate
+//! both ways.
 
 // Test code: a failed assumption stops the test where it happened.
 #![allow(clippy::unwrap_used)]
@@ -86,8 +90,20 @@ fn load(
     (tok, m)
 }
 
-fn kv_class() {
-    if std::env::var_os("PADDOCK_KV_CACHE_DTYPE").is_none() {
+/// The pools the gate walks over (the module note): the class
+/// `PADDOCK_KV_CACHE_DTYPE` names, else the class the engine serves at on
+/// GB10, where a prompt's attention by groups (`attn_walk.rs`) reads those
+/// alone, else the exact f16 pools; `INV_KV8` picks.
+fn pools(exec: &paddock_engine::gpu::GpuExecutor) {
+    if std::env::var_os("PADDOCK_KV_CACHE_DTYPE").is_some() {
+        return;
+    }
+    let served = match std::env::var("INV_KV8").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => exec.compute_capability() == (12, 1),
+    };
+    if !served {
         common::qwen4exp_exact_kv();
     }
 }
@@ -117,7 +133,7 @@ fn packed_prompts_walk_as_they_walk_alone() {
     if std::env::var_os("QWEN38FN_MOE_DEVICE").is_none() {
         unsafe { std::env::set_var("PADDOCK_MOE_HOST", "1") };
     }
-    kv_class();
+    pools(&exec);
     unsafe { std::env::set_var("PADDOCK_NO_PREFIX_CACHE", "1") };
     // every finishing prompt that fits walks in one walk (no first-token
     // scheduling), so the widths below are the walks' own
@@ -224,7 +240,7 @@ fn split_and_resumed_prompts_walk_as_one() {
     if std::env::var_os("QWEN38FN_MOE_DEVICE").is_none() {
         unsafe { std::env::set_var("PADDOCK_MOE_HOST", "1") };
     }
-    kv_class();
+    pools(&exec);
     unsafe { std::env::remove_var("PADDOCK_Q4X_WALK_PACK") };
     // the cold references, cache off: each prompt in one walk
     unsafe { std::env::set_var("PADDOCK_NO_PREFIX_CACHE", "1") };

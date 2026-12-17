@@ -2718,6 +2718,44 @@ impl DensePlane {
         e.f16_gemm_h(w16, x16, y16, (*in_dim, *out_dim), batch)
     }
 
+    /// [`Self::lands_f16`] for [`Self::land_f32`].
+    pub(crate) fn lands_f32(&self, e: &GpuExecutor) -> bool {
+        self.lands_f16(e) && e.kernels().is_ok_and(|k| k.f16_gemm_inv.is_some())
+    }
+
+    /// The f16 twin over f16 rows, landing f32 rows: the narrower planes,
+    /// whose readers take those.
+    #[track_caller]
+    pub(crate) fn land_f32(
+        &self,
+        e: &GpuExecutor,
+        x16: &CudaSlice<half::f16>,
+        y: &mut CudaSlice<f32>,
+        batch: usize,
+    ) -> Result<(), GpuError> {
+        if let DensePlane::Dual {
+            w16,
+            in_dim,
+            out_dim,
+            ..
+        } = self
+        {
+            dense_site(
+                std::panic::Location::caller(),
+                *in_dim,
+                *out_dim,
+                batch,
+                "f16_gemm_inv",
+            );
+            if e.f16_gemm_inv(w16, 0, x16, y, *in_dim, *out_dim, batch, 0.0)? {
+                return Ok(());
+            }
+        }
+        Err(GpuError::Unsupported(
+            "land_f32: a plane without its f16 twin".into(),
+        ))
+    }
+
     /// The plane's raw device bytes, when it is resident in the checkpoint's
     /// own class. `None` for the lossy classes, which hold a re-encoding -
     /// so a byte-identity oracle cannot silently pass on one.

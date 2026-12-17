@@ -568,6 +568,8 @@ struct Scratch {
     /// What the experts of a walk over halves work in (moe_walk.rs); `None` as
     /// `hc_room` is, and where the pack does not take them
     moe_walk: Option<crate::gpu::MoeWalkRoom>,
+    /// ...and what its attention layers do (attn_walk.rs)
+    attn_walk: Option<crate::gpu::QsaWalk>,
     /// the W4A4 pair's intermediate: SwiGLU output requantized to nvf4,
     /// sorted-position indexed, which is nvf4_moe_down_bs's direct B input
     d_nfq: CudaSlice<u8>,
@@ -2561,6 +2563,8 @@ impl Qwen4ExpGpu {
             walk_lead,
             walk_mid,
             walk_qsa,
+            qsa_ready,
+            qsa_mode,
             walk_row0,
             walk_cuts,
             walk_ckpts,
@@ -2759,6 +2763,8 @@ impl Qwen4ExpGpu {
             && lead == 0
             && !verify.as_ref().is_some_and(|v| v.active)
             && !dump.on();
+        let sparse = *qsa_ready && *qsa_mode != QsaMode::Dense;
+        let by_groups = attn_walk::stage(e, sc, stage, sparse, prompts)?;
 
         // A prompt walk that ends inside its prompts has no row whose logits
         // somebody reads: it skips the final mixer and the head, on every
@@ -2879,12 +2885,13 @@ impl Qwen4ExpGpu {
             }
             // the state's own rows on this rank
             let m = hc::state_rows(e, sc, n);
-            // a prompt walk's GDN layers run over halves (gdn_walk.rs) - not
-            // one whose mix a turn already ran (`hc::turn` leaves no halves)
+            // a prompt walk's GDN and attention layers run over halves
+            // (gdn_walk.rs, attn_walk.rs) - not one whose mix a turn already
+            // ran (`hc::turn` leaves no halves)
             let over_halves = ahead.is_none()
                 && match &layer.mixer {
                     MixerW::Gdn(w) => gdn_walk::takes(w, sc, stage),
-                    MixerW::Attn(_) => false,
+                    MixerW::Attn(w) => by_groups && attn_walk::takes(e, w),
                 };
             let reads = if over_halves {
                 BiReads::HALVES
@@ -2999,31 +3006,48 @@ impl Qwen4ExpGpu {
                         ));
                     };
                     let idx = idx_cache[li].as_mut().zip(idx_ring[li].as_mut());
-                    // NVFP4 pools are the indexer's layers' (see `KV4`)
-                    let kv4 = KV4() && idx.is_some();
-                    attn_pass(
-                        e,
-                        c,
-                        w,
-                        sc,
-                        stage,
-                        kv_k[li].as_mut().expect("kv k"),
-                        kv_v[li].as_mut().expect("kv v"),
-                        idx,
-                        *walk_qsa,
-                        kv4,
-                        *max_tokens,
-                        &pages.d_tab,
-                        pages.bps,
-                        n,
-                        attn_phase,
-                        seq_runs,
-                        lead,
-                        row0,
-                        mix_fork_ok || prompt_fork,
-                        false,
-                        None,
-                    )?;
+                    let kc = kv_k[li].as_mut().expect("kv k");
+                    let vc = kv_v[li].as_mut().expect("kv v");
+                    if over_halves {
+                        attn_walk::run(
+                            e,
+                            c,
+                            w,
+                            sc,
+                            stage,
+                            (kc, vc),
+                            idx.expect("the indexer's caches"),
+                            *max_tokens,
+                            (&pages.d_tab, pages.bps),
+                            n,
+                        )?;
+                    } else {
+                        // NVFP4 pools are the indexer's layers' (see `KV4`)
+                        let kv4 = KV4() && idx.is_some();
+                        attn_pass(
+                            e,
+                            c,
+                            w,
+                            sc,
+                            stage,
+                            kc,
+                            vc,
+                            idx,
+                            *walk_qsa,
+                            kv4,
+                            *max_tokens,
+                            &pages.d_tab,
+                            pages.bps,
+                            n,
+                            attn_phase,
+                            seq_runs,
+                            lead,
+                            row0,
+                            mix_fork_ok || prompt_fork,
+                            false,
+                            None,
+                        )?;
+                    }
                     pm_lap(e, "attn");
                     pm.lap(e, "attn");
                 }
@@ -3618,6 +3642,10 @@ impl Scratch {
         } else {
             None
         };
+        let attn_walk = match &hc_room {
+            Some(_) => attn_walk::room(e, c, t, slots)?,
+            None => None,
+        };
         let halves = match &hc_room {
             Some(_) => Some(Halves::new(e, c, t)?),
             None => None,
@@ -3772,6 +3800,7 @@ impl Scratch {
             d_xs4: e.alloc_u8(if nvf4_lane { t * c.hidden / 16 } else { 1 })?,
             xq4_ready: false,
             moe_walk,
+            attn_walk,
             d_nfq: e.alloc_u8(if nvf4_lane {
                 moe_nvf4::sorted_rows(t * c.n_active, c.n_expert) * (c.moe_ff / 2)
             } else {
@@ -3898,6 +3927,7 @@ impl Scratch {
 // vectors), and `decode_step_batch` is gated by
 // `batched_slots_match_single_slot_runs`. So this is a seam, not a rewrite.
 mod attn;
+mod attn_walk;
 mod bi_q;
 mod chunked;
 mod gdn_band;
