@@ -220,6 +220,21 @@ pub trait Generator: Send {
         false
     }
 
+    /// A decode lane beside the prompt span (Qwen4: qwen4exp/forward/lane.rs): the
+    /// service launches a span with `unified_span_launch`, keeps running its
+    /// ordinary decode path - host-sampled rows and speculative rounds
+    /// included - while the span walks, and calls `unified_span_finish` once
+    /// `unified_span_done` says so. Until then the backend serves the tick,
+    /// the round, prompt admission and slot release beside the span and
+    /// refuses `prefill_abort` for the span's slots; any other forward call -
+    /// or a round wider than the lane holds - finishes the span first, its
+    /// prompts held for the next finish. A span whose walk ends while the
+    /// backend waits for a round may make way for the next one there
+    /// (`unified_span_live`).
+    fn supports_span_lane(&self) -> bool {
+        false
+    }
+
     /// `decode_pipe_begin` over an ARBITRARY slot set: row i drives
     /// `slots[i]` (the overlap scheduler's churn-phase decode set - never
     /// contiguous). Same contract otherwise.
@@ -238,7 +253,10 @@ pub trait Generator: Send {
     /// Launch a prefill-only unified span without waiting for it (overlap
     /// scheduler); returns false (launching nothing) when the chunk queue is
     /// empty. `unified_span_finish` must run before any other forward call
-    /// except decode-pipe ticks, which are the point of the split.
+    /// except decode-pipe ticks, which are the point of the split. That rule
+    /// is the overlap scheduler's: beside a decode lane
+    /// ([`Self::supports_span_lane`]) the backend serves what that method
+    /// lists while the span walks, and takes no `_fin_plans`.
     fn unified_span_launch(
         &mut self,
         _budget: usize,
@@ -253,6 +271,14 @@ pub trait Generator: Send {
     /// no span is in flight.
     fn unified_span_done(&self) -> bool {
         true
+    }
+
+    /// Beside a decode lane (`supports_span_lane`): a span is in flight. Asked
+    /// after `unified_span_finish`, which returns the prompts of a span that
+    /// is done: the backend may have launched the next one itself, for as many
+    /// rows, while it waited for a round beside the first.
+    fn unified_span_live(&self) -> bool {
+        false
     }
 
     /// Complete the in-flight span (drain, finisher ids, chunk-queue

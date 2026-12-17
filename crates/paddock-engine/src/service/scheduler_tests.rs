@@ -154,9 +154,65 @@ fn failing_stuck_chunks_drops_them_in_the_backend_too() {
     }
 }
 
-/// Reads a row of every queued prompt in a mixed tick and answers each decode
-/// row with its own token; a picture prompt goes to an encoder that holds it
-/// for four steps. Its first plain tick fails, and the held request comes in
+/// A failed round had landed a span and launched the next, which holds the
+/// slots it walks.
+struct Turned {
+    spans: Vec<Vec<usize>>,
+    dropped: Vec<usize>,
+}
+impl Generator for Turned {
+    fn reset(&mut self) {}
+    fn vocab(&self) -> usize {
+        2
+    }
+    fn forward(&mut self, _: u32) -> Result<Vec<f32>, GenError> {
+        panic!("nothing decodes")
+    }
+    fn prefill_abort(&mut self, slot: usize) -> bool {
+        self.dropped.push(slot);
+        !self.unified_span_live()
+    }
+    fn supports_span_lane(&self) -> bool {
+        true
+    }
+    fn unified_span_live(&self) -> bool {
+        !self.spans.is_empty()
+    }
+    fn unified_span_finish(&mut self) -> Result<Vec<(usize, FinishSample, usize)>, GenError> {
+        let fins = self.spans.remove(0).into_iter();
+        Ok(fins
+            .map(|k| (k, FinishSample::Logits(vec![0., 1.]), 2))
+            .collect())
+    }
+}
+
+#[test]
+fn a_failed_tick_ends_the_span_it_launched_too() {
+    let mut g = Turned {
+        spans: vec![vec![0], vec![2]],
+        dropped: Vec::new(),
+    };
+    let mut chunking: std::collections::HashSet<usize> = [0, 1, 2].into();
+    let mut mm_encoding = std::collections::HashSet::new();
+    let mut mix_deferred: Vec<DeferredFinish> = Vec::new();
+    let e = GenError::Backend("the round".into());
+    fail_all(
+        &mut g,
+        &mut [],
+        &mut chunking,
+        &mut mm_encoding,
+        &mut mix_deferred,
+        &e,
+    );
+    // no span holds the prompt that neither finished
+    assert!(g.spans.is_empty() && chunking.is_empty());
+    assert_eq!(g.dropped, [1]);
+}
+
+/// Reads a row of every queued prompt in a mixed tick, or with `lane` in a
+/// span that is over after one tick beside it, and answers each decode row
+/// with its own token; a picture prompt goes to an encoder that holds it for
+/// four steps. Its first plain tick fails, and the held request comes in
 /// then.
 #[derive(Default)]
 struct Failing {
@@ -174,6 +230,16 @@ struct Failing {
     /// the tick fails for want of pool pages, not for good
     pool_short: bool,
     held: Option<(std::sync::mpsc::Sender<GenRequest>, GenRequest)>,
+    lane: bool,
+    /// the client that hangs up during the first tick beside a span, which goes
+    /// on for one more
+    hangs_up: Option<tokio::sync::mpsc::UnboundedReceiver<TokenEvent>>,
+    /// the first span finds no pool pages
+    span_short: bool,
+    /// the spans launched
+    spans: usize,
+    /// a span in flight, and whether it is over
+    span: Option<bool>,
 }
 
 /// Logits with `t` alone in them.
@@ -204,6 +270,7 @@ impl Generator for Failing {
         panic!("one stream at a time")
     }
     fn forward_batch(&mut self, tokens: &[u32], _: &[u32]) -> Result<Vec<f32>, GenError> {
+        self.span = self.span.map(|_| self.hangs_up.take().is_none());
         if let Some((tx, req)) = self.held.take() {
             tx.send(req).unwrap();
             return Err(if self.pool_short {
@@ -259,7 +326,10 @@ impl Generator for Failing {
     }
     fn prefill_abort(&mut self, slot: usize) -> bool {
         let n = self.queue.len();
-        self.queue.retain(|q| q.0 != slot);
+        // (a span in flight holds its slots)
+        if self.span.is_none() {
+            self.queue.retain(|q| q.0 != slot);
+        }
         let encoding = self.encoder.is_some_and(|e| e.0 == slot) && !self.encoder_keeps;
         if encoding {
             self.encoder = None;
@@ -276,6 +346,36 @@ impl Generator for Failing {
             decodes.iter().flat_map(|d| only(d.1)).collect(),
             fins.collect(),
         ))
+    }
+    fn supports_span_lane(&self) -> bool {
+        self.lane
+    }
+    fn unified_span_launch(
+        &mut self,
+        _: usize,
+        _: &[(usize, RowSample)],
+    ) -> Result<bool, GenError> {
+        if std::mem::take(&mut self.span_short) {
+            return Err(GenError::PoolExhausted);
+        }
+        self.span = (!self.queue.is_empty()).then_some(false);
+        self.spans += usize::from(self.span.is_some());
+        Ok(self.span.is_some())
+    }
+    fn unified_span_done(&self) -> bool {
+        self.span != Some(false)
+    }
+    fn unified_span_live(&self) -> bool {
+        self.span.is_some()
+    }
+    fn unified_span_finish(&mut self) -> Result<Vec<(usize, FinishSample, usize)>, GenError> {
+        if self.span.take().is_none() {
+            return Ok(Vec::new());
+        }
+        let fins = self.read().into_iter();
+        Ok(fins
+            .map(|(k, p, n)| (k, FinishSample::Logits(only(p[0])), n))
+            .collect())
     }
 }
 
@@ -546,6 +646,73 @@ fn a_failed_tick_leaves_no_holder_of_a_prompt() {
     assert!(slots.iter().all(Option::is_none));
     assert!(chunking.is_empty() && mix_deferred.is_empty());
     assert!(receivers.iter_mut().all(|rx| heard(rx) == (vec![], true)));
+}
+
+#[test]
+fn a_failed_tick_takes_the_span_beside_it_along() {
+    let lane = Failing {
+        lane: true,
+        ..Failing::default()
+    };
+    fail_a_tick(lane, false);
+}
+
+/// A reply of eight tokens beside a prompt of four rows, of which the mixed
+/// tick that reads the reply's own prompt reads the first: the others are for
+/// spans beside the reply's ticks. The reply hears all its tokens. What the
+/// prompt's client heard; none where it is `gone`, hung up beside the first span.
+fn read_in_spans(g: &mut Failing, gone: bool) -> Option<(Vec<u32>, bool)> {
+    g.lane = true;
+    let (send, requests) = std::sync::mpsc::channel();
+    let (decoding, mut rx_decoding) = request(vec![2], 8, false);
+    let (reading, rx_reading) = request(vec![1; 4], 2, false);
+    send.send(decoding).unwrap();
+    send.send(reading).unwrap();
+    drop(send);
+    let mut stays = Some(rx_reading);
+    if gone {
+        g.hangs_up = stays.take();
+    }
+    run_batched(
+        g,
+        &requests,
+        2,
+        4,
+        &Arc::new(EngineMetrics::default()),
+        &ShutdownCtl::new(),
+        None,
+    );
+    assert_eq!(heard(&mut rx_decoding), (vec![2; 8], false));
+    assert!(g.queue.is_empty());
+    stays.as_mut().map(heard)
+}
+
+#[test]
+fn spans_read_a_prompt_beside_the_ticks() {
+    let mut g = Failing::default();
+    assert_eq!(read_in_spans(&mut g, false), Some((vec![1; 2], false)));
+    assert_eq!(g.spans, 3, "a row each");
+}
+
+/// A span in flight holds its slots, so the prompt is dropped when it is over.
+#[test]
+fn a_prompt_whose_client_hangs_up_gets_no_other_span() {
+    let mut g = Failing::default();
+    assert_eq!(read_in_spans(&mut g, true), None);
+    assert_eq!(g.spans, 1);
+}
+
+/// A span that finds no pool pages takes them from the reply, which is read
+/// again and goes on; the prompt loses nothing.
+#[test]
+fn a_span_short_of_pool_pages_takes_the_replys() {
+    let mut g = Failing {
+        span_short: true,
+        ..Failing::default()
+    };
+    assert_eq!(read_in_spans(&mut g, false), Some((vec![1; 2], false)));
+    let again = g.begun.iter().filter(|p| p[0] == 2).count();
+    assert_eq!(again, 2, "{:?}", g.begun);
 }
 
 /// Decodes token 1 forever and logs what the scheduler asked of it; on the

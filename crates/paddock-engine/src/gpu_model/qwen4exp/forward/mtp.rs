@@ -57,7 +57,7 @@ use crate::gpu::GpuError;
 /// must fit the 9-row PLE ring for the rollback in spec.rs to be exact.
 pub(crate) const MTP_MAX_DRAFT: usize = 7;
 /// Trunk rows a slot can hold before the head has consumed them.
-const STASH_CAP: usize = 16;
+pub(super) const STASH_CAP: usize = 16;
 /// Stash depth at which dense-tick rows are fed to the head.
 const FLUSH_AT: usize = 8;
 /// Widest head pass while seeding a prompt (sizes the sorted-MoE scratch).
@@ -1346,7 +1346,12 @@ impl Qwen4ExpGpu {
         // (pendings index, slot, head row p0 (= end), tokens)
         let mut items: Vec<(usize, usize, usize, Vec<u32>)> = Vec::new();
         let mut rows = 0usize;
-        let cap = self.mtp.as_ref().map_or(0, |m| m.seed_chunk);
+        // what this lane's planes hold: beside a span the decode lane's, not
+        // the ones that the head was attached over
+        let cap = self
+            .mtp
+            .as_ref()
+            .map_or(0, |m| m.seed_chunk.min(self.walk_rows));
         for (i, &(slot, pending)) in pendings.iter().enumerate() {
             let pos = self.pos[slot];
             if !self.mtp_warm(slot, pos) || self.max_tokens.saturating_sub(pos + 1) == 0 {

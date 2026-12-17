@@ -234,6 +234,14 @@ pub fn gpu_arc() -> Option<std::sync::Arc<GpuExecutor>> {
     gpu().map(std::sync::Arc::new)
 }
 
+/// Report a part of a gate the load in hand does not take, by a property of
+/// the load the gate has checked (a GGUF's experts, say, where an arm is
+/// elected over NVFP4 ones). The load is the one asked for, so nothing is
+/// missing: a skip with a notice, under strict mode too.
+pub fn not_for_this_load(what: &str) {
+    notice(&format!("SKIP: {what} - not for this load"));
+}
+
 /// `PADDOCK_HEAVY_TESTS` - the deliberate opt-in for gates that upload a whole
 /// model. Skipping one is a CHOICE, not a missing input, so it stays a skip
 /// even under strict mode. It just says so now, where a bare `return` did not.

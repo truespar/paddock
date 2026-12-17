@@ -191,6 +191,11 @@ pub(crate) fn host_f32(
 }
 
 impl VisionModel {
+    /// The stream that its passes are queued on.
+    pub(crate) fn stream(&self) -> &Arc<cudarc::driver::CudaStream> {
+        &self.exec.stream
+    }
+
     /// The tower from its mmproj GGUF.
     pub fn load(exec: Arc<GpuExecutor>, map: &MappedGguf) -> Result<Self, GpuModelError> {
         Self::load_from(exec, &Src::Gguf(map), TowerMeta::from_gguf(map))
