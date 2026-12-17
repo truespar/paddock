@@ -7,7 +7,7 @@
 //! and the env overlay.
 
 use std::net::{IpAddr, Ipv4Addr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
@@ -243,6 +243,22 @@ pub struct Config {
     /// Native Bonsai Metal also accepts its fixed "f32" checkpoint precision,
     /// and Qwen4 "nvfp4" - the KV format it was trained against.
     pub kv_cache_dtype: String,
+    /// Format in which decode steps read the dense weights of a Qwen4-family
+    /// checkpoint folder (`--dense-dtype`): the projections of the attention
+    /// and the linear attention, the hyper-connection mixes, the shared
+    /// expert and the output head. "auto": as the checkpoint has them. "b8":
+    /// an 8-bit integer a weight over a power of two a block of 32, the
+    /// router's too in decode ticks of up to 32 streams; for Qwen 4 35B-A3B's
+    /// shapes (Flash-Next's are refused). "nvfp4": 4-bit e2m1 over an e4m3
+    /// scale a block of 16, but for the attention's keys and values and the
+    /// router, which stay as they are; measured on Qwen 4 35B-A3B alone.
+    ///
+    /// Both are there for a decode step's speed, on GB10 (DGX Spark) only, and
+    /// are lossy: the weights are rounded at load, which takes longer for it,
+    /// and prompts are read with the rounded numbers too, in 16 bits.
+    /// Neither saves memory: the codes stand beside the same numbers in 16
+    /// bits. Refused where nothing would be rounded.
+    pub dense_dtype: String,
     /// Serve the model under this id instead of the file-derived one
     /// (`--served-model-name`, the vLLM flag).
     pub served_model_name: Option<String>,
@@ -421,6 +437,7 @@ impl Default for Config {
             repeat_last_n: 64,
             seed: None,
             kv_cache_dtype: "auto".to_owned(),
+            dense_dtype: "auto".to_owned(),
             served_model_name: None,
             no_spec: false,
             spec: None,
@@ -529,6 +546,38 @@ impl Config {
                 mib * 1024
             )),
             _ => Ok(()),
+        }
+    }
+
+    /// The dense class `dense_dtype` asks the engine for as it loads `model`,
+    /// None for the weights as they are.
+    ///
+    /// Refused where nothing would be rounded: an endpoint must not be
+    /// believed to serve a class it does not. A GGUF's weights are in the
+    /// quant its name says, no other family's loader has such a class, and
+    /// Metal has no such loader. What the GPU itself does not serve (either
+    /// class off GB10), and a folder whose dense weights are 8-bit already,
+    /// the engine refuses as it loads.
+    pub fn dense_class(&self, model: &Path) -> Result<Option<&str>, String> {
+        use paddock_models::qwen4exp::Qwen4ExpConfig;
+        match self.dense_dtype.as_str() {
+            "auto" => Ok(None),
+            class @ ("b8" | "nvfp4") if self.device != "cuda" => Err(format!(
+                "dense_dtype = {class:?} rounds dense weights as CUDA loads them, and the device \
+                 is {:?}; leave it at auto",
+                self.device
+            )),
+            class @ ("b8" | "nvfp4") => match Qwen4ExpConfig::read(model) {
+                Ok(_) => Ok(Some(class)),
+                Err(e) => Err(format!(
+                    "dense_dtype = {class:?} rounds the dense weights of a Qwen4-family \
+                     checkpoint folder, and {} does not read as one ({e}); leave it at auto",
+                    model.display()
+                )),
+            },
+            other => Err(format!(
+                "dense_dtype = {other:?}: expected auto, b8 or nvfp4"
+            )),
         }
     }
 
@@ -678,6 +727,9 @@ impl Config {
         if let Some(v) = env_str("PADDOCK_KV_CACHE_DTYPE") {
             self.kv_cache_dtype = v;
         }
+        if let Some(v) = env_str("PADDOCK_DENSE_DTYPE") {
+            self.dense_dtype = v;
+        }
         if let Some(v) = env_str("PADDOCK_SERVED_MODEL_NAME") {
             self.served_model_name = Some(v);
         }
@@ -791,6 +843,7 @@ pub const ENV_SURFACE: &[&str] = &[
     "PADDOCK_ALIASES",
     "PADDOCK_API_KEY",
     "PADDOCK_CONCURRENCY_LIMIT",
+    "PADDOCK_DENSE_DTYPE",
     "PADDOCK_DEVICE",
     "PADDOCK_FORCE_PARAMS",
     "PADDOCK_FP8_NATIVE",
@@ -939,6 +992,82 @@ mod tests {
         let c: Config = toml::from_str("graph_scratch_mib = 512").expect("parse");
         assert_eq!(c.graph_scratch_mib, Some(512));
     }
+
+    #[test]
+    fn a_dense_class_is_refused_where_nothing_would_be_rounded() {
+        let class = |text: &str, model: &str| {
+            let c: Config = toml::from_str(text).expect("parse");
+            c.dense_class(Path::new(model))
+                .map(|c| c.map(str::to_owned))
+        };
+        // left alone, any model loads as it is
+        assert_eq!(class("", "tiny.gguf"), Ok(None));
+        assert_eq!(class("dense_dtype = 'auto'", "tiny.gguf"), Ok(None));
+        let e = class("dense_dtype = 'b8'", "tiny.gguf").unwrap_err();
+        assert!(e.contains("tiny.gguf does not read as one"), "{e}");
+        // Metal has no such loader, whatever the model
+        let e = class("device = 'metal'\ndense_dtype = 'nvfp4'", "tiny.gguf").unwrap_err();
+        assert!(e.contains("the device is \"metal\""), "{e}");
+        let e = class("dense_dtype = 'int8'", "tiny.gguf").unwrap_err();
+        assert!(e.contains("expected auto, b8 or nvfp4"), "{e}");
+        // a Qwen4 checkpoint folder on CUDA takes it: whether this GPU can
+        // serve the class the engine says as it loads
+        let dir = std::env::temp_dir().join(format!("paddock-dense-dtype-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a folder");
+        std::fs::write(dir.join("config.json"), QWEN4_CONFIG).expect("config.json");
+        std::fs::write(
+            dir.join("generation_config.json"),
+            r#"{"eos_token_id": [248046, 248044]}"#,
+        )
+        .expect("generation_config.json");
+        let took = class("dense_dtype = 'b8'", dir.to_str().expect("a UTF-8 path"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(took, Ok(Some("b8".to_owned())));
+    }
+
+    /// Qwen4's config over four layers: what the runner reads of a folder.
+    const QWEN4_CONFIG: &str = r#"{
+      "model_type": "qwen4_moe",
+      "text_config": {
+        "num_hidden_layers": 4,
+        "layer_types": ["linear_attention", "linear_attention", "linear_attention",
+                        "full_attention"],
+        "rope_parameters": {"rope_theta": 10000000.0, "partial_rotary_factor": 0.25},
+        "head_dim": 256,
+        "output_gate_type": "sigmoid",
+        "ple_layer_ids": [2],
+        "mtp_num_hidden_layers": 1,
+        "bos_token_id": 248044,
+        "hidden_size": 2048,
+        "vocab_size": 248320,
+        "max_position_embeddings": 262144,
+        "rms_norm_eps": 0.000001,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "indexer_n_heads": 16,
+        "indexer_kv_heads": 1,
+        "indexer_head_dim": 128,
+        "indexer_budget": 2048,
+        "indexer_compress_ratio": 4,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+        "num_experts": 256,
+        "num_experts_per_tok": 8,
+        "moe_intermediate_size": 512,
+        "shared_expert_intermediate_size": 512,
+        "hc_count": 4,
+        "hc_lowrank": 256,
+        "ple_embed_dim": 2048,
+        "ple_conv_kernel_size": 4,
+        "ngram_size": 3,
+        "heads_per_ngram": 8,
+        "ngram_vocab_size_base": 1000000,
+        "split_ngram_parts": 2
+      }
+    }"#;
 
     #[test]
     fn unknown_keys_are_rejected_not_ignored() {

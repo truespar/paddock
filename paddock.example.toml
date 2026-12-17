@@ -85,6 +85,26 @@
 # pooled, others f16), "f16" (exact), or "fp8_e4m3" (lossy, halves KV bytes).
 # kv_cache_dtype = "auto"
 
+# How decode steps read the dense weights (the attention and linear-attention
+# projections, the mixes, the shared expert, the output head) of a Qwen4-family
+# checkpoint FOLDER, whose publishers ship them in bf16 beside 4-bit experts:
+#
+#   "auto"   as the checkpoint has them.
+#   "b8"     in 8 bits: half the bytes, which is what a decode step's time goes
+#            to where memory is slow. For Qwen 4 35B-A3B's shapes.
+#   "nvfp4"  in 4 bits, a quarter of the bytes and lossier. The attention's keys
+#            and values and the router stay as they are.
+#
+# Both are for GB10 (DGX Spark) only. They are there for speed, not for memory:
+# the weights are rounded as the model loads, which takes longer for it, and
+# stay in memory in 16 bits as well, where prompts are read with the rounded
+# numbers too.
+# The key is refused where nothing would be rounded: a GGUF (served in the
+# quant it was made in), another family, a folder whose dense weights are 8-bit
+# already, Metal, or a GPU without the format's kernels.
+# Env: PADDOCK_DENSE_DTYPE   CLI: --dense-dtype
+# dense_dtype = "auto"
+
 # Serve the model under this id in /v1/models (vLLM's --served-model-name).
 # served_model_name = "my-model"
 

@@ -145,6 +145,7 @@ fn changed_restart_fields(before: &toml::Value, after: &toml::Value) -> Vec<Stri
                 "model" | "catalog" => "Model",
                 "kv_offload" => "KV offloading",
                 "kv_cache_dtype" => "KV format",
+                "dense_dtype" => "Dense weight format",
                 "vram_budget" => "Memory budget",
                 "spec" | "no_spec" | "mtp" => "Speculation",
                 "mmproj" | "vision" => "Vision",

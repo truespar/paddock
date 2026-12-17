@@ -61,6 +61,14 @@ impl GpuExecutor {
             .map_or(0, |f| (unsafe { f() }) as usize)
     }
 
+    /// Whether the pack has [`Self::nvf4_gemm_stream`].
+    pub fn has_gemm_stream(&self) -> bool {
+        let k = &self.kernels;
+        k.nvf4_gemm_stream.is_some()
+            && k.nvf4_gemm_stream_takes.is_some()
+            && k.nvf4_gemm_stream_room.is_some()
+    }
+
     /// Whether `p` is read by [`Self::nvf4_gemm_stream`]: a property of the
     /// plane, at every row count.
     pub fn nvf4_gemm_stream_takes(&self, p: PlaneWords<'_>) -> bool {

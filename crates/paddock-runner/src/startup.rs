@@ -241,6 +241,11 @@ pub struct Cli {
     /// KV cache dtype: auto | f16 | fp8_e4m3; f32 only for native Bonsai Metal
     #[arg(long = "kv-cache-dtype", value_name = "DTYPE")]
     pub kv_cache_dtype: Option<String>,
+    /// Dense weights of a Qwen4-family checkpoint folder as decode steps read
+    /// them: auto (as they are) | b8 (8 bits) | nvfp4 (4 bits). Both are faster
+    /// and lossy, on GB10 only, and save no memory
+    #[arg(long = "dense-dtype", value_name = "DTYPE")]
+    pub dense_dtype: Option<String>,
     /// Serve the model under this id in /v1/models (vLLM flag)
     #[arg(long = "served-model-name", value_name = "NAME")]
     pub served_model_name: Option<String>,
@@ -578,6 +583,9 @@ pub fn resolve(cli: &Cli) -> Result<(Config, Banner), ConfigError> {
     }
     if let Some(v) = &cli.kv_cache_dtype {
         cfg.kv_cache_dtype = v.clone();
+    }
+    if let Some(v) = &cli.dense_dtype {
+        cfg.dense_dtype = v.clone();
     }
     if let Some(v) = &cli.served_model_name {
         cfg.served_model_name = Some(v.clone());
@@ -1168,6 +1176,22 @@ mod tests {
         let (cfg, _) = resolve(&cli).expect("resolve");
         assert_eq!(cfg.audio, Some(false));
         assert_eq!(cfg.audio_mmproj, None);
+    }
+
+    /// The dense weights' format: the file's, and over it the command line's.
+    #[test]
+    fn a_dense_format_on_the_command_line_wins_over_the_file() {
+        let file = std::env::temp_dir().join(format!("paddock-dense-{}.toml", std::process::id()));
+        std::fs::write(&file, "model = 'x.gguf'\ndense_dtype = 'b8'\n").expect("a config file");
+        let at = file.to_str().expect("a UTF-8 path");
+        let took = |more: &[&str]| {
+            let args = ["paddock-runner", "--config", at];
+            resolve(&Cli::parse_from(args.iter().chain(more))).map(|(cfg, _)| cfg.dense_dtype)
+        };
+        let (alone, over) = (took(&[]), took(&["--dense-dtype", "nvfp4"]));
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(alone.expect("resolve"), "b8");
+        assert_eq!(over.expect("resolve"), "nvfp4");
     }
 
     #[test]

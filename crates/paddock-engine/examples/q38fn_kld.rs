@@ -43,9 +43,10 @@
 //!   [KLD_LABEL=name] [PADDOCK_PACK=...]
 //!
 //! Each pass runs the classes its load elects. `PADDOCK_Q38FN_DENSE=<class>`
-//! (bf16, f16, dual, b8, nvfp4 ...) picks the dense planes'. A pass's lines
-//! are labelled `dense-<class>`, or `KLD_LABEL` for a pass that moves
-//! something else (the output head, the experts).
+//! (bf16, f16, dual, b8, nvfp4 ...; the runner's `dense_dtype` sets it) picks
+//! the dense planes'. A pass's lines are labelled `dense-<class>`, or
+//! `KLD_LABEL` for a pass that moves something else (the output head, the
+//! experts).
 //!
 //! What this harness does not reach: a tick of several rows and a verify
 //! walk, which run kernels of their own and write most of a served stream
