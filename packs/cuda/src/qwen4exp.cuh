@@ -25,6 +25,14 @@
 __device__ __forceinline__ float pd_q4x_sig(float x) {
     return 1.0f / (1.0f + expf(-x));
 }
+// Within 3e-7 of it, by the instructions that approximate 2^x and 1 / x: for
+// the passes of a prompt walk that round what they weigh to fewer bits.
+__device__ __forceinline__ float pd_q4x_sig_approx(float x) {
+    float e, r;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(x * -1.4426950408889634f));
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(1.0f + e));
+    return r;
+}
 
 // The hyper-connection state's storage, HT: f32, or f16 on a prompt walk -
 // the state's bytes are most of what the hc passes move (each sublayer reads

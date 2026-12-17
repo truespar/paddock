@@ -1681,6 +1681,43 @@ impl GpuExecutor {
         Ok(Some(dst))
     }
 
+    /// [`Self::bf16_hcmix_permute`] for an up plane's f16 twin: slot 530
+    /// moves 16-bit lanes and never reads them as numbers, so the twin takes
+    /// the same row order through the same kernel. `in_dim` is the plane's
+    /// K (the low rank); its rows are `hidden * hc`.
+    pub fn f16_hcmix_permute(
+        &self,
+        w16: &CudaSlice<half::f16>,
+        in_dim: usize,
+        hidden: usize,
+        hc: usize,
+    ) -> Result<Option<CudaSlice<half::f16>>, GpuError> {
+        let Some(f) = self.kernels.bf16_hcmix_permute else {
+            return Ok(None);
+        };
+        if hc != 4 || !hidden.is_multiple_of(8) || w16.len() != hidden * hc * in_dim {
+            return Ok(None);
+        }
+        let mut dst = self.alloc_f16(w16.len())?;
+        {
+            let (sp, _g1) = w16.device_ptr(&self.stream);
+            let (dp, _g2) = dst.device_ptr_mut(&self.stream);
+            // SAFETY: ABI contract (slot 530); dst is the same size as src
+            check(unsafe {
+                f(
+                    sp as *const _,
+                    dp as *mut _,
+                    hidden as u32,
+                    hc as u32,
+                    in_dim as u32,
+                    self.stream_ptr(),
+                )
+            })?;
+        }
+        self.synchronize()?;
+        Ok(Some(dst))
+    }
+
     /// Up-GEMM with the hyper-connection mix tail fused in (slot 531).
     /// `Ok(false)` means "not taken, do it yourself".
     #[allow(clippy::too_many_arguments)]

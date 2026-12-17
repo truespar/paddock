@@ -444,6 +444,10 @@ struct Scratch {
     /// this rank's rows of `d_mix` or `d_bi` meanwhile (a stub on one card)
     d_part: CudaSlice<f32>,
     d_xn: CudaSlice<f32>,
+    /// What a prompt walk's mixes work in where each runs in one launch over
+    /// the f16 state ([`walk_chain`]); `None` off the device's election and on
+    /// the GGUF lanes
+    hc_room: Option<crate::gpu::F16HcRoom>,
     /// What the launches of a decode walk's mixes meet in ([`tick_chain`]);
     /// `None` where no walk runs them so: in a class without images, off the
     /// device's election, on the GGUF lanes, and under a dump, which reads a
@@ -3538,6 +3542,13 @@ impl Scratch {
                     .map_or(1, |l| t.div_ceil(l.at.ranks).next_multiple_of(128) * h),
             )?,
             d_xn: e.alloc(t * hw)?,
+            // a tensor-parallel rank keeps the passes: the chain's planes are
+            // whole, and the rank's mixes meet its peers' through the wire
+            hc_room: if kq_lanes || e.tp().is_some() {
+                None
+            } else {
+                e.f16_hc_room(t, super::hc_shape(c))?
+            },
             hc_words: if kq_lanes
                 || !super::dense_class_from_env().images()
                 || paddock_models::dev_var_os!("PADDOCK_Q38FN_DUMP").is_some()

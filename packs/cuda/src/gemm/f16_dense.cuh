@@ -155,8 +155,13 @@ __device__ __forceinline__ void pd_f16_cpa16(void* smem, const void* gmem, bool 
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(sm),
                  "l"(gmem), "r"(ok ? 16u : 0u));
 }
-// Such a copy's word about its line: out of the L2 before the others, as what
-// nobody reads any more.
+// How a line leaves the L2: behind the others (what a launch reads again and
+// again), or first (what nobody reads any more).
+__device__ __forceinline__ uint64_t pd_l2_keep() {
+    uint64_t p;
+    asm("createpolicy.fractional.L2::evict_last.b64 %0, 1.0;" : "=l"(p));
+    return p;
+}
 __device__ __forceinline__ uint64_t pd_l2_drop() {
     uint64_t p;
     asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));

@@ -416,6 +416,7 @@ pub(super) fn hc_weights(
         down,
         down4: None,
         chain4: None,
+        chain16: None,
         lowrank: lr,
         inject_rows: 0,
         up: dense(exec, map, &format!("{pfx}_up.weight"), hw, lr)?,

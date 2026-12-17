@@ -56,6 +56,8 @@ mod fp8_tiled;
 mod fused_gemv;
 mod graph;
 mod hadamard;
+mod hc_chain;
+pub use hc_chain::{F16HcMix, F16HcRoom, HcChain, MixedRows};
 mod head_pick;
 mod hyv4draft;
 mod hyv4flash;

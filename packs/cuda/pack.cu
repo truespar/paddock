@@ -106,6 +106,7 @@
 #include "src/moe/nvf4_w16.cuh"    // W4A16 expert pair on tensor cores over the tiled plane, batch-invariant (needs nvf4_st's layout, decode.cuh's PD_MOE_PAD)
 #include "src/moe/nvf4_w16r.cuh"   // the same pair over row-major planes, SwiGLU gate|up (needs nvf4_w16's tile + mma helpers)
 #include "src/gemm/nvf4_pf.cuh"    // W4A16 prefill tile: NVFP4 row planes x bf16 rows, dense + MoE (needs decode.cuh's PD_MOE_PAD; helpers its own)
+#include "src/gemm/f16_hc_chain.cuh"  // a prompt walk's hyper-connection chain in one launch, its rows a pipeline through the L2 (1230-1231; needs qwen4exp, f16_dense, e2m1)
 #include "src/gemm/b8.cuh"            // B8: a dense plane in eight bits a weight, exact in bf16 and f16; read by the two below
 #include "src/gemm/nvf4_hc_chain.cuh"  // a decode walk's hyper-connection mix in one launch, a warp of each block bringing the NVFP4 or B8 planes' words for the others (1212-1214; needs qwen4exp's sigmoid, f16_dense's product)
 #include "src/gemm/nvf4_stream.cuh"  // the dense NVFP4 and B8 planes of a decode walk at the rate the memory brings them, 1 to 64 rows a launch (1215-1217; needs nvf4_hc_chain's PdStream)

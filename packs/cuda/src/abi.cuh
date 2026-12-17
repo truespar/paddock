@@ -5429,6 +5429,25 @@ struct KernelTableV1 {
     // one association at every row count: the unsplit tiles only, as slot 1091; -2 declines
     int (*f16_gemm_inv)(const void*, const void*, void*, float, unsigned int, unsigned int,
                         unsigned int, void*);
+    // 1230 f16_hc_chain: (h16, out, out16, inj, norm_w, down, up, nscale, part, m16, inj_out, bi,
+    // bi16, q4, qs, gs, ctl, eps, rows, hc, hidden, lr, stream) - what stands between two blocks
+    // of a prompt walk, over its f16 hyper-connection state in one launch: the combine, the norm,
+    // the down and the inject logits, the up + mix, each group of 128 rows through them while its
+    // state is in the L2 (gemm/f16_hc_chain.cuh). down: [lr + hc][hc * hidden] f16, the low-rank
+    // rows and the inject's, each column times the norm's 1 + w; up: slot 530's row order, f16.
+    // The state and the 1/rms are slot 1067's bit for bit; with `out` null the state stands as it
+    // is and inj is not read. The mixed rows land in each of bi
+    // (f32), bi16 (f16) and q4 / qs (NVFP4, slot 971's bytes against gs or with gs 0
+    // pd_quantize_nvf4's) that is not null. A row's bits depend neither on the rows beside it nor
+    // on their number. part: scratch, ctl: zero between launches, slot 1231 has their sizes. -1
+    // where it has none for the shape, a plane it needs is null or a pointer is off 16 bytes
+    int (*f16_hc_chain)(void*, const void*, uint32_t, const void*, const void*, const void*,
+                        const void*, void*, void*, void*, void*, void*, void*, void*, void*,
+                        float, void*, float, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+    // 1231 f16_hc_chain_size: (what, rows, hc, hidden, lr) - what slot 1230 wants: 0 the 32-bit
+    // words of ctl for walks of up to `rows` rows, 1 the floats of part. 0 where the device does
+    // not elect it or the shape is not its own (hc 4, lr 256, hidden a multiple of 512)
+    uint32_t (*f16_hc_chain_size)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
 };
 
 } // extern "C"
