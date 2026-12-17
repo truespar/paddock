@@ -11008,6 +11008,12 @@ pub struct KernelTableV1 {
     /// it nor on their number. `room`: slot 1196's bytes, zero at
     /// first, one stream's. -1: declined, nothing touched.
     pub head_pick: Option<HeadPickFn>,
+    /// Slot 1198: `pd_f16_gemm_inv` - [`Self::f16_gemm`]'s arguments in ONE
+    /// association at every row count, as slot 1091 is the bf16 tile's: the
+    /// unsplit tiles only (no K-split, no GEMV band), so a row's bits do not
+    /// depend on the rows beside it (a packed prompt walk's f16 planes).
+    /// -2 = declined (in_dim % 8, or the wmma path forced).
+    pub f16_gemm_inv: Option<F16GemmFn>,
 }
 
 /// See [`KernelTableV1::qkv_norm_rope_batch_q16i`] (slot 1122).
@@ -16241,7 +16247,7 @@ pub type AddRmsnormQ8XnFn = unsafe extern "C" fn(
 /// the copy to the smaller of declared and expected, so an old pack against a
 /// new engine (or the reverse) reads missing entries as None rather than a
 /// shifted slot.
-pub const KERNEL_TABLE_SLOTS: usize = 1183;
+pub const KERNEL_TABLE_SLOTS: usize = 1184;
 
 const _: () = assert!(
     core::mem::size_of::<KernelTableV1>() == 8 + KERNEL_TABLE_SLOTS * 8,

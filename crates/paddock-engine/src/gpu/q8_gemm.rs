@@ -455,6 +455,58 @@ impl GpuExecutor {
         })
     }
 
+    /// [`Self::f16_gemm`] in ONE association at every row count (slot 1198):
+    /// the unsplit tiles only, at one row as at thousands, so a row's bits do
+    /// not depend on the rows beside it. `first_row`: the product of the
+    /// plane's rows `[first_row, first_row + out_dim)`. `Ok(false)` where the
+    /// pack lacks the slot or declines the shape.
+    #[allow(clippy::too_many_arguments)]
+    pub fn f16_gemm_inv(
+        &self,
+        w16: &CudaSlice<f16>,
+        first_row: usize,
+        x16: &CudaSlice<f16>,
+        y: &mut CudaSlice<f32>,
+        in_dim: usize,
+        out_dim: usize,
+        batch: usize,
+        beta: f32,
+    ) -> Result<bool, GpuError> {
+        let Some(f) = self.kernels.f16_gemm_inv else {
+            return Ok(false);
+        };
+        if w16.len() < (first_row + out_dim) * in_dim
+            || x16.len() < batch * in_dim
+            || y.len() < batch * out_dim
+        {
+            return Err(GpuError::Unsupported(format!(
+                "f16_gemm_inv: {batch} rows of {in_dim} into {out_dim} (from row {first_row}) \
+                 against undersized planes"
+            )));
+        }
+        let (wp, _g1) = w16.device_ptr(&self.stream);
+        let wp = wp + (first_row * in_dim * std::mem::size_of::<f16>()) as u64;
+        let (xp, _g2) = x16.device_ptr(&self.stream);
+        let (yp, _g3) = y.device_ptr_mut(&self.stream);
+        // SAFETY: ABI contract (slot 1198); sizes checked above; -2 = declined
+        let rc = unsafe {
+            f(
+                wp as *const _,
+                xp as *const _,
+                yp as *mut _,
+                beta,
+                in_dim as u32,
+                out_dim as u32,
+                batch as u32,
+                self.stream_ptr(),
+            )
+        };
+        if rc == -2 {
+            return Ok(false);
+        }
+        check(rc).map(|()| true)
+    }
+
     /// `f16_gemm` over a ROW SEGMENT of the plane: rows `[first_row,
     /// first_row + out_dim)` of a `[*, in_dim]` f16 plane. The kernel takes a
     /// base pointer and a row count, so the segment is a pointer offset - the

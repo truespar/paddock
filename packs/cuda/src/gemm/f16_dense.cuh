@@ -2492,10 +2492,15 @@ static float* pd_f16ks_scr() {
 // function of K (512-element slabs, a multiple of every config's KT), capped
 // at 8 and then clamped to fit the plane. 0 = stay unsplit.
 // Kill: PADDOCK_NO_F16_KSPLIT.
+//
+// Held by slot 1198 around its launch, as pd_bf16ks_hold is by slot 1091: no
+// split, so a row's k walk is the unsplit tile's whatever the grid.
+static thread_local bool pd_f16ks_hold = false;
+
 static uint32_t pd_f16ks_nz(uint32_t blocks2d, uint32_t in_dim,
                             uint32_t out_m, uint32_t batch) {
     static const bool off = pd_env("PADDOCK_NO_F16_KSPLIT") != nullptr;
-    if (off) return 0u;
+    if (off || pd_f16ks_hold) return 0u;
     static int nsm = 0;
     if (nsm == 0) {
         int dev = 0;
@@ -3802,6 +3807,25 @@ PD_EXPORT int pd_f16_gemm(const void* w, const void* x, void* y, float beta,
     }
 #endif
     return pd_f16_gemm_mma_launch(W, X, Y, beta, in_dim, out_dim, batch, st);
+}
+
+// Slot 1198: pd_f16_gemm in ONE association at every row count, as slot 1091
+// is pd_bf16_gemm_mma: the unsplit mma tiles only (the K-split held, the GEMV
+// band and the tcgen05 arms passed over). Every unsplit tile, GB10's wide TMA
+// one (f16_wide.cuh) among them, walks k in ascending k16 chunks into the
+// element's own fragment, so which of them a width elects moves only
+// ownership: a row is the same bits alone or in a wide walk.
+// -2 = declined (in_dim % 8, or the wmma path forced).
+PD_EXPORT int pd_f16_gemm_inv(const void* w, const void* x, void* y, float beta,
+                              unsigned int in_dim, unsigned int out_dim,
+                              unsigned int batch, void* stream) {
+    if (out_dim == 0u || batch == 0u) return 0;
+    if (pd_f16_wmma_forced() || (in_dim & 7u) != 0u) return -2;
+    pd_f16ks_hold = true;
+    const int r = pd_f16_gemm_mma_launch((const __half*)w, (const __half*)x, (float*)y, beta,
+                                         in_dim, out_dim, batch, (cudaStream_t)stream);
+    pd_f16ks_hold = false;
+    return r;
 }
 
 // f16-landing entry: y is [batch][out_dim] halves, beta is 0 by construction.

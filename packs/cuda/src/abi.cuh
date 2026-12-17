@@ -5291,6 +5291,10 @@ struct KernelTableV1 {
     // slot 1196's bytes, zero at first, one stream's. -1: declined, nothing touched
     int (*head_pick)(const void*, const void*, const void*, float, uint32_t, const void*, uint32_t,
                      uint32_t, uint32_t, const uint8_t*, void*, void*, void*);
+    // 1198 f16_gemm_inv: f16_gemm's arguments (w, x, y, beta, in_dim, out_dim, batch, stream) in
+    // one association at every row count: the unsplit tiles only, as slot 1091; -2 declines
+    int (*f16_gemm_inv)(const void*, const void*, void*, float, unsigned int, unsigned int,
+                        unsigned int, void*);
 };
 
 } // extern "C"
