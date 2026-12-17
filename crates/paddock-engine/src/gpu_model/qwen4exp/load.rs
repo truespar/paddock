@@ -374,10 +374,11 @@ fn dual_plane(
     n: usize,
     k: usize,
 ) -> Result<DensePlane, GpuModelError> {
+    let w16 = exec
+        .f16_to_device(&bf16_to_f16_exact(raw, name)?)
+        .map_err(GpuModelError::from)?;
     Ok(DensePlane::Dual {
-        w16: exec
-            .f16_to_device(&bf16_to_f16_exact(raw, name)?)
-            .map_err(GpuModelError::from)?,
+        w16: Some(w16),
         w: QuantTensor {
             bytes: exec.to_device_u8(raw).map_err(GpuModelError::from)?,
             ty: GgmlType::Bf16,
@@ -494,10 +495,11 @@ fn image_plane(
     nv4: Option<crate::gpu::Nvf4Plane>,
     b8: Option<crate::gpu::B8Plane>,
 ) -> Result<DensePlane, GpuModelError> {
+    let w16 = exec
+        .f16_to_device(&bf16_to_f16_held(raw, name)?)
+        .map_err(GpuModelError::from)?;
     Ok(DensePlane::Dual {
-        w16: exec
-            .f16_to_device(&bf16_to_f16_held(raw, name)?)
-            .map_err(GpuModelError::from)?,
+        w16: Some(w16),
         w: QuantTensor {
             bytes: exec.to_device_u8(raw).map_err(GpuModelError::from)?,
             ty: GgmlType::Bf16,
@@ -897,7 +899,7 @@ pub(crate) fn hc_weights(
         let chain4 = hc_chain4(exec, c, images, Some((inject, &inj_name)), &norm)?;
         // the folded rows again for the prompt walks' one launch
         let chain16 = match &up {
-            DensePlane::Dual { w16, .. } if exec.f16_hc_chain_takes(hc_shape(c)) => {
+            DensePlane::Dual { w16: Some(w16), .. } if exec.f16_hc_chain_takes(hc_shape(c)) => {
                 let norm_w = f32_tensor(st, &format!("{pfx}.hc_norm.weight"), hw)?;
                 let mix = exec
                     .f16_hc_mix(&bf16_to_f32(&raw), w16, &norm_w, hc_shape(c))
@@ -1485,18 +1487,51 @@ pub fn load_mtp_st(
     })
 }
 
-/// A GDN layer's folded `ab` in f16 (`GdnW::ab_f16`), where its prompt walks
-/// run over halves: the pack's launch takes the layer's shape and its three
-/// other projections land f16 rows. A bf16 checkpoint's values are f16 values
-/// wherever f16 has their exponent; a layer (`name`) with one that is not
-/// keeps the walk by tokens, and says so.
-fn gdn_ab_f16(
+/// `planes` in s8, where the model's prompt walks read them so
+/// ([`super::walks_in_s8`]) and each has the f16 twin it is made of, whose
+/// place the s8 takes: what asks for the twin alone finds none from here on. A
+/// layer (`name`) one of whose planes has no twin walks over f32 rows, and says
+/// so.
+fn planes_in_s8<const N: usize>(
     exec: &GpuExecutor,
     c: &Qwen4ExpConfig,
     name: &str,
-    planes: [&DensePlane; 3],
+    planes: [&mut DensePlane; N],
+) -> Result<Option<[crate::gpu::S8Plane; N]>, GpuModelError> {
+    // (the draft head's layer has no prompt walks)
+    if name.starts_with("mtp.") || !super::walks_in_s8(exec, c) {
+        return Ok(None);
+    }
+    let all: Option<Vec<_>> = planes
+        .iter()
+        .map(|p| p.in_s8(exec))
+        .collect::<Result<_, _>>()?;
+    if all.is_none() {
+        tracing::warn!(
+            "qwen4exp: {name}: a dense plane has no f16 twin to make its s8 of: this layer's \
+             prompt walks run over f32 rows"
+        );
+        return Ok(None);
+    }
+    for p in planes {
+        p.drop_f16();
+    }
+    Ok(all.and_then(|v| v.try_into().ok()))
+}
+
+/// What the prompt walks over halves read of a GDN layer (`GdnW::walk`): where
+/// the pack's launch takes the layer's shape and its three wide projections land
+/// f16 rows. `ab` is its folded a||b, `norm` its norm's weight. A bf16
+/// checkpoint's values are f16 values wherever f16 has their exponent; a layer
+/// (`name`) with one that is not keeps the walk by tokens, and says so.
+fn gdn_walk_planes(
+    exec: &GpuExecutor,
+    c: &Qwen4ExpConfig,
+    name: &str,
+    planes: [&mut DensePlane; 3],
     ab: &[f32],
-) -> Result<Option<CudaSlice<half::f16>>, GpuModelError> {
+    norm: &[f32],
+) -> Result<Option<super::GdnWalkW>, GpuModelError> {
     let h16: Vec<half::f16> = ab.iter().map(|&v| half::f16::from_f32(v)).collect();
     let shaped = exec.gdn_walk_takes(super::gdn_shape(c, false))
         // (a walk over halves has its room beside the mixes' one launch)
@@ -1511,7 +1546,20 @@ fn gdn_ab_f16(
              walks keep the walk by tokens"
         );
     }
-    Ok(taken.then(|| exec.f16_to_device(&h16)).transpose()?)
+    if !taken {
+        return Ok(None);
+    }
+    let ab = exec.f16_to_device(&h16)?;
+    Ok(Some(match planes_in_s8(exec, c, name, planes)? {
+        Some([z, qkv, out]) => super::GdnWalkW::S8 {
+            z,
+            qkv,
+            ab: exec.f16_to_s8_plane(&ab, (2 * c.gdn_v_heads, c.hidden))?,
+            out,
+            top: super::gdn_norm_top(norm),
+        },
+        None => super::GdnWalkW::Halves { ab },
+    }))
 }
 
 /// What the prompt walks over halves read of a MoE layer beside its experts
@@ -1526,7 +1574,8 @@ fn moe_walk_planes(
     exec: &GpuExecutor,
     c: &Qwen4ExpConfig,
     name: &str,
-    (experts, [gate, up, sh_down]): (&super::ExpertSeats, [&DensePlane; 3]),
+    (experts, sh_down): (&super::ExpertSeats, &DensePlane),
+    [gate, up]: [&mut DensePlane; 2],
     router: &[f32],
 ) -> Result<Option<super::MoeWalkW>, GpuModelError> {
     /// the rows of one of the two in a turn
@@ -1548,16 +1597,6 @@ fn moe_walk_planes(
     {
         return Ok(None);
     }
-    // off the planes and not off the checkpoint: a dense class may round them
-    let halves = |p: &DensePlane| match p {
-        DensePlane::Dual { w16, .. } => exec.to_host_f16_len(w16, ff * h).map(Some),
-        _ => Ok(None),
-    };
-    let (Some(gate), Some(up)) = (halves(gate)?, halves(up)?) else {
-        return Ok(None);
-    };
-    let turns = gate.chunks(TURN * h).zip(up.chunks(TURN * h));
-    let gate_up: Vec<half::f16> = turns.flat_map(|(g, u)| [g, u].concat()).collect();
     let in_f16 = |v: &f32| half::f16::from_f32(*v);
     let router: Vec<half::f16> = router.iter().map(in_f16).collect();
     if !router.iter().all(|v| v.is_finite()) {
@@ -1567,8 +1606,23 @@ fn moe_walk_planes(
         );
         return Ok(None);
     }
-    Ok(Some(super::MoeWalkW {
-        router: exec.f16_to_device(&router)?,
+    let router = exec.f16_to_device(&router)?;
+    if let Some([gate, up]) = planes_in_s8(exec, c, name, [&mut *gate, &mut *up])? {
+        let router = exec.f16_to_s8_plane(&router, (c.n_expert + 1, h))?;
+        return Ok(Some(super::MoeWalkW::S8 { router, gate, up }));
+    }
+    // off the planes and not off the checkpoint: a dense class may round them
+    let halves = |p: &DensePlane| match p {
+        DensePlane::Dual { w16: Some(w), .. } => exec.to_host_f16_len(w, ff * h).map(Some),
+        _ => Ok(None),
+    };
+    let (Some(gate), Some(up)) = (halves(gate)?, halves(up)?) else {
+        return Ok(None);
+    };
+    let turns = gate.chunks(TURN * h).zip(up.chunks(TURN * h));
+    let gate_up: Vec<half::f16> = turns.flat_map(|(g, u)| [g, u].concat()).collect();
+    Ok(Some(super::MoeWalkW::Halves {
+        router,
         gate_up: crate::gpu::HalfTensor {
             buf: exec.f16_to_device(&gate_up)?,
             dims: vec![h, 2 * ff],
@@ -1605,22 +1659,24 @@ pub fn load_layer_named(
                 c.gdn_v_heads * h,
             )?);
             let ab16 = None;
-            let qkv = dense(
+            let mut qkv = dense(
                 exec,
                 st,
                 &format!("{g}.in_proj_qkv.weight"),
                 c.gdn_qkv_rows(),
                 h,
             )?;
-            let z = dense(
+            let mut z = dense(
                 exec,
                 st,
                 &format!("{g}.in_proj_z.weight"),
                 c.gdn_z_rows(),
                 h,
             )?;
-            let out = dense(exec, st, &format!("{g}.out_proj.weight"), h, c.gdn_z_rows())?;
-            let ab_f16 = gdn_ab_f16(exec, c, &g, [&qkv, &z, &out], &ab_v)?;
+            let mut out = dense(exec, st, &format!("{g}.out_proj.weight"), h, c.gdn_z_rows())?;
+            let norm_v = f32_tensor(st, &format!("{g}.norm.weight"), c.gdn_v_dim)?;
+            let planes = [&mut z, &mut qkv, &mut out];
+            let walk = gdn_walk_planes(exec, c, &g, planes, &ab_v, &norm_v)?;
             MixerW::Gdn(GdnW {
                 qkv,
                 z,
@@ -1642,7 +1698,7 @@ pub fn load_layer_named(
                 },
                 ab: dt(exec, ab_v, vec![2 * c.gdn_v_heads, h])?,
                 ab16,
-                ab_f16,
+                walk,
                 conv: conv_plane(
                     exec,
                     st,
@@ -1664,7 +1720,7 @@ pub fn load_layer_named(
                     vec![c.gdn_v_heads],
                 )?,
                 dt_bias: f32_dt(exec, st, &format!("{g}.dt_bias"), vec![c.gdn_v_heads])?,
-                norm: f32_dt(exec, st, &format!("{g}.norm.weight"), vec![c.gdn_v_dim])?,
+                norm: dt(exec, norm_v, vec![c.gdn_v_dim])?,
                 out,
                 tiled_heads: false,
             })
@@ -1672,10 +1728,27 @@ pub fn load_layer_named(
         Qwen4ExpBlock::Attention => {
             let a = format!("{p}.self_attn");
             let kv = c.n_kv_heads * c.head_dim;
+            let mut q = dense(exec, st, &format!("{a}.q_proj.weight"), c.attn_q_rows(), h)?;
+            let mut k = dense(exec, st, &format!("{a}.k_proj.weight"), kv, h)?;
+            let mut v = dense(exec, st, &format!("{a}.v_proj.weight"), kv, h)?;
+            let mut idx_qk = dense(
+                exec,
+                st,
+                &format!("{a}.indexer.index_qk_proj.weight"),
+                (c.idx_heads + c.idx_kv_heads) * c.idx_head_dim,
+                h,
+            )?;
+            let mut o = dense(exec, st, &format!("{a}.o_proj.weight"), h, c.attn_o_in())?;
+            let s8 = if super::forward::attends_by_groups(exec, c) {
+                let planes = [&mut q, &mut k, &mut v, &mut idx_qk, &mut o];
+                planes_in_s8(exec, c, &a, planes)?
+            } else {
+                None
+            };
             MixerW::Attn(AttnW {
-                q: dense(exec, st, &format!("{a}.q_proj.weight"), c.attn_q_rows(), h)?,
-                k: dense(exec, st, &format!("{a}.k_proj.weight"), kv, h)?,
-                v: dense(exec, st, &format!("{a}.v_proj.weight"), kv, h)?,
+                q,
+                k,
+                v,
                 // byte concat - refused on MXFP8, see `is_mxfp8`
                 qkv_f: if super::fuse_attn_qkv_on()
                     && bf16_concat_ok(exec, st, &format!("{a}.q_proj.weight"))
@@ -1693,16 +1766,10 @@ pub fn load_layer_named(
                 } else {
                     None
                 },
-                o: dense(exec, st, &format!("{a}.o_proj.weight"), h, c.attn_o_in())?,
+                o,
                 q_norm: f32_dt_1p(exec, st, &format!("{a}.q_norm.weight"), vec![c.head_dim])?,
                 k_norm: f32_dt_1p(exec, st, &format!("{a}.k_norm.weight"), vec![c.head_dim])?,
-                idx_qk: dense(
-                    exec,
-                    st,
-                    &format!("{a}.indexer.index_qk_proj.weight"),
-                    (c.idx_heads + c.idx_kv_heads) * c.idx_head_dim,
-                    h,
-                )?,
+                idx_qk,
                 idx_q_norm: f32_dt(
                     exec,
                     st,
@@ -1715,6 +1782,7 @@ pub fn load_layer_named(
                     &format!("{a}.indexer.k_layernorm.weight"),
                     vec![c.idx_head_dim],
                 )?,
+                s8: s8.map(|[q, k, v, idx_qk, o]| super::AttnS8W { q, k, v, idx_qk, o }),
             })
         }
     };
@@ -1821,10 +1889,10 @@ pub fn load_layer_named(
         let name = format!("{p}.mlp.shared_expert.{role}.weight");
         dense(exec, st, &name, c.shared_ff, h)
     };
-    let (sh_gate, sh_up) = (shared("gate_proj")?, shared("up_proj")?);
-    let planes = [&sh_gate, &sh_up, &sh_down];
+    let (mut sh_gate, mut sh_up) = (shared("gate_proj")?, shared("up_proj")?);
+    let planes = [&mut sh_gate, &mut sh_up];
     let router_name = format!("{p}.mlp.gate.weight");
-    let walk = moe_walk_planes(exec, c, &router_name, (&seats, planes), &router_v)?;
+    let walk = moe_walk_planes(exec, c, &router_name, (&seats, &sh_down), planes, &router_v)?;
     let moe = MoeW {
         // the shared expert's scalar gate rides as row n_expert
         router: dt(exec, router_v, vec![c.n_expert + 1, h])?,
@@ -1924,15 +1992,18 @@ pub fn load_ple_projections(
             }
         }
     };
+    let mut key = dense(exec, st, &format!("{p}.key_proj.weight"), hw, c.hidden)?;
+    let mut value = dense(
+        exec,
+        st,
+        &format!("{p}.value_proj.weight"),
+        c.hidden,
+        c.hidden,
+    )?;
     Ok(PleW {
-        key: dense(exec, st, &format!("{p}.key_proj.weight"), hw, c.hidden)?,
-        value: dense(
-            exec,
-            st,
-            &format!("{p}.value_proj.weight"),
-            c.hidden,
-            c.hidden,
-        )?,
+        s8: planes_in_s8(exec, c, &p, [&mut key, &mut value])?,
+        key,
+        value,
         conv: conv_plane(exec, st, &format!("{p}.conv1d.weight"), hw, c.ple_conv)?,
         norm_key: f32_dt(exec, st, &format!("{p}.norm_key.weight"), vec![hw])?,
         norm_query: f32_dt(exec, st, &format!("{p}.norm_query.weight"), vec![hw])?,

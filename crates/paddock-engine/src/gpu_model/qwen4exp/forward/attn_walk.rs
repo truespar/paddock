@@ -22,18 +22,25 @@ fn pinned_off() -> bool {
     *OFF.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_Q4X_NO_QSA_GROUP").is_some())
 }
 
+/// Whether prompt walks attend so on this device and over these pools. The
+/// loader asks it too: elsewhere nothing reads a layer's planes in s8
+/// ([`AttnW::s8`]).
+pub(in super::super) fn attends_by_groups(e: &GpuExecutor, c: &Qwen4ExpConfig) -> bool {
+    let q_dim = c.n_heads * c.head_dim;
+    // (its rows lie in the staging plane and where a GDN layer's gate does)
+    !(pinned_off() || KV4() || 2 * q_dim > c.hc_width() || q_dim > c.gdn_z_rows())
+        && e.q4x_qsa_walk_takes(&qsa_row::shape(c), KV())
+}
+
 /// What walks of up to `t` rows of `slots` sequences attend in; `None` where
-/// the pack does not take the layers' shape on this device, or the pools are
-/// not its.
+/// they do not attend so ([`attends_by_groups`]).
 pub(super) fn room(
     e: &GpuExecutor,
     c: &Qwen4ExpConfig,
     t: usize,
     slots: usize,
 ) -> Result<Option<QsaWalk>, GpuModelError> {
-    let q_dim = c.n_heads * c.head_dim;
-    // (its rows lie in the staging plane and where a GDN layer's gate does)
-    if pinned_off() || KV4() || 2 * q_dim > c.hc_width() || q_dim > c.gdn_z_rows() {
+    if !attends_by_groups(e, c) {
         return Ok(None);
     }
     Ok(e.q4x_qsa_walk_room((t, slots), &qsa_row::shape(c), KV())?)
@@ -58,14 +65,19 @@ pub(super) fn stage(
     Ok(true)
 }
 
-/// Whether the layer's planes run over halves.
-pub(super) fn takes(e: &GpuExecutor, w: &AttnW) -> bool {
+/// What the mix in front of the layer lands for it, where its planes run over
+/// halves or are read in s8; `None` where they do not.
+pub(super) fn reads(e: &GpuExecutor, w: &AttnW, sc: &Scratch) -> Option<BiReads> {
+    if w.s8.is_some() && sc.halves.as_ref()?.codes.is_some() {
+        return Some(BiReads::S8);
+    }
     let wide = [&w.q, &w.o].iter().all(|p| p.lands_f16(e));
-    wide && [&w.k, &w.v, &w.idx_qk].iter().all(|p| p.lands_f32(e))
+    let narrow = [&w.k, &w.v, &w.idx_qk].iter().all(|p| p.lands_f32(e));
+    (wide && narrow).then_some(BiReads::HALVES)
 }
 
 /// The layer over the walk's `n` rows, from the block input's halves to the
-/// block output's ([`Halves`]), where [`stage`] and [`takes`] say so.
+/// block output's ([`Halves`]), where [`stage`] and [`reads`] say so.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     e: &GpuExecutor,
@@ -80,12 +92,24 @@ pub(super) fn run(
     n: usize,
 ) -> Result<(), GpuModelError> {
     let declined = || GpuModelError::Unsupported("an attention layer without its halves".into());
-    let bi = &sc.halves.as_ref().ok_or_else(declined)?.bi;
-    w.k.land_f32(e, bi, &mut sc.d_k, n)?;
-    w.v.land_f32(e, bi, &mut sc.d_v, n)?;
-    w.idx_qk.land_f32(e, bi, &mut sc.d_idx_qk, n)?;
-    // (the staging plane, which none of the passes behind this one takes)
-    w.q.land_f16(e, bi, &mut stage.x16, n)?;
+    let halves = sc.halves.as_ref().ok_or_else(declined)?;
+    // (the queries in the staging plane, which none of the passes behind this
+    // one takes)
+    if let (Some(p), Some(codes)) = (&w.s8, &halves.codes) {
+        let narrow = [
+            S8Land::F32(&p.k, &mut sc.d_k),
+            S8Land::F32(&p.v, &mut sc.d_v),
+            S8Land::F32(&p.idx_qk, &mut sc.d_idx_qk),
+        ];
+        e.pf_tile(&codes.bi, narrow, n)?;
+        e.pf_tile(&codes.bi, [S8Land::F16(&p.q, &mut stage.x16)], n)?;
+    } else {
+        let bi = &halves.bi;
+        w.k.land_f32(e, bi, &mut sc.d_k, n)?;
+        w.v.land_f32(e, bi, &mut sc.d_v, n)?;
+        w.idx_qk.land_f32(e, bi, &mut sc.d_idx_qk, n)?;
+        w.q.land_f16(e, bi, &mut stage.x16, n)?;
+    }
     pm_lap(e, "attn-proj");
     kv_rows(e, c, w, sc, (kc, vc), (tab, bps), n, false)?;
     pm_lap(e, "attn-qkv");
@@ -99,7 +123,7 @@ pub(super) fn run(
     pm_lap(e, "attn-qsa-select");
     let Scratch {
         attn_walk: Some(walk),
-        halves: Some(Halves { out, zg, .. }),
+        halves: Some(Halves { out, zg, codes, .. }),
         d_pos,
         d_mrope,
         d_slots,
@@ -128,7 +152,12 @@ pub(super) fn run(
         1.0 / (c.head_dim as f32).sqrt(),
     )?;
     pm_lap(e, "attn-qsa");
-    w.o.land_f16(e, zg, out, n)?;
+    if let (Some(p), Some(codes)) = (&w.s8, codes) {
+        e.f16_to_s8_rows(zg, &mut codes.wide, n, c.attn_o_in(), None)?;
+        e.pf_tile(&codes.wide, [S8Land::F16(&p.o, out)], n)?;
+    } else {
+        w.o.land_f16(e, zg, out, n)?;
+    }
     pm_lap(e, "attn-out");
     sc.out_h16 = true;
     Ok(())

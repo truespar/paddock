@@ -104,17 +104,31 @@ fn commit_window(
     Ok(())
 }
 
+/// Whether prompt walks run the layer over halves ([`walk_halves`]). Not where
+/// the scratch has no planes of halves (they are made with the room of the
+/// mixes' one launch, where the device elects that: cc 12.1), a projection is
+/// there neither in s8 nor in f16, the embedding is wider than `hidden`, or the
+/// pack lacks the passes: one answer for a model's prompt walks, whatever their
+/// width (inv.rs).
+pub(super) fn over_halves(e: &GpuExecutor, c: &Qwen4ExpConfig, ple: &PleW, sc: &Scratch) -> bool {
+    let Some(halves) = &sc.halves else {
+        return false;
+    };
+    // (a plane's s8 has taken the place of its f16 twin)
+    let lands = ple.s8.is_some() && halves.codes.is_some()
+        || ple.key.lands_f16(e) && ple.value.lands_f16(e);
+    // (the rows' halves land in a plane `hidden` wide)
+    lands && e.has_q4x_ple_walk(c.ple_conv, c.hidden) && c.ple_embed <= c.hidden
+}
+
 /// A prompt walk's layer over the f16 state: the projections in halves, then
 /// each (row, stream)'s gate and the scale of the conv's source in one pass
 /// and what the layer adds in another (slots 1201 - 1202). Of the source
 /// itself only the rows somebody keeps are made (slot 1203), at their places
 /// in `d_pkn`: the window behind each run, and the cuts'.
 ///
-/// `Ok(false)`, nothing touched, where the walk is no prompt's, the scratch
-/// has no planes of halves (they are made with the room of the mixes' one
-/// launch, where the device elects that: cc 12.1), a projection has no f16
-/// twin, the embedding is wider than `hidden`, or the pack lacks the passes:
-/// one answer for a model's prompt walks, whatever their width (inv.rs).
+/// `Ok(false)`, nothing touched, where the walk is no prompt's or the load has
+/// not elected it ([`over_halves`]).
 #[allow(clippy::too_many_arguments)]
 fn walk_halves(
     e: &GpuExecutor,
@@ -127,6 +141,9 @@ fn walk_halves(
     runs: &[Run],
     cuts: &[(usize, u32)],
 ) -> Result<bool, GpuModelError> {
+    if !stage.inv || !over_halves(e, c, ple, sc) {
+        return Ok(false);
+    }
     // the embedding's halves and the values land in the planes the blocks'
     // output and input are in, which nobody reads before the next mix; the two
     // numbers a stream where that mix leaves its inject logits and in a plane
@@ -134,11 +151,13 @@ fn walk_halves(
     let Scratch {
         h16: true,
         d_h16: Some(state),
-        halves: Some(Halves {
-            out: emb,
-            bi: value,
-            ..
-        }),
+        halves:
+            Some(Halves {
+                out: emb,
+                bi: value,
+                codes,
+                ..
+            }),
         d_inj: gate,
         d_pgv: scale,
         d_emb,
@@ -149,16 +168,6 @@ fn walk_halves(
     else {
         return Ok(false);
     };
-    if !stage.inv
-        || !e.has_q4x_ple_walk(c.ple_conv, c.hidden)
-        || !ple.key.lands_f16(e)
-        || !ple.value.lands_f16(e)
-        // (the rows' halves land in a plane `hidden` wide: asked of the shape,
-        // so that a walk's width has no part in the answer)
-        || c.ple_embed > c.hidden
-    {
-        return Ok(false);
-    }
     // (the conversion below checks no length)
     if n * c.ple_embed > emb.len().min(d_emb.len()) {
         return Err(GpuModelError::Unsupported(format!(
@@ -176,8 +185,17 @@ fn walk_halves(
     let (wrows, hw) = ((c.ple_conv - 1) * PLE_DILATION, c.hc_width());
     let shape = (c.hc_count, c.hidden);
     e.convert_f32_f16(d_emb, emb, n * c.ple_embed)?;
-    ple.key.land_f16(e, emb, &mut stage.x16, n)?;
-    ple.value.land_f16(e, emb, value, n)?;
+    if let (Some([key, val]), Some(codes)) = (&ple.s8, codes) {
+        e.f16_to_s8_rows(emb, &mut codes.bi, n, c.ple_embed, None)?;
+        let lands = [
+            S8Land::F16(key, &mut stage.x16),
+            S8Land::F16(val, &mut *value),
+        ];
+        e.pf_tile(&codes.bi, lands, n)?;
+    } else {
+        ple.key.land_f16(e, emb, &mut stage.x16, n)?;
+        ple.value.land_f16(e, emb, value, n)?;
+    }
     e.q4x_ple_weigh(
         &stage.x16,
         state,

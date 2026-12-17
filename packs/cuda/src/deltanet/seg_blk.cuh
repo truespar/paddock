@@ -1,4 +1,4 @@
-// slots 1204-1205: a run of a prompt's tokens through the linear attention,
+// slots 1204-1205, 1215: a run of a prompt's tokens through the linear attention,
 // sixteen at a time, off its projections' rows in f16 - slot 1061's walk behind
 // slot 1060's input pass and in front of slot 513's gated norm, re-associated,
 // its products on the tensor cores.
@@ -42,6 +42,12 @@
 // weight, the sigmoid gate) ends the walk: a chunk's rows are normed behind the
 // next chunk's first barrier, from registers, and land as the halves the out
 // projection reads. No operand plane lies between the projections and that one.
+// Or (slot 1215) they land in s8, as the out projection reads them in eight bits
+// (gemm/s8_rows.cuh): a head of a row is a stretch of its columns, so a block
+// finds the unit of each one itself, and the codes go a barrier later. A head
+// whose values are no numbers lands zeros there, since a block does not know the
+// row's others and cannot mark it (PdS8::NONE). Its state keeps a key or a value
+// that is none; a query that alone is none leaves no trace.
 //
 // Where the state's class is f16 (abi.cuh, pd_dns_state_class 2) a thread holds
 // its values in halves, two a word, which are the products' operands as they
@@ -60,8 +66,8 @@
 // (tests/gpu_gdn_walk.rs) holds the launch to the walk by tokens, to 1.5e-3 in
 // the f32 class and 4e-3 in the f16 one, over runs of up to 1,024 rows.
 //
-// Textually included by ../pack.cu after deltanet/core.cuh (its staging
-// copies); seated on GB10, where it was measured.
+// Textually included by ../pack.cu after deltanet/core.cuh (its staging copies)
+// and gemm/s8_rows.cuh; seated on GB10, where it was measured.
 #pragma once
 
 // a staged float of the gates; a token past the span's end stages none
@@ -97,8 +103,10 @@ struct PdGdnBlk {
     static constexpr uint32_t LT = SCAL + 6u * C;  // [C][C] f32: L by column
     // [NSW][C] f32: a warp's share of a row's square
     static constexpr uint32_t SUMS = LT + C * C;
+    // [NSW][C] f32: the largest of its values of a normed row
+    static constexpr uint32_t TOPS = SUMS + NSW * C;
     // two chunks' operands, the one the state takes and the one being made
-    static constexpr uint32_t OPS = SUMS + NSW * C;
+    static constexpr uint32_t OPS = TOPS + NSW * C;
     static constexpr uint32_t KH = 0u;               // [4][C][32] f16: k, rows by `pd_gdn_kpos`
     static constexpr uint32_t QH = KH + C * D / 2u;  // q, the same
     // [4][64][8] f16: k by row, four tokens and four
@@ -168,12 +176,22 @@ __device__ __forceinline__ void pd_gdn_bar(uint32_t id, uint32_t threads) {
     asm volatile("bar.sync %0, %1;" ::"r"(id), "r"(threads) : "memory");
 }
 
+// Where the gated norm's rows land in s8: the codes [rows][hv][D] over the units
+// xe [hv][xn], none of them further under `top` than PdS8::room. No value of a
+// row passes 127 times 2^top: a block sees one head of it, not its largest.
+struct PdGdnS8 {
+    unsigned char* out;
+    signed char* xe;
+    uint32_t xn;
+    int32_t top;
+};
 // qkv: the run's pre-conv rows [rows][2 hk D + hv D] (q of every key head, k,
 // then v of every value head). w [2 hk D + hv D][taps]. win: the taps - 1 rows
 // before the run, null for a fresh one. g, beta [rows][hv]. state [hv][D][D].
 // out [rows][hv][D]: the gated norm of the outputs, off the gate plane z
 // [rows][hv][D], which it may be (a thread writes what it read a chunk before),
-// and the weight nw [D]. Rows [row0, row0 + n_tokens) of the run walk; row0
+// and the weight nw [D]; or o8, the same in s8. Rows [row0, row0 + n_tokens) of
+// the run walk; row0
 // sits at `lead` mod 16 of its sequence. Grid: value heads, head v on the key
 // head v % hk where `tiled`, else v / (hv / hk).
 struct PdGdnArgs {
@@ -181,6 +199,7 @@ struct PdGdnArgs {
     const float *w, *win, *g, *beta, *nw;
     void* state;  // in its class: ST below
     __half* out;
+    PdGdnS8 o8;
     float eps;
     uint32_t row0, lead, n_tokens, taps, hk, hv, tiled;
 };
@@ -458,8 +477,9 @@ struct PdGdnFront {
     }
 };
 
-// The warps that hold the state, sixteen of its columns each
-template <typename ST>
+// The warps that hold the state, sixteen of its columns each. S8: the rows land
+// in o8
+template <typename ST, bool S8>
 struct PdGdnWalk {
     using Z = PdGdnBlk;
     static constexpr uint32_t D = Z::D, C = Z::C, NSW = Z::NSW, NT = NSW * 32u;
@@ -509,6 +529,10 @@ struct PdGdnWalk {
         }
         pd_gdn_bar(2u, NT);
         finish((n_chunks - 1u) * C - a.lead);
+        if (S8) {
+            pd_gdn_bar(2u, NT);
+            land((n_chunks - 1u) * C - a.lead);
+        }
         #pragma unroll
         for (uint32_t u = 0; u < 8u; ++u)
             #pragma unroll
@@ -559,7 +583,8 @@ struct PdGdnWalk {
                 }
             }
         }
-        pd_gdn_bar(2u, NT);  // past `finish`: the sums are read
+        pd_gdn_bar(2u, NT);  // past `finish`: the sums are read, the tops written
+        if (S8 && cc != 0u) land(tb - C);
         const float* const cf = op + Z::COEF + lj * 4u;
         const float4 ce = *reinterpret_cast<const float4*>(cf),
                      co = *reinterpret_cast<const float4*>(cf + C),
@@ -637,23 +662,69 @@ struct PdGdnWalk {
         #pragma unroll
         for (uint32_t x = 0; x < 4u; ++x) {
             const uint32_t t = tb + place(x);
-            if (t >= a.n_tokens) continue;
+            const bool ok = t < a.n_tokens;
+            if (!ok && !S8) continue;
             const float inv = rsqrtf(qq[x] * (1.0f / (float)D) + a.eps);
             const __half h0 =
                 __float2half_rn(nw0 * (ov[x][0] * inv) * pd_q4x_sig_approx(__half2float(zv[x][0])));
             const __half h1 =
                 __float2half_rn(nw1 * (ov[x][1] * inv) * pd_q4x_sig_approx(__half2float(zv[x][1])));
-            __half* const o = a.out + (((size_t)a.row0 + t) * a.hv + vh) * D + hcol;
-            o[0] = h0;
-            o[8] = h1;
+            if (S8) {  // (kept till the block knows the row's largest)
+                ov[x][0] = ok ? __half2float(h0) : 0.0f;
+                ov[x][1] = ok ? __half2float(h1) : 0.0f;
+            } else {
+                __half* const o = a.out + (((size_t)a.row0 + t) * a.hv + vh) * D + hcol;
+                o[0] = h0;
+                o[8] = h1;
+            }
+        }
+        if (S8) tops();
+    }
+    // S8: a warp's largest of those rows
+    __device__ __forceinline__ void tops() const {
+        float m[4];
+        #pragma unroll
+        for (uint32_t x = 0; x < 4u; ++x) m[x] = fmaxf(fabsf(ov[x][0]), fabsf(ov[x][1]));
+        #pragma unroll
+        for (uint32_t h = 4u; h < 32u; h <<= 1)
+            #pragma unroll
+            for (uint32_t x = 0; x < 4u; ++x)
+                m[x] = fmaxf(m[x], __shfl_xor_sync(0xffffffffu, m[x], h));
+        if (lg == 0u)
+            *reinterpret_cast<float4*>(sm + Z::TOPS + wi * C + lj * 4u) =
+                make_float4(m[0], m[1], m[2], m[3]);
+    }
+    // S8: their codes, a barrier behind `finish`
+    __device__ __forceinline__ void land(uint32_t tb) const {
+        float4 m = {0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (uint32_t k = 0; k < NSW; ++k) {
+            const float4 f = *reinterpret_cast<const float4*>(sm + Z::TOPS + k * C + lj * 4u);
+            m.x = fmaxf(m.x, f.x);
+            m.y = fmaxf(m.y, f.y);
+            m.z = fmaxf(m.z, f.z);
+            m.w = fmaxf(m.w, f.w);
+        }
+        const float mm[4] = {m.x, m.y, m.z, m.w};
+        const int32_t least = max(a.o8.top - PdS8::room(a.hv * D), -126);
+        #pragma unroll
+        for (uint32_t x = 0; x < 4u; ++x) {
+            const uint32_t t = tb + place(x);
+            if (t >= a.n_tokens) continue;
+            const int32_t u = max(pd_s8_unit(mm[x]), least);
+            const float inv = pd_s8_pow2(-u);
+            unsigned char* const o = a.o8.out + (((size_t)a.row0 + t) * a.hv + vh) * D + hcol;
+            o[0] = (unsigned char)pd_s8_code(ov[x][0] * inv);
+            o[8] = (unsigned char)pd_s8_code(ov[x][1] * inv);
+            if (wi == 0u && lg == 0u) a.o8.xe[(size_t)vh * a.o8.xn + a.row0 + t] = (signed char)u;
         }
     }
 };
 
-template <typename ST>
+template <typename ST, bool S8>
 __global__ __launch_bounds__(PdGdnBlk::NTH, 1) void pd_q4x_gdn_seg_blk_kernel(const PdGdnArgs a) {
     extern __shared__ __align__(128) float pd_gdn_blk_sh[];
-    if (threadIdx.x < PdGdnBlk::NSW * 32u) PdGdnWalk<ST>(a, pd_gdn_blk_sh).run();
+    if (threadIdx.x < PdGdnBlk::NSW * 32u) PdGdnWalk<ST, S8>(a, pd_gdn_blk_sh).run();
     else PdGdnFront(a, pd_gdn_blk_sh).run();
 }
 
@@ -673,25 +744,25 @@ PD_EXPORT int pd_q4x_gdn_seg_blk_takes(uint32_t k_heads, uint32_t v_heads, uint3
            taps >= 1u && taps <= 4u && k_heads >= 1u && v_heads == 2u * k_heads;
 }
 
-template <typename ST>
+template <typename ST, bool S8>
 static int pd_gdn_blk_launch(const PdGdnArgs& a, cudaStream_t stream) {
     static_assert(PdGdnBlk::SMEM <= 101376u,
                   "a block's shared memory is the device's opt-in at most");
-    static const bool sized = cudaFuncSetAttribute(pd_q4x_gdn_seg_blk_kernel<ST>,
+    static const bool sized = cudaFuncSetAttribute(pd_q4x_gdn_seg_blk_kernel<ST, S8>,
                                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                    PdGdnBlk::SMEM) == cudaSuccess;
     if (!sized) return cudaErrorInvalidConfiguration;
-    pd_q4x_gdn_seg_blk_kernel<ST><<<a.hv, PdGdnBlk::NTH, PdGdnBlk::SMEM, stream>>>(a);
+    pd_q4x_gdn_seg_blk_kernel<ST, S8><<<a.hv, PdGdnBlk::NTH, PdGdnBlk::SMEM, stream>>>(a);
     return pd_launch_status();
 }
 
-// slot 1204: see the kernel. -1 where slot 1205 does not take the shape.
-PD_EXPORT
-int pd_q4x_gdn_seg_blk(const void* qkv, const void* w, const void* win, const void* g,
-                       const void* beta, void* state, const void* z, const void* norm_w, void* out,
-                       float eps, uint32_t row0, uint32_t lead, uint32_t n_tokens, uint32_t taps,
-                       uint32_t k_heads, uint32_t v_heads, uint32_t k_dim, uint32_t v_dim,
-                       uint32_t tiled, void* stream) {
+// The rows to `out`, or where it has one to o8. -1 where slot 1205 does not take
+// the shape.
+static int pd_gdn_blk_go(const void* qkv, const void* w, const void* win, const void* g,
+                         const void* beta, void* state, const void* z, const void* norm_w,
+                         void* out, const PdGdnS8& o8, float eps, uint32_t row0, uint32_t lead,
+                         uint32_t n_tokens, uint32_t taps, uint32_t k_heads, uint32_t v_heads,
+                         uint32_t k_dim, uint32_t v_dim, uint32_t tiled, void* stream) {
     if (n_tokens == 0) return 0;
     if (pd_q4x_gdn_seg_blk_takes(k_heads, v_heads, k_dim, v_dim, taps) == 0 ||
         lead >= PdGdnBlk::C)
@@ -705,6 +776,7 @@ int pd_q4x_gdn_seg_blk(const void* qkv, const void* w, const void* win, const vo
                          (const float*)norm_w,
                          state,
                          (__half*)out,
+                         o8,
                          eps,
                          row0,
                          lead,
@@ -713,6 +785,37 @@ int pd_q4x_gdn_seg_blk(const void* qkv, const void* w, const void* win, const vo
                          k_heads,
                          v_heads,
                          tiled};
-    return pd_dns_state_class() == 2 ? pd_gdn_blk_launch<__half>(a, (cudaStream_t)stream)
-                                     : pd_gdn_blk_launch<float>(a, (cudaStream_t)stream);
+    const bool half = pd_dns_state_class() == 2, s8 = o8.out != nullptr;
+    const auto go = half ? (s8 ? pd_gdn_blk_launch<__half, true> : pd_gdn_blk_launch<__half, false>)
+                         : (s8 ? pd_gdn_blk_launch<float, true> : pd_gdn_blk_launch<float, false>);
+    return go(a, (cudaStream_t)stream);
+}
+
+// slot 1204: see the kernel.
+PD_EXPORT
+int pd_q4x_gdn_seg_blk(const void* qkv, const void* w, const void* win, const void* g,
+                       const void* beta, void* state, const void* z, const void* norm_w, void* out,
+                       float eps, uint32_t row0, uint32_t lead, uint32_t n_tokens, uint32_t taps,
+                       uint32_t k_heads, uint32_t v_heads, uint32_t k_dim, uint32_t v_dim,
+                       uint32_t tiled, void* stream) {
+    return pd_gdn_blk_go(qkv, w, win, g, beta, state, z, norm_w, out, {}, eps, row0, lead, n_tokens,
+                         taps, k_heads, v_heads, k_dim, v_dim, tiled, stream);
+}
+
+// slot 1215: slot 1204 landing the rows in s8, the bytes slot 1212 makes of its
+// halves under the same `top`: x8 [rows][hv * D] over xe [hv][xn], `xn` the rows
+// of the planes to a whole 16. -1 also where a row's stretches are not its heads.
+PD_EXPORT
+int pd_q4x_gdn_seg_blk_s8(const void* qkv, const void* w, const void* win, const void* g,
+                          const void* beta, void* state, const void* z, const void* norm_w,
+                          void* x8, void* xe, uint32_t xn, int32_t top, float eps, uint32_t row0,
+                          uint32_t lead, uint32_t n_tokens, uint32_t taps, uint32_t k_heads,
+                          uint32_t v_heads, uint32_t k_dim, uint32_t v_dim, uint32_t tiled,
+                          void* stream) {
+    if (x8 == nullptr || xe == nullptr || v_heads * v_dim > PdS8::MAX_IN ||
+        PdS8::seg(v_heads * v_dim) != PdGdnBlk::D)
+        return -1;
+    return pd_gdn_blk_go(qkv, w, win, g, beta, state, z, norm_w, nullptr,
+                         {(unsigned char*)x8, (signed char*)xe, xn, top}, eps, row0, lead, n_tokens,
+                         taps, k_heads, v_heads, k_dim, v_dim, tiled, stream);
 }

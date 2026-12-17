@@ -1,11 +1,11 @@
 // gemm/f16_hc_chain.cuh - a prompt walk's hyper-connection chain as one
-// launch, its rows a pipeline through the L2 (slots 1199 and 1200).
+// launch, its rows a pipeline through the L2 (slots 1199, 1200 and 1214).
 // Textually-included segment of the single pack translation unit.
 // Not standalone-compilable: include order is defined by ../pack.cu.
 //
 // Include after qwen4exp.cuh (pd_q4x_sig, PdH), gemm/f16_dense.cuh (the f16
-// product, the copies with a word about their lines) and quant/e2m1.cuh (the
-// NVFP4 landing).
+// product, the copies with a word about their lines), quant/e2m1.cuh (the NVFP4
+// landing) and gemm/s8_rows.cuh (the s8 one).
 //
 // What stands between two blocks of a prompt walk:
 //
@@ -43,6 +43,10 @@
 // (8.5 MB, every group reads them whole) and three groups on their way have to
 // stay in the L2, beside whatever the launch before left there: the planes'
 // lines are asked to leave it last, the state's first once its mix has them.
+//
+// Mixed rows in eight bits (slot 1214) want a stretch's largest value first, so
+// they are made of a group's halves by the last of its up tasks. Those lie in
+// the L2 still, and as nothing else reads them they never go to memory.
 //
 // The launch is a block a SM, each taking task after task by ticket (an atomic
 // counter) until none is left, or, beside a decode lane, for `stay` tasks
@@ -113,6 +117,10 @@ struct PdHccArgs {
     // those against the static scale gs (slot 971), 0 a block's own
     // (pd_quantize_nvf4)
     float gs;
+    // ...and in s8, slot 1212's bytes of bi16's rows: [n][hidden] codes, [hidden
+    // / 256][n to a whole 16] units (null). Then bi16 and m16 are scratch
+    unsigned char* x8;
+    signed char* xe;
     uint32_t* ctl;  // the counters: all zero between launches
     float eps;
     uint32_t n, hidden;
@@ -578,9 +586,28 @@ __device__ __forceinline__ void pd_hcc_up(const PdHccArgs& a, unsigned char* sh,
         }
     }
     // the group's last up task leaves its counters as it found them
-    if (pd_hcc_done(c_grp + 2u) == H / DT - 1u && tid == 0u)
+    const bool last = pd_hcc_done(c_grp + 2u) == H / DT - 1u && tid == 0u;
+    if (last)
         #pragma unroll
         for (uint32_t i = 0; i < Z::CTL_GROUP; ++i) atomicExch(c_grp + i, 0u);
+    if (a.x8 == nullptr) return;
+    // ...and takes the group's rows to s8, a warp a row
+    uint32_t* const s_last = reinterpret_cast<uint32_t*>(sh + Z::SMEM) - 1;
+    if (tid == 0u) *s_last = last ? 1u : 0u;
+    __threadfence();
+    __syncthreads();
+    if (*s_last == 0u) return;
+    for (uint32_t r = r0 + warp; r < min(r0 + Z::UR, a.n); r += Z::NTH / 32u) {
+        const __half* const halves = a.bi16 + (size_t)r * H;
+        pd_s8_row<256u, 2048u>(halves, a.x8 + (size_t)r * H, a.xe + r, PdS8::stride(a.n), H,
+                               PdS8::OWN);
+        __syncwarp();  // (a line goes when every lane has read it)
+        if (lane * 64u < H)
+            asm volatile("discard.global.L2 [%0], 128;" ::"l"(halves + lane * 64u) : "memory");
+        if (lane * 64u < LR)
+            asm volatile("discard.global.L2 [%0], 128;" ::"l"(a.m16 + (size_t)r * LR + lane * 64u)
+                         : "memory");
+    }
 }
 #endif  // PD_MMA_OK
 
@@ -689,12 +716,11 @@ static int pd_hcc_launch(PdHccArgs a, cudaStream_t st) {
 // Scratch: `part`, PD_HCC_RING groups of 128 rows of PdHcc::part_row floats;
 // `ctl`, zero; slot 1200 has both sizes. -1 where it has none for the shape,
 // a plane it needs is null or a pointer is off 16 bytes.
-PD_EXPORT
-int pd_f16_hc_chain(void* h, const void* out, uint32_t out16, const void* inj, const void* nw,
-                    const void* down, const void* up, void* ns, void* part, void* m16,
-                    void* inj_out, void* bi, void* bi16, void* q4, void* qs, float gs, void* ctl,
-                    float eps, uint32_t rows, uint32_t hc, uint32_t hidden, uint32_t lr,
-                    void* stream) {
+static int pd_hcc_go(void* h, const void* out, uint32_t out16, const void* inj, const void* nw,
+                     const void* down, const void* up, void* ns, void* part, void* m16,
+                     void* inj_out, void* bi, void* bi16, void* q4, void* qs, float gs, void* x8,
+                     void* xe, void* ctl, float eps, uint32_t rows, uint32_t hc, uint32_t hidden,
+                     uint32_t lr, void* stream) {
     if (rows == 0u) return 0;
     if (pd_f16_hc_chain_size(0u, rows, hc, hidden, lr) == 0u || h == nullptr ||
         (out != nullptr && inj == nullptr) || nw == nullptr || down == nullptr || up == nullptr ||
@@ -720,6 +746,8 @@ int pd_f16_hc_chain(void* h, const void* out, uint32_t out16, const void* inj, c
                          (unsigned char*)q4,
                          (unsigned char*)qs,
                          gs,
+                         (unsigned char*)x8,
+                         (signed char*)xe,
                          (uint32_t*)ctl,
                          eps,
                          rows,
@@ -731,4 +759,30 @@ int pd_f16_hc_chain(void* h, const void* out, uint32_t out16, const void* inj, c
                          0u};
     return out16 != 0u ? pd_hcc_launch<true>(a, (cudaStream_t)stream)
                        : pd_hcc_launch<false>(a, (cudaStream_t)stream);
+}
+PD_EXPORT
+int pd_f16_hc_chain(void* h, const void* out, uint32_t out16, const void* inj, const void* nw,
+                    const void* down, const void* up, void* ns, void* part, void* m16,
+                    void* inj_out, void* bi, void* bi16, void* q4, void* qs, float gs, void* ctl,
+                    float eps, uint32_t rows, uint32_t hc, uint32_t hidden, uint32_t lr,
+                    void* stream) {
+    return pd_hcc_go(h, out, out16, inj, nw, down, up, ns, part, m16, inj_out, bi, bi16, q4, qs, gs,
+                     nullptr, nullptr, ctl, eps, rows, hc, hidden, lr, stream);
+}
+
+// slot 1214: slot 1199 landing the mixed rows in s8, the bytes slot 1212 makes
+// of its halves: x8 [rows][hidden] over the units xe [hidden / 256][rows to a
+// whole 16]. bi16 and m16 are scratch and hold nothing afterwards. -1 also
+// where the rows have other stretches.
+PD_EXPORT
+int pd_f16_hc_chain_s8(void* h, const void* out, uint32_t out16, const void* inj, const void* nw,
+                       const void* down, const void* up, void* ns, void* part, void* m16,
+                       void* inj_out, void* bi, void* bi16, void* q4, void* qs, float gs, void* x8,
+                       void* xe, void* ctl, float eps, uint32_t rows, uint32_t hc, uint32_t hidden,
+                       uint32_t lr, void* stream) {
+    if (bi16 == nullptr || x8 == nullptr || xe == nullptr || hidden > 2048u ||
+        PdS8::seg(hidden) != 256u)
+        return -1;
+    return pd_hcc_go(h, out, out16, inj, nw, down, up, ns, part, m16, inj_out, bi, bi16, q4, qs, gs,
+                     x8, xe, ctl, eps, rows, hc, hidden, lr, stream);
 }

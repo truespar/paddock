@@ -1,11 +1,11 @@
-//! A prompt walk's hyper-connection chain in one launch (pack slots 1199 -
-//! 1200, gemm/f16_hc_chain.cuh): the combine, the norm, the down and the up +
-//! mix, each group of rows through them while its state is in the L2.
+//! A prompt walk's hyper-connection chain in one launch (pack slots 1199, 1200
+//! and 1214, gemm/f16_hc_chain.cuh): the combine, the norm, the down and the up
+//! + mix, each group of rows through them while its state is in the L2.
 
 use cudarc::driver::{CudaSlice, DevicePtr, DevicePtrMut, SyncOnDrop};
 
 use super::error::check;
-use super::{GpuError, GpuExecutor, HcPlane, HcShape};
+use super::{GpuError, GpuExecutor, HcPlane, HcShape, S8Rows};
 
 /// A mix's planes for the chain ([`GpuExecutor::f16_hc_mix`]).
 pub struct F16HcMix {
@@ -45,6 +45,10 @@ impl F16HcRoom {
 pub struct MixedRows<'a> {
     pub f32: Option<&'a mut CudaSlice<f32>>,
     pub f16: Option<&'a mut CudaSlice<half::f16>>,
+    /// What [`GpuExecutor::f16_to_s8_rows`] makes of the f16 ones, which are
+    /// then the place they pass through: that plane and the low-rank rows hold
+    /// nothing afterwards.
+    pub s8: Option<&'a mut S8Rows>,
     /// The codes and block scales `quantize_nvf4_gs` makes of the f32 rows
     /// against this static scale, or with 0 `quantize_nvf4`'s.
     pub nvf4: Option<(&'a mut CudaSlice<i8>, &'a mut CudaSlice<u8>, f32)>,
@@ -84,6 +88,14 @@ impl GpuExecutor {
     /// Whether a prompt walk's mixes of shape `s` run in one launch.
     pub fn f16_hc_chain_takes(&self, s: HcShape) -> bool {
         self.f16_hc_chain_size(0, 1, s) > 0
+    }
+
+    /// ...and land their rows in s8 ([`MixedRows::s8`]).
+    pub fn f16_hc_chain_lands_s8(&self, s: HcShape) -> bool {
+        self.kernels.f16_hc_chain_s8.is_some()
+            && self.f16_hc_chain_takes(s)
+            // the units the launch makes are one for 256 columns
+            && self.pf_tile_seg(s.hidden) == Some(256)
     }
 
     /// The scratch of a stream's chains over walks of up to `rows` rows,
@@ -150,9 +162,9 @@ impl GpuExecutor {
 
     /// The combine of a block's output into the walk's f16 state, the norm
     /// and the down of the mix behind it off that state, and its up + mix, as
-    /// one launch (slot 1199) over `rows` rows. The state is
-    /// [`Self::q4x_combine_norm`]'s, bit for bit. A row's bits are its own at
-    /// every width of the walk.
+    /// one launch (slot 1199, with rows in s8 1214) over `rows` rows. The state
+    /// is [`Self::q4x_combine_norm`]'s, bit for bit. A row's bits are its own
+    /// at every width of the walk.
     pub fn f16_hc_chain(
         &self,
         p: HcChain<'_>,
@@ -160,10 +172,7 @@ impl GpuExecutor {
         s: HcShape,
         eps: f32,
     ) -> Result<(), GpuError> {
-        let f = self
-            .kernels
-            .f16_hc_chain
-            .ok_or(GpuError::MissingOp("f16_hc_chain"))?;
+        let k = &self.kernels;
         let HcChain {
             mix,
             room,
@@ -188,6 +197,7 @@ impl GpuExecutor {
             || low.len() < rows * s.lr
             || out.f32.as_ref().is_some_and(|b| b.len() < mixed)
             || out.f16.as_ref().is_some_and(|b| b.len() < mixed)
+            || (out.s8.as_ref()).is_some_and(|b| out.f16.is_none() || !b.holds(rows, s.hidden))
             || out
                 .nvf4
                 .as_ref()
@@ -202,6 +212,8 @@ impl GpuExecutor {
             Some((q, s, _)) => (Some(q), Some(s)),
             None => (None, None),
         };
+        let in_s8 = out.s8.is_some();
+        let (codes, units) = out.s8.map(|r| (&mut r.codes, &mut r.units)).unzip();
         let st = &self.stream;
         let (hp, _g1) = state.device_ptr_mut(st);
         let block16 = block.as_ref().is_some_and(HcPlane::is_h16);
@@ -218,35 +230,50 @@ impl GpuExecutor {
         let (b16, _g11) = opt_mut(out.f16, st);
         let (q4, _g12) = opt_mut(nv_q, st);
         let (qs, _g13) = opt_mut(nv_s, st);
-        // SAFETY: ABI contract (slot 1199); every plane checked against the
-        // shape above
-        check(unsafe {
-            f(
-                hp as *mut _,
-                block.as_ref().map_or(0, |(p, _)| *p) as *const _,
-                u32::from(block16),
-                ip as *const _,
-                np as *const _,
-                dp as *const _,
-                up as *const _,
-                sp as *mut _,
-                pp as *mut _,
-                lp as *mut _,
-                ip as *mut _,
-                b32,
-                b16,
-                q4,
-                qs,
-                gs,
-                cp as *mut _,
-                eps,
-                rows as u32,
-                s.hc as u32,
-                s.hidden as u32,
-                s.lr as u32,
-                self.stream_ptr(),
-            )
-        })
+        let (x8, _g14) = opt_mut(codes, st);
+        let (xe, _g15) = opt_mut(units, st);
+        // a slot's call: what both take, and between the NVFP4 rows' scale and
+        // the counters what one of them does
+        macro_rules! go {
+            ($f:ident $(, $s8:expr)*) => {{
+                let f = k.$f.ok_or(GpuError::MissingOp(stringify!($f)))?;
+                // SAFETY: ABI contract (slots 1199, 1214); every plane checked
+                // against the shape above
+                check(unsafe {
+                    f(
+                        hp as *mut _,
+                        block.as_ref().map_or(0, |(p, _)| *p) as *const _,
+                        u32::from(block16),
+                        ip as *const _,
+                        np as *const _,
+                        dp as *const _,
+                        up as *const _,
+                        sp as *mut _,
+                        pp as *mut _,
+                        lp as *mut _,
+                        ip as *mut _,
+                        b32,
+                        b16,
+                        q4,
+                        qs,
+                        gs,
+                        $($s8,)*
+                        cp as *mut _,
+                        eps,
+                        rows as u32,
+                        s.hc as u32,
+                        s.hidden as u32,
+                        s.lr as u32,
+                        self.stream_ptr(),
+                    )
+                })
+            }};
+        }
+        if in_s8 {
+            go!(f16_hc_chain_s8, x8, xe)
+        } else {
+            go!(f16_hc_chain)
+        }
     }
 }
 

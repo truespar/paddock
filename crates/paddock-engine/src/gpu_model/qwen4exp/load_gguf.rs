@@ -494,7 +494,7 @@ pub(super) fn load_layer(
                 zqkv: None,
                 ab: super::load::dt(exec, ab_v, vec![2 * hv, h])?,
                 ab16: None,
-                ab_f16: None,
+                walk: None,
                 conv: {
                     want_dims(
                         map,
@@ -581,6 +581,7 @@ pub(super) fn load_layer(
                     &format!("{p}.indexer.k_norm.weight"),
                     vec![c.idx_head_dim],
                 )?,
+                s8: None,
             })
         }
     };
@@ -744,6 +745,7 @@ pub(super) fn load_ple(
             c.hidden,
             c.hidden,
         )?,
+        s8: None,
         conv: {
             want_dims(map, &format!("{p}.ple_conv1d.weight"), &[c.ple_conv, hw])?;
             f32_dt(

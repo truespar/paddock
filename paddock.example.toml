@@ -97,8 +97,9 @@
 #
 # Both are for GB10 (DGX Spark) only. They are there for speed, not for memory:
 # the weights are rounded as the model loads, which takes longer for it, and
-# stay in memory in 16 bits as well, where prompts are read with the rounded
-# numbers too.
+# stay in memory in 16 bits as well, and prompts are read with the rounded
+# numbers too: on GB10 most of them in 8 bits on both sides (W8A8), rounded once
+# more.
 # The key is refused where nothing would be rounded: a GGUF (served in the
 # quant it was made in), another family, a folder whose dense weights are 8-bit
 # already, Metal, or a GPU without the format's kernels.

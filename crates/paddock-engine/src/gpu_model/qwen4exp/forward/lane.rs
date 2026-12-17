@@ -106,7 +106,8 @@ fn lane_sms(sms: usize) -> usize {
 }
 
 /// The tasks after which a block of a span's long launches - the mixes, the
-/// experts, the attention - leaves its SM (0: not before the launch is done).
+/// experts, the attention, the dense planes in s8 - leaves its SM (0: not before
+/// the launch is done).
 /// The linear attention's have one task each, a head's whole run, and stay.
 const SPAN_STAY: usize = 1;
 

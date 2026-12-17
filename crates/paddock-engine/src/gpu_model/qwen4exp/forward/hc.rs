@@ -67,6 +67,8 @@ pub(super) struct BiReads {
     pub(super) wide: bool,
     /// the block input of [`Halves`]
     pub(super) h16: bool,
+    /// ...and of [`Codes`], made of the halves, which are nobody's afterwards
+    pub(super) s8: bool,
     /// NVFP4 rows against this scale: of a mix in one launch alone, which says
     /// so in `Scratch::xq4_ready`
     pub(super) nvf4: Option<f32>,
@@ -76,12 +78,18 @@ impl BiReads {
     pub(super) const WIDE: Self = Self {
         wide: true,
         h16: false,
+        s8: false,
         nvf4: None,
     };
     pub(super) const HALVES: Self = Self {
         wide: false,
         h16: true,
+        s8: false,
         nvf4: None,
+    };
+    pub(super) const S8: Self = Self {
+        s8: true,
+        ..Self::HALVES
     };
 }
 
@@ -722,6 +730,9 @@ pub(super) fn hc_mix_pass(
     }
     if let Some(h) = sc.halves.as_mut().filter(|_| reads.h16) {
         e.convert_f32_f16(&sc.d_bi, &mut h.bi, n * c.hidden)?;
+        if let Some(codes) = h.codes.as_mut().filter(|_| reads.s8) {
+            e.f16_to_s8_rows(&h.bi, &mut codes.bi, n, c.hidden, None)?;
+        }
     }
     pm_lap(e, "hc-up");
     Ok(inj)
@@ -922,7 +933,7 @@ fn walk_chain(
     pre: Combined,
     reads: BiReads,
 ) -> Result<(), GpuModelError> {
-    let (Some(mix), Some(room), Some(state), Some(Halves { bi, out, .. })) = (
+    let (Some(mix), Some(room), Some(state), Some(Halves { bi, out, codes, .. })) = (
         w.chain16.as_ref(),
         sc.hc_room.as_mut(),
         sc.d_h16.as_mut(),
@@ -947,6 +958,7 @@ fn walk_chain(
             out: MixedRows {
                 f32: reads.wide.then_some(&mut sc.d_bi),
                 f16: reads.h16.then_some(bi),
+                s8: codes.as_mut().filter(|_| reads.s8).map(|c| &mut c.bi),
                 nvf4: reads.nvf4.map(|gs| (&mut sc.d_xq4, &mut sc.d_xs4, gs)),
             },
         },

@@ -517,6 +517,13 @@ fn walk(
         m.supports_span_lane(),
         "the load built no decode lane, though it is one the lane is built for"
     );
+    // (three loads that all fell back would agree; none of the layers does with
+    // the KV pools in fp8, the default)
+    let off = m.layers_off_halves();
+    assert!(
+        off.is_empty(),
+        "layers whose prompt walks fell back: {off:?}"
+    );
     let enc = |s: &str| tok.encode(s).expect("encode");
     let b = enc(&TEXT.repeat(12));
     let c = enc(&format!(

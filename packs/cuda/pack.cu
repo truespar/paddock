@@ -45,6 +45,7 @@
 #include "src/gemm/int8_decode.cuh"   // int8 dp4a decode class: wide GEMM, slot 1079 rows, K <= 256 half-warp rows, slot 1081 split-K
 #include"src/gemm/f16_dense.cuh"   // in-house f16xf16->f32 wmma GEMM (PADDOCK_INHOUSE_F16 cuBLAS-removal); needs int8_mma's PD_MMA_OK
 #include "src/gemm/f16_landings.cuh"   // the ring's fused landings as entry points (tower FFN seams, conv3, q|k|v + rope, activations); needs f16_dense.cuh
+#include "src/gemm/s8_rows.cuh"    // a prompt walk's rows and dense planes in s8, what pf_tile reads (1212-1213; abi.cuh helpers only)
 #include "src/gemm/f16_tower.cuh"  // tower FFN-up landings, exact / quick GELU with a scratch fallback (needs f16_dense's tile election)
 #include "src/deltanet/split.cuh"   // split walk/o-pass + shared tf32 mma helpers (needs int8_mma's PD_DNC_* defines; stage2_sample's launcher dispatches it)
 #include "src/deltanet/walk_rs.cuh"  // register-state bf16-operand walk (needs split.cuh's pd_dnc_cpa16; stage2_sample's launcher dispatches it)
@@ -117,6 +118,7 @@
 #include "src/attn/qsa_group.cuh"  // a prompt walk's sparse attention by groups of eight positions, the rows' norm, rotary positions and gate in it (1208-1209; needs attn/qsa_pair, nvf4_hc_chain's PdStream, nvf4_sorted's pd_nv4m_ms_sms, f8g's e4m3 pack)
 #include "src/attn/qsa_append.cuh" // what a decode walk's rows leave in an attention layer's caches and what their indexer asks with, in one launch off the projections (1193; needs attn/qsa's rounding)
 #include "src/attn/qsa_row.cuh"    // a decode walk's sparse attention, a row and a kv head a task, from the q | gate rows to the out projection's (1194-1195; needs decode_spec's tensor-core helpers, f16_dense's copies and lanes)
+#include "src/gemm/pf_tile.cuh"    // a prompt walk's dense planes in s8 on both sides, by tiles of 256 rows x 128 tokens (1210-1211; needs tma_desc's maps, int8_mma's barriers, f16_dense's hints to the L2, s8_rows, lanes)
 #include "src/norm/add_rmsnorm.cuh"     // fused residual add + RMSNorm rows (pd_add_rmsnorm_batch; moved from moe/q8.cuh)
 #include "src/norm/add_norm16.cuh"      // prefill residual tails + next norm with bf16 rows (slot 924; elementwise + abi helpers)
 #include "src/moe/q8_relu2.cuh"

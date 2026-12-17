@@ -255,7 +255,9 @@ pub struct Config {
     ///
     /// Both are there for a decode step's speed, on GB10 (DGX Spark) only, and
     /// are lossy: the weights are rounded at load, which takes longer for it,
-    /// and prompts are read with the rounded numbers too, in 16 bits.
+    /// and prompts are read with the rounded numbers too: on GB10 most of them,
+    /// and with them the router and the linear attention's gates, as 8-bit
+    /// integers on both sides (W8A8), which rounds them once more.
     /// Neither saves memory: the codes stand beside the same numbers in 16
     /// bits. Refused where nothing would be rounded.
     pub dense_dtype: String,
