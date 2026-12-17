@@ -10865,6 +10865,16 @@ pub struct KernelTableV1 {
     /// 801 past 256 experts, k 16, batch 64, or `batch * k > 256` with
     /// columns.
     pub q4x_route_front: Option<Q4xRouteFrontFn>,
+    /// Slot 1180: `pd_lane_share` - what the launches on `stream` that ask for
+    /// it (lanes.cuh) leave to other streams' from here on: those the memory
+    /// paces have `sms` blocks, and the blocks of those the products pace, a
+    /// prompt walk's long ones, end after `stay` tasks. 0 and 0: the device to
+    /// itself, as a stream has of which nothing was said. A captured launch
+    /// keeps what held at its capture. No value depends on either. -1: sixteen
+    /// streams have a share already.
+    pub lane_share: Option<
+        unsafe extern "C" fn(stream: *const core::ffi::c_void, sms: u32, stay: u32) -> KernelStatus,
+    >,
 }
 
 /// See [`KernelTableV1::qkv_norm_rope_batch_q16i`] (slot 1122).
@@ -16098,7 +16108,7 @@ pub type AddRmsnormQ8XnFn = unsafe extern "C" fn(
 /// the copy to the smaller of declared and expected, so an old pack against a
 /// new engine (or the reverse) reads missing entries as None rather than a
 /// shifted slot.
-pub const KERNEL_TABLE_SLOTS: usize = 1165;
+pub const KERNEL_TABLE_SLOTS: usize = 1166;
 
 const _: () = assert!(
     core::mem::size_of::<KernelTableV1>() == 8 + KERNEL_TABLE_SLOTS * 8,

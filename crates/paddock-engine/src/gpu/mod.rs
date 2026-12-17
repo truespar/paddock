@@ -1295,6 +1295,42 @@ impl GpuExecutor {
         Ok(true)
     }
 
+    /// Whether the pack keeps what a stream's launches leave to another
+    /// lane's (`lane_share`, slot 1180).
+    pub fn has_lane_share(&self) -> bool {
+        self.kernels.lane_share.is_some()
+    }
+
+    /// What launches on this executor's compute stream, and with `side` on
+    /// its side stream, leave to another lane's (slot 1180) where they ask
+    /// for it (lanes.cuh): those the memory paces take `sms` of the SMs, and
+    /// a prompt walk's long ones give theirs back every `stay` tasks. 0 and 0:
+    /// nothing. A pack without the slot is
+    /// the same device, shared as it comes. The pack keeps a share for sixteen
+    /// streams at most: past them it is refused as such. A refusal on the
+    /// side stream leaves the compute stream's share as this call set it: the
+    /// caller gives it back (0 and 0).
+    pub fn lane_share(&self, sms: usize, stay: usize, side: bool) -> Result<(), GpuError> {
+        let Some(f) = self.kernels.lane_share else {
+            return Ok(());
+        };
+        let streams = [Some(&self.stream), side.then_some(&self.side_stream)];
+        for s in streams.into_iter().flatten() {
+            // SAFETY: ABI contract (slot 1180): a handle and two numbers
+            match unsafe { f(s.cu_stream() as *const _, sms as u32, stay as u32) } {
+                -1 => {
+                    return Err(GpuError::Unsupported(
+                        "lane_share: sixteen streams have a share of the SMs already, the most \
+                         the pack keeps (slot 1180)"
+                            .into(),
+                    ));
+                }
+                status => error::check(status)?,
+            }
+        }
+        Ok(())
+    }
+
     /// (event tracking is disabled by design).
     pub fn fork_stream(&self) -> Result<Self, GpuError> {
         self.fork_stream_at(lane_prio() != LanePrio::Spans)

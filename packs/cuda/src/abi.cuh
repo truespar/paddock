@@ -5145,6 +5145,12 @@ struct KernelTableV1 {
     // batch * k 256 with cols
     int (*q4x_route_front)(const void*, int, const void*, void*, const void*, uint32_t,
                            uint32_t, uint32_t, uint32_t, void*, void*, void*, void*, void*);
+    // 1180 lane_share: (stream, sms, stay) - what the launches on `stream` that ask for it
+    // (lanes.cuh) leave to other streams' from here on: those the memory paces have `sms` blocks,
+    // and the blocks of those the products pace, a prompt walk's long ones, end after `stay`
+    // tasks. 0 and 0: the device to itself, as a stream has of which nothing was said. No value
+    // depends on either. -1: too many streams
+    int (*lane_share)(const void*, uint32_t, uint32_t);
 };
 
 } // extern "C"
