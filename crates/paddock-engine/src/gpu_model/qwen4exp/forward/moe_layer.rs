@@ -38,6 +38,9 @@ pub(super) fn moe_pass(
     // here does; the plain 512-row arm does not).
     let router_rs = c.n_expert + 1;
     let mut router_folded = false;
+    // the routing front ran in the verify arm below: Some(whether it laid out
+    // the grouped gate|up's columns)
+    let mut routed = None;
     if fused_router {
         {
             // TGV lane (slot 547) on the bf16 router twin, fed by the
@@ -116,15 +119,25 @@ pub(super) fn moe_pass(
         // tile kernel sums K in another order, and a near-tie top-k then picks
         // other experts - measured: every row of a 16-row verify off the
         // tick by up to 0.17 in the logits, 14 rows exact.
-        e.matvec_f32_rows_exact(
-            &w.router.buf,
-            0,
-            h,
-            c.n_expert,
-            &sc.d_bi,
-            &mut sc.d_logits,
-            n,
-        )?;
+        //
+        // The routing front runs this walk, the top-k below and the grouped
+        // gate|up's columns as one launch: each boundary was a drain and a
+        // dependent's start on every layer's critical branch.
+        let cols = matches!(w.seats, ExpertSeats::Nvf4 { .. })
+            && n >= GU_GROUP_MIN_ROWS
+            && super::super::gu_group_on(e);
+        routed = route_front(e, c, w, sc, n, cols)?;
+        if routed.is_none() {
+            e.matvec_f32_rows_exact(
+                &w.router.buf,
+                0,
+                h,
+                c.n_expert,
+                &sc.d_bi,
+                &mut sc.d_logits,
+                n,
+            )?;
+        }
     } else {
         e.matvec_f32_rows(
             &w.router.buf,
@@ -212,17 +225,18 @@ pub(super) fn moe_pass(
     // router and the shared-expert side billed as "x-quant" - 1.07 ms a layer
     // for two streaming kernels that move 17 MB. Split here.
     pm_lap(e, "pre-route");
-    if !(folded_wide
-        && e.moe_topk_batch_s(
-            &sc.d_logits,
-            &sc.d_zero_bias,
-            c.n_expert,
-            router_rs,
-            k,
-            &mut sc.d_idx,
-            &mut sc.d_topw,
-            n,
-        )?)
+    if routed.is_none()
+        && !(folded_wide
+            && e.moe_topk_batch_s(
+                &sc.d_logits,
+                &sc.d_zero_bias,
+                c.n_expert,
+                router_rs,
+                k,
+                &mut sc.d_idx,
+                &mut sc.d_topw,
+                n,
+            )?)
     {
         e.moe_topk_batch(
             &sc.d_logits,
@@ -398,19 +412,32 @@ pub(super) fn moe_pass(
             } else {
                 // from 3 rows enough picks share an expert that walking its
                 // slots in one column wins; at 2 the column launch costs more
-                // than it saves (GB10). The same bits either way.
-                let grouped = n >= 3
+                // than it saves (GB10). The same bits either way. Off the
+                // columns the routing front laid out, where it did.
+                let grouped = n >= GU_GROUP_MIN_ROWS
                     && super::super::gu_group_on(e)
-                    && e.q4x_moe_gu_swiglu_grp(
-                        gate,
-                        up,
-                        &sc.d_idx,
-                        &sc.d_bi,
-                        &mut sc.d_act,
-                        &mut sc.d_gu_cols,
-                        k,
-                        n,
-                    )?;
+                    && if routed == Some(true) {
+                        e.q4x_moe_gu_swiglu_grp_cols(
+                            gate,
+                            up,
+                            &sc.d_bi,
+                            &mut sc.d_act,
+                            &mut sc.d_gu_cols,
+                            k,
+                            n,
+                        )?
+                    } else {
+                        e.q4x_moe_gu_swiglu_grp(
+                            gate,
+                            up,
+                            &sc.d_idx,
+                            &sc.d_bi,
+                            &mut sc.d_act,
+                            &mut sc.d_gu_cols,
+                            k,
+                            n,
+                        )?
+                    };
                 if !grouped {
                     e.q4x_moe_gu_swiglu(gate, up, &sc.d_idx, &sc.d_bi, &mut sc.d_act, k, n)?;
                 }
@@ -560,6 +587,55 @@ pub(super) fn moe_pass(
 /// stream: 20.1 on the pair, 17.6 here). The service keeps the rounds it
 /// lengthens on its own (copy drafts) inside it too (`spec_exact_rows`).
 pub(super) const VERIFY_BAND_ROWS: usize = 32;
+
+/// The fewest rows a verify walk's routed gate|up walks expert-grouped.
+const GU_GROUP_MIN_ROWS: usize = 3;
+
+/// A verify walk's routing front ([`GpuExecutor::q4x_route_front`], slot
+/// 1179) in place of the router's rows-exact walk and `moe_topk_batch`, and
+/// with `cols` the grouped gate|up's columns too. `None` where it did not run
+/// (not elected, no slot, a shape it declines): the caller runs those
+/// launches. Otherwise whether it laid the columns out - not where the
+/// launcher declines them for the shape (more than 256 picks), and the
+/// grouped gate|up then lays them out itself.
+fn route_front(
+    e: &GpuExecutor,
+    c: &Qwen4ExpConfig,
+    w: &super::super::MoeW,
+    sc: &mut Scratch,
+    n: usize,
+    cols: bool,
+) -> Result<Option<bool>, GpuModelError> {
+    use super::super::RouteFront;
+    let arm = super::super::route_front_arm();
+    let takes = e.q4x_route_front_takes(c.n_expert, c.n_active);
+    if !takes || !super::super::route_front_on(e, arm) {
+        return Ok(None);
+    }
+    let plane = match (&w.router_b16, arm) {
+        (Some(b16), RouteFront::Auto) => crate::gpu::RouterPlane::Bf16(b16),
+        _ => crate::gpu::RouterPlane::F32(&w.router.buf),
+    };
+    let shape = (c.hidden, c.n_expert, c.n_active, n);
+    let mut go = |with_cols: bool| {
+        e.q4x_route_front(
+            plane,
+            &sc.d_bi,
+            &mut sc.d_logits,
+            &sc.d_zero_bias,
+            shape,
+            &mut sc.d_idx,
+            &mut sc.d_topw,
+            with_cols.then_some(&mut sc.d_gu_cols),
+            &mut sc.d_route_tk,
+        )
+    };
+    // past the columns' law the front is asked once, without them
+    if cols && e.q4x_route_front_cols(c.n_active, n) && go(true)? {
+        return Ok(Some(true));
+    }
+    Ok(go(false)?.then_some(false))
+}
 
 /// The shared expert's scalar gate on its own: the router plane's row
 /// `n_expert` over the block input, one value a row into `d_shgate`.

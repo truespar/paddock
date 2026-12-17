@@ -467,6 +467,9 @@ struct Scratch {
     /// the grouped gate|up's routing columns (slot 1177): 1 + rows * k
     /// u32 pairs, address-stable for graph capture
     d_gu_cols: CudaSlice<u32>,
+    /// the routing front's tickets (slot 1179): this scratch's stream's
+    /// alone - a forked lane holds its own scratch, so its own tickets
+    d_route_tk: CudaSlice<u32>,
     d_topw: CudaSlice<f32>,
     d_act: CudaSlice<f32>,
     /// GGUF expert seats: the int8 block input + per-32 scales, the per-16
@@ -3929,6 +3932,7 @@ impl Scratch {
             d_skc: e.alloc_u32(c.n_expert + 1)?,
             d_idx: e.alloc_u32(t * c.n_active)?,
             d_gu_cols: e.alloc_u32(2 * (1 + t * c.n_active))?,
+            d_route_tk: e.alloc_u32(crate::gpu::ROUTE_FRONT_TICKETS)?,
             d_xq: e.alloc_i8(if q8_experts { t * h } else { 1 })?,
             d_xs: e.alloc(if q8_experts { t * h / 32 } else { 1 })?,
             d_ssums: e.alloc(if q8_experts {

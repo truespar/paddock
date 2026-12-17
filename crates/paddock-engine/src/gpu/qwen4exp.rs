@@ -35,6 +35,25 @@ pub enum HcPlaneMut<'a> {
     F16(&'a mut CudaSlice<half::f16>),
 }
 
+/// The router plane a routing front reads ([`GpuExecutor::q4x_route_front`]):
+/// the f32 plane, or the bf16 plane it widens - only where every f32 weight
+/// is a bf16 value, so both give each product the same value.
+#[derive(Clone, Copy)]
+pub enum RouterPlane<'a> {
+    F32(&'a CudaSlice<f32>),
+    Bf16(&'a CudaSlice<u16>),
+}
+
+/// The most rows the routing front serves; past them it declines. The pack
+/// has the number too (PD_ROUTE_FRONT_ROWS), and what holds the two together
+/// is `route_front_is_the_three_launches` (tests/gpu_qwen4exp_ops.rs), which
+/// asks for 64 rows and for 65.
+pub const ROUTE_FRONT_ROWS: usize = 64;
+
+/// The routing front's ticket words a stream holds: one for the columns and
+/// one a 4-row token group up to `ROUTE_FRONT_ROWS`.
+pub const ROUTE_FRONT_TICKETS: usize = 1 + ROUTE_FRONT_ROWS / 4;
+
 impl HcPlane<'_> {
     pub fn is_h16(&self) -> bool {
         matches!(self, HcPlane::F16(_))
@@ -934,9 +953,45 @@ impl GpuExecutor {
         k: usize,
         batch: usize,
     ) -> Result<bool, GpuError> {
+        self.gu_swiglu_grp(gate, up, Some(idx), x, y, cols, k, batch)
+    }
+
+    /// [`Self::q4x_moe_gu_swiglu_grp`] over the columns the routing front
+    /// already laid out in `cols` ([`Self::q4x_route_front`]).
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4x_moe_gu_swiglu_grp_cols(
+        &self,
+        gate: &Nvf4MoePlane,
+        up: &Nvf4MoePlane,
+        x: &CudaSlice<f32>,
+        y: &mut CudaSlice<f32>,
+        cols: &mut CudaSlice<u32>,
+        k: usize,
+        batch: usize,
+    ) -> Result<bool, GpuError> {
+        self.gu_swiglu_grp(gate, up, None, x, y, cols, k, batch)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gu_swiglu_grp(
+        &self,
+        gate: &Nvf4MoePlane,
+        up: &Nvf4MoePlane,
+        idx: Option<&CudaSlice<u32>>,
+        x: &CudaSlice<f32>,
+        y: &mut CudaSlice<f32>,
+        cols: &mut CudaSlice<u32>,
+        k: usize,
+        batch: usize,
+    ) -> Result<bool, GpuError> {
         let Some(f) = self.kernels.q4x_moe_gu_swiglu_grp else {
             return Ok(false);
         };
+        // a null routing asks the slot to take `cols` as given: only a pack
+        // with the routing front (slot 1179) knows to
+        if idx.is_none() && self.kernels.q4x_route_front.is_none() {
+            return Ok(false);
+        }
         q4x_gu_planes_ok("q4x_moe_gu_swiglu_grp", gate, up)?;
         if cols.len() < 2 * (1 + batch * k) {
             return Err(GpuError::Unsupported(format!(
@@ -952,12 +1007,14 @@ impl GpuExecutor {
         let up_sc = up.row_scale.as_ref().unwrap_or(&up.scale);
         let (us, _a5) = up_sc.device_ptr(&self.stream);
         let (u2, _a6) = up.scale2.device_ptr(&self.stream);
-        let (ip, _a7) = idx.device_ptr(&self.stream);
+        let idx = idx.map(|i| i.device_ptr(&self.stream));
+        let ip = idx.as_ref().map_or(0, |(p, _)| *p);
         let (xp, _a8) = x.device_ptr(&self.stream);
         let (yp, _a9) = y.device_ptr_mut(&self.stream);
         let (cp, _a10) = cols.device_ptr_mut(&self.stream);
         // SAFETY: ABI contract (slot 1177); shapes come from the planes
-        // themselves, and cols was checked against the routing above
+        // themselves, and cols was checked against the routing above (a null
+        // idx: the routing front's columns, which this pack's slot takes)
         let rc = unsafe {
             f(
                 gd as *const _,
@@ -978,6 +1035,135 @@ impl GpuExecutor {
             )
         };
         // 801 = cudaErrorNotSupported: the launcher declined
+        if rc == 801 {
+            return Ok(false);
+        }
+        check(rc)?;
+        Ok(true)
+    }
+
+    /// Whether the pack carries the verify walk's routing front (slot 1179,
+    /// [`Self::q4x_route_front`]).
+    pub fn has_q4x_route_front(&self) -> bool {
+        self.kernels.q4x_route_front.is_some()
+    }
+
+    /// Whether the routing front serves a router of `n_expert` experts and
+    /// `k` picks a row: the pack carries it, and its launcher takes at most
+    /// 256 experts and 16 picks (past them it declines every launch).
+    pub fn q4x_route_front_takes(&self, n_expert: usize, k: usize) -> bool {
+        self.has_q4x_route_front() && n_expert <= 256 && (1..=16).contains(&k) && k <= n_expert
+    }
+
+    /// Whether the routing front lays the grouped gate|up's columns out for
+    /// `batch` rows of `k` picks: its launcher's law for them, which is the
+    /// grouped launch's own (256 slots).
+    pub fn q4x_route_front_cols(&self, k: usize, batch: usize) -> bool {
+        batch * k <= 256
+    }
+
+    /// A verify walk's MoE routing in one launch (slot 1179): the router's
+    /// logits over `batch` rows of `x` into `logits` (`matvec_f32_rows_exact`'s
+    /// bits, off `w`), each row's top-`k` picks and weights into `idx` and
+    /// `topw` (`moe_topk_batch`'s over `bias`), and - with `cols` - the
+    /// grouped gate|up's columns ([`Self::q4x_moe_gu_swiglu_grp_cols`]).
+    /// `tickets` is this stream's, [`ROUTE_FRONT_TICKETS`] long and zeroed
+    /// when allocated; the launch leaves it zero. `Ok(false)` where the pack
+    /// lacks the slot or the launcher declines the shape: the caller runs the
+    /// three launches it stands for.
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4x_route_front(
+        &self,
+        w: RouterPlane<'_>,
+        x: &CudaSlice<f32>,
+        logits: &mut CudaSlice<f32>,
+        bias: &CudaSlice<f32>,
+        (in_dim, n_expert, k, batch): (usize, usize, usize, usize),
+        idx: &mut CudaSlice<u32>,
+        topw: &mut CudaSlice<f32>,
+        cols: Option<&mut CudaSlice<u32>>,
+        tickets: &mut CudaSlice<u32>,
+    ) -> Result<bool, GpuError> {
+        let Some(f) = self.kernels.q4x_route_front else {
+            return Ok(false);
+        };
+        // declined before the planes are sized against it: past these rows
+        // `tickets` is short by design
+        if batch > ROUTE_FRONT_ROWS {
+            return Ok(false);
+        }
+        let w_len = match w {
+            RouterPlane::F32(p) => p.len(),
+            RouterPlane::Bf16(p) => p.len(),
+        };
+        let short = |what: &str, have: usize, need: usize| {
+            Err(GpuError::Unsupported(format!(
+                "q4x_route_front: {what} holds {have}, {batch} rows of {n_expert} experts \
+                 (k {k}, in {in_dim}) need {need}"
+            )))
+        };
+        if w_len < n_expert * in_dim {
+            return short("the router plane", w_len, n_expert * in_dim);
+        }
+        if x.len() < batch * in_dim {
+            return short("x", x.len(), batch * in_dim);
+        }
+        if logits.len() < batch * n_expert {
+            return short("logits", logits.len(), batch * n_expert);
+        }
+        if bias.len() < n_expert {
+            return short("bias", bias.len(), n_expert);
+        }
+        if idx.len() < batch * k || topw.len() < batch * k {
+            return short("idx / topw", idx.len().min(topw.len()), batch * k);
+        }
+        if let Some(c) = cols.as_ref()
+            && c.len() < 2 * (1 + batch * k)
+        {
+            return short("cols", c.len(), 2 * (1 + batch * k));
+        }
+        if tickets.len() < 1 + batch.div_ceil(4) {
+            return short("tickets", tickets.len(), 1 + batch.div_ceil(4));
+        }
+        let (wp, w_bf16, _a1) = match w {
+            RouterPlane::F32(p) => {
+                let (q, g) = p.device_ptr(&self.stream);
+                (q, 0, g)
+            }
+            RouterPlane::Bf16(p) => {
+                let (q, g) = p.device_ptr(&self.stream);
+                (q, 1, g)
+            }
+        };
+        let (xp, _a2) = x.device_ptr(&self.stream);
+        let (lp, _a3) = logits.device_ptr_mut(&self.stream);
+        let (bp, _a4) = bias.device_ptr(&self.stream);
+        let (ip, _a5) = idx.device_ptr_mut(&self.stream);
+        let (tp, _a6) = topw.device_ptr_mut(&self.stream);
+        let cols = cols.map(|c| c.device_ptr_mut(&self.stream));
+        let cp = cols.as_ref().map_or(0, |(p, _)| *p);
+        let (kp, _a8) = tickets.device_ptr_mut(&self.stream);
+        // SAFETY: ABI contract (slot 1179); every plane was checked against
+        // the shape above
+        let rc = unsafe {
+            f(
+                wp as *const _,
+                w_bf16,
+                xp as *const _,
+                lp as *mut _,
+                bp as *const _,
+                in_dim as u32,
+                n_expert as u32,
+                k as u32,
+                batch as u32,
+                ip as *mut _,
+                tp as *mut _,
+                cp as *mut _,
+                kp as *mut _,
+                self.stream_ptr(),
+            )
+        };
+        // 801 = cudaErrorNotSupported: the launcher declined the shape
         if rc == 801 {
             return Ok(false);
         }

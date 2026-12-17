@@ -609,6 +609,52 @@ pub(crate) fn gu_group_on(e: &GpuExecutor) -> bool {
         })
 }
 
+/// The routing front's arm for a verify walk ([`GpuExecutor::q4x_route_front`],
+/// slot 1179): one launch for the router's rows-exact logits, the top-k and
+/// the grouped gate|up's columns, each the three launches' bits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RouteFront {
+    /// the three launches
+    Off,
+    /// the front, on the f32 router plane
+    F32,
+    /// the front, on the router's bf16 image where the checkpoint stored it
+    /// in bf16 (half the bytes, the same products), else the f32 plane
+    Auto,
+}
+
+/// [`RouteFront`]: `Auto` by default. In a development build
+/// PADDOCK_Q4X_ROUTE_FRONT=0 runs the three launches and =f32 keeps the f32
+/// plane - the A/B arms.
+pub(crate) fn route_front_arm() -> RouteFront {
+    use std::sync::OnceLock;
+    static ARM: OnceLock<RouteFront> = OnceLock::new();
+    *ARM.get_or_init(
+        || match paddock_models::dev_var!("PADDOCK_Q4X_ROUTE_FRONT").as_deref() {
+            Ok(v) if !matches!(v, "0" | "off" | "f32" | "bf16") => {
+                tracing::warn!("PADDOCK_Q4X_ROUTE_FRONT={v:?} names no arm: the default stands");
+                RouteFront::Auto
+            }
+            Ok("0") | Ok("off") => RouteFront::Off,
+            Ok("f32") => RouteFront::F32,
+            _ => RouteFront::Auto,
+        },
+    )
+}
+
+/// Whether a verify walk takes the front under `arm`. The default, `Auto`,
+/// is elected on GB10, where the front was measured: another board keeps the
+/// three launches, and with them the shape slot 1176 elects for its die,
+/// until the front is measured there (the bits are the same either way). An
+/// arm that only a development build can ask for runs on any board.
+pub(crate) fn route_front_on(e: &GpuExecutor, arm: RouteFront) -> bool {
+    match arm {
+        RouteFront::Off => false,
+        RouteFront::F32 => true,
+        RouteFront::Auto => e.compute_capability() == (12, 1),
+    }
+}
+
 /// Whether an exact walk runs the hyper-connection down's two segments (the
 /// low-rank rows and the inject rows) and the low-rank rows' scale + silu as
 /// one launch (slot 1175) instead of three; each row is the same bits either
@@ -3175,6 +3221,10 @@ pub struct MoeW {
     /// bf16 twin of the router plane for the TGV lane (slot 547);
     /// built at load only when PADDOCK_Q38FN_TGV armed the loader.
     pub router16: Option<CudaSlice<u8>>,
+    /// the router plane's bf16 image for the verify walk's routing front
+    /// (slot 1179): only where every weight is a bf16 value (a bf16
+    /// checkpoint widened), so its products are the f32 plane's
+    pub router_b16: Option<CudaSlice<u16>>,
     /// routed expert planes, 512 experts each, by residency class
     pub seats: ExpertSeats,
     /// shared expert [640, hidden] x2 + [hidden, 640]

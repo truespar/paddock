@@ -2899,18 +2899,18 @@ __global__ void __launch_bounds__(256) pd_q4x_moe_gu_swiglu_st_kernel(
 // the low byte), columns numbered in their leaders' slot order. One CTA, a
 // thread a slot (nk <= 256); the routing is the router's device plane, so
 // nothing waits on the host and the launch is fixed under graph capture.
+//
+// The body below runs on the slots staged in `se` (se[t] = slot t's expert,
+// all ones past nk; every thread of the 256-thread block has stored its own
+// and passed a barrier): the kernel stages the router's plane, the routing
+// front (slot 1179) the picks its own blocks wrote.
 template <uint32_t CAP>
-__global__ void __launch_bounds__(256) pd_moe_slot_columns_kernel(
-    const uint32_t* __restrict__ idx_in, uint32_t nk, uint2* __restrict__ cols) {
-    PD_PDL_ARM();
+__device__ __forceinline__ void pd_moe_slot_columns_staged(const uint32_t* se, uint32_t nk,
+                                                           uint2* __restrict__ cols,
+                                                           uint32_t* leads) {
     static_assert(CAP >= 1u && CAP <= 4u, "a column's slots are four bytes");
-    __shared__ uint32_t se[256];
-    __shared__ uint32_t leads[8];
     const uint32_t t = threadIdx.x, lane = t & 31u, warp = t >> 5;
-    const uint32_t* idx = pd_pdl_after(idx_in);
-    const uint32_t e = t < nk ? idx[t] : 0xFFFFFFFFu;
-    se[t] = e;
-    __syncthreads();
+    const uint32_t e = se[t];
     uint32_t rank = 0;
     for (uint32_t s = 0; s < t; ++s) rank += se[s] == e ? 1u : 0u;
     const bool lead = t < nk && rank % CAP == 0u;
@@ -2930,6 +2930,19 @@ __global__ void __launch_bounds__(256) pd_moe_slot_columns_kernel(
         for (uint32_t i = 0; i < 8u; ++i) nd += leads[i];
         cols[0] = make_uint2(nd, 0u);
     }
+}
+
+template <uint32_t CAP>
+__global__ void __launch_bounds__(256) pd_moe_slot_columns_kernel(
+    const uint32_t* __restrict__ idx_in, uint32_t nk, uint2* __restrict__ cols) {
+    PD_PDL_ARM();
+    __shared__ uint32_t se[256];
+    __shared__ uint32_t leads[8];
+    const uint32_t t = threadIdx.x;
+    const uint32_t* idx = pd_pdl_after(idx_in);
+    se[t] = t < nk ? idx[t] : 0xFFFFFFFFu;
+    __syncthreads();
+    pd_moe_slot_columns_staged<CAP>(se, nk, cols, leads);
 }
 
 // Expert-grouped twin of the staged kernel, for a verify walk's rows. The
@@ -3103,9 +3116,12 @@ int pd_q4x_moe_gu_swiglu_grp(const void* gdata, const void* gscale,
     // CAP 4: a hot expert's column walks 4 slots and not every row's. One
     // expert under all 128 slots of 16 rows would be one CTA's serial walk
     // of 128 at every row block; 4 slots a column already share the read.
-    pd_pdl_go(pd_moe_slot_columns_kernel<4u>, dim3(1), dim3(256), 0u, (cudaStream_t)stream,
-              (const uint32_t*)idx, nk, (uint2*)cols);
-    if (const int rc = pd_launch_status()) return rc;
+    // idx == nullptr: `cols` already holds them (the routing front, slot 1179)
+    if (idx != nullptr) {
+        pd_pdl_go(pd_moe_slot_columns_kernel<4u>, dim3(1), dim3(256), 0u, (cudaStream_t)stream,
+                  (const uint32_t*)idx, nk, (uint2*)cols);
+        if (const int rc = pd_launch_status()) return rc;
+    }
     auto kfn = st == 4u ? pd_q4x_moe_gu_swiglu_grp_kernel<4u>
              : st == 5u ? pd_q4x_moe_gu_swiglu_grp_kernel<5u>
                         : pd_q4x_moe_gu_swiglu_grp_kernel<6u>;
@@ -3115,6 +3131,122 @@ int pd_q4x_moe_gu_swiglu_grp(const void* gdata, const void* gscale,
               (const float*)uscale2, (const uint2*)cols, (const float*)x, (float*)y, ff, k);
     return pd_launch_status();
 #endif
+}
+
+// Slot 1179: a verify walk's MoE routing front in one launch - what were three
+// ahead of the grouped gate|up (slot 1177): the router matvec (slot 1176's
+// walk, pd_rows_x_body: every logit its bits), the top-k (pd_moe_topk_batch's
+// shared-memory kernel: the same selection routine over the same staged
+// values, so the same picks and weights) and the slot columns
+// (pd_moe_slot_columns_staged, CAP 4). Each boundary was a drain and a
+// dependent's start on the critical branch of every MoE layer: on GB10, in the
+// rounds of a recorded agent request at 4 streams (nsys), the three take 1.13
+// ms a round and this one 0.94.
+//
+// Two tickets hand the work on, PD_LAST_BLOCK_FOLD's reader discipline at each
+// (release fence, ticket, acquire fence, the other blocks' stores read through
+// L2): the last block of a token group out selects the group's rows, a warp a
+// row, off the logits staged in shared memory; the last group out lays out
+// every row's picks as columns. Each resets its ticket, so the next launch
+// finds them zero. The tickets are one stream's (its launches never overlap), 1
+// + ceil(batch / 4) u32 zeroed once at allocation.
+template <typename W, uint32_t WR, uint32_t BT, uint32_t U>
+__global__ __launch_bounds__(256) void pd_q4x_route_front_kernel(
+    const W* __restrict__ w, const float* __restrict__ x, float* __restrict__ logits,
+    const float* __restrict__ bias, uint32_t in_dim, uint32_t n_expert, uint32_t k,
+    uint32_t batch, uint32_t* __restrict__ out_idx, float* __restrict__ out_w,
+    uint2* __restrict__ cols, uint32_t* __restrict__ tickets) {
+    PD_PDL_ARM();
+    const uint32_t o0 = blockIdx.x * WR, t0 = blockIdx.y * BT;
+    const uint32_t nb = batch - t0 < BT ? batch - t0 : BT;
+    pd_rows_x_body<W, WR, BT, U>(w, pd_pdl_after(x) + (size_t)t0 * in_dim, logits, in_dim,
+                                 n_expert, o0, t0, nb);
+    __shared__ uint32_t s_last;
+    // the group's last block out: its rows' top-k
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0u)
+        s_last = atomicAdd(&tickets[1u + blockIdx.y], 1u) == gridDim.x - 1u;
+    __syncthreads();
+    if (!s_last) return;
+    __threadfence();
+    extern __shared__ float sel[];
+    const uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    float* row = sel + (size_t)warp * n_expert;
+    for (uint32_t t = t0 + warp; t < t0 + nb; t += blockDim.x >> 5) {
+        // pd_moe_topk_batch_shm_kernel_t's staging: the bias folded here, none
+        // in the walk
+        for (uint32_t i = lane; i < n_expert; i += 32u)
+            row[i] = __ldcg(logits + (size_t)t * n_expert + i) + (bias ? bias[i] : 0.0f);
+        __syncwarp();
+        pd_moe_topk_warp_t<8u>(row, nullptr, n_expert, k, out_idx + (size_t)t * k,
+                               out_w + (size_t)t * k);
+        __syncwarp();
+    }
+    if (threadIdx.x == 0u) tickets[1u + blockIdx.y] = 0u;
+    if (cols == nullptr) return;
+    // the last group out: every row's picks as the grouped gate|up's columns
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0u) s_last = atomicAdd(&tickets[0], 1u) == gridDim.y - 1u;
+    __syncthreads();
+    if (!s_last) return;
+    __threadfence();
+    __shared__ uint32_t se[256];
+    __shared__ uint32_t leads[8];
+    const uint32_t nk = batch * k;
+    se[threadIdx.x] = threadIdx.x < nk ? __ldcg(out_idx + threadIdx.x) : 0xFFFFFFFFu;
+    __syncthreads();
+    pd_moe_slot_columns_staged<4u>(se, nk, cols, leads);
+    if (threadIdx.x == 0u) tickets[0] = 0u;
+}
+
+// Slot 1179's launcher. w_bf16 != 0: `w` is the bf16 plane the f32 one widens
+// (pd_rows_x_body). cols == nullptr: no columns (a walk that runs the pair
+// launcher). 801 past its laws - more than 256 experts (the 8-register
+// selection), k > 16, batch > PD_ROUTE_FRONT_ROWS, or batch * k > 256 with
+// columns - where the caller runs the three launches. The engine has the
+// row bound too (ROUTE_FRONT_ROWS, which sizes a stream's tickets):
+// tests/gpu_qwen4exp_ops.rs holds the two together at 64 and 65 rows.
+#define PD_ROUTE_FRONT_ROWS 64u
+PD_EXPORT
+int pd_q4x_route_front(const void* w, int w_bf16, const void* x, void* logits, const void* bias,
+                       uint32_t in_dim, uint32_t n_expert, uint32_t k, uint32_t batch,
+                       void* out_idx, void* out_w, void* cols, void* tickets, void* stream) {
+    if (batch == 0) return 0;
+    if (n_expert == 0 || n_expert > 256u || k == 0 || k > 16u || k > n_expert ||
+        batch > PD_ROUTE_FRONT_ROWS || (cols != nullptr && batch * k > 256u) ||
+        tickets == nullptr)
+        return cudaErrorNotSupported;
+    // The walk's shape (every shape the same bits). To 12 rows two experts a
+    // block over 4-row groups with all of a thread's loads in flight at once
+    // (WR 2, BT 4, U 8); past them four over 8-row groups (WR 4, BT 8, U 2).
+    // GB10, the bf16 router [2048 -> 256] over cold planes, us a launch at 1 /
+    // 4 / 8 / 12 / 16 / 32 rows: 9.9 / 14.3 / 16.4 / 19.8 / 20.5 / 32.5. In a
+    // decode round (nsys) at 9 to 12 / 16 / 32 rows: 22.5 / 26.2 / 36.0, where
+    // the matvec over an f32 router, the top-k and the columns took 27.3 /
+    // 31.5 / 41.2 together. One 16-row group reads the plane once, and was the
+    // slower when it was tried: a second group's read of a 1 MB plane is L2's,
+    // and 64 accumulators a thread cost more. Each group's tickets are 1 +
+    // ceil(batch / 4) at most, as allocated.
+    const uint32_t smem = 8u * n_expert * (uint32_t)sizeof(float);
+    const cudaStream_t st = (cudaStream_t)stream;
+#define PD_FRONT_GO(T, WR, BT, U)                                                              \
+    pd_pdl_go(pd_q4x_route_front_kernel<T, WR, BT, U>,                                        \
+              dim3((n_expert + WR - 1u) / WR, (batch + BT - 1u) / BT), dim3(256), smem, st,    \
+              (const T*)w, (const float*)x, (float*)logits, (const float*)bias, in_dim,        \
+              n_expert, k, batch, (uint32_t*)out_idx, (float*)out_w, (uint2*)cols,             \
+              (uint32_t*)tickets)
+    const bool narrow = batch <= 12u;
+    if (w_bf16) {
+        if (narrow) PD_FRONT_GO(__nv_bfloat16, 2u, 4u, 8u);
+        else PD_FRONT_GO(__nv_bfloat16, 4u, 8u, 2u);
+    } else {
+        if (narrow) PD_FRONT_GO(float, 2u, 4u, 8u);
+        else PD_FRONT_GO(float, 4u, 8u, 2u);
+    }
+#undef PD_FRONT_GO
+    return pd_launch_status();
 }
 
 // Token-batched expert down GEMV + weighted combine. One warp per (token,

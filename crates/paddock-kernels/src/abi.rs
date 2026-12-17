@@ -10844,7 +10844,9 @@ pub struct KernelTableV1 {
     /// with an expert's slots walked by one CTA column off its rows staged
     /// once: every (slot, row) the staged pair kernel's bits. `cols` is
     /// scratch for the routing's columns, `1 + batch * k` u32 pairs. 801
-    /// where that kernel does not serve or `batch * k > 256`.
+    /// where that kernel does not serve or `batch * k > 256`. A null `idx`
+    /// (a pack with slot 1179) takes `cols` as the routing front laid them
+    /// out.
     pub q4x_moe_gu_swiglu_grp: Option<Q4xMoeGuSwigluGrpFn>,
     /// Slot 1178: `pd_bf16ks_lane` - (stream, on): give a stream that runs
     /// beside another a bf16 K-split partial plane of its own (`on != 0`;
@@ -10854,6 +10856,15 @@ pub struct KernelTableV1 {
     /// destroyed). Streams without one share the process plane, which two
     /// concurrent launches would interleave their partials in.
     pub bf16ks_lane: Option<Bf16ksLaneFn>,
+    /// Slot 1179: `pd_q4x_route_front` - a verify walk's MoE routing in one
+    /// launch: slot 1176's router logits (`w` the f32 plane, or with
+    /// `w_bf16 != 0` the bf16 plane it widens, so the same products), then
+    /// `moe_topk_batch`'s picks and weights, then slot 1177's columns into
+    /// `cols` (null: none) - each the unfused launch's bits. `tickets`:
+    /// `1 + ceil(batch / 4)` u32, zero at the first launch, one stream's.
+    /// 801 past 256 experts, k 16, batch 64, or `batch * k > 256` with
+    /// columns.
+    pub q4x_route_front: Option<Q4xRouteFrontFn>,
 }
 
 /// See [`KernelTableV1::qkv_norm_rope_batch_q16i`] (slot 1122).
@@ -16087,7 +16098,7 @@ pub type AddRmsnormQ8XnFn = unsafe extern "C" fn(
 /// the copy to the smaller of declared and expected, so an old pack against a
 /// new engine (or the reverse) reads missing entries as None rather than a
 /// shifted slot.
-pub const KERNEL_TABLE_SLOTS: usize = 1164;
+pub const KERNEL_TABLE_SLOTS: usize = 1165;
 
 const _: () = assert!(
     core::mem::size_of::<KernelTableV1>() == 8 + KERNEL_TABLE_SLOTS * 8,
@@ -17986,6 +17997,24 @@ pub type Q4xMoeGuSwigluFn = unsafe extern "C" fn(
 
 /// A stream's own bf16 K-split plane (see `KernelTableV1::bf16ks_lane`).
 pub type Bf16ksLaneFn = unsafe extern "C" fn(stream: *mut core::ffi::c_void, on: i32) -> i32;
+
+/// The verify walk's MoE routing front (see `KernelTableV1::q4x_route_front`).
+pub type Q4xRouteFrontFn = unsafe extern "C" fn(
+    w: *const core::ffi::c_void,
+    w_bf16: i32,
+    x: *const core::ffi::c_void,
+    logits: *mut core::ffi::c_void,
+    bias: *const core::ffi::c_void,
+    in_dim: u32,
+    n_expert: u32,
+    k: u32,
+    batch: u32,
+    out_idx: *mut core::ffi::c_void,
+    out_w: *mut core::ffi::c_void,
+    cols: *mut core::ffi::c_void,
+    tickets: *mut core::ffi::c_void,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
 
 /// The expert-grouped gate|up (see `KernelTableV1::q4x_moe_gu_swiglu_grp`):
 /// [`Q4xMoeGuSwigluFn`]'s arguments and a `cols` scratch plane after `y`.

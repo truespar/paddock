@@ -1108,10 +1108,12 @@ pub fn load_layer_named(
             cal,
         }
     };
+    let router_b16 = router_bf16_image(exec, c, &router_v)?;
     let moe = MoeW {
         // the shared expert's scalar gate rides as row n_expert
         router: dt(exec, router_v, vec![c.n_expert + 1, h])?,
         router16,
+        router_b16,
         seats,
         sh_gate: dense(
             exec,
@@ -1305,6 +1307,38 @@ pub fn load_ple_table(
     ple.table = Some(dev);
     ple.table_rows = rows;
     Ok(())
+}
+
+/// [`MoeW::router_b16`]: the router plane's bf16 image ([`bf16_exact_plane`])
+/// where the verify walk's routing front reads it - a pack and a router it
+/// serves, an arm that reads the image - else None, and nothing uploaded.
+pub(super) fn router_bf16_image(
+    exec: &GpuExecutor,
+    c: &Qwen4ExpConfig,
+    v: &[f32],
+) -> Result<Option<cudarc::driver::CudaSlice<u16>>, GpuModelError> {
+    let arm = super::route_front_arm();
+    if !exec.q4x_route_front_takes(c.n_expert, c.n_active)
+        || !super::route_front_on(exec, arm)
+        || arm == super::RouteFront::F32
+    {
+        return Ok(None);
+    }
+    bf16_exact_plane(exec, v)
+}
+
+/// The bf16 image of an f32 plane whose every value is a bf16 value (its low
+/// 16 bits zero, as a bf16 checkpoint loads), else None: a walk reading it
+/// widens each weight back to the f32 plane's value, off half the bytes.
+pub(super) fn bf16_exact_plane(
+    exec: &GpuExecutor,
+    v: &[f32],
+) -> Result<Option<cudarc::driver::CudaSlice<u16>>, GpuModelError> {
+    if v.iter().any(|x| x.to_bits() & 0xFFFF != 0) {
+        return Ok(None);
+    }
+    let b16: Vec<u16> = v.iter().map(|x| (x.to_bits() >> 16) as u16).collect();
+    Ok(Some(exec.to_device_u16(&b16)?))
 }
 
 #[cfg(test)]
