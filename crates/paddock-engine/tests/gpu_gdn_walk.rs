@@ -1,11 +1,12 @@
-//! The linear attention of a prompt's run in one launch (slots 1235 and 1236)
-//! against the walk by tokens it re-associates: slot 1060's input pass, slot
+//! The linear attention of a prompt's run in one launch (slots 1235, 1236 and
+//! 1246) against the walk by tokens it re-associates: slot 1060's input pass, slot
 //! 1061's recurrence and slot 513's gated norm. Not its bits: the products
 //! read halves, so the rows and the state are held to a few units of a half's
 //! rounding. What is exact is how runs compose. A run cut where its sequence's
 //! pages end (multiples of 16 of the position, where a prompt walk's spans and
 //! its checkpoints sit) lands one launch's bits, rows and state, whether the
-//! parts are rows of one walk or of two, and whatever lies beside them.
+//! parts are rows of one walk or of two, and whatever lies beside them. And its
+//! rows in s8 are slot 1243's codes of the halves.
 //!
 //! The state is in f16, as the engine elects it for this model;
 //! `PADDOCK_DN_STATE_F16=0` takes the test through f32. `PADDOCK_GDN_BLK=1`
@@ -20,7 +21,7 @@ mod common;
 
 use std::ops::Range;
 
-use paddock_engine::gpu::{GdnRows, GdnShape, GdnSpan, GpuExecutor};
+use paddock_engine::gpu::{GdnRows, GdnS8, GdnShape, GdnSpan, GpuExecutor, S8Rows, s8_top};
 
 const HK: usize = 16;
 const HV: usize = 32;
@@ -154,6 +155,26 @@ impl Case {
         win: Option<&[f32]>,
         state: &[f32],
     ) -> (Vec<f32>, Vec<f32>) {
+        let n = beside + rows.len();
+        let (out, state) = self.launches(e, (rows, pos, beside), cuts, win, state, None);
+        let out: Vec<f32> = out.iter().map(|v| v.to_f32()).collect();
+        assert_eq!(out.len(), n * OUT);
+        let (other, out) = out.split_at(beside * OUT);
+        assert!(other.iter().all(|v| v.is_nan()), "wrote beside the run");
+        (out.to_vec(), state)
+    }
+
+    /// Those launches: the plane of the gate's rows behind them, where the
+    /// normed ones are unless they went to `s8`, and the state's plane.
+    fn launches(
+        &self,
+        e: &GpuExecutor,
+        (rows, pos, beside): (Range<usize>, usize, usize),
+        cuts: &[usize],
+        win: Option<&[f32]>,
+        state: &[f32],
+        mut s8: Option<(&mut S8Rows, i32)>,
+    ) -> (Vec<half::f16>, Vec<f32>) {
         // the other rows of the walk, and the other slot, are no numbers
         let none = |n: usize| vec![f32::NAN; n];
         let of = |v: &[f32], w: usize| {
@@ -188,23 +209,22 @@ impl Case {
                 win.as_ref().map(|w| (w, WIN)),
                 (&mut slots, STATE),
                 &mut z,
+                s8.as_mut().map(|(to, top)| GdnS8 {
+                    to,
+                    rows: beside + rows.len(),
+                    top: *top,
+                }),
             )
             .unwrap();
             from = to;
         }
-        // (the normed rows are where the gate's were)
         let out = e.to_host_f16_len(&z, (beside + rows.len()) * OUT).unwrap();
         let slots = e.to_host(&slots).unwrap();
-        let (other, out) = out.split_at(beside * OUT);
-        assert!(other.iter().all(|v| v.is_nan()), "wrote beside the run");
         assert!(
             slots[..words].iter().all(|v| v.is_nan()),
             "wrote another slot's state"
         );
-        (
-            out.iter().map(|v| v.to_f32()).collect(),
-            slots[words..].to_vec(),
-        )
+        (out, slots[words..].to_vec())
     }
 }
 
@@ -343,6 +363,73 @@ fn a_run_lands_the_same_bits_however_it_is_cut() {
                 got.extend(rest);
                 is_one(&(got, state), &format!("that came back at {cut}"));
             }
+        }
+    }
+}
+
+#[test]
+fn rows_in_s8_are_the_codes_of_their_halves() {
+    let Some(e) = gpu(shape(true)) else { return };
+    if !e.gdn_walk_lands_s8(shape(true)) {
+        // a pack without the slots is missing them; one with them is on a
+        // device that does not elect the s8 tiles
+        let in_pack = e.kernels().is_ok_and(|k| {
+            k.q4x_gdn_seg_blk_s8.is_some()
+                && k.pf_tile.is_some()
+                && k.pf_tile_seg.is_some()
+                && k.f16_to_s8_rows.is_some()
+                && k.f16_to_s8_plane.is_some()
+        });
+        if in_pack {
+            common::gb10_only(
+                &e,
+                "the walk's rows in s8 (slot 1246, and 1242 to read them)",
+            );
+        } else {
+            common::missing(
+                "pack has no walk's rows in s8 (slots 1241 - 1244, 1246; rebuild packs/cuda)",
+            );
+        }
+        return;
+    }
+    for (rows, pos, cuts) in RUNS {
+        let c = Case::new(rows, true);
+        // no value of a head normed to rms 1 is further out than sqrt(D)
+        let most = c.norm.iter().fold(0f32, |m, v| m.max(v.abs()));
+        let top = s8_top(most * (D as f32).sqrt());
+        for (cuts, beside) in [(&[][..], 0), (cuts, 0), (cuts, 37)] {
+            let n = beside + rows;
+            let at = (0..rows, pos, beside);
+            let (halves, state) = c.launches(&e, at.clone(), cuts, Some(&c.win), &c.state, None);
+            let halves: Vec<_> = halves[beside * OUT..].to_vec();
+            let mut want = e.s8_rows(rows, OUT).unwrap();
+            e.f16_to_s8_rows(
+                &e.f16_to_device(&halves).unwrap(),
+                &mut want,
+                rows,
+                OUT,
+                Some(top),
+            )
+            .unwrap();
+            let mut got = e.s8_rows(n, OUT).unwrap();
+            let to = Some((&mut got, top));
+            let (_, state_s8) = c.launches(&e, at, cuts, Some(&c.win), &c.state, to);
+            let what = format!("{rows} rows from {pos} behind {beside}, cut at {cuts:?}");
+            assert!(same(&state_s8, &state), "{what}: another state");
+            let codes = |r: &S8Rows| e.to_host_i8(&r.codes).unwrap();
+            assert!(
+                codes(&got)[beside * OUT..] == codes(&want)[..],
+                "{what}: other codes"
+            );
+            let units = |r: &S8Rows, first: usize, n: usize| -> Vec<i8> {
+                let all = e.to_host_i8(&r.units).unwrap();
+                let heads = all.chunks_exact(n.next_multiple_of(16));
+                heads.flat_map(|h| h[first..n].to_vec()).collect()
+            };
+            assert!(
+                units(&got, beside, n) == units(&want, 0, rows),
+                "{what}: other units"
+            );
         }
     }
 }

@@ -1,13 +1,13 @@
 //! Gate for what stands between two blocks of a prompt walk in one launch
-//! (slots 1230 - 1231, gemm/f16_hc_chain.cuh): the combine, the norm, the down
-//! and the up + mix over the f16 hyper-connection state.
+//! (slots 1230, 1231 and 1245, gemm/f16_hc_chain.cuh): the combine, the norm,
+//! the down and the up + mix over the f16 hyper-connection state.
 //!
 //! - the state and the 1/rms are the combine's (slot 1067's kernel) bit for
 //!   bit;
 //! - the low-rank rows, the inject logits and the mixed rows against the
 //!   mathematics in f64, from the planes a walk would hand it;
-//! - the mixed rows' f16 image is the convert's and their NVFP4 codes the
-//!   quantizers', byte for byte;
+//! - the mixed rows' f16 image is the convert's, their NVFP4 codes the
+//!   quantizers' and their s8 ones slot 1243's, byte for byte;
 //! - with no block before it a mix leaves the state as it is and does what it
 //!   does behind a block of zeros;
 //! - a row has the same bits at every width of the walk and wherever in it,
@@ -15,8 +15,8 @@
 //!   the launch takes (`lane_share`, beside a decode lane);
 //! - the launch leaves its counters as it found them, zero.
 //!
-//! Gated on: CUDA device + a pack carrying slots 1230 - 1231 on a device that
-//! elects them (cc 12.1, or `PADDOCK_HC_CHAIN=1`).
+//! Gated on: CUDA device + a pack carrying slots 1230 - 1231 (for the rows in s8
+//! 1242 - 1245) on a device that elects them (cc 12.1, or `PADDOCK_HC_CHAIN=1`).
 
 // Test code: a failed assumption stops the test where it happened.
 #![allow(clippy::unwrap_used)]
@@ -25,7 +25,7 @@ mod common;
 
 use half::f16;
 use paddock_engine::gpu::{
-    F16HcMix, F16HcRoom, GpuExecutor, HcChain, HcPlane, HcPlaneMut, HcShape, MixedRows,
+    F16HcMix, F16HcRoom, GpuExecutor, HcChain, HcPlane, HcPlaneMut, HcShape, MixedRows, S8Rows,
 };
 
 /// Qwen4's geometry: streams, channels a stream, low rank.
@@ -92,12 +92,15 @@ struct Form {
     gs: f32,
     /// The tasks a block of the launch takes before it leaves; 0: no bound
     stay: usize,
+    /// The mixed rows in s8 too (slot 1245)
+    s8: bool,
 }
 
 const PLAIN: Form = Form {
     block: Block::Wide,
     gs: 0.0,
     stay: 0,
+    s8: false,
 };
 
 /// What a launch leaves, as bits.
@@ -110,6 +113,7 @@ struct Out {
     mixed16: Vec<u16>,
     codes: Vec<i8>,
     scales: Vec<u8>,
+    s8: Option<(Vec<i8>, Vec<i8>)>,
 }
 
 impl Out {
@@ -152,6 +156,21 @@ fn bits(v: Vec<f32>) -> Vec<u32> {
 
 fn bits16(v: Vec<f16>) -> Vec<u16> {
     v.into_iter().map(f16::to_bits).collect()
+}
+
+/// The codes of `n` rows and, a row a line, their units.
+fn s8_bytes(e: &GpuExecutor, rows: &S8Rows, n: usize) -> (Vec<i8>, Vec<i8>) {
+    let units = e.to_host_i8(&rows.units).unwrap();
+    let of = |r: usize| {
+        units[r..]
+            .iter()
+            .step_by(n.next_multiple_of(16))
+            .take(H / 256)
+    };
+    (
+        e.to_host_i8(&rows.codes).unwrap(),
+        (0..n).flat_map(of).copied().collect(),
+    )
 }
 
 impl Walk {
@@ -221,6 +240,7 @@ impl Walk {
         let mut mixed16 = e.alloc_f16(n * H).unwrap();
         let mut codes = e.alloc_i8(n * H / 2).unwrap();
         let mut scales = e.alloc_u8(n * H / 16).unwrap();
+        let mut s8 = form.s8.then(|| e.s8_rows(n, H).unwrap());
         let chain = HcChain {
             mix: &self.mix,
             room: &mut self.room,
@@ -235,6 +255,7 @@ impl Walk {
             out: MixedRows {
                 f32: Some(&mut mixed),
                 f16: Some(&mut mixed16),
+                s8: s8.as_mut(),
                 nvf4: Some((&mut codes, &mut scales, form.gs)),
             },
         };
@@ -250,6 +271,7 @@ impl Walk {
             mixed16: bits16(e.to_host_f16_len(&mixed16, n * H).unwrap()),
             codes: e.to_host_i8(&codes).unwrap(),
             scales: e.to_host_u8_len(&scales, n * H / 16).unwrap(),
+            s8: s8.map(|rows| s8_bytes(e, &rows, n)),
         };
         assert!(
             e.to_host_u32(self.room.counters())
@@ -442,7 +464,12 @@ fn a_row_has_the_same_bits_at_every_width() {
         (0.35, behind_a_block),
         (0.35, first_mix),
     ] {
-        let form = |(block, stay): (Block, usize)| Form { block, gs, stay };
+        let form = |(block, stay): (Block, usize)| Form {
+            block,
+            gs,
+            stay,
+            s8: false,
+        };
         let walk = w.run(&e, 0, full, form(forms[0]));
         for (first, n) in [
             (0usize, 1usize),
@@ -464,4 +491,68 @@ fn a_row_has_the_same_bits_at_every_width() {
         }
     }
     println!("rows of a {full}-row walk have the same bits alone, 1 to {full} at a time");
+}
+
+#[test]
+fn rows_in_s8_are_the_codes_of_their_halves() {
+    let Some(e) = common::gpu() else { return };
+    let Some(mut w) = Walk::new(&e, 5 * 128 + 37) else {
+        return;
+    };
+    if !e.f16_hc_chain_lands_s8(SHAPE) {
+        // a pack without the slots is missing them; one with them is on a
+        // device that does not elect the s8 tiles
+        let in_pack = e.kernels().is_ok_and(|k| {
+            k.f16_hc_chain_s8.is_some()
+                && k.pf_tile.is_some()
+                && k.pf_tile_seg.is_some()
+                && k.f16_to_s8_rows.is_some()
+                && k.f16_to_s8_plane.is_some()
+        });
+        if in_pack {
+            common::gb10_only(
+                &e,
+                "the chain's rows in s8 (slot 1245, and 1242 to read them)",
+            );
+        } else {
+            common::missing(
+                "pack has no chain's rows in s8 (slots 1241 - 1245; rebuild packs/cuda)",
+            );
+        }
+        return;
+    }
+    let all = w.rows;
+    for (first, n, stay) in [
+        (0, all, 0),
+        (0, all, 1),
+        (5, 1, 0),
+        (100, 129, 5),
+        (37, 128, 0),
+    ] {
+        for block in [Block::Wide, Block::Half, Block::None] {
+            let form = Form {
+                block,
+                gs: 0.35,
+                stay,
+                s8: false,
+            };
+            let halves = w.run(&e, first, n, form);
+            let mut got = w.run(&e, first, n, Form { s8: true, ..form });
+            let x16: Vec<f16> = halves.mixed16.iter().map(|b| f16::from_bits(*b)).collect();
+            let mut want = e.s8_rows(n, H).unwrap();
+            e.f16_to_s8_rows(&e.f16_to_device(&x16).unwrap(), &mut want, n, H, None)
+                .unwrap();
+            let what = format!("rows {first}..{}, {form:?}", first + n);
+            assert!(
+                got.s8 == Some(s8_bytes(&e, &want, n)),
+                "{what}: other codes"
+            );
+            // (these two held nothing to keep)
+            got.low.clone_from(&halves.low);
+            got.mixed16.clone_from(&halves.mixed16);
+            if let Some(plane) = got.differs_from(&halves, 0, n) {
+                panic!("{what}: other {plane} beside rows in s8");
+            }
+        }
+    }
 }

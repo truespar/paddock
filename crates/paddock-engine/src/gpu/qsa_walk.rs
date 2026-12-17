@@ -88,6 +88,12 @@ impl GpuExecutor {
         }) as usize
     }
 
+    /// Whether [`Self::q4x_qsa_walk`] takes the attention's shape and its
+    /// pools' type on this device.
+    pub fn q4x_qsa_walk_takes(&self, s: &QsaShape, kv: KvDtype) -> bool {
+        self.qsa_walk_bytes(1, s, kv) > 0
+    }
+
     /// Room for prompt walks of up to `rows` rows of at most `runs` sequences;
     /// `None` where [`Self::q4x_qsa_walk`] does not take the attention's shape
     /// or its pools' type on this device.

@@ -33,7 +33,7 @@ use std::sync::Arc;
 use cudarc::driver::CudaSlice;
 use cudarc::driver::sys::CUstreamCaptureMode;
 
-use crate::gpu::{DeviceTensor, ExpertCache, GpuExecutor, KvDtype, QuantTensor};
+use crate::gpu::{DeviceTensor, ExpertCache, GpuExecutor, KvDtype, QuantTensor, S8Land, S8Rows};
 use crate::gpu_model::gpt_oss::GpuModelError;
 use crate::gpu_model::prefix_cache::BLOCK_TOKENS;
 use crate::gpu_model::st_load::bf16_bytes;
@@ -48,6 +48,7 @@ use super::load::{
 };
 use super::{DensePlane, DenseStage, Embed, ExpertSeats, HcW, KqSeat, MixerW, PleW, Qwen4ExpLayer};
 use attn::{ChainSee, attn_pass};
+pub(super) use attn_walk::attends_by_groups;
 use bi_q::{attn_gate_out, bi_matmul, bi_preq, bi_rest, gdn_norm_out, qg_split};
 use gdn_layer::gdn_pass;
 use gdn_state::alloc_recur;
@@ -400,16 +401,38 @@ struct Halves {
     bi: CudaSlice<half::f16>,
     /// `[t, hidden]` ...and its output
     out: CudaSlice<half::f16>,
-    /// `[t, z rows]` a GDN layer's output gate, then the rows it gated
+    /// `[t, z rows]` a GDN layer's output gate, then the rows it gated; or an
+    /// attention layer's gated heads
     zg: CudaSlice<half::f16>,
+    /// what the dense planes read where they do so in eight bits
+    /// ([`super::walks_in_s8`])
+    codes: Option<Codes>,
+}
+
+/// Rows of [`Halves`] in s8.
+struct Codes {
+    /// `[t, hidden]` a block's input
+    bi: S8Rows,
+    /// `[t, its inputs]` what the output projection of a GDN or an attention
+    /// layer reads
+    wide: S8Rows,
 }
 
 impl Halves {
     fn new(e: &GpuExecutor, c: &Qwen4ExpConfig, t: usize) -> Result<Self, GpuModelError> {
+        let codes = if super::walks_in_s8(e, c) {
+            Some(Codes {
+                bi: e.s8_rows(t, c.hidden)?,
+                wide: e.s8_rows(t, c.gdn_z_rows().max(c.attn_o_in()))?,
+            })
+        } else {
+            None
+        };
         Ok(Self {
             bi: e.alloc_f16(t * c.hidden)?,
             out: e.alloc_f16(t * c.hidden)?,
             zg: e.alloc_f16(t * c.gdn_z_rows())?,
+            codes,
         })
     }
 }
@@ -2407,6 +2430,23 @@ impl Qwen4ExpGpu {
         self.walk_rows
     }
 
+    /// The layers whose prompt walks the load left to the passes over f32 rows:
+    /// none on GB10 over NVFP4 experts with the KV pools in fp8. For the gates,
+    /// since no row tells it: such a layer is slower and nothing else.
+    pub fn layers_off_halves(&self) -> Vec<usize> {
+        let (e, c, sc) = (&self.exec, &self.cfg, &self.sc);
+        let over = |l: &Qwen4ExpLayer| {
+            let mixer = match &l.mixer {
+                MixerW::Gdn(w) => w.walk.is_some(),
+                MixerW::Attn(w) => sc.attn_walk.is_some() && attn_walk::reads(e, w, sc).is_some(),
+            };
+            let ple = l.ple.as_ref();
+            mixer && l.moe.walk.is_some() && ple.is_none_or(|p| ple_layer::over_halves(e, c, p, sc))
+        };
+        let off = (0..).zip(&self.layers).filter(|(_, l)| !over(l));
+        off.map(|(i, _)| i).collect()
+    }
+
     /// Lower the walk budget - a GATE instrument, so one loaded model can
     /// hold the whole walk against the bounded walks a long context takes.
     /// Only down (the scratch was sized at load) and in whole KV pages.
@@ -2921,16 +2961,13 @@ impl Qwen4ExpGpu {
             // a prompt walk's GDN and attention layers run over halves
             // (gdn_walk.rs, attn_walk.rs) - not one whose mix a turn already
             // ran (`hc::turn` leaves no halves)
-            let over_halves = ahead.is_none()
-                && match &layer.mixer {
-                    MixerW::Gdn(w) => gdn_walk::takes(w, sc, stage),
-                    MixerW::Attn(w) => by_groups && attn_walk::takes(e, w),
-                };
-            let reads = if over_halves {
-                BiReads::HALVES
-            } else {
-                BiReads::WIDE
+            let walked = match &layer.mixer {
+                _ if ahead.is_some() => None,
+                MixerW::Gdn(w) => gdn_walk::reads(w, sc, stage),
+                MixerW::Attn(w) if by_groups => attn_walk::reads(e, w, sc),
+                MixerW::Attn(_) => None,
             };
+            let reads = walked.unwrap_or(BiReads::WIDE);
             let attn_inj = match ahead.take() {
                 Some(inj) => inj,
                 None => hc::mixed(e, sc, n, h, |sc, m| {
@@ -2961,7 +2998,7 @@ impl Qwen4ExpGpu {
                     };
                     let state = recur[li].as_mut().expect("gdn state");
                     let win = gdn_win[li].as_mut().expect("gdn conv window");
-                    if over_halves {
+                    if walked.is_some() {
                         gdn_walk::run(
                             e,
                             c,
@@ -3041,7 +3078,7 @@ impl Qwen4ExpGpu {
                     let idx = idx_cache[li].as_mut().zip(idx_ring[li].as_mut());
                     let kc = kv_k[li].as_mut().expect("kv k");
                     let vc = kv_v[li].as_mut().expect("kv v");
-                    if over_halves {
+                    if walked.is_some() {
                         attn_walk::run(
                             e,
                             c,

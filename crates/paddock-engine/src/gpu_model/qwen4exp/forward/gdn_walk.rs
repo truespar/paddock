@@ -5,17 +5,26 @@
 //! where the passes it stands for go over the layer's rows in f32 six times
 //! (gdn_in.rs, gdn_runs.rs; they stay for every other model and walk).
 //!
-//! The device and the layer's planes elect it at load (`GdnW::ab_f16`) and no
+//! Where the planes are read in s8 ([`GdnWalkW::S8`]) one launch runs the three
+//! off the block input, and the recurrence lands the codes of its rows.
+//!
+//! The device and the layer's planes elect it at load ([`GdnW::walk`]) and no
 //! walk's width does, so a prompt's rows are one class however they come
 //! (inv.rs). It works in the room that the mixes' one launch gives a walk
 //! ([`Halves`]): a device that does not take that launch keeps the passes.
 
+use super::super::{GdnW, GdnWalkW};
 use super::*;
-use crate::gpu::{GdnRows, GdnSpan};
+use crate::gpu::{GdnRows, GdnS8, GdnSpan};
 
-/// Whether the walk runs the layer so.
-pub(super) fn takes(w: &super::super::GdnW, sc: &Scratch, stage: &DenseStage) -> bool {
-    stage.inv && sc.h16 && sc.halves.is_some() && w.ab_f16.is_some()
+/// What the mix in front of the layer lands for it, where the walk runs the
+/// layer so; `None` where it does not.
+pub(super) fn reads(w: &GdnW, sc: &Scratch, stage: &DenseStage) -> Option<BiReads> {
+    let halves = sc.halves.as_ref().filter(|_| stage.inv && sc.h16)?;
+    match w.walk.as_ref()? {
+        GdnWalkW::Halves { .. } => Some(BiReads::HALVES),
+        GdnWalkW::S8 { .. } => halves.codes.is_some().then_some(BiReads::S8),
+    }
 }
 
 /// The layer over the walk's `n` rows, from the block input's halves to the
@@ -26,7 +35,7 @@ pub(super) fn takes(w: &super::super::GdnW, sc: &Scratch, stage: &DenseStage) ->
 pub(super) fn run(
     e: &GpuExecutor,
     c: &Qwen4ExpConfig,
-    w: &super::super::GdnW,
+    w: &GdnW,
     sc: &mut Scratch,
     stage: &mut DenseStage,
     state: &mut CudaSlice<f32>,
@@ -38,9 +47,8 @@ pub(super) fn run(
     gdn_ord: usize,
 ) -> Result<(), GpuModelError> {
     let declined = || GpuModelError::Unsupported("a GDN layer without its halves".into());
-    let ab = w.ab_f16.as_ref().ok_or_else(declined)?;
     let Scratch {
-        halves: Some(Halves { bi, out, zg }),
+        halves: Some(Halves { bi, out, zg, codes }),
         d_ab,
         d_g,
         d_beta,
@@ -51,15 +59,29 @@ pub(super) fn run(
         return Err(declined());
     };
     let hv = c.gdn_v_heads;
-    w.z.land_f16(e, bi, zg, n)?;
-    if !e.f16_gemm_inv(ab, 0, bi, d_ab, c.hidden, 2 * hv, n, 0.0)? {
-        return Err(declined());
+    // (the conv's rows in the staging plane, which none of the passes behind
+    // this one takes)
+    match (&w.walk, &codes) {
+        (Some(GdnWalkW::Halves { ab }), _) => {
+            w.z.land_f16(e, bi, zg, n)?;
+            if !e.f16_gemm_inv(ab, 0, bi, d_ab, c.hidden, 2 * hv, n, 0.0)? {
+                return Err(declined());
+            }
+            w.qkv.land_f16(e, bi, &mut stage.x16, n)?;
+        }
+        (Some(GdnWalkW::S8 { z, qkv, ab, .. }), Some(codes)) => {
+            let lands = [
+                S8Land::F16(z, &mut *zg),
+                S8Land::F16(qkv, &mut stage.x16),
+                S8Land::F32(ab, &mut *d_ab),
+            ];
+            e.pf_tile(&codes.bi, lands, n)?;
+        }
+        _ => return Err(declined()),
     }
+    pm_lap(e, "gdn-proj");
     e.delta_gate_ab(d_ab, &w.ssm_a.buf, &w.dt_bias.buf, d_g, d_beta, n, hv)?;
     pm_lap(e, "gdn-ab");
-    // (the staging plane, which none of the passes behind this one takes)
-    w.qkv.land_f16(e, bi, &mut stage.x16, n)?;
-    pm_lap(e, "gdn-proj");
     let shape = super::super::gdn_shape(c, w.tiled_heads);
     let weights = (&w.conv.buf, &w.norm.buf, c.eps);
     let rows = GdnRows {
@@ -85,7 +107,15 @@ pub(super) fn run(
                 };
                 let before = (r.row0 > 0).then_some((&*win, r.slot * km1 * ch));
                 let state = (&mut *state, r.slot * st_elems);
-                e.gdn_walk(shape, weights, &rows, at, before, state, zg)?;
+                let s8 = match (&w.walk, codes.as_mut()) {
+                    (Some(GdnWalkW::S8 { top, .. }), Some(codes)) => Some(GdnS8 {
+                        to: &mut codes.wide,
+                        rows: n,
+                        top: *top,
+                    }),
+                    _ => None,
+                };
+                e.gdn_walk(shape, weights, &rows, at, before, state, zg, s8)?;
                 from = to;
             }
             if let (Some(idx), Some(sk)) = (cut, sink.as_deref_mut()) {
@@ -99,7 +129,12 @@ pub(super) fn run(
         window_behind(e, &stage.x16, win, ext, r, r.len, None, (km1, ch))?;
     }
     pm_lap(e, "gdn-recur");
-    w.out.land_f16(e, zg, out, n)?;
+    match (&w.walk, codes) {
+        (Some(GdnWalkW::S8 { out: plane, .. }), Some(codes)) => {
+            e.pf_tile(&codes.wide, [S8Land::F16(plane, out)], n)?;
+        }
+        _ => w.out.land_f16(e, zg, out, n)?,
+    }
     pm_lap(e, "gdn-out");
     sc.out_h16 = true;
     Ok(())

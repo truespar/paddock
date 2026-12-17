@@ -92,11 +92,14 @@ pub enum DenseClass {
     /// (`nv4_stream_plane`, and a hyper-connection mix's own) or, where those
     /// do not take the plane, through the W4A16 GEMV family, whose multi-row
     /// twin is the one-row kernel's bits a row. The prompt walks read the image's
-    /// exact bf16 / f16 halves through the served class's own kernels. Every
-    /// other plane is the served class's, untouched, the router included. Any
-    /// device but GB10 (12.1), where the class is gated and was measured, is
-    /// refused at load, as is a pack without that family
-    /// (`load::dense_class_served`). Lossy: W4A16.
+    /// exact bf16 / f16 halves through the served class's own kernels - or,
+    /// where the device's pack takes the model's shapes (GB10), most of those
+    /// planes, the router and the linear attention's a||b in a format of their
+    /// own, W8A8 (`walks_in_s8`). Every other plane is the served class's,
+    /// untouched, the router included in decode walks. Any device but GB10
+    /// (12.1), where the class is gated and was measured, is refused at load,
+    /// as is a pack without that family (`load::dense_class_served`). Lossy:
+    /// W4A16.
     Nvf4,
     /// B8 on the planes whose words the decode band's launches bring in a
     /// stream (`GpuExecutor::gemm_stream_takes`, and a hyper-connection
@@ -105,12 +108,15 @@ pub enum DenseClass {
     /// checkpoint's bf16 (`gpu::bf16_to_b8`). Such a plane is a `Dual` over
     /// its image as NVFP4's is, its bf16 and f16 halves the image's numbers
     /// exactly, so the prompt walks are the served class's own kernels; the
-    /// decode band reads half its bytes. Every other plane is the served
-    /// class's, untouched. The router is in B8 for the decode band's rows
-    /// alone, which read it in the launch of the shared expert's gate and up
-    /// ([`MoeW::router_b8`]): every other walk routes on the checkpoint's f32
-    /// router, so a token's experts in its decode and in a later prompt walk
-    /// over it can differ where two of them nearly tie. The stream is the
+    /// decode band reads half its bytes. Where the device's pack takes the
+    /// model's shapes (GB10) the prompt walks read most of those planes in a
+    /// format of their own instead, W8A8 (`walks_in_s8`). Every other plane
+    /// is the served class's, untouched. The router is in B8 for the decode
+    /// band's rows alone, which read it in the launch of the shared expert's
+    /// gate and up ([`MoeW::router_b8`]): other decode walks route on the
+    /// checkpoint's f32 router and prompt walks on it or on its W8A8 rows, so
+    /// a token's experts in its decode and in a later prompt walk over it can
+    /// differ where two of them nearly tie. The stream is the
     /// format's one reader, so a load where it takes none of the model's
     /// planes (off GB10, or other shapes) is refused
     /// (`load::dense_class_served`). Lossy: W8A16.
@@ -135,7 +141,8 @@ impl DenseClass {
             DenseClass::F16 => 2.0,
             DenseClass::Dual => 4.0,
             DenseClass::F8Row => 1.0,
-            // the image beside its bf16 and f16 halves
+            // the image beside its bf16 and f16 halves (a byte less where the
+            // plane's s8 stands for the f16 one)
             DenseClass::Nvf4 => 4.5625,
             DenseClass::B8 => 5.03125,
         }
@@ -221,6 +228,55 @@ fn parse_dense_class() -> DenseClass {
     }
 }
 
+/// Whether prompt walks over the f16 state read the dense planes in eight bits
+/// on both sides (`GpuExecutor::pf_tile`): in the classes whose decode band has
+/// them in 8 or 4 bits already, where the device's pack takes every shape of the
+/// model's. The others keep the checkpoint's 16 bits here too. One answer for a
+/// model's prompt walks, whatever their width (inv.rs). `PADDOCK_Q4X_PF8=0` is
+/// the A/B arm.
+///
+/// It is a format of its own beside the class's image, so a request's prompt
+/// and its decode read different weights. W8A8: a plane's weights in int8 over
+/// an f32 scale an output row, rounded once more from the image
+/// (`DensePlane::in_s8`: a B8 block under its row's largest weight loses its
+/// low bits), and the rows in int8 over a power of two a stretch of 128 or 256
+/// columns. It takes the projections of the linear and the full attention, the
+/// index's too, the shared expert's gate and up and the n-gram layer's two, and
+/// beside them two planes the decode walks read otherwise: the router (f32, or
+/// B8 in the decode band of `DenseClass::B8`) and the linear attention's a||b
+/// (f32). The mixes and the shared expert's down keep the image's numbers, in
+/// f16, and the output head is read as a decode walk reads it. What it costs
+/// was measured as a whole, in mean KL against the class with these walks in
+/// f16. In memory a plane's s8 stands in place of its f16 half.
+pub(crate) fn walks_in_s8(e: &GpuExecutor, c: &paddock_models::qwen4exp::Qwen4ExpConfig) -> bool {
+    use std::sync::OnceLock;
+    static OFF: OnceLock<bool> = OnceLock::new();
+    let off = *OFF.get_or_init(|| {
+        matches!(
+            paddock_models::dev_var!("PADDOCK_Q4X_PF8").as_deref(),
+            Ok("0" | "off")
+        )
+    });
+    let h = c.hidden;
+    // (the planes of other rows go beside two of these)
+    let planes = [
+        (c.gdn_z_rows(), h),
+        (c.gdn_qkv_rows(), h),
+        (h, c.gdn_z_rows()),
+        (c.attn_q_rows(), h),
+        (c.n_kv_heads * c.head_dim, h),
+        (h, c.attn_o_in()),
+        (c.shared_ff, h),
+        (c.hc_width(), h),
+    ];
+    // (a tensor-parallel rank's walks keep the passes, which read the twins)
+    !off && e.tp().is_none()
+        && matches!(dense_class_from_env(), DenseClass::B8 | DenseClass::Nvf4)
+        && e.f16_hc_chain_lands_s8(hc_shape(c))
+        && e.gdn_walk_lands_s8(gdn_shape(c, false))
+        && planes.iter().all(|&p| e.pf_tile_takes(p))
+}
+
 /// A dense weight plane in whichever class this lane elected for it.
 ///
 /// `Bf16` is the PARITY class - the checkpoint's own bytes, device-resident
@@ -239,7 +295,8 @@ pub enum DensePlane {
     /// every fused entry keeps using the bf16 half.
     Dual {
         w: QuantTensor,
-        w16: CudaSlice<half::f16>,
+        /// `None` where the plane's s8 has taken its place ([`walks_in_s8`])
+        w16: Option<CudaSlice<half::f16>>,
         /// the bf16 plane again in 12 bits, losslessly, on the deep, wide
         /// planes (`b12_wants`), once a draft head is attached; `None` on
         /// every other plane
@@ -2392,6 +2449,7 @@ impl DensePlane {
                     && stage.f16_ok
                     && stage.lowm_ok
                     && lowm_win
+                    && let Some(w16) = w16
                 {
                     // round 5: x goes in as f32 - the kernel stages+casts.
                     if e.lowm_gemm(w16, x, y, *in_dim, *out_dim, batch)? {
@@ -2408,7 +2466,9 @@ impl DensePlane {
                     && tc5b1_on()
                     && batch <= 8
                     && !(*in_dim == 2560 && *out_dim >= 10240);
-                if f16_band || f16_sel {
+                if (f16_band || f16_sel)
+                    && let Some(w16) = w16
+                {
                     dense_site(site, *in_dim, *out_dim, batch, "f16_gemm(tc5)");
                     e.convert_f32_f16(x, &mut stage.x16, batch * *in_dim)?;
                     return e.f16_gemm(w16, &stage.x16, y, *in_dim, *out_dim, batch, 0.0);
@@ -2724,7 +2784,7 @@ impl DensePlane {
     /// the device elects the tile that lands them. A question to the plane,
     /// never to a walk: a prompt's rows are one class at every width (inv.rs).
     pub(crate) fn lands_f16(&self, e: &GpuExecutor) -> bool {
-        matches!(self, DensePlane::Dual { in_dim, .. } if in_dim.is_multiple_of(8))
+        matches!(self, DensePlane::Dual { w16: Some(_), in_dim, .. } if in_dim.is_multiple_of(8))
             && e.f16_gemm_h_elected()
     }
 
@@ -2739,7 +2799,7 @@ impl DensePlane {
         batch: usize,
     ) -> Result<(), GpuError> {
         let DensePlane::Dual {
-            w16,
+            w16: Some(w16),
             in_dim,
             out_dim,
             ..
@@ -2759,6 +2819,29 @@ impl DensePlane {
         e.f16_gemm_h(w16, x16, y16, (*in_dim, *out_dim), batch)
     }
 
+    /// The plane in s8 ([`walks_in_s8`]), of its f16 twin; `None` without one.
+    fn in_s8(&self, e: &GpuExecutor) -> Result<Option<crate::gpu::S8Plane>, GpuError> {
+        match self {
+            DensePlane::Dual {
+                w16: Some(w16),
+                in_dim,
+                out_dim,
+                ..
+            } => e.f16_to_s8_plane(w16, (*out_dim, *in_dim)).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// Gives the f16 twin back, once the plane's prompt walks read its s8. What
+    /// else reads it is a [`Self::matmul`] over [`f16_min_batch`] rows or more -
+    /// a prompt's span behind decode rows of the same walk, a tick of as many
+    /// streams - and the bf16 half serves those.
+    fn drop_f16(&mut self) {
+        if let DensePlane::Dual { w16, .. } = self {
+            *w16 = None;
+        }
+    }
+
     /// [`Self::lands_f16`] for [`Self::land_f32`].
     pub(crate) fn lands_f32(&self, e: &GpuExecutor) -> bool {
         self.lands_f16(e) && e.kernels().is_ok_and(|k| k.f16_gemm_inv.is_some())
@@ -2775,7 +2858,7 @@ impl DensePlane {
         batch: usize,
     ) -> Result<(), GpuError> {
         if let DensePlane::Dual {
-            w16,
+            w16: Some(w16),
             in_dim,
             out_dim,
             ..
@@ -2829,6 +2912,7 @@ impl DensePlane {
         match self {
             DensePlane::Bf16(w) => w.dims.iter().product::<usize>() * 2,
             DensePlane::Dual {
+                w16,
                 in_dim,
                 out_dim,
                 b12,
@@ -2837,7 +2921,7 @@ impl DensePlane {
                 copy,
                 ..
             } => {
-                in_dim * out_dim * 4
+                in_dim * out_dim * if w16.is_some() { 4 } else { 2 }
                     + b12.as_ref().map_or(0, |p| p.bytes())
                     + copy.as_ref().map_or(0, |c| c.bytes())
                     // e2m1 nibbles and one e4m3 scale per 16
@@ -3732,10 +3816,10 @@ pub struct GdnW {
     /// The same rows in the checkpoint's bf16, for a prompt walk's narrowed
     /// activations (`narrow::twin`).
     pub ab16: Option<DensePlane>,
-    /// f16 twin of the folded a||b plane, where a prompt walk runs the layer over halves
+    /// what a prompt walk reads of the layer where it runs it over halves
     /// (forward/gdn_walk.rs); `None` where the device, the layer's shape or
     /// one of its planes does not.
-    pub ab_f16: Option<CudaSlice<half::f16>>,
+    pub walk: Option<GdnWalkW>,
     /// conv1d [10240, 4] f32 (checkpoint [10240,1,4] squeezed); silu act
     pub conv: DeviceTensor,
     /// RAW A_log [48] f32 - the g = -exp(A_log)*softplus(a+dt_bias) fold is
@@ -3756,6 +3840,32 @@ pub struct GdnW {
     /// `vh % hk`. Selects the conv split kernel; no permutation of the key
     /// heads converts one into the other.
     pub tiled_heads: bool,
+}
+
+/// The planes of a GDN layer that prompt walks run over halves
+/// ([`GdnW::walk`]).
+#[allow(clippy::large_enum_variant)]
+pub enum GdnWalkW {
+    /// the dense planes' f16 twins, and this one of the folded a||b
+    Halves { ab: CudaSlice<half::f16> },
+    /// all of them in s8 (`walks_in_s8`)
+    S8 {
+        z: crate::gpu::S8Plane,
+        qkv: crate::gpu::S8Plane,
+        ab: crate::gpu::S8Plane,
+        out: crate::gpu::S8Plane,
+        /// the exponent the normed rows lie under (`gdn_norm_top`)
+        top: i32,
+    },
+}
+
+/// The exponent of a power of two of which no value behind a GDN layer's gated
+/// norm passes 127 times, `w` being the norm's weight for a head: a value
+/// normed to rms 1 over the head is the square root of its width at most, and
+/// the gate takes none of them further from zero.
+pub(crate) fn gdn_norm_top(w: &[f32]) -> i32 {
+    let most = w.iter().fold(0f32, |m, v| m.max(v.abs()));
+    crate::gpu::s8_top(most * (w.len() as f32).sqrt())
 }
 
 /// Gated attention + QSA indexer mixer.
@@ -3785,8 +3895,21 @@ pub struct AttnW {
     /// indexer per-head RMSNorms [128] f32
     pub idx_q_norm: DeviceTensor,
     pub idx_k_norm: DeviceTensor,
+    /// the five projections in s8, where a prompt walk that runs the layer over
+    /// halves (forward/attn_walk.rs) reads them so (`walks_in_s8`)
+    pub s8: Option<AttnS8W>,
 }
 
+/// [`AttnW::s8`].
+pub struct AttnS8W {
+    pub q: crate::gpu::S8Plane,
+    pub k: crate::gpu::S8Plane,
+    pub v: crate::gpu::S8Plane,
+    pub idx_qk: crate::gpu::S8Plane,
+    pub o: crate::gpu::S8Plane,
+}
+
+#[allow(clippy::large_enum_variant)]
 pub enum MixerW {
     Gdn(GdnW),
     Attn(AttnW),
@@ -3826,14 +3949,22 @@ pub struct MoeW {
 }
 
 /// The narrower planes of a MoE layer that prompt walks run over halves
-/// ([`MoeW::walk`]).
-pub struct MoeWalkW {
-    /// `[n_expert + 1, hidden]` the router, the shared expert's gate its last
-    /// row
-    pub router: CudaSlice<half::f16>,
-    /// the shared expert's gate and up as `f16_gemm_h_swiglu` reads them: eight
-    /// rows of the one, eight of the other
-    pub gate_up: crate::gpu::HalfTensor,
+/// ([`MoeW::walk`]): `router` `[n_expert + 1, hidden]` with the shared expert's
+/// gate as its last row, and that expert's own gate and up.
+#[allow(clippy::large_enum_variant)]
+pub enum MoeWalkW {
+    Halves {
+        router: CudaSlice<half::f16>,
+        /// as `f16_gemm_h_swiglu` reads the two: eight rows of the one, eight
+        /// of the other
+        gate_up: crate::gpu::HalfTensor,
+    },
+    /// (`walks_in_s8`)
+    S8 {
+        router: crate::gpu::S8Plane,
+        gate: crate::gpu::S8Plane,
+        up: crate::gpu::S8Plane,
+    },
 }
 
 /// The shape of every MoE layer's routed experts: hidden width, their ff, how
@@ -3849,6 +3980,8 @@ pub struct PleW {
     /// key_proj [4*hidden, hidden], value_proj [hidden, hidden]
     pub key: DensePlane,
     pub value: DensePlane,
+    /// the two in s8, where a prompt walk reads them so (`walks_in_s8`)
+    pub s8: Option<[crate::gpu::S8Plane; 2]>,
     /// conv1d [4*hidden, 4] f32 (k=4, dilation 3 -> 9-token ring); silu
     pub conv: DeviceTensor,
     /// group norms (1+w) [4*hidden] f32

@@ -11301,6 +11301,62 @@ pub struct KernelTableV1 {
     /// alone, not on the order of its picks. `room`: slot 1239's bytes, any
     /// content. -1 as slot 1239's 0.
     pub q4x_qsa_walk: Option<Q4xQsaWalkFn>,
+    /// Slot 1241: `pd_pf_tile_seg` - where slot 1242 takes planes over
+    /// `in_dim` columns on this device, how many of them a stretch has that
+    /// shares a unit; else 0. Asked at load.
+    pub pf_tile_seg: Option<unsafe extern "C" fn(in_dim: u32) -> u32>,
+    /// Slot 1242: `pd_pf_tile` - the dense planes of a prompt walk in eight
+    /// bits on both sides: `y_p [rows][out_p] = x [rows][in] * W_p^T` for up to
+    /// three planes over the same rows (`out_p` 0: none), `W_p` s8 over `ws_p
+    /// [out_p]` f32, `x` s8 over `2^xe [in / seg][rows to a whole 16]` (i8);
+    /// `y` f32, or with `h16` f16; `h16` 2: `y_0 = silu(x * W_0^T) * (x *
+    /// W_1^T)` in f16, two planes of one shape. The first two have whole 256s
+    /// of rows; the third lands in f32 whatever `h16` is and may have any
+    /// number: its weights and scales then hold a whole 256 of them, and `y_2`
+    /// is `[rows][out_2 to a whole 8]`. A row's values depend on no other row.
+    /// -1: declined, nothing touched.
+    pub pf_tile: Option<PfTileFn>,
+    /// Slot 1243: `pd_f16_to_s8_rows` - rows of halves as slot 1242 reads them,
+    /// `x8 [rows][in]` over the units `xe`: a stretch's the least power of two
+    /// that holds it, but none further under `2^top` than a sum has room for.
+    /// `top`: the exponent no value of any row passes 127 times of, or 1000
+    /// for each row's own. A row that holds a value which is no number has the
+    /// unit -128 throughout, and slot 1242 lands no number for it.
+    pub f16_to_s8_rows: Option<
+        unsafe extern "C" fn(
+            x16: *const core::ffi::c_void,
+            x8: *mut core::ffi::c_void,
+            xe: *mut core::ffi::c_void,
+            in_dim: u32,
+            rows: u32,
+            top: i32,
+            stream: *mut core::ffi::c_void,
+        ) -> KernelStatus,
+    >,
+    /// Slot 1244: `pd_f16_to_s8_plane` - a plane of halves as slot 1242 reads
+    /// it, `w8 [out][in]` over `scale [out]` f32.
+    pub f16_to_s8_plane: Option<
+        unsafe extern "C" fn(
+            w16: *const core::ffi::c_void,
+            w8: *mut core::ffi::c_void,
+            scale: *mut core::ffi::c_void,
+            in_dim: u32,
+            out_dim: u32,
+            stream: *mut core::ffi::c_void,
+        ) -> KernelStatus,
+    >,
+    /// Slot 1245: `pd_f16_hc_chain_s8` - slot 1230 landing the mixed rows in
+    /// s8, the bytes slot 1243 makes of its halves: `x8 [rows][hidden]` over
+    /// the units `xe [hidden / 256][rows to a whole 16]`. `bi16` and `m16` are
+    /// scratch and hold nothing afterwards. -1 also where the rows have other
+    /// stretches.
+    pub f16_hc_chain_s8: Option<F16HcChainS8Fn>,
+    /// Slot 1246: `pd_q4x_gdn_seg_blk_s8` - slot 1235 landing its rows in s8,
+    /// the bytes slot 1243 makes of its halves under the same `top` (a head
+    /// that is no number lands zeros): `x8 [rows][v_heads * v_dim]` over the
+    /// units `xe [v_heads][xn]`, `xn` the rows of the planes to a whole 16. -1
+    /// also where a row's stretches are not its heads.
+    pub q4x_gdn_seg_blk_s8: Option<Q4xGdnSegBlkS8Fn>,
 }
 
 /// Bytes of scratch slot 1188 needs.
@@ -17070,7 +17126,7 @@ pub type AddRmsnormQ8XnFn = unsafe extern "C" fn(
 /// the copy to the smaller of declared and expected, so an old pack against a
 /// new engine (or the reverse) reads missing entries as None rather than a
 /// shifted slot.
-pub const KERNEL_TABLE_SLOTS: usize = 1226;
+pub const KERNEL_TABLE_SLOTS: usize = 1232;
 
 const _: () = assert!(
     core::mem::size_of::<KernelTableV1>() == 8 + KERNEL_TABLE_SLOTS * 8,
@@ -19013,6 +19069,33 @@ pub type Q4xGdnSegBlkFn = unsafe extern "C" fn(
     stream: *mut core::ffi::c_void,
 ) -> KernelStatus;
 
+/// ...its rows in s8 (see [`KernelTableV1::q4x_gdn_seg_blk_s8`]).
+pub type Q4xGdnSegBlkS8Fn = unsafe extern "C" fn(
+    qkv: *const core::ffi::c_void,
+    conv_w: *const core::ffi::c_void,
+    win: *const core::ffi::c_void,
+    g: *const core::ffi::c_void,
+    beta: *const core::ffi::c_void,
+    state: *mut core::ffi::c_void,
+    z: *const core::ffi::c_void,
+    norm_w: *const core::ffi::c_void,
+    x8: *mut core::ffi::c_void,
+    xe: *mut core::ffi::c_void,
+    xn: u32,
+    top: i32,
+    eps: f32,
+    row0: u32,
+    lead: u32,
+    n_tokens: u32,
+    taps: u32,
+    k_heads: u32,
+    v_heads: u32,
+    k_dim: u32,
+    v_dim: u32,
+    tiled: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
 /// A prompt walk's hyper-connection chain in one launch (see
 /// `KernelTableV1::f16_hc_chain`).
 pub type F16HcChainFn = unsafe extern "C" fn(
@@ -19032,6 +19115,35 @@ pub type F16HcChainFn = unsafe extern "C" fn(
     q4: *mut core::ffi::c_void,
     qs: *mut core::ffi::c_void,
     gs: f32,
+    ctl: *mut core::ffi::c_void,
+    eps: f32,
+    rows: u32,
+    hc: u32,
+    hidden: u32,
+    lr: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// ...its mixed rows in s8 (see `KernelTableV1::f16_hc_chain_s8`).
+pub type F16HcChainS8Fn = unsafe extern "C" fn(
+    h16: *mut core::ffi::c_void,
+    out: *const core::ffi::c_void,
+    out16: u32,
+    inj: *const core::ffi::c_void,
+    norm_w: *const core::ffi::c_void,
+    down: *const core::ffi::c_void,
+    up: *const core::ffi::c_void,
+    nscale: *mut core::ffi::c_void,
+    part: *mut core::ffi::c_void,
+    m16: *mut core::ffi::c_void,
+    inj_out: *mut core::ffi::c_void,
+    bi: *mut core::ffi::c_void,
+    bi16: *mut core::ffi::c_void,
+    q4: *mut core::ffi::c_void,
+    qs: *mut core::ffi::c_void,
+    gs: f32,
+    x8: *mut core::ffi::c_void,
+    xe: *mut core::ffi::c_void,
     ctl: *mut core::ffi::c_void,
     eps: f32,
     rows: u32,
@@ -19288,6 +19400,29 @@ pub type Q4xQsaWalkFn = unsafe extern "C" fn(
     eps: f32,
     scale: f32,
     kv_dtype: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// Up to three dense planes of a prompt walk in eight bits (see
+/// `KernelTableV1::pf_tile`).
+pub type PfTileFn = unsafe extern "C" fn(
+    w0: *const core::ffi::c_void,
+    ws0: *const core::ffi::c_void,
+    y0: *mut core::ffi::c_void,
+    out0: u32,
+    w1: *const core::ffi::c_void,
+    ws1: *const core::ffi::c_void,
+    y1: *mut core::ffi::c_void,
+    out1: u32,
+    w2: *const core::ffi::c_void,
+    ws2: *const core::ffi::c_void,
+    y2: *mut core::ffi::c_void,
+    out2: u32,
+    x: *const core::ffi::c_void,
+    xe: *const core::ffi::c_void,
+    in_dim: u32,
+    rows: u32,
+    h16: u32,
     stream: *mut core::ffi::c_void,
 ) -> KernelStatus;
 

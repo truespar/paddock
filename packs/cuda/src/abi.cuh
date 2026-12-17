@@ -5521,6 +5521,46 @@ struct KernelTableV1 {
                         const void*, void*, void*, uint32_t, uint32_t, uint32_t, uint32_t,
                         uint32_t, uint32_t, uint32_t, float, uint32_t, uint32_t, uint32_t, float,
                         float, uint32_t, void*);
+    // 1241 pf_tile_seg: (in_dim) - where slot 1242 takes planes over in_dim columns on this device,
+    // how many of them a stretch has that shares a unit; else 0. Asked at load
+    uint32_t (*pf_tile_seg)(uint32_t);
+    // 1242 pf_tile: (w0, ws0, y0, out0, w1, ws1, y1, out1, w2, ws2, y2, out2, x, xe, in_dim, rows,
+    // h16, stream) - the dense planes of a prompt walk in eight bits on both sides
+    // (gemm/pf_tile.cuh): y_p [rows][out_p] = x [rows][in] * W_p^T for up to three planes over the
+    // same rows (out_p 0: none), W_p s8 over ws_p [out_p] f32, x s8 over 2^xe [in / seg][rows to a
+    // whole 16] (i8); y f32, or with h16 f16; h16 2: y0 = silu(x * W_0^T) * (x * W_1^T) in f16, two
+    // planes of one shape. The first two have whole 256s of rows; the third lands in f32 whatever
+    // h16 is and may have any number: its weights and scales then hold a whole 256 of them, and y2
+    // is [rows][out2 to a whole 8]. A row's values depend on no other row. -1: declined, nothing
+    // touched
+    int (*pf_tile)(const void*, const void*, void*, uint32_t, const void*, const void*, void*,
+                   uint32_t, const void*, const void*, void*, uint32_t, const void*, const void*,
+                   uint32_t, uint32_t, uint32_t, void*);
+    // 1243 f16_to_s8_rows: (x16, x8, xe, in_dim, rows, top, stream) - rows of halves as slot 1242
+    // reads them: a stretch's unit the least power of two that holds it, but none further under
+    // 2^top than a sum has room for. top: the exponent no value of any row passes 127 times of, or
+    // 1000 for each row's own. A row that holds a value which is no number has the unit -128
+    // throughout, and slot 1242 lands no number for it
+    int (*f16_to_s8_rows)(const void*, void*, void*, uint32_t, uint32_t, int32_t, void*);
+    // 1244 f16_to_s8_plane: (w16, w8, scale, in_dim, out_dim, stream) - a plane of halves as slot
+    // 1242 reads it, w8 [out][in] over scale [out] f32
+    int (*f16_to_s8_plane)(const void*, void*, void*, uint32_t, uint32_t, void*);
+    // 1245 f16_hc_chain_s8: slot 1230 landing the mixed rows in s8, the bytes slot 1243 makes of
+    // its halves: behind gs, x8 [rows][hidden] and the units xe [hidden / 256][rows to a whole 16].
+    // bi16 and m16 are scratch and hold nothing afterwards. -1 also where the rows have other
+    // stretches
+    int (*f16_hc_chain_s8)(void*, const void*, uint32_t, const void*, const void*, const void*,
+                           const void*, void*, void*, void*, void*, void*, void*, void*, void*,
+                           float, void*, void*, void*, float, uint32_t, uint32_t, uint32_t,
+                           uint32_t, void*);
+    // 1246 q4x_gdn_seg_blk_s8: slot 1235 landing its rows in s8, the bytes slot 1243 makes of its
+    // halves under the same top (a head that is no number lands zeros): in the place of out, x8
+    // [rows][v_heads * v_dim], the units xe [v_heads][xn], xn the rows of the planes to a whole 16,
+    // and top. -1 also where a row's stretches are not its heads
+    int (*q4x_gdn_seg_blk_s8)(const void*, const void*, const void*, const void*, const void*,
+                              void*, const void*, const void*, void*, void*, uint32_t, int32_t,
+                              float, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                              uint32_t, uint32_t, uint32_t, void*);
 };
 
 } // extern "C"
