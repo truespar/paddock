@@ -117,7 +117,7 @@ mod moe_q8;
 mod q8_gemm;
 pub mod qsa;
 mod qwen4exp;
-pub use qwen4exp::{HcPlane, HcPlaneMut};
+pub use qwen4exp::{HcPlane, HcPlaneMut, ROUTE_FRONT_TICKETS, RouterPlane};
 mod ripple;
 mod sam3;
 mod sam3_memory;

@@ -229,20 +229,35 @@ int pd_matvec_f32_batch(const void* w, const void* x, void* out, uint32_t in_dim
 // batch width (crates/paddock-engine/tests/gpu_f32_rows_exact.rs). Qwen4's router ([2048 ->
 // 256] f32) at a 16-row verify was two launches, for a 2 MB plane.
 //
-// grid = (ceil(out_dim / WR), ceil(batch / BT)), 256 threads.
-template <uint32_t WR, uint32_t BT>
-__global__ __launch_bounds__(256) void pd_matvec_f32_rows_x_kernel(
-    const float* __restrict__ w, const float* __restrict__ x, float* __restrict__ out,
-    uint32_t in_dim, uint32_t out_dim, uint32_t batch) {
-    constexpr uint32_t NTH = 256u, U = 2u;
-    PD_PDL_ARM();
+// U, how many steps' loads go out ahead of their FMAs, moves no sum either: the
+// FMAs keep their ascending order at any U. It is the walk's latency knob - at
+// 2048 in, U 8 puts every load of a thread's walk in flight at once.
+//
+// The walk is a body so a fused launch can run it (slot 1179,
+// moe/nvf4_expert.cuh). It reads an f32 plane or the bf16 plane that f32 one
+// widens: a checkpoint that stores the plane in bf16 loads it into f32 exactly,
+// so each bf16 weight widens to the f32 plane's value and every product - hence
+// every sum - is the f32 walk's, off half the bytes.
+__device__ __forceinline__ float pd_rows_x_w(const float* p) { return *p; }
+__device__ __forceinline__ float pd_rows_x_w(const __nv_bfloat16* p) {
+    return __bfloat162float(*p);
+}
+
+// out[t0 + b][o0 + r] for r < WR, b < nb: the block's WR output rows over its
+// group's nb tokens. `xt` is the group's first x row, laundered by the caller
+// (pd_pdl_after) and not __restrict__: a predecessor's plane. Every thread of
+// the 256-thread block calls it.
+template <typename W, uint32_t WR, uint32_t BT, uint32_t U = 2u>
+__device__ __forceinline__ void pd_rows_x_body(const W* __restrict__ w,
+                                               const float* xt,
+                                               float* __restrict__ out, uint32_t in_dim,
+                                               uint32_t out_dim, uint32_t o0, uint32_t t0,
+                                               uint32_t nb) {
+    constexpr uint32_t NTH = 256u;
     const uint32_t tid = threadIdx.x;
-    const uint32_t o0 = blockIdx.x * WR, t0 = blockIdx.y * BT;
-    const uint32_t nb = batch - t0 < BT ? batch - t0 : BT;
-    const float* xt = pd_pdl_after(x) + (size_t)t0 * in_dim;
     // a ragged last block walks the plane's last row again (in bounds,
     // never stored): every thread reaches the barrier
-    const float* rows[WR];
+    const W* rows[WR];
     #pragma unroll
     for (uint32_t r = 0; r < WR; ++r)
         rows[r] = w + (size_t)(o0 + r < out_dim ? o0 + r : out_dim - 1u) * in_dim;
@@ -257,7 +272,7 @@ __global__ __launch_bounds__(256) void pd_matvec_f32_rows_x_kernel(
         #pragma unroll
         for (uint32_t u = 0; u < U; ++u) {
             #pragma unroll
-            for (uint32_t r = 0; r < WR; ++r) wv[u][r] = rows[r][i + u * NTH];
+            for (uint32_t r = 0; r < WR; ++r) wv[u][r] = pd_rows_x_w(rows[r] + i + u * NTH);
             #pragma unroll
             for (uint32_t b = 0; b < BT; ++b)
                 xv[u][b] = b < nb ? xt[(size_t)b * in_dim + i + u * NTH] : 0.0f;
@@ -274,7 +289,7 @@ __global__ __launch_bounds__(256) void pd_matvec_f32_rows_x_kernel(
     for (; i < in_dim; i += NTH) {
         float wv[WR];
         #pragma unroll
-        for (uint32_t r = 0; r < WR; ++r) wv[r] = rows[r][i];
+        for (uint32_t r = 0; r < WR; ++r) wv[r] = pd_rows_x_w(rows[r] + i);
         #pragma unroll
         for (uint32_t b = 0; b < BT; ++b)
             if (b < nb) {
@@ -302,6 +317,18 @@ __global__ __launch_bounds__(256) void pd_matvec_f32_rows_x_kernel(
         for (uint32_t k = 0; k < NTH / 32u; ++k) v += wsum[k][r][b];
         out[(size_t)(t0 + b) * out_dim + o] = v;
     }
+}
+
+// grid = (ceil(out_dim / WR), ceil(batch / BT)), 256 threads.
+template <uint32_t WR, uint32_t BT>
+__global__ __launch_bounds__(256) void pd_matvec_f32_rows_x_kernel(
+    const float* __restrict__ w, const float* __restrict__ x, float* __restrict__ out,
+    uint32_t in_dim, uint32_t out_dim, uint32_t batch) {
+    PD_PDL_ARM();
+    const uint32_t o0 = blockIdx.x * WR, t0 = blockIdx.y * BT;
+    const uint32_t nb = batch - t0 < BT ? batch - t0 : BT;
+    pd_rows_x_body<float, WR, BT>(w, pd_pdl_after(x) + (size_t)t0 * in_dim, out, in_dim, out_dim,
+                                  o0, t0, nb);
 }
 
 // Slot 1176: out = W x over `batch` rows, each row pd_matvec_f32_batch's decode-row kernel's

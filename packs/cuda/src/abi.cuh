@@ -5126,7 +5126,8 @@ struct KernelTableV1 {
     // cols, in_dim, ff, k, batch, stream) - q4x_moe_gu_swiglu's output with an expert's slots
     // walked by one CTA column off rows staged once (moe/nvf4_expert.cuh), each (slot, row) the
     // staged twin's bits; cols is scratch, 1 + batch * k uint2. 801 where that twin does not
-    // serve or batch * k > 256
+    // serve or batch * k > 256. idx == nullptr (a pack with slot 1179): cols already holds the
+    // routing's columns, as the routing front lays them out
     int (*q4x_moe_gu_swiglu_grp)(const void*, const void*, const void*, const void*,
                                  const void*, const void*, const void*, const void*, void*,
                                  void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
@@ -5135,6 +5136,15 @@ struct KernelTableV1 {
     // free it (on == 0; the stream drained, its graphs dropped). Streams without one share the
     // process plane (gemm/bf16_dense.cuh, pd_bf16ks_lanes).
     int (*bf16ks_lane)(void*, int);
+    // 1179 q4x_route_front: (w, w_bf16, x, logits, bias, in_dim, n_expert, k, batch, out_idx,
+    // out_w, cols, tickets, stream) - a verify walk's MoE routing in one launch: slot 1176's
+    // router logits (w the f32 plane, or with w_bf16 != 0 the bf16 plane it widens), then
+    // moe_topk_batch's picks and weights, then slot 1177's columns into cols (nullptr: none)
+    // - each the unfused launch's bits (moe/nvf4_expert.cuh). tickets: 1 + ceil(batch / 4)
+    // u32, zero at the first launch, one stream's. 801 past n_expert 256, k 16, batch 64, or
+    // batch * k 256 with cols
+    int (*q4x_route_front)(const void*, int, const void*, void*, const void*, uint32_t,
+                           uint32_t, uint32_t, uint32_t, void*, void*, void*, void*, void*);
 };
 
 } // extern "C"

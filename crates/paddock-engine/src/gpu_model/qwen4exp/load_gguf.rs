@@ -637,9 +637,11 @@ pub(super) fn load_layer(
             cache: None,
         }
     };
+    let router_b16 = super::load::router_bf16_image(exec, c, &router_v)?;
     let moe = MoeW {
         router: super::load::dt(exec, router_v, vec![c.n_expert + 1, h])?,
         router16: None,
+        router_b16,
         seats,
         sh_gate: dense(
             exec,

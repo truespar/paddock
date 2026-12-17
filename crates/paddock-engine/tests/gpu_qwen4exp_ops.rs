@@ -668,6 +668,231 @@ fn moe_gu_grouped_lands_the_pair_bits() {
     );
 }
 
+/// A verify walk's routing front (slot 1179) is the three launches it stands
+/// for, bit for bit: the router's rows-exact logits (slot 1176), the top-k's
+/// picks and weights (`moe_topk_batch`), and the grouped gate|up's columns -
+/// those checked word for word against the columns the grouped launch lays
+/// out itself, and through it: off the front's columns it lands every (slot,
+/// row) it lands off the picks. On the family's router (256 experts and the
+/// shared gate's row over hidden 2048, 8 picks), its f32 plane and the bf16
+/// plane a bf16 checkpoint widens into it, at 1..=64 rows; the columns up to
+/// 32 rows (256 picks), declined past them, and every launch past 64 rows.
+/// Each launch leaves the tickets zero, as the next one needs them. Then two
+/// routers of other sizes with a bias that is not zero, without the columns:
+/// 100 experts and 16 picks (below the 128 experts from which the batched
+/// top-k stages a row in shared memory, and the most picks the launcher
+/// takes), 130 experts and 4 picks (a last block short of its four rows).
+#[test]
+fn route_front_is_the_three_launches() {
+    use paddock_engine::gpu::{ROUTE_FRONT_TICKETS, RouterPlane};
+    let Some(exec) = exec_with_family() else {
+        return;
+    };
+    if !exec.has_q4x_route_front() {
+        common::missing("pack has no q4x_route_front (slot 1179; rebuild packs/cuda)");
+        return;
+    }
+    let (h, n_expert, k, ff) = (2048usize, 256usize, 8usize, 16usize);
+    // every weight a bf16 value, as a bf16 checkpoint loads into f32
+    let w: Vec<f32> = det((n_expert + 1) * h, 311)
+        .iter()
+        .map(|v| f32::from_bits(v.to_bits() & 0xFFFF_0000))
+        .collect();
+    let w16: Vec<u16> = w.iter().map(|v| (v.to_bits() >> 16) as u16).collect();
+    let d_w = exec.to_device(&w).expect("w");
+    let d_w16 = exec.to_device_u16(&w16).expect("w16");
+    let d_bias = exec.to_device(&vec![0f32; n_expert]).expect("bias");
+    let d_x = exec.to_device(&det(65 * h, 313)).expect("x");
+    let mut d_tk = exec.alloc_u32(ROUTE_FRONT_TICKETS).expect("tickets");
+    // expert planes for the columns' walk: every expert, a narrow ff
+    let bytes = |seed: u64, len: usize| -> Vec<u8> {
+        let mut s = seed;
+        (0..len)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (s >> 40) as u8
+            })
+            .collect()
+    };
+    let plane = |seed: u64| {
+        let rows = n_expert * ff;
+        let codes = bytes(seed, rows * h / 2);
+        let scales: Vec<u8> = bytes(seed + 1, rows * h / 16)
+            .iter()
+            .map(|b| 0x30 | (b & 0x07))
+            .collect();
+        let s2: Vec<f32> = (0..n_expert).map(|e| 0.5 + 0.002 * e as f32).collect();
+        exec.nvf4_moe_upload(&codes, &scales, &s2, n_expert, ff, h)
+            .expect("plane")
+    };
+    let (gate, up) = (plane(315), plane(317));
+    let f32s = |len: usize, bits: u32| {
+        exec.to_device(&vec![f32::from_bits(bits); len])
+            .expect("f32")
+    };
+    let u32s = |len: usize| exec.to_device_u32(&vec![u32::MAX; len]).expect("u32");
+    fn bits(v: &[f32]) -> Vec<u32> {
+        v.iter().map(|x| x.to_bits()).collect()
+    }
+    for (name, router) in [
+        ("f32", RouterPlane::F32(&d_w)),
+        ("bf16", RouterPlane::Bf16(&d_w16)),
+    ] {
+        for batch in [1usize, 2, 3, 4, 5, 8, 9, 12, 16, 17, 24, 32, 33, 48, 64, 65] {
+            let nk = batch * k;
+            // the three launches
+            let mut l_ref = f32s(batch * n_expert, 0x7fc0_0001);
+            let mut i_ref = u32s(nk);
+            let mut w_ref = f32s(nk, 0x7fc0_0002);
+            exec.matvec_f32_rows_exact(&d_w, 0, h, n_expert, &d_x, &mut l_ref, batch)
+                .expect("router");
+            exec.moe_topk_batch(&l_ref, &d_bias, n_expert, k, &mut i_ref, &mut w_ref, batch)
+                .expect("top-k");
+            // the front, with the columns where it takes them
+            let mut l_f = f32s(batch * n_expert, 0x7fc0_0003);
+            let mut i_f = u32s(nk);
+            let mut w_f = f32s(nk, 0x7fc0_0004);
+            let mut c_f = u32s(2 * (1 + nk));
+            let shape = (h, n_expert, k, batch);
+            let mut front = |cols: Option<&mut cudarc::driver::CudaSlice<u32>>| {
+                exec.q4x_route_front(
+                    router, &d_x, &mut l_f, &d_bias, shape, &mut i_f, &mut w_f, cols, &mut d_tk,
+                )
+                .expect("front")
+            };
+            let with_cols = front(Some(&mut c_f));
+            assert_eq!(
+                with_cols,
+                batch <= 32,
+                "{name}, {batch} rows: the front with columns served {with_cols}"
+            );
+            let served = with_cols || front(None);
+            let tk = exec.to_host_u32(&d_tk).expect("dtoh");
+            assert!(
+                tk.iter().all(|&t| t == 0),
+                "{name}, {batch} rows: tickets left {tk:?}"
+            );
+            if batch > 64 {
+                assert!(!served, "{name}: the front took {batch} rows");
+                continue;
+            }
+            assert!(served, "{name}: the front declined {batch} rows");
+            let (l0, l1) = (
+                exec.to_host(&l_ref).expect("dtoh"),
+                exec.to_host(&l_f).expect("dtoh"),
+            );
+            if let Some(i) = (0..l0.len()).find(|&i| l0[i].to_bits() != l1[i].to_bits()) {
+                panic!(
+                    "{name}, {batch} rows: row {} expert {}: front {:e} vs router {:e}",
+                    i / n_expert,
+                    i % n_expert,
+                    l1[i],
+                    l0[i]
+                );
+            }
+            let (i0, i1) = (
+                exec.to_host_u32(&i_ref).expect("dtoh"),
+                exec.to_host_u32(&i_f).expect("dtoh"),
+            );
+            assert_eq!(i0, i1, "{name}, {batch} rows: the picks");
+            let (w0, w1) = (
+                exec.to_host(&w_ref).expect("dtoh"),
+                exec.to_host(&w_f).expect("dtoh"),
+            );
+            assert_eq!(bits(&w0), bits(&w1), "{name}, {batch} rows: the weights");
+            if !with_cols {
+                continue;
+            }
+            // the columns: the grouped launch's own, then its rows off each
+            let mut c_ref = u32s(2 * (1 + nk));
+            let mut y_ref = f32s(nk * ff, 0x7fc0_0005);
+            let mut y_f = f32s(nk * ff, 0x7fc0_0006);
+            assert!(
+                exec.q4x_moe_gu_swiglu_grp(
+                    &gate, &up, &i_ref, &d_x, &mut y_ref, &mut c_ref, k, batch
+                )
+                .expect("grouped launch"),
+                "{name}, {batch} rows: the grouped launch declined"
+            );
+            assert!(
+                exec.q4x_moe_gu_swiglu_grp_cols(&gate, &up, &d_x, &mut y_f, &mut c_f, k, batch)
+                    .expect("grouped launch"),
+                "{name}, {batch} rows: the grouped launch declined the front's columns"
+            );
+            let (c0, c1) = (
+                exec.to_host_u32(&c_ref).expect("dtoh"),
+                exec.to_host_u32(&c_f).expect("dtoh"),
+            );
+            assert_eq!(c0, c1, "{name}, {batch} rows: the columns");
+            let (y0, y1) = (
+                exec.to_host(&y_ref).expect("dtoh"),
+                exec.to_host(&y_f).expect("dtoh"),
+            );
+            assert_eq!(
+                bits(&y0),
+                bits(&y1),
+                "{name}, {batch} rows: the gate|up rows"
+            );
+        }
+        eprintln!(
+            "q4x routing front, {name} plane: 1..=64 rows the three launches' bits, \
+             columns to 32 rows, 65 declined"
+        );
+    }
+    for (n_expert, k) in [(100usize, 16usize), (130, 4)] {
+        let d_bias = exec.to_device(&det(n_expert, 319)).expect("bias");
+        for (name, router) in [
+            ("f32", RouterPlane::F32(&d_w)),
+            ("bf16", RouterPlane::Bf16(&d_w16)),
+        ] {
+            for batch in [1usize, 2, 3, 5, 12, 13, 16, 17, 33, 64] {
+                let nk = batch * k;
+                let what = format!("{name}, {n_expert} experts, {k} picks, {batch} rows");
+                let mut l_ref = f32s(batch * n_expert, 0x7fc0_0001);
+                let mut i_ref = u32s(nk);
+                let mut w_ref = f32s(nk, 0x7fc0_0002);
+                exec.matvec_f32_rows_exact(&d_w, 0, h, n_expert, &d_x, &mut l_ref, batch)
+                    .expect("router");
+                exec.moe_topk_batch(&l_ref, &d_bias, n_expert, k, &mut i_ref, &mut w_ref, batch)
+                    .expect("top-k");
+                let mut l_f = f32s(batch * n_expert, 0x7fc0_0003);
+                let mut i_f = u32s(nk);
+                let mut w_f = f32s(nk, 0x7fc0_0004);
+                let shape = (h, n_expert, k, batch);
+                let served = exec
+                    .q4x_route_front(
+                        router, &d_x, &mut l_f, &d_bias, shape, &mut i_f, &mut w_f, None, &mut d_tk,
+                    )
+                    .expect("front");
+                assert!(served, "{what}: the front declined");
+                let tk = exec.to_host_u32(&d_tk).expect("dtoh");
+                assert!(tk.iter().all(|&t| t == 0), "{what}: tickets left {tk:?}");
+                let (l0, l1) = (
+                    exec.to_host(&l_ref).expect("dtoh"),
+                    exec.to_host(&l_f).expect("dtoh"),
+                );
+                assert_eq!(bits(&l0), bits(&l1), "{what}: the logits");
+                let (i0, i1) = (
+                    exec.to_host_u32(&i_ref).expect("dtoh"),
+                    exec.to_host_u32(&i_f).expect("dtoh"),
+                );
+                assert_eq!(i0, i1, "{what}: the picks");
+                let (w0, w1) = (
+                    exec.to_host(&w_ref).expect("dtoh"),
+                    exec.to_host(&w_f).expect("dtoh"),
+                );
+                assert_eq!(bits(&w0), bits(&w1), "{what}: the weights");
+            }
+        }
+        eprintln!(
+            "q4x routing front, {n_expert} experts and {k} picks over a bias: 1..=64 rows \
+             the three launches' bits"
+        );
+    }
+}
+
 /// The router must consider every expert. `pd_moe_topk_warp` held each lane's
 /// logits in `float v[8]` = 8 x 32 = 256 experts, so on this family's 512 the
 /// second half of the expert set was never eligible - silently, because the
