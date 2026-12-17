@@ -5,6 +5,7 @@ use super::*;
 use cudarc::driver::{CudaSlice, DevicePtr, DevicePtrMut};
 use paddock_models::ggml_type::GgmlType;
 use paddock_models::mapped::MappedGguf;
+use paddock_models::modelopt::{e2m1_to_f32, e4m3_to_f32};
 
 /// Exact host transcode of raw Q4_0 blocks (18 B: f16 d + 16 nibble bytes)
 /// into raw Q8_0 blocks (34 B: f16 d + 32 int8). Same 32-weight granularity,
@@ -23,6 +24,161 @@ pub fn q40_to_q8_blocks(bytes: &[u8]) -> Vec<u8> {
         }
         for k in 0..16 {
             out.push(((blk[2 + k] >> 4) as i8 - 8) as u8);
+        }
+    }
+    out
+}
+
+/// A bf16 `[n, k]` plane (little-endian pairs, `k` a multiple of 16) as an
+/// NVFP4 triple in modelopt's layout, the one `GpuExecutor::nvf4_upload`
+/// takes byte for byte: e2m1 elements packed two a byte (the even one in the
+/// low nibble) `[n, k/2]`, an e4m3 scale per 16 along K `[n, k/16]`, and one
+/// plane scale, here a power of two and 2^-14 at least - so a weight is
+/// `e2m1 * e4m3 * scale2`, at most six significant bits on steps of 2^-24 or
+/// coarser, which bf16 holds exactly (`nvf4_to_bf16`), and so does f16 for a
+/// plane whose largest weight is under 2^15.
+///
+/// Round to nearest, with the block's scale chosen among the e4m3 codes at
+/// and under `max / 6` for the least squared error over its 16 weights
+/// (`search`; without it the nearest code to `max / 6`): a block whose
+/// largest weight is an outlier is served better by clipping it than by
+/// spending the grid on it. Host-side load-time work, shared by the host's
+/// cores (a 35B checkpoint's dense planes are 2.9 G weights). `Err` is the
+/// index of the first weight that is not finite: a poisoned checkpoint must
+/// not round NaN to 0 quietly.
+pub fn bf16_to_nvf4(raw: &[u8], k: usize, search: bool) -> Result<(Vec<u8>, Vec<u8>, f32), usize> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    // a part block would be left out of the planes, not refused
+    assert!(
+        k.is_multiple_of(16) && raw.len().is_multiple_of(32),
+        "whole 16-weight blocks"
+    );
+    let blocks = raw.len() / 32;
+    let w = |c: &[u8; 2]| f32::from_bits((u16::from_le_bytes(*c) as u32) << 16);
+    // the plane scale: the largest block's scale lands at the top of e4m3,
+    // or under it where that would put a weight's step under 2^-24 - the
+    // least e2m1 step on the least e4m3 one is 2^-10 of it, and f16 holds
+    // nothing finer
+    let amax = raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| w(c).abs())
+        .filter(|x| x.is_finite())
+        .fold(0f32, f32::max);
+    let scale2 = if amax > 0.0 {
+        2f32.powi(((amax / 6.0 / 448.0).log2().ceil() as i32).max(-14))
+    } else {
+        1.0
+    };
+    // the positive finite e4m3 codes' values (0x7F is NaN), and E2M1's
+    // magnitudes by code
+    let codes: Vec<f32> = (0u8..0x7F).map(e4m3_to_f32).collect();
+    let e2m1: [f32; 8] = std::array::from_fn(|q| e2m1_to_f32(q as u8));
+    let mut packed = vec![0u8; blocks * 8];
+    let mut scales = vec![0u8; blocks];
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(16));
+    let per = blocks.div_ceil(threads).max(1);
+    let bad = AtomicUsize::new(usize::MAX);
+    std::thread::scope(|s| {
+        for (t, ((src, dst), sc)) in raw
+            .chunks(per * 32)
+            .zip(packed.chunks_mut(per * 8))
+            .zip(scales.chunks_mut(per))
+            .enumerate()
+        {
+            let (bad, codes) = (&bad, &codes);
+            s.spawn(move || {
+                let (src, dst) = (src.as_chunks::<32>().0, dst.as_chunks_mut::<8>().0);
+                for (b, ((blk, o), sb)) in src.iter().zip(dst).zip(sc).enumerate() {
+                    let mut v = [0f32; 16];
+                    let mut m = 0f32;
+                    for (j, (x, c)) in v.iter_mut().zip(blk.as_chunks::<2>().0).enumerate() {
+                        *x = w(c);
+                        if !x.is_finite() {
+                            bad.fetch_min((t * per + b) * 16 + j, Ordering::Relaxed);
+                        }
+                        m = m.max(x.abs());
+                    }
+                    // the code nearest max / 6, and under `search` the one
+                    // above it and the ones below it down to 0.6 of it
+                    let want = m / 6.0 / scale2;
+                    let top = codes.partition_point(|&c| c < want).min(codes.len() - 1);
+                    let top = if top > 0 && want - codes[top - 1] < codes[top] - want {
+                        top - 1
+                    } else {
+                        top
+                    };
+                    let (low, high) = if search {
+                        (
+                            codes.partition_point(|&c| c < 0.6 * want).min(top),
+                            (top + 1).min(codes.len() - 1),
+                        )
+                    } else {
+                        (top, top)
+                    };
+                    let quant = |code: usize, out: Option<&mut [u8; 8]>| -> f32 {
+                        let s = codes[code] * scale2;
+                        let inv = if s > 0.0 { 1.0 / s } else { 0.0 };
+                        let mut err = 0f32;
+                        let mut nib = [0u8; 16];
+                        for (x, n) in v.iter().zip(nib.iter_mut()) {
+                            let a = x.abs() * inv;
+                            // the nearest magnitude: the grid's midpoints
+                            let q = match a {
+                                a if a < 0.25 => 0,
+                                a if a < 0.75 => 1,
+                                a if a < 1.25 => 2,
+                                a if a < 1.75 => 3,
+                                a if a < 2.5 => 4,
+                                a if a < 3.5 => 5,
+                                a if a < 5.0 => 6,
+                                _ => 7,
+                            };
+                            let d = x.abs() - e2m1[q] * s;
+                            err += d * d;
+                            *n = q as u8 | if x.is_sign_negative() && q > 0 { 8 } else { 0 };
+                        }
+                        if let Some(o) = out {
+                            for (byte, pair) in o.iter_mut().zip(nib.as_chunks::<2>().0) {
+                                *byte = pair[0] | (pair[1] << 4);
+                            }
+                        }
+                        err
+                    };
+                    let mut best = (f32::INFINITY, top);
+                    for code in low..=high {
+                        let e = quant(code, None);
+                        if e < best.0 {
+                            best = (e, code);
+                        }
+                    }
+                    quant(best.1, Some(o));
+                    *sb = best.1 as u8;
+                }
+            });
+        }
+    });
+    match bad.into_inner() {
+        usize::MAX => Ok((packed, scales, scale2)),
+        at => Err(at),
+    }
+}
+
+/// An NVFP4 triple's weights back as bf16 pairs - exact where the plane
+/// scale is a power of two (`bf16_to_nvf4`'s): the plane a bf16 class then
+/// seats is the 4-bit one's numbers.
+pub fn nvf4_to_bf16(packed: &[u8], scales: &[u8], scale2: f32) -> Vec<u8> {
+    let e2m1: [f32; 16] = std::array::from_fn(|n| e2m1_to_f32(n as u8));
+    let mut out = Vec::with_capacity(packed.len() * 4);
+    for (blk, &sb) in packed.as_chunks::<8>().0.iter().zip(scales) {
+        let s = e4m3_to_f32(sb) * scale2;
+        for &byte in blk {
+            for nib in [byte & 0xF, byte >> 4] {
+                let x = e2m1[nib as usize] * s;
+                // exact: six significant bits at most
+                out.extend_from_slice(&((x.to_bits() >> 16) as u16).to_le_bytes());
+            }
         }
     }
     out
@@ -2859,5 +3015,131 @@ impl GpuExecutor {
                 self.stream_ptr(),
             )
         })
+    }
+}
+
+#[cfg(test)]
+mod nvf4_tests {
+    use super::{bf16_to_nvf4, nvf4_to_bf16};
+    use paddock_models::modelopt::{e2m1_to_f32, e4m3_to_f32};
+
+    fn val(c: &[u8; 2]) -> f32 {
+        f32::from_bits((u16::from_le_bytes(*c) as u32) << 16)
+    }
+
+    /// A bell-shaped `[n, k]` plane in bf16 (the sum of four uniforms), with
+    /// the odd outlier and a block of zeros.
+    fn plane(n: usize, k: usize, seed: u64) -> Vec<u8> {
+        let mut s = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15).max(1);
+        let mut unit = || {
+            s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (s >> 40) as f32 / (1u64 << 24) as f32
+        };
+        let mut raw = Vec::with_capacity(n * k * 2);
+        for i in 0..n * k {
+            let mut x = 0.02 * (unit() + unit() + unit() + unit() - 2.0);
+            if i % 1013 == 7 {
+                x *= 9.0;
+            }
+            if (64..80).contains(&i) {
+                x = 0.0;
+            }
+            raw.extend_from_slice(&((x.to_bits() >> 16) as u16).to_le_bytes());
+        }
+        raw
+    }
+
+    fn rel_err(raw: &[u8], image: &[u8]) -> f64 {
+        let (mut num, mut den) = (0f64, 0f64);
+        for (a, b) in raw.as_chunks::<2>().0.iter().zip(image.as_chunks::<2>().0) {
+            let (a, b) = (val(a) as f64, val(b) as f64);
+            num += (a - b) * (a - b);
+            den += a * a;
+        }
+        (num / den).sqrt()
+    }
+
+    #[test]
+    fn the_image_is_what_the_checkpoint_reader_decodes() {
+        let (n, k) = (24, 256);
+        let raw = plane(n, k, 3);
+        for search in [false, true] {
+            let (packed, scales, scale2) = bf16_to_nvf4(&raw, k, search).expect("finite");
+            assert_eq!((packed.len(), scales.len()), (n * k / 2, n * k / 16));
+            assert!(
+                scale2 > 0.0 && scale2.to_bits() & 0x007f_ffff == 0,
+                "a power of two"
+            );
+            let image = nvf4_to_bf16(&packed, &scales, scale2);
+            assert_eq!(image.len(), raw.len());
+            // modelopt's reference order, (e2m1 * e4m3) * scale_2, element 2j
+            // in byte j's low nibble and one scale per 16 along K
+            for (j, &byte) in packed.iter().enumerate() {
+                let s = e4m3_to_f32(scales[j / 8]);
+                for (h, nib) in [byte & 0xF, byte >> 4].into_iter().enumerate() {
+                    let want = (e2m1_to_f32(nib) * s) * scale2;
+                    let got = val(image[(2 * j + h) * 2..][..2].try_into().unwrap());
+                    assert_eq!(got.to_bits(), want.to_bits(), "element {}", 2 * j + h);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_scale_search_only_lowers_the_error() {
+        let (n, k) = (64, 512);
+        let raw = plane(n, k, 11);
+        let image = |search| {
+            let (p, s, s2) = bf16_to_nvf4(&raw, k, search).expect("finite");
+            nvf4_to_bf16(&p, &s, s2)
+        };
+        let (near, best) = (rel_err(&raw, &image(false)), rel_err(&raw, &image(true)));
+        // round to nearest on sixteen levels a block: about a tenth of the
+        // plane's rms
+        assert!(near < 0.12, "nearest scale: {near}");
+        assert!(best <= near, "search {best} against nearest {near}");
+        // the zero block stays zero, sign and all
+        let z = image(true);
+        assert!(z[64 * 2..80 * 2].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn a_small_plane_is_exact_in_f16_too() {
+        // a largest weight of 0.02 puts the plane scale at 2^-17 unless it is
+        // held at 2^-14, and a block of tiny weights then rounds to steps of
+        // 2^-27, which f16 cannot hold (2^-24 is its least)
+        let (n, k) = (8, 256);
+        let mut raw = plane(n, k, 7);
+        for (i, c) in raw.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            let x = if (128..144).contains(&i) {
+                let j = (i - 128) as f32;
+                (j + 1.0) / 16.0 * 1e-6 * if i % 2 == 0 { -1.0 } else { 1.0 }
+            } else {
+                val(c) / 8.0
+            };
+            *c = ((x.to_bits() >> 16) as u16).to_le_bytes();
+        }
+        for search in [false, true] {
+            let (p, s, scale2) = bf16_to_nvf4(&raw, k, search).expect("finite");
+            assert_eq!(scale2, 2f32.powi(-14), "search {search}");
+            let image = nvf4_to_bf16(&p, &s, scale2);
+            for (i, c) in image.as_chunks::<2>().0.iter().enumerate() {
+                let x = val(c);
+                assert_eq!(half::f16::from_f32(x).to_f32(), x, "weight {i} in f16");
+            }
+            // the tiny block is not all zeros: its largest weights keep a step
+            assert!(image[128 * 2..144 * 2].iter().any(|&b| b != 0));
+        }
+    }
+
+    #[test]
+    fn a_weight_that_is_not_finite_is_named() {
+        let mut raw = plane(2, 64, 5);
+        raw[37 * 2..37 * 2 + 2].copy_from_slice(&0x7f80u16.to_le_bytes());
+        raw[45 * 2..45 * 2 + 2].copy_from_slice(&0x7fc0u16.to_le_bytes());
+        // the first of them, not its block's first weight
+        assert_eq!(bf16_to_nvf4(&raw, 64, true).unwrap_err(), 37);
     }
 }

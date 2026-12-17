@@ -23,6 +23,7 @@ mod attn_paged;
 mod attn_rows;
 mod attn_verify;
 mod b12;
+mod b8;
 pub use b12::{B12_MAX_ROWS, B12Plane};
 mod basic_ops;
 mod batch_ops;
@@ -64,6 +65,7 @@ mod inkling2_vision;
 mod spec_ops;
 mod spec_tree;
 pub use attention::PfQ;
+pub use b8::{B8Plane, b8_to_bf16, bf16_to_b8};
 pub use canvas::CanvasStatus;
 pub use hadamard::HadamardGdnHeads;
 pub use inkling2::{
@@ -94,7 +96,7 @@ pub use face::{
 mod ocr;
 pub use ocr::LayoutOp;
 mod types;
-pub use kquant::q40_to_q8_blocks;
+pub use kquant::{bf16_to_nvf4, nvf4_to_bf16, q40_to_q8_blocks};
 mod mamba;
 mod nemotron_asr;
 mod nemotron_embed;
