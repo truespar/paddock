@@ -332,6 +332,21 @@ pub struct Qwen4ExpGpu {
     stop: crate::gpu::StopMaskLane,
     /// Prompts queued for chunked prefill (forward/chunked.rs), FIFO.
     chunked: Vec<chunked::ChunkedPrefill>,
+    /// The decode lane (forward/lane.rs, `lane_on`): its stream
+    /// and walk planes - this lane's while `with_lane` has them swapped in.
+    lane: Option<Box<lane::DecodeLane>>,
+    /// `with_lane` has swapped the lanes
+    lane_swapped: bool,
+    /// the prompt span launched beside the decode lane, until its finish
+    flight: Option<lane::SpanFlight>,
+    /// a span launch is under way: its first device walk fences the decode
+    /// lane behind everything the main lane queued before it
+    /// (`lane_fence`)
+    lane_fence_due: bool,
+    /// what a span finished ahead of its `span_finish` (`settle_flight`)
+    flight_settled: Vec<(usize, crate::generator::FinishSample, usize)>,
+    /// why a span did not land ahead of its `span_finish`
+    flight_lost: Option<GpuModelError>,
     /// Canonical RS (PADDOCK_SPEC_RS): this round's per-slot chain draws, put
     /// here by the service immediately before it arms the chain. The backend
     /// has no sampler access, so the inverse temperature and the per-step draft
@@ -1049,19 +1064,33 @@ impl Qwen4ExpGpu {
         }
         let raw_row = ple_host.iter().flatten().map(|h| h.row_bytes()).max();
         let ple_raw = exec.alloc_u8((raw_row.unwrap_or(0) * walk_rows * cfg.ple_heads()).max(1))?;
-        // the rebuild planes' norm prefixes: each mix's (1+w) weight, once
-        if !sc.d_hcaux.is_empty() {
-            let hw = cfg.hc_width();
-            for (li, l) in layers.iter().enumerate() {
-                exec.copy_region(&l.attn_hc.norm.buf, 0, &mut sc.d_hcaux[2 * li], 0, hw)?;
-                exec.copy_region(&l.mlp_hc.norm.buf, 0, &mut sc.d_hcaux[2 * li + 1], 0, hw)?;
-            }
-        }
-        // the widest activation any dense plane reads is the 4-stream state
-        let mut stage = DenseStage::alloc(exec, walk_rows, cfg.hc_width(), cfg.vocab, kq_lanes)?;
-        // Qwen4's bf16-plane lanes under the exact verify (not Flash-Next)
-        stage.exact_band = cfg.qwen4 && !kq_lanes && spec::verify_exact_on();
-        stage.wide_decode = super::wide_decode_lane(cfg.qwen4);
+        hcaux_init(exec, &cfg, &layers, &mut sc)?;
+        let stage = dense_stage(exec, &cfg, walk_rows, kq_lanes)?;
+        // the decode lane's walk planes, in the ledger before the pool plans;
+        // a lane that cannot be built (no memory left for it, no room in the
+        // pack's table of streams) leaves the load without one: speed is all
+        // it adds
+        let mut lane = (slots > 1 && lane::lane_on(exec, &cfg, &layers))
+            .then(|| {
+                lane::DecodeLane::new(
+                    exec,
+                    &cfg,
+                    &layers,
+                    slots,
+                    max_tokens,
+                    kq_lanes,
+                    q8_experts,
+                    nvf4_experts,
+                    raw_row.unwrap_or(0),
+                )
+            })
+            .and_then(|built| {
+                built.unwrap_or_else(|e| {
+                    tracing::warn!("qwen4exp: no decode lane - building it failed: {e}");
+                    None
+                })
+            })
+            .map(Box::new);
         // The KV pool, planned last against what is left: weights, per-slot
         // state and the walk scratch are in the ledger by now, so the grant
         // is exactly what the pool may take (pages.rs) - its pages hold the
@@ -1077,17 +1106,39 @@ impl Qwen4ExpGpu {
             .iter()
             .filter(|b| matches!(b, Qwen4ExpBlock::Attention))
             .count();
-        let geo = (slots >= 1 && !super::prefix::prefix_disabled())
-            .then(|| super::prefix::CkptGeometry::of(&cfg));
-        let plan = super::pages::plan_pool(
-            exec,
-            max_tokens,
-            slots,
-            n_attn,
-            kv_row_bytes,
-            idx_row_bytes,
-            geo.map(|g| (g.bytes(), 4 * g.staging_f32(slots) as u64)),
-        )?;
+        let mut geo = (slots >= 1 && !super::prefix::prefix_disabled())
+            .then(|| super::prefix::CkptGeometry::of(&cfg, lane.is_some()));
+        let planned = |geo: Option<super::prefix::CkptGeometry>| {
+            super::pages::plan_pool(
+                exec,
+                max_tokens,
+                slots,
+                n_attn,
+                kv_row_bytes,
+                idx_row_bytes,
+                geo.map(|g| (g.bytes(), 4 * g.staging_f32(slots) as u64)),
+            )
+        };
+        let plan = match (planned(geo), lane.take()) {
+            // the lane saves time and nothing else: a window that fits only
+            // without its planes is served without it
+            (Err(GpuModelError::WontFit(_)), Some(l)) => {
+                l.give_up()?;
+                exec.trim_mem_pool();
+                tracing::warn!(
+                    "qwen4exp: no decode lane - the KV pool needs the memory its planes take; a \
+                     smaller max_ctx or max_batch leaves room for it"
+                );
+                if let Some(g) = geo.as_mut() {
+                    g.beside = false;
+                }
+                planned(geo)?
+            }
+            (plan, built) => {
+                lane = built;
+                plan?
+            }
+        };
         let (kv_k, kv_v, idx_cache) =
             super::pages::alloc_pool_planes(exec, &cfg, plan.blocks, kv_row_bytes, qsa)?;
         let pages = super::pages::KvPages::new(exec, slots, max_tokens, &plan)?;
@@ -1107,6 +1158,10 @@ impl Qwen4ExpGpu {
             }
             _ => None,
         };
+        if let Some(Err(e)) = lane.as_mut().map(|l| l.bind(&pages, prefix.as_ref())) {
+            tracing::warn!("qwen4exp: no decode lane - binding it to the KV pool failed: {e}");
+            lane = None;
+        }
         let me = Self {
             exec: exec.clone(),
             cfg,
@@ -1171,6 +1226,12 @@ impl Qwen4ExpGpu {
             spec_open: None,
             stop: Default::default(),
             chunked: Vec::new(),
+            lane,
+            lane_swapped: false,
+            flight: None,
+            lane_fence_due: false,
+            flight_settled: Vec::new(),
+            flight_lost: None,
             spec_rs_draws: None,
         };
         Ok(me)
@@ -1829,6 +1890,7 @@ impl Qwen4ExpGpu {
     /// in a bare loop).
     fn decode_batch_walk(&mut self, rows: &[(usize, u32)]) -> Result<(), GpuModelError> {
         self.gdn_settle()?; // the fold's pending commits (spec.rs) land before any read
+        self.main_lane_free("decode tick")?;
         if rows.len() > self.walk_rows {
             return Err(GpuModelError::Unsupported(format!(
                 "{} rows; scratch is sized for {}",
@@ -1890,6 +1952,18 @@ impl Qwen4ExpGpu {
         }
         self.mtp_note_rows(rows)?;
         self.reply_after_rows(rows)?;
+        Ok(())
+    }
+
+    /// While a prompt span is in flight the main lane is its (forward/lane.rs):
+    /// a walk or a replay here would interleave with the decode lane's ticks.
+    /// The service asks for none; this keeps a mistake loud.
+    fn main_lane_free(&self, what: &str) -> Result<(), GpuModelError> {
+        if self.flight.is_some() && !self.lane_swapped {
+            return Err(GpuModelError::Unsupported(format!(
+                "a {what} on the main lane while a prompt span is in flight"
+            )));
+        }
         Ok(())
     }
 
@@ -2138,6 +2212,15 @@ impl Qwen4ExpGpu {
             .unwrap_or("none")
     }
 
+    /// Whether the routed experts sit on NVFP4 planes - for a gate whose arm
+    /// is elected over them alone, so that what it expects of a load is what
+    /// the load holds and not what its path looks like.
+    pub fn nvf4_experts(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|l| matches!(l.moe.seats, ExpertSeats::Nvf4 { .. }))
+    }
+
     /// How many tokens the live sequence holds (0 = nothing started).
     pub fn position(&self) -> usize {
         self.pos[0]
@@ -2306,6 +2389,10 @@ impl Qwen4ExpGpu {
     /// as-is (the `Dump` triage path is the one exception, and it refuses to
     /// coexist with capture).
     fn walk_layers(&mut self, n: usize, phase: Phase) -> Result<(), GpuModelError> {
+        self.main_lane_free("walk")?;
+        if self.lane_fence_due && !self.lane_swapped {
+            self.lane_fence()?;
+        }
         let Self {
             exec: e,
             cfg: c,
@@ -3657,6 +3744,40 @@ fn bf16_plane(
     })
 }
 
+/// The rebuild planes' norm prefixes in a walk scratch: each mix's (1+w)
+/// weight, once per scratch (the main lane's and the decode lane's).
+fn hcaux_init(
+    exec: &GpuExecutor,
+    cfg: &Qwen4ExpConfig,
+    layers: &[Qwen4ExpLayer],
+    sc: &mut Scratch,
+) -> Result<(), GpuModelError> {
+    if !sc.d_hcaux.is_empty() {
+        let hw = cfg.hc_width();
+        for (li, l) in layers.iter().enumerate() {
+            exec.copy_region(&l.attn_hc.norm.buf, 0, &mut sc.d_hcaux[2 * li], 0, hw)?;
+            exec.copy_region(&l.mlp_hc.norm.buf, 0, &mut sc.d_hcaux[2 * li + 1], 0, hw)?;
+        }
+    }
+    Ok(())
+}
+
+/// The staging the dense planes' batch > 1 arms take, for walks of up to
+/// `rows` rows. The widest activation any dense plane reads is the 4-stream
+/// state.
+fn dense_stage(
+    exec: &GpuExecutor,
+    cfg: &Qwen4ExpConfig,
+    rows: usize,
+    kq_lanes: bool,
+) -> Result<DenseStage, GpuModelError> {
+    let mut stage = DenseStage::alloc(exec, rows, cfg.hc_width(), cfg.vocab, kq_lanes)?;
+    // Qwen4's bf16-plane lanes under the exact verify (not Flash-Next)
+    stage.exact_band = cfg.qwen4 && !kq_lanes && spec::verify_exact_on();
+    stage.wide_decode = super::wide_decode_lane(cfg.qwen4);
+    Ok(stage)
+}
+
 impl Scratch {
     fn new(
         e: &Arc<GpuExecutor>,
@@ -3984,6 +4105,7 @@ mod gdn_runs;
 mod gdn_state;
 mod hc;
 mod inv;
+mod lane;
 mod moe_kq;
 mod moe_layer;
 mod moe_q8;

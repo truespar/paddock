@@ -699,6 +699,7 @@ impl Qwen4ExpGpu {
             return Ok(false);
         };
         let total: usize = runs.iter().map(|r| r.len).sum();
+        self.turn_while_walking()?;
         self.exec.to_host_len_into(
             &self.verify.as_ref().expect("built").logits,
             total * self.cfg.vocab,
@@ -734,7 +735,7 @@ impl Qwen4ExpGpu {
             return Ok(false);
         };
         let total: usize = runs.iter().map(|r| r.len).sum();
-        let raw = {
+        {
             let Self {
                 exec, verify, cfg, ..
             } = self;
@@ -751,8 +752,10 @@ impl Qwen4ExpGpu {
                     .map_err(crate::gpu::from_driver)?;
             }
             exec.topk_rows(&vf.logits, &vf.samp_par, &mut vf.head, total, cfg.vocab, K)?;
-            exec.to_host_u32_len(&vf.head, total * 2 * K)?
-        };
+        }
+        self.turn_while_walking()?;
+        let head = &self.verify.as_ref().expect("built").head;
+        let raw = self.exec.to_host_u32_len(head, total * 2 * K)?;
         heads.clear();
         heads.extend(
             raw.as_chunks::<2>()
@@ -1326,7 +1329,7 @@ impl Qwen4ExpGpu {
         let Some(idx) = pc.reserve_ckpt(&mut self.pages) else {
             return Ok(());
         };
-        if let Err(err) = pc.commit_staged(&self.exec, &self.pages, 0, idx) {
+        if let Err(err) = pc.commit_record(&self.exec, &self.pages, idx) {
             pc.recycle_ckpt(idx, &mut self.pages);
             return Err(err);
         }

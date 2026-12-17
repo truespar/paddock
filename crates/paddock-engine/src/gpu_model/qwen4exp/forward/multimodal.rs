@@ -281,6 +281,12 @@ impl Qwen4ExpGpu {
             )
         })?;
         let pics = encode_with_store(vm, &mut self.pictures, want)?;
+        // the tower's stream is the one it was loaded on, and a span that reads
+        // the rows walks on another
+        self.exec
+            .stream
+            .join(vm.stream())
+            .map_err(crate::gpu::from_driver)?;
         if let Some(p) = pics
             .iter()
             .find(|p| p.embd.len() != p.nx * p.ny * self.cfg.hidden)

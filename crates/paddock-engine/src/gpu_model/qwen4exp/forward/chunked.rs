@@ -78,6 +78,9 @@ pub(super) struct ChunkedPrefill {
     tokens: Vec<u32>,
     /// next row to walk; starts at the prefix-cache resume point
     cursor: usize,
+    /// to be dropped once the span in flight is done with it
+    /// (`prefill_give_up`)
+    given_up: bool,
 }
 
 /// One prompt's span in a walk.
@@ -101,6 +104,7 @@ pub(super) struct Span {
 /// A walked mixed tick, between the walk and its commit: `d_out` rows
 /// `[0, nd)` hold the decode rows' logits and each finishing span's logits
 /// sit at its `out_row`. Read what you need, then `mixed_commit`.
+#[derive(Default)]
 pub(super) struct MixedWalk {
     pub nd: usize,
     spans: Vec<Span>,
@@ -116,6 +120,16 @@ pub(super) struct MixedWalk {
 }
 
 impl MixedWalk {
+    /// The walk carries a span of `slot`'s prompt.
+    pub(super) fn touches(&self, slot: usize) -> bool {
+        self.spans.iter().any(|s| s.slot == slot)
+    }
+
+    /// The prompt rows the walk carries.
+    pub(super) fn prompt_rows(&self) -> usize {
+        self.spans.iter().map(|s| s.to - s.from).sum()
+    }
+
     /// (slot, `d_out` row, prompt rows) per span that finished its prompt.
     pub(super) fn finishers<'a>(
         &'a self,
@@ -197,6 +211,7 @@ impl Qwen4ExpGpu {
             slot,
             tokens,
             cursor: start,
+            given_up: false,
         });
         Ok(())
     }
@@ -213,6 +228,15 @@ impl Qwen4ExpGpu {
         self.mtp_clear(slot);
         self.mm[slot] = None;
         true
+    }
+
+    /// The service asked for slot `slot`'s prompt to be dropped while a span
+    /// in flight walks it, and will ask again: no span goes on with it before
+    /// that (`next_walk_unwaited`).
+    pub(super) fn prefill_give_up(&mut self, slot: usize) {
+        for c in self.chunked.iter_mut().filter(|c| c.slot == slot) {
+            c.given_up = true;
+        }
     }
 
     /// `Generator::prefill_queue`: FIFO, each prompt from its cursor.
@@ -361,23 +385,46 @@ impl Qwen4ExpGpu {
                 )));
             }
         }
-        let mut room = budget.min(self.prefill_tick_cap_impl(nd));
-        // the queue's head finishing inside this tick walks alone first when
-        // the runs walk would stop it short (see `head_finishes_alone`)
-        let mut early = Vec::new();
-        if self.head_finishes_alone(nd, room) {
-            let (slot, logits, _) = self.finish_head_alone()?;
-            early.push((slot, logits, self.pos[slot]));
-            // and the tick ends there: its first token streams now, not
-            // after a runs walk of the prompts behind it (or their own lone
-            // walks - a burst of short prompts each finishing alone in one
-            // tick all streamed at its end) - the riders take their decode
-            // rows (a decode tick), the queue its rows next tick
-            room = 0;
-        }
+        let (early, room) = self.mixed_walk_early(nd, budget)?;
         let mut w = self.mixed_walk_rest(decodes, room)?;
         w.early = early;
         Ok(w)
+    }
+
+    /// A mixed tick's first part: the queue's head finishing inside the tick
+    /// walks alone first when the runs walk would stop it short (see
+    /// `head_finishes_alone`). Its finish (slot, last logits, prompt rows),
+    /// and the prompt rows left for the rest of the tick.
+    pub(super) fn mixed_walk_early(
+        &mut self,
+        nd: usize,
+        budget: usize,
+    ) -> Result<(Vec<(usize, Vec<f32>, usize)>, usize), GpuModelError> {
+        let room = budget.min(self.prefill_tick_cap_impl(nd));
+        if !self.head_finishes_alone(nd, room) {
+            return Ok((Vec::new(), room));
+        }
+        let (slot, logits, _) = self.finish_head_alone()?;
+        // and the tick ends there: its first token streams now, not after a
+        // runs walk of the prompts behind it (or their own lone walks - a
+        // burst of short prompts each finishing alone in one tick all
+        // streamed at its end) - the riders take their decode rows (a decode
+        // tick), the queue its rows next tick
+        Ok((vec![(slot, logits, self.pos[slot])], 0))
+    }
+
+    /// Whether a walk of the queue's next prompts, up to `budget` rows and
+    /// with no decode rows, is launched without a wait of the host's: no
+    /// picture to encode ahead of it, no head that walks alone first, no
+    /// prompt that the service is about to drop. False with nothing queued.
+    pub(super) fn next_walk_unwaited(&self, budget: usize) -> bool {
+        let room = budget.min(self.prefill_tick_cap_impl(0));
+        !self.chunked.is_empty()
+            && self
+                .chunked
+                .iter()
+                .all(|c| !c.given_up && self.mm[c.slot].is_none())
+            && !self.head_finishes_alone(0, room)
     }
 
     /// Whether the queue's head can finish inside this tick's `room` but not
@@ -467,7 +514,7 @@ impl Qwen4ExpGpu {
     /// token back a walk's time for no first token of their own. A head that
     /// does not finish takes the walk up to its boundary, and the rows it
     /// leaves go to the prompts behind it.
-    fn mixed_walk_rest(
+    pub(super) fn mixed_walk_rest(
         &mut self,
         decodes: &[(usize, u32, u32)],
         room: usize,

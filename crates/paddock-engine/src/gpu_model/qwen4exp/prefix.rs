@@ -37,7 +37,7 @@
 use cudarc::driver::{CudaSlice, DevicePtr};
 
 use crate::ckpt_pages::{Dir, PageLayout};
-use crate::gpu::{GpuError, GpuExecutor};
+use crate::gpu::GpuExecutor;
 use crate::gpu_model::gpt_oss::GpuModelError;
 use crate::gpu_model::prefix_cache::BLOCK_TOKENS;
 use crate::kv_pool::BlockId;
@@ -97,10 +97,14 @@ pub(super) struct CkptGeometry {
     pub(super) win_elems: usize,
     pub(super) ple_elems: usize,
     pub(super) ckpt_f32: usize,
+    /// There is a decode lane (forward/lane.rs): a round on it files a
+    /// reply's checkpoint while the prompt span beside it stages its cuts, so
+    /// the two are never staged in one place.
+    pub(super) beside: bool,
 }
 
 impl CkptGeometry {
-    pub(super) fn of(cfg: &Qwen4ExpConfig) -> Self {
+    pub(super) fn of(cfg: &Qwen4ExpConfig, beside: bool) -> Self {
         let n_gdn = cfg
             .blocks
             .iter()
@@ -118,6 +122,7 @@ impl CkptGeometry {
             win_elems,
             ple_elems,
             ckpt_f32: n_gdn * (st_elems + win_elems) + ple_elems,
+            beside,
         }
     }
 
@@ -131,19 +136,34 @@ impl CkptGeometry {
     }
 
     /// The staging plane for `slots` seats, in f32: a walk's slots (one GDN
-    /// layer's part each, then each slot's PLE ring) or one whole record (the
-    /// reply checkpoint rebuilds in slot 0), whichever is larger.
+    /// layer's part each, then each slot's PLE ring) and one whole record,
+    /// where a reply's checkpoint is rebuilt (`record_at`).
     pub(super) fn staging_f32(&self, slots: usize) -> usize {
-        (staged_blobs(slots) * (self.layer_f32() + self.ple_elems)).max(self.ckpt_f32)
+        let blobs = staged_blobs(slots);
+        self.walk_f32(blobs)
+            .max(self.record_at(blobs) + self.ckpt_f32)
+    }
+
+    /// A walk's `blobs` slots.
+    fn walk_f32(&self, blobs: usize) -> usize {
+        blobs * (self.layer_f32() + self.ple_elems)
+    }
+
+    /// Where the whole record begins: behind a walk's `blobs` slots where
+    /// both are staged at once (`beside`), else in their place.
+    fn record_at(&self, blobs: usize) -> usize {
+        if self.beside { self.walk_f32(blobs) } else { 0 }
     }
 }
 
-/// The staging plane as checkpoint state is written into it, `idx` a staging
-/// slot (`staged_blobs`): a walk's in-walk cuts (`PrefixCache::walk_sink`),
-/// one GDN layer's part a slot, or whole records in the checkpoint's own
-/// layout (`PrefixCache::ckpt_sink`, the reply checkpoint's rebuild).
+/// The staging plane as checkpoint state is written into it: a walk's in-walk
+/// cuts (`PrefixCache::walk_sink`), one GDN layer's part a staging slot `idx`
+/// (`staged_blobs`), or a whole record in the checkpoint's own layout
+/// (`PrefixCache::ckpt_sink`, the reply checkpoint's rebuild), `idx` 0.
 pub(super) struct CkptSink<'a> {
     pub(super) pool: &'a mut CudaSlice<f32>,
+    /// the whole record's first element
+    record: usize,
     ckpt_f32: usize,
     pub(super) st_elems: usize,
     pub(super) win_elems: usize,
@@ -169,7 +189,7 @@ impl CkptSink<'_> {
         let lf = self.st_elems + self.win_elems;
         match self.walk {
             Some(_) => idx as usize * lf,
-            None => idx as usize * self.ckpt_f32 + gdn_ord * lf,
+            None => self.record + idx as usize * self.ckpt_f32 + gdn_ord * lf,
         }
     }
     /// f32-word offset of GDN layer `gdn_ord`'s conv window in slot `idx`.
@@ -180,7 +200,7 @@ impl CkptSink<'_> {
     pub(super) fn ple_off(&self, idx: u32, n_gdn: usize) -> usize {
         match &self.walk {
             Some(w) => w.ple_base + idx as usize * w.ple_elems,
-            None => idx as usize * self.ckpt_f32 + n_gdn * (self.st_elems + self.win_elems),
+            None => self.state_off(idx, n_gdn),
         }
     }
     /// f32 words from one slot's recurrence to the next (the strided writers).
@@ -229,6 +249,12 @@ impl CkptSink<'_> {
 }
 
 /// Run batched-copy triples through `buf` (`max_descs` triples a launch).
+/// The triples go up through the executor's pinned ring (`GpuExecutor::htod`):
+/// a pageable copy holds the host until the stream reaches it on GB10 - a
+/// walk taking cuts inside itself sat out every GDN layer's filing (30
+/// waits of 3-12 ms on a 17K prompt) and could enqueue nothing ahead of it.
+/// Stream order keeps `buf` safe to reuse: each upload lands after the
+/// previous launch has read it.
 fn run_descs(
     exec: &GpuExecutor,
     buf: &mut CudaSlice<u64>,
@@ -239,9 +265,7 @@ fn run_descs(
         let n = chunk.len() / 3;
         {
             let mut v = buf.slice_mut(0..chunk.len());
-            exec.stream
-                .memcpy_htod(chunk, &mut v)
-                .map_err(|e| GpuError::Driver(e.to_string()))?;
+            exec.htod(chunk, &mut v)?;
         }
         exec.batched_copy(buf, n)?;
     }
@@ -292,7 +316,7 @@ pub(super) struct PrefixCache {
     /// a checkpoint's record over a page's slots in every pool plane
     layout: PageLayout,
     /// `staging_f32` elements: a walk's in-walk cuts before they are filed,
-    /// or the reply checkpoint's record
+    /// then the reply checkpoint's record
     stage: CudaSlice<f32>,
     blobs: usize,
     /// batched-copy descriptors (src, dst, bytes) x max_descs
@@ -599,11 +623,24 @@ impl PrefixCache {
         self.blobs
     }
 
-    /// The staging plane as whole records in the checkpoint's own layout -
-    /// the reply checkpoint's rebuild in slot 0 (a walk takes `walk_sink`).
+    /// A descriptor plane like this cache's own, for the decode lane
+    /// (forward/lane.rs): its ticks file reply checkpoints while a prompt
+    /// span on the main lane files its in-walk cuts through `descs`.
+    pub(super) fn descs_twin(&self, exec: &GpuExecutor) -> Result<CudaSlice<u64>, GpuModelError> {
+        Ok(exec.alloc_u64(self.descs.len())?)
+    }
+
+    /// Trade the descriptor plane for the decode lane's (see `descs_twin`).
+    pub(super) fn swap_descs(&mut self, other: &mut CudaSlice<u64>) {
+        std::mem::swap(&mut self.descs, other);
+    }
+
+    /// The staging plane as a whole record in the checkpoint's own layout -
+    /// the reply checkpoint's rebuild (a walk takes `walk_sink`).
     pub(super) fn ckpt_sink(&mut self) -> CkptSink<'_> {
         CkptSink {
             pool: &mut self.stage,
+            record: self.geo.record_at(self.blobs),
             ckpt_f32: self.geo.ckpt_f32,
             st_elems: self.geo.st_elems,
             win_elems: self.geo.win_elems,
@@ -649,6 +686,7 @@ impl PrefixCache {
         }
         CkptSink {
             pool: &mut self.stage,
+            record: g.record_at(self.blobs),
             ckpt_f32: g.ckpt_f32,
             st_elems: g.st_elems,
             win_elems: g.win_elems,
@@ -664,22 +702,20 @@ impl PrefixCache {
     }
 
     /// A checkpoint index - its pages drawn from the pool - for a checkpoint
-    /// the next walk writes from inside itself (commit its staging blob with
-    /// [`Self::commit_staged`], attach it with [`Self::attach_reserved`] once
+    /// the next walk writes from inside itself, or for a reply's rebuilt one
+    /// ([`Self::commit_record`]); attach it with [`Self::attach_reserved`] once
     /// the pages up to its cut are filed, or give it back with
-    /// [`Self::recycle_ckpt`]).
+    /// [`Self::recycle_ckpt`].
     pub(super) fn reserve_ckpt(&mut self, pages: &mut KvPages) -> Option<u32> {
         let (radix, pool) = pages.radix_pool()?;
         radix.reserve_state_slot_with_pool(pool)
     }
 
-    /// Commit staging blob `blob` (an in-walk cut the last walk wrote) into
-    /// checkpoint `idx`'s pages.
-    pub(super) fn commit_staged(
+    /// Commit the whole record (`ckpt_sink`) into checkpoint `idx`'s pages.
+    pub(super) fn commit_record(
         &mut self,
         exec: &GpuExecutor,
         pages: &KvPages,
-        blob: usize,
         idx: u32,
     ) -> Result<(), GpuModelError> {
         let ck = pages
@@ -694,7 +730,7 @@ impl PrefixCache {
             self.layout.push_copy(
                 ck,
                 0,
-                sp + blob as u64 * bytes,
+                sp + 4 * self.geo.record_at(self.blobs) as u64,
                 bytes,
                 Dir::ToPages,
                 &mut descs,
@@ -844,5 +880,35 @@ impl PrefixCache {
 
     fn run_descs(&mut self, exec: &GpuExecutor, descs: &[u64]) -> Result<(), GpuModelError> {
         run_descs(exec, &mut self.descs, self.max_descs, descs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A reply's checkpoint is rebuilt on the decode lane while the prompt
+    /// span beside it stages its cuts: once in the same place, which filed
+    /// one conversation's recurrence under another's.
+    #[test]
+    fn a_record_stands_clear_of_a_walks_slots() {
+        let (st_elems, win_elems, ple_elems) = (512, 96, 48);
+        let g = CkptGeometry {
+            st_elems,
+            win_elems,
+            ple_elems,
+            ckpt_f32: 30 * (st_elems + win_elems) + ple_elems,
+            beside: true,
+        };
+        let alone = CkptGeometry { beside: false, ..g };
+        for slots in [1, 4, 14, 32] {
+            let blobs = staged_blobs(slots);
+            let walk = blobs * (st_elems + win_elems) + blobs * ple_elems;
+            assert!(g.record_at(blobs) >= walk, "{slots} slots");
+            assert_eq!(g.staging_f32(slots), g.record_at(blobs) + g.ckpt_f32);
+            // and where no lane is, the plane is the larger of the two
+            assert_eq!(alone.record_at(blobs), 0);
+            assert_eq!(alone.staging_f32(slots), walk.max(g.ckpt_f32));
+        }
     }
 }

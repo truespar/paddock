@@ -74,13 +74,37 @@ impl GpuExecutor {
     /// allocation, take the pageable path.
     pub fn to_device_u8_staged(&self, parts: &[&[u8]]) -> Result<CudaSlice<u8>, GpuError> {
         let n: usize = parts.iter().map(|p| p.len()).sum();
-        let pageable = || match parts {
+        if n >= STAGED_MIN {
+            // SAFETY: uninitialized device bytes, handed on only where the
+            // copy below writes them all.
+            let mut dst = unsafe { self.stream.alloc::<u8>(n) }.map_err(drv)?;
+            if self.staged(parts, n, &mut dst)? {
+                return Ok(dst);
+            }
+        }
+        match parts {
             [one] => self.to_device_u8(one),
             _ => self.to_device_u8(&parts.concat()),
-        };
-        if n < STAGED_MIN {
-            return pageable();
         }
+    }
+
+    /// `host` into the first bytes of `dst`, staged as
+    /// [`Self::to_device_u8_staged`] does: the call returns with the copy in
+    /// pinned pages, whatever the stream has queued before it.
+    pub fn upload_u8_staged(&self, host: &[u8], dst: &mut CudaSlice<u8>) -> Result<(), GpuError> {
+        if host.len() < STAGED_MIN
+            || host.len() > dst.len()
+            || !self.staged(&[host], host.len(), dst)?
+        {
+            return self.upload_u8(host, dst);
+        }
+        Ok(())
+    }
+
+    /// The `n` bytes of `parts` into pinned pages and, in stream order, from
+    /// there into `dst` (at least `n` bytes). False, and nothing queued, where
+    /// the driver refuses the pages.
+    fn staged(&self, parts: &[&[u8]], n: usize, dst: &mut CudaSlice<u8>) -> Result<bool, GpuError> {
         let mut ring = self
             .upload_ring
             .lock()
@@ -107,10 +131,7 @@ impl GpuExecutor {
             *s = Stage::EMPTY; // free the small one before pinning the big one
             match Stage::new(n.max(8 << 20).next_multiple_of(1 << 20)) {
                 Some(big) => *s = big,
-                None => {
-                    drop(ring);
-                    return pageable();
-                }
+                None => return Ok(false),
             }
         }
         let mut off = 0;
@@ -120,12 +141,10 @@ impl GpuExecutor {
             unsafe { std::ptr::copy_nonoverlapping(p.as_ptr(), s.ptr.add(off), p.len()) };
             off += p.len();
         }
-        // SAFETY: uninitialized device bytes, fully written by the copy below.
-        let mut dst = unsafe { self.stream.alloc::<u8>(n) }.map_err(drv)?;
         {
             let (dptr, _g) = dst.device_ptr_mut(&self.stream);
             // SAFETY: n pinned bytes at s.ptr, kept from reuse until `done`
-            // fires - after this DMA, in stream order.
+            // fires - after this DMA, in stream order; dst holds n.
             unsafe {
                 cudarc::driver::result::memcpy_htod_async(
                     dptr,
@@ -136,7 +155,7 @@ impl GpuExecutor {
             .map_err(drv)?;
         }
         s.done = Some(self.stream.record_event(None).map_err(drv)?);
-        Ok(dst)
+        Ok(true)
     }
 }
 

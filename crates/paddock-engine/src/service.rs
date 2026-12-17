@@ -44,6 +44,7 @@ mod copy_draft;
 use copy_draft::CopyDrafts;
 #[cfg(test)]
 mod scheduler_tests;
+mod span_lane;
 mod spec_budget;
 use spec_budget::{
     async_spec_on, backend_spec_k_budget, serve_spec_k_budget, serve_spec_k_floor,
@@ -2692,6 +2693,18 @@ fn abort_backend_chunks(
     generator: &mut dyn Generator,
     chunking: &mut std::collections::HashSet<usize>,
 ) {
+    // a span beside the decode lane still walks its prompts: it lands first,
+    // and those it finished were failed slots' too. So does the next one, where
+    // the failed tick had landed a span and launched another
+    while generator.supports_span_lane() {
+        match generator.unified_span_finish() {
+            Ok(finished) => chunking.retain(|k| !finished.iter().any(|f| f.0 == *k)),
+            Err(e) => tracing::warn!("serve: the span in flight at a failed tick: {e}"),
+        }
+        if !generator.unified_span_live() {
+            break;
+        }
+    }
     for &k in chunking.iter() {
         if !generator.prefill_abort(k) {
             tracing::warn!(
@@ -3127,6 +3140,13 @@ fn run_batched(
     let mut dp_count: u32 = 0;
     // the last pass gave its plain tick to the next prompt chunk (phase 2)
     let mut tick_held = false;
+    // the decode lane (service/span_lane.rs): a prompt span in flight beside
+    // the plain ticks, between its launch and its finish
+    let span_lane = chunk_ok && generator.supports_span_lane();
+    let mut span_live = false;
+    if span_lane {
+        tracing::info!("serve: prompt spans walk beside a decode lane");
+    }
     // Quiet-period pipe economics: a pipe segment's cold begin (~1.4 ms
     // 2000-node graph launch) only amortizes over LONG decode stretches.
     // Admission-heavy regimes (short-prompt churn: an arrival every ~4
@@ -4175,6 +4195,23 @@ fn run_batched(
         }
 
         ph_prefill = tick_t0.elapsed();
+        // The decode lane: finish the span in flight once its walk is done -
+        // or now, with no decoding row left to tick beside it.
+        if span_live && (!span_lane::lane_rows(&slots, &chunking) || generator.unified_span_done())
+        {
+            span_lane::finish(
+                generator,
+                &mut slots,
+                &mut chunking,
+                &mut mm_encoding,
+                &mut mix_deferred,
+                &mut preempted,
+                pool_stats,
+                metrics,
+            );
+            // (the next one may be on its way: launched beside the round)
+            span_live = generator.unified_span_live();
+        }
         // Phase 2m - MIXED tick while a chunked prefill is in flight: every
         // live decode row plus the next prompt chunk in one weight-amortized
         // pass. Decode rows commit exactly like phase 2/3; when the chunk
@@ -4208,9 +4245,33 @@ fn run_batched(
                 }
             }
         }
+        // The decode lane: launch the next span beside the decoding rows; the
+        // plain tick below then runs beside it, and the mixed tick stands down.
+        if span_lane
+            && !span_live
+            && !chunking.is_empty()
+            && !generator.encoding_pending()
+            && span_lane::lane_rows(&slots, &chunking)
+        {
+            match span_lane::launch(
+                generator,
+                &mut slots,
+                &mut chunking,
+                &mut mm_encoding,
+                &mut mix_deferred,
+                &mut preempted,
+                pool_stats,
+                metrics,
+            ) {
+                Ok(launched) => span_live = launched,
+                Err(()) => continue,
+            }
+        }
         let held = std::mem::take(&mut tick_held);
         // nothing chunking: still a mixed round when it can host the encoder
-        let run_mixed = if chunking.is_empty() {
+        let run_mixed = if span_live {
+            false // the span walks beside the plain ticks
+        } else if chunking.is_empty() {
             !enc_stalled
                 && unified_ok
                 && generator.encoding_pending()
@@ -5366,7 +5427,7 @@ fn run_batched(
                 // k=0 cell every other K is judged against was itself measured
                 // on the round instead of the tick it names. Booking the tick
                 // here is also what finally makes that cell honest.
-                tick_open = Some((std::time::Instant::now(), live.len(), 0, false));
+                tick_open = Some((std::time::Instant::now(), live.len(), 0, span_live));
             } else if greedy {
                 if paddock_models::dev_var_os!("PADDOCK_SPEC_DEBUG").is_some() {
                     tracing::info!(
@@ -5378,7 +5439,7 @@ fn run_batched(
                         serve_spec_max_rows()
                     );
                 }
-                tick_open = Some((std::time::Instant::now(), live.len(), k_budget, false));
+                tick_open = Some((std::time::Instant::now(), live.len(), k_budget, span_live));
                 // MTP catch-up - the mixed tick's per-slot warmth, now on
                 // the pure-decode round too. Dense interlude ticks
                 // advance a slot without advancing its draft KV; the desync
@@ -5587,7 +5648,7 @@ fn run_batched(
                 let t0s = std::time::Instant::now(); // spec bucket: warmth + chain + verify
                 let warm: Vec<bool> = spec_warm_vec(generator, &slots, &live);
                 // k_budget was decided before the branch (and is > 0 here)
-                tick_open = Some((std::time::Instant::now(), live.len(), k_budget, false));
+                tick_open = Some((std::time::Instant::now(), live.len(), k_budget, span_live));
                 let any_warm = warm.iter().any(|&w| w);
                 let pendings: Vec<(usize, u32)> = if any_warm {
                     live.iter()

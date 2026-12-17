@@ -459,7 +459,8 @@ impl Qwen4ExpGpu {
                 );
             }
             if self.exec.has_q4x_ple_rows() && !self.ple_host_decode {
-                self.exec.upload_u8(&self.ple_stage, &mut self.ple_raw)?;
+                self.exec
+                    .upload_u8_staged(&self.ple_stage, &mut self.ple_raw)?;
                 self.exec.q4x_ple_rows(
                     &self.ple_raw,
                     &mut self.sc.d_emb,
