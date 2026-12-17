@@ -5448,6 +5448,24 @@ struct KernelTableV1 {
     // words of ctl for walks of up to `rows` rows, 1 the floats of part. 0 where the device does
     // not elect it or the shape is not its own (hc 4, lr 256, hidden a multiple of 512)
     uint32_t (*f16_hc_chain_size)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+    // 1232 q4x_ple_weigh: (key, h, value, norm_key, norm_query, g, c, rows, hc, hidden, eps,
+    // stream) - the first of two passes that run a prompt walk's PLE layer over the f16 state,
+    // where seven ran (three group norms, slots 506 and 1062; slot 510; slot 511; slot 1066
+    // twice): off the keys [rows][hc][hidden], the state and the values [rows][hidden], all f16,
+    // slot 510's gate g [rows][hc] f32 and c = g / rms(g * V). -1 unless hidden % 4 == 0
+    int (*q4x_ple_weigh)(const void*, const void*, const void*, const void*, const void*, void*,
+                         void*, uint32_t, uint32_t, uint32_t, float, void*);
+    // 1233 q4x_ple_add: (h, value, g, c, w, norm_conv, prev, rows, hc, hidden, k, dil, stream) -
+    // the second, over the rows of one sequence: h += g * V + silu(conv of P), P[r][s] = c * V * (1
+    // + norm_conv[s]) the conv's source. prev: the (k - 1) * dil rows of P before the first, in
+    // order, f32; null: zeros. A row's bits do not depend on where its walk began. -1 unless
+    // k == 4 and hidden % 8 == 0
+    int (*q4x_ple_add)(void*, const void*, const void*, const void*, const void*, const void*,
+                       const void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+    // 1234 q4x_ple_source: (value, c, norm_conv, out, rows, hc, hidden, stream) - rows of that P,
+    // f32
+    int (*q4x_ple_source)(const void*, const void*, const void*, void*, uint32_t, uint32_t,
+                          uint32_t, void*);
 };
 
 } // extern "C"

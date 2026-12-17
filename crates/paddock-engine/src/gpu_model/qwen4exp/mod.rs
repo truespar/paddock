@@ -2678,6 +2678,46 @@ impl DensePlane {
         }
     }
 
+    /// Whether this plane takes f16 rows and lands f16 rows ([`Self::land_f16`])
+    /// in a prompt walk over the f16 state: a plane with its f16 twin, where
+    /// the device elects the tile that lands them. A question to the plane,
+    /// never to a walk: a prompt's rows are one class at every width (inv.rs).
+    pub(crate) fn lands_f16(&self, e: &GpuExecutor) -> bool {
+        matches!(self, DensePlane::Dual { in_dim, .. } if in_dim.is_multiple_of(8))
+            && e.f16_gemm_h_elected()
+    }
+
+    /// The f16 twin over f16 rows `[batch, in_dim]`, landing f16 rows `[batch,
+    /// out_dim]`, where [`Self::lands_f16`] holds.
+    #[track_caller]
+    pub(crate) fn land_f16(
+        &self,
+        e: &GpuExecutor,
+        x16: &CudaSlice<half::f16>,
+        y16: &mut CudaSlice<half::f16>,
+        batch: usize,
+    ) -> Result<(), GpuError> {
+        let DensePlane::Dual {
+            w16,
+            in_dim,
+            out_dim,
+            ..
+        } = self
+        else {
+            return Err(GpuError::Unsupported(
+                "land_f16: a plane without its f16 twin".into(),
+            ));
+        };
+        dense_site(
+            std::panic::Location::caller(),
+            *in_dim,
+            *out_dim,
+            batch,
+            "f16_gemm_h",
+        );
+        e.f16_gemm_h(w16, x16, y16, (*in_dim, *out_dim), batch)
+    }
+
     /// The plane's raw device bytes, when it is resident in the checkpoint's
     /// own class. `None` for the lossy classes, which hold a re-encoding -
     /// so a byte-identity oracle cannot silently pass on one.

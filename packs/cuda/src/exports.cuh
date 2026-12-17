@@ -625,6 +625,9 @@ extern "C" int pd_q4x_hc_mix(const void*, const void*, void*, void*, uint32_t, u
 extern "C" int pd_q4x_hc_combine(void*, const void*, const void*, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_q4x_scale_silu(void*, uint32_t, float, void*);
 extern "C" int pd_q4x_ple_gate(const void*, const void*, const void*, void*, uint32_t, uint32_t, uint32_t, void*);
+extern "C" int pd_q4x_ple_weigh(const void*, const void*, const void*, const void*, const void*, void*, void*, uint32_t, uint32_t, uint32_t, float, void*);
+extern "C" int pd_q4x_ple_add(void*, const void*, const void*, const void*, const void*, const void*, const void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+extern "C" int pd_q4x_ple_source(const void*, const void*, const void*, void*, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_q4x_conv_dil(const void*, const void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_q4x_conv_dil_step(const void*, const void*, const void*, void*, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_q4x_gdn_gated_norm(const void*, const void*, const void*, void*, void*, uint32_t, uint32_t, float, void*);
@@ -2417,6 +2420,9 @@ static const KernelTableV1 PD_KERNELS = {
     pd_f16_gemm_inv,
     pd_f16_hc_chain,
     pd_f16_hc_chain_size,
+    pd_q4x_ple_weigh,
+    pd_q4x_ple_add,
+    pd_q4x_ple_source,
 };
 
 PD_EXPORT const PackInfo* paddock_pack_info(void) {

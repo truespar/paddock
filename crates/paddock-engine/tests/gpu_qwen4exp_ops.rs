@@ -241,6 +241,139 @@ fn ple_gate_matches_reference() {
     assert!(diff < 1e-5, "ple_gate max_abs_diff {diff} too high");
 }
 
+/// A prompt walk's layer over the f16 state (slots 1232 - 1234), whole and
+/// taken up in the middle: one rounding off `h + gv + conv(norm(gv))`, and the
+/// same bits either way.
+#[test]
+fn ple_walk_matches_reference() {
+    let Some(exec) = exec_with_family() else {
+        return;
+    };
+    let (n, hc, hidden, k, dil) = (40usize, 4usize, 2048usize, 4usize, 3usize);
+    if !exec.has_q4x_ple_walk(k, hidden) {
+        common::missing("the PLE layer over the f16 state (slots 1232 - 1234; rebuild packs/cuda)");
+        return;
+    }
+    let (hw, wrows) = (hc * hidden, (k - 1) * dil);
+    let halves = |v: Vec<f32>| -> Vec<half::f16> {
+        v.iter().map(|x| half::f16::from_f32(x * 6.0)).collect()
+    };
+    let wide = |v: &[half::f16]| -> Vec<f32> { v.iter().map(|x| x.to_f32()).collect() };
+    let (h, key) = (halves(det(n * hw, 141)), halves(det(n * hw, 142)));
+    let value = halves(det(n * hidden, 143));
+    let [nk, nq, nc] = [144, 145, 146].map(|seed| det(hw, seed));
+    let w = det(hw * k, 147);
+
+    let (hf, kf, vf) = (wide(&h), wide(&key), wide(&value));
+    let mut gv = Vec::with_capacity(n * hw);
+    for r in 0..n {
+        let (row, v) = (r * hw..(r + 1) * hw, &vf[r * hidden..(r + 1) * hidden]);
+        gv.extend(rq::ple_gate(
+            &hf[row.clone()],
+            &kf[row],
+            v,
+            &nk,
+            &nq,
+            hc,
+            EPS,
+        ));
+    }
+    let mut source = gv.clone();
+    for row in source.chunks_exact_mut(hw) {
+        rq::group_rms_norm_1p(row, &nc, hc, EPS);
+    }
+    let mut conv = source.clone();
+    rq::conv1d_causal_silu(&mut conv, &w, n, hw, k, dil);
+
+    let d_key = exec.f16_to_device(&key).expect("key");
+    let d_value = exec.f16_to_device(&value).expect("value");
+    let [d_nk, d_nq, d_nc, d_w] = [&nk, &nq, &nc, &w].map(|v| exec.to_device(v).expect("weights"));
+    let nan = |len: usize| exec.to_device(&vec![f32::NAN; len]).expect("out");
+    let (mut g, mut c, mut before) = (nan(n * hc), nan(n * hc), nan(n * hw));
+    let mut whole: Option<Vec<half::f16>> = None;
+    for cut in [0, 3, 9, 13, 29] {
+        let mut state = exec.f16_to_device(&h).expect("state");
+        exec.q4x_ple_weigh(
+            &d_key,
+            &state,
+            &d_value,
+            (&d_nk, &d_nq),
+            (&mut g, &mut c),
+            n,
+            (hc, hidden),
+            EPS,
+        )
+        .expect("q4x_ple_weigh");
+        if cut > 0 {
+            // the rows before the cut, then the window they leave as the rest
+            // of them reads it: in order, at the front, behind the zeros that
+            // stand before a prompt
+            let mut add = |rows, window| {
+                exec.q4x_ple_add(
+                    &mut state,
+                    &d_value,
+                    (&g, &c),
+                    (&d_w, &d_nc),
+                    window,
+                    rows,
+                    (hc, hidden),
+                    (k, dil),
+                )
+                .expect("q4x_ple_add");
+            };
+            add(0..cut, None);
+            let rows = cut.saturating_sub(wrows)..cut;
+            let own = rows.start * hw..cut * hw;
+            exec.q4x_ple_source(&d_value, &c, &d_nc, &mut before, rows, (hc, hidden))
+                .expect("q4x_ple_source");
+            let kept = &exec.to_host(&before).expect("source")[own.clone()];
+            let diff = max_abs_diff(kept, &source[own]);
+            assert!(
+                diff < 2e-5,
+                "the conv's source max_abs_diff {diff} too high"
+            );
+            let mut window = vec![0.0; wrows * hw - kept.len()];
+            window.extend(kept);
+            let window = exec.to_device(&window).expect("window");
+            add(cut..n, Some(&window));
+        } else {
+            exec.q4x_ple_add(
+                &mut state,
+                &d_value,
+                (&g, &c),
+                (&d_w, &d_nc),
+                None,
+                0..n,
+                (hc, hidden),
+                (k, dil),
+            )
+            .expect("q4x_ple_add");
+        }
+        let got = exec.to_host_f16_len(&state, n * hw).expect("dtoh");
+        let mut worst = 0f32;
+        for (i, got) in got.iter().enumerate() {
+            let want = hf[i] + gv[i] + conv[i];
+            // half a unit of the half it rounds to, and the sums' own order
+            let ulp = 2f32.powi(want.abs().max(6.2e-5).log2().floor() as i32 - 10);
+            worst = worst.max((got.to_f32() - want).abs() / (0.5 * ulp + 2e-5));
+        }
+        eprintln!("ple_walk parity, cut at {cut}: {worst:.3} of the rounding");
+        assert!(
+            worst <= 1.01,
+            "ple_walk cut at {cut}: {worst} of the rounding"
+        );
+        let whole = whole.get_or_insert_with(|| got.clone());
+        let same = got
+            .iter()
+            .zip(whole.iter())
+            .all(|(a, b)| a.to_bits() == b.to_bits());
+        assert!(
+            same,
+            "ple_walk cut at {cut}: other bits than the whole walk"
+        );
+    }
+}
+
 /// The PLE conv: k=4 at dilation 3 (a nine-token ring). The pack had no
 /// dilated conv at all before this family, so there is no twin to diff - the
 /// reference is the gate.

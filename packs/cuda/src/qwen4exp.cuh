@@ -688,6 +688,174 @@ int pd_q4x_conv_dil_step(const void* x, const void* win, const void* w, void* ou
     return pd_launch_status();
 }
 
+// ------------------------------------------- the PLE layer of a prompt walk
+//
+// The layer over the f16 state in two passes (slots 1232 and 1233), and a third
+// for the rows of the conv's source that a later walk reads (1234). What it
+// adds is gv[r,s,:] = g * V[r,:] and the conv of gv over its own RMS: both are V
+// times a number a (row, stream), so neither is a plane. The first pass leaves
+// those numbers, g and c = g / rms(gv), off one read of the state and of the
+// keys; the second adds gv and the conv in one read and one write of it, where
+// three norms, the gate, the conv and two adds went through f32 planes of the
+// state's shape.
+
+// g[r,s] = sig(ssqrt(K^ . Q^ / sqrt(hidden))), K^ and Q^ the group-normalized
+// keys and state, as pd_q4x_ple_gate_kernel's; c[r,s] = g / sqrt(g^2 mean(V^2)
+// + eps). A warp a (row, stream), four channels a lane; hidden % 4 == 0.
+__global__ void pd_q4x_ple_weigh_kernel(
+    const __half* __restrict__ key, const __half* __restrict__ h, const __half* __restrict__ value,
+    const float* __restrict__ norm_key, const float* __restrict__ norm_query, float* __restrict__ g,
+    float* __restrict__ c, uint32_t rows, uint32_t hc, uint32_t hidden, float eps) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t pair = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    const uint32_t r = pair / hc, s = pair % hc;
+    if (r >= rows) return;
+    const __half* const kp = key + (size_t)pair * hidden;
+    const __half* const hp = h + (size_t)pair * hidden;
+    const __half* const vp = value + (size_t)r * hidden;
+    const float* const wk = norm_key + (size_t)s * hidden;
+    const float* const wq = norm_query + (size_t)s * hidden;
+    float kk = 0.0f, qq = 0.0f, kq = 0.0f, vv = 0.0f;
+    for (uint32_t i = lane * 4u; i < hidden; i += 128u) {
+        const float4 k = PdH<__half>::ld4(kp, i), q = PdH<__half>::ld4(hp, i);
+        const float4 v = PdH<__half>::ld4(vp, i);
+        const float4 a = PdH<float>::ld4(wk, i), b = PdH<float>::ld4(wq, i);
+        kk += k.x * k.x + k.y * k.y + k.z * k.z + k.w * k.w;
+        qq += q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+        vv += v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w;
+        kq += (k.x + k.x * a.x) * (q.x + q.x * b.x) + (k.y + k.y * a.y) * (q.y + q.y * b.y) +
+              (k.z + k.z * a.z) * (q.z + q.z * b.z) + (k.w + k.w * a.w) * (q.w + q.w * b.w);
+    }
+    for (uint32_t d = 16u; d > 0u; d >>= 1) {
+        kk += __shfl_down_sync(0xffffffffu, kk, d);
+        qq += __shfl_down_sync(0xffffffffu, qq, d);
+        vv += __shfl_down_sync(0xffffffffu, vv, d);
+        kq += __shfl_down_sync(0xffffffffu, kq, d);
+    }
+    if (lane != 0u) return;
+    const float n = (float)hidden;
+    const float raw = kq / (sqrtf(kk / n + eps) * sqrtf(qq / n + eps)) / sqrtf(n);
+    const float gate = pd_q4x_sig(copysignf(sqrtf(fmaxf(fabsf(raw), 1e-6f)), raw));
+    g[pair] = gate;
+    c[pair] = gate / sqrtf(gate * gate * (vv / n) + eps);
+}
+
+// slot 1232
+PD_EXPORT
+int pd_q4x_ple_weigh(const void* key, const void* h, const void* value, const void* norm_key,
+                     const void* norm_query, void* g, void* c, uint32_t rows, uint32_t hc,
+                     uint32_t hidden, float eps, void* stream) {
+    if (rows == 0 || hc == 0 || hidden == 0) return 0;
+    if (hidden & 3u) return -1;
+    pd_q4x_ple_weigh_kernel<<<(rows * hc + 7u) / 8u, 256, 0, (cudaStream_t)stream>>>(
+        (const __half*)key, (const __half*)h, (const __half*)value, (const float*)norm_key,
+        (const float*)norm_query, (float*)g, (float*)c, rows, hc, hidden, eps);
+    return pd_launch_status();
+}
+
+// One sequence's rows: h[t,s,:] += gv + silu(the dilated causal conv of P),
+// P[t,s,d] = c[t,s] V[t,d] (1 + norm_conv[s,d]) its source, w [hc * hidden][4].
+// `prev`: the 3 * dil rows of P before the first, in order, f32; null: zeros.
+// The taps add up in their order, each over P's value as pd_q4x_ple_source
+// spells it, so a row sums the same numbers whether the walk holds the rows
+// behind it or the window does. A block is a stream's channels, eight a
+// thread, by 16 rows: what the weights weigh stays in registers from row to
+// row.
+__global__ void pd_q4x_ple_add_kernel(__half* __restrict__ h, const __half* __restrict__ value,
+                                      const float* __restrict__ g, const float* __restrict__ c,
+                                      const float* __restrict__ w,
+                                      const float* __restrict__ norm_conv,
+                                      const float* __restrict__ prev, uint32_t rows, uint32_t hc,
+                                      uint32_t hidden, uint32_t dil) {
+    constexpr uint32_t K = 4u, T = 16u, C = 8u;
+    const uint32_t across = (hidden + C * blockDim.x - 1u) / (C * blockDim.x);
+    const uint32_t s = blockIdx.x / across;
+    const uint32_t d = ((blockIdx.x % across) * blockDim.x + threadIdx.x) * C;
+    if (d >= hidden) return;
+    const size_t hw = (size_t)hc * hidden, at = (size_t)s * hidden + d;
+    float4 tap[C];
+    float nc[C];
+    #pragma unroll
+    for (uint32_t i = 0; i < C; ++i) {
+        tap[i] = reinterpret_cast<const float4*>(w)[at + i];
+        nc[i] = 1.0f + norm_conv[at + i];
+    }
+    const uint32_t t1 = min((blockIdx.y + 1u) * T, rows);
+    for (uint32_t t = blockIdx.y * T; t < t1; ++t) {
+        float v[C], y[C] = {};  // V at t; the conv's sum
+        #pragma unroll
+        for (uint32_t j = 0; j < K; ++j) {
+            const uint32_t back = (K - 1u - j) * dil;
+            if (t >= back) {
+                const float cj = c[(size_t)(t - back) * hc + s];
+                const uint4 u =
+                    *reinterpret_cast<const uint4*>(value + (size_t)(t - back) * hidden + d);
+                #pragma unroll
+                for (uint32_t i = 0; i < C; ++i) {
+                    v[i] = __half2float(reinterpret_cast<const __half*>(&u)[i]);
+                    const float p = cj * v[i] * nc[i];
+                    y[i] += (&tap[i].x)[j] * p;
+                }
+            } else if (prev != nullptr) {
+                const float4* const p =
+                    reinterpret_cast<const float4*>(prev + ((K - 1u) * dil + t - back) * hw + at);
+                const float4 a = p[0], b = p[1];
+                #pragma unroll
+                for (uint32_t i = 0; i < C; ++i)
+                    y[i] += (&tap[i].x)[j] * (i < 4u ? (&a.x)[i] : (&b.x)[i - 4u]);
+            }
+        }
+        const float gt = g[(size_t)t * hc + s];
+        __half* const hp = h + (size_t)t * hw + at;
+        uint4 x = *reinterpret_cast<const uint4*>(hp);
+        #pragma unroll
+        for (uint32_t i = 0; i < C; ++i) {
+            __half& xi = reinterpret_cast<__half*>(&x)[i];
+            xi = __float2half_rn(
+                pd_q4x_sat16(__half2float(xi) + gt * v[i] + y[i] * pd_q4x_sig_approx(y[i])));
+        }
+        *reinterpret_cast<uint4*>(hp) = x;
+    }
+}
+
+// slot 1233: -1 for another kernel size than 4, or channels no eights
+PD_EXPORT
+int pd_q4x_ple_add(void* h, const void* value, const void* g, const void* c, const void* w,
+                   const void* norm_conv, const void* prev, uint32_t rows, uint32_t hc,
+                   uint32_t hidden, uint32_t k, uint32_t dil, void* stream) {
+    if (rows == 0 || hc == 0 || hidden == 0) return 0;
+    if (k != 4u || (hidden & 7u) != 0u) return -1;
+    pd_q4x_ple_add_kernel<<<dim3((hidden + 2047u) / 2048u * hc, (rows + 15u) / 16u), 256, 0,
+                            (cudaStream_t)stream>>>(
+        (__half*)h, (const __half*)value, (const float*)g, (const float*)c, (const float*)w,
+        (const float*)norm_conv, (const float*)prev, rows, hc, hidden, dil);
+    return pd_launch_status();
+}
+
+// slot 1234: rows of P in f32, as the window behind a walk and the checkpoints
+// inside it keep them
+__global__ void pd_q4x_ple_source_kernel(const __half* __restrict__ value,
+                                         const float* __restrict__ c,
+                                         const float* __restrict__ norm_conv,
+                                         float* __restrict__ out, uint32_t hc, uint32_t hidden) {
+    const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
+    if (d >= hidden) return;
+    const float v = __half2float(value[(size_t)r * hidden + d]);
+    for (uint32_t s = 0; s < hc; ++s) {
+        const size_t at = (size_t)s * hidden + d;
+        out[(size_t)r * hc * hidden + at] = c[(size_t)r * hc + s] * v * (1.0f + norm_conv[at]);
+    }
+}
+
+PD_EXPORT
+int pd_q4x_ple_source(const void* value, const void* c, const void* norm_conv, void* out,
+                      uint32_t rows, uint32_t hc, uint32_t hidden, void* stream) {
+    if (rows == 0 || hc == 0 || hidden == 0) return 0;
+    pd_q4x_ple_source_kernel<<<dim3((hidden + 255u) / 256u, rows), 256, 0, (cudaStream_t)stream>>>(
+        (const __half*)value, (const float*)c, (const float*)norm_conv, (float*)out, hc, hidden);
+    return pd_launch_status();
+}
+
 // -------------------------------------------------------------- GDN mixer bits
 
 // GDN output gated norm: per head_dim group, `y = w · rms_norm(x) · sigmoid(z)`

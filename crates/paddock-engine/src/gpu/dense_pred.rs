@@ -584,22 +584,33 @@ impl GpuExecutor {
         y16: &mut CudaSlice<f16>,
         batch: usize,
     ) -> Result<(), GpuError> {
+        self.f16_gemm_h(&w.buf, x16, y16, (w.dims[0], w.dims[1]), batch)
+    }
+
+    /// [`Self::matvec_batch_f16_h`] over a bare weight plane, `[out, in]`
+    /// row-major. One launch at every batch: K is never split, so a row's bits
+    /// are its own whatever rows are beside it.
+    pub fn f16_gemm_h(
+        &self,
+        w16: &CudaSlice<f16>,
+        x16: &CudaSlice<f16>,
+        y16: &mut CudaSlice<f16>,
+        (in_dim, out_dim): (usize, usize),
+        batch: usize,
+    ) -> Result<(), GpuError> {
         let f = self
             .kernels
             .f16_gemm_h
             .ok_or(GpuError::MissingOp("f16_gemm_h"))?;
-        let (in_dim, out_dim) = (w.dims[0], w.dims[1]);
         if in_dim % 8 != 0 {
             return Err(oob("f16_gemm_h: in_dim must be a multiple of 8"));
         }
-        if w.buf.len() < in_dim * out_dim
-            || x16.len() < batch * in_dim
-            || y16.len() < batch * out_dim
+        if w16.len() < in_dim * out_dim || x16.len() < batch * in_dim || y16.len() < batch * out_dim
         {
             return Err(oob("f16_gemm_h: buffers under the GEMM geometry"));
         }
         super::basic_ops::gemm_census("B-gemm-f16-h", in_dim, out_dim, batch);
-        let (wp, _g1) = w.buf.device_ptr(&self.stream);
+        let (wp, _g1) = w16.device_ptr(&self.stream);
         let (xp, _g2) = x16.device_ptr(&self.stream);
         let (yp, _g3) = y16.device_ptr_mut(&self.stream);
         // SAFETY: ABI contract (slot 618); bounds checked above
