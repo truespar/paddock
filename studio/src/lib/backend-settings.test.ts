@@ -19,7 +19,7 @@ describe('backend-aware model settings', () => {
     expect(nativeKvOption('auto').label).toBe('Checkpoint-native precision')
   })
   it('filters CUDA-only controls and keeps the actual Metal precision in Advanced', () => {
-    const fields = ['device', 'kv_cache_dtype', 'kernel_pack', 'fp8_native', 'max_image_tokens', 'moe_offload', 'max_ctx'].map(key => ({ key, choices: ['cuda'] }))
+    const fields = ['device', 'kv_cache_dtype', 'kernel_pack', 'fp8_native', 'max_image_tokens', 'moe_offload', 'dense_dtype', 'max_ctx'].map(key => ({ key, choices: ['cuda'] }))
     const metal = backendAdvancedFields(fields, 'metal', ['f32'])
     expect(metal.map(f => f.key)).toEqual(['device', 'kv_cache_dtype', 'max_ctx'])
     expect(metal[0]!.choices).toEqual(['metal'])

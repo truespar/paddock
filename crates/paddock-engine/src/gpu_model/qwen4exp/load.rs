@@ -220,8 +220,8 @@ fn dense(
         DenseClass::Nvf4 => {
             if !exec.has_f16_gemm() || !exec.has_nvf4_ckpt() || !exec.has_nvf4_gemv_batch() {
                 return Err(GpuModelError::Unsupported(
-                    "PADDOCK_Q38FN_DENSE=nvfp4 but the pack has no f16_gemm (slot 383) or no \
-                     NVFP4 GEMV family"
+                    "dense_dtype = \"nvfp4\" but the pack has no f16_gemm (slot 383) or no NVFP4 \
+                     GEMV family"
                         .into(),
                 ));
             }
@@ -304,6 +304,13 @@ pub(crate) fn dense_class_served(
         {
             "the pack has no f16_gemm (slot 383) or no NVFP4 GEMV family".into()
         }
+        // (ahead of the shapes: without the launch no plane is taken, and the
+        // device and the widths are not what is wrong)
+        DenseClass::B8 if !exec.has_gemm_stream() => {
+            "the pack has no launch that reads such planes (slots 1184-1186) until packs/cuda is \
+             rebuilt"
+                .into()
+        }
         DenseClass::B8 if !trunk_planes(c).iter().any(|&(n, k)| b8_takes(exec, n, k)) => format!(
             "it would round none of this model's dense planes on this device (compute capability \
              {major}.{minor}, hidden size {}): their one reader in B8, the decode walks' stream \
@@ -338,7 +345,7 @@ pub(crate) fn dense_class_rounds(
 
 fn dense_class_refused(why: &str) -> GpuModelError {
     GpuModelError::Unsupported(format!(
-        "PADDOCK_Q38FN_DENSE={}: {why}",
+        "dense_dtype = {:?}: {why}; leave it at auto",
         dense_class_from_env().label()
     ))
 }
