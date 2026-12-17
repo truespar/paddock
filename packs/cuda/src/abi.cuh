@@ -5216,6 +5216,29 @@ struct KernelTableV1 {
     int (*f8g_moe_band)(const void*, const void*, const void*, const void*, const void*,
                         const void*, const void*, const void*, const void*, uint32_t, void*, void*,
                         void*, uint32_t, void*);
+    // 1190 gdn_band_slot: (hk, hv, d, taps, run) - the bytes a slot of slots 1191 and 1192 has of a
+    // GDN layer with hk key and hv value heads of d, a conv of `taps` and runs of up to `run` rows;
+    // 0 where the device does not elect the launch or the layer is not its own
+    unsigned long long (*gdn_band_slot)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+    // 1191 gdn_band: (x, qkv, z, ab, ssm_a, dt, conv, norm_w, state, win, band, out, runs, n_runs,
+    // eps, h, hk, hv, tiled, stream) - the linear attention of a decode walk from its projections
+    // to the out projection's rows out[n][hv d], in one launch (deltanet/band.cuh): the gates, the
+    // conv, the unit norms, the recurrence and the gated norm. Runs {slot, off, len, pos, base,
+    // since, fresh, to}: a slot's next rows; `band` holds its state as of `base`, in f16, and its
+    // rows since. A `fresh` run takes it off state[slots][hv][d][d], which is in the state class
+    // (f16 or f32); that and win[slots][3][2 hk d + hv d] stay as they are. A run 16 or more rows
+    // behind `base` moves the state on by 16. A row's bits depend neither on the rows beside it
+    // nor on how its sequence came in runs. -1: declined, nothing touched
+    int (*gdn_band)(const void*, const void*, const void*, const void*, const void*, const void*,
+                    const void*, const void*, const void*, const void*, void*, void*, const void*,
+                    uint32_t, float, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+    // 1192 gdn_band_leave: (win, band, runs, n_runs, to_state, to_win, hk, hv, tiled, stream) -
+    // what slot 1191's slots stand for: each run's state at its `pos`, in the state class, and the
+    // conv's last inputs, in f32, into slot `to` of to_state and to_win (which may be win). No run
+    // is `fresh`: the launch has no state to take one from. The band stays as it is. -1: declined,
+    // nothing touched
+    int (*gdn_band_leave)(const void*, const void*, const void*, uint32_t, void*, void*, uint32_t,
+                          uint32_t, uint32_t, void*);
 };
 
 } // extern "C"

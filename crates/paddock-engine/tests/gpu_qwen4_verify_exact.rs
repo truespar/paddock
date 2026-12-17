@@ -158,6 +158,7 @@ fn gguf_verify_rows_carry_the_decode_logits() {
     );
     let n = slots_for(&widths);
     let mut m = Qwen4ExpGpu::load_gguf_with_slots(&exec, &path, 8192, n).expect("load gguf");
+    banded_where_measured(&m, &exec);
     // the GGUF's own nextn block, attached off the file as the runner does
     m.attach_mtp(std::path::Path::new(&path))
         .expect("attach the file's MTP head");
@@ -178,6 +179,26 @@ fn gguf_verify_rows_carry_the_decode_logits() {
     assert!(
         fails.is_empty(),
         "verify rows parted from the decode tick (prompt, width, rows): {fails:?}"
+    );
+}
+
+/// The linear attention's state of Qwen 4's decode walks is in the band on GB10
+/// alone (forward/gdn_band.rs), whatever the checkpoint's form.
+fn banded_where_measured(m: &Qwen4ExpGpu, exec: &paddock_engine::gpu::GpuExecutor) {
+    let switches = ["PADDOCK_Q4X_GDN_BAND", "PADDOCK_Q38FN_VERIFY_EXACT"];
+    if let Some(v) = switches.iter().find(|v| std::env::var_os(v).is_some()) {
+        eprintln!("{v} is set: the band's election is not checked");
+        return;
+    }
+    // (the state's class, not its variable: the load sets that one itself)
+    if paddock_engine::gpu::GpuExecutor::dn_state_esz() != 2 {
+        eprintln!("the state is not f16: the band's election is not checked");
+        return;
+    }
+    assert_eq!(
+        m.gdn_state_banded(),
+        exec.compute_capability() == (12, 1),
+        "the band of the linear attention's state is elected on GB10 alone"
     );
 }
 
@@ -210,6 +231,7 @@ fn fp8_checkpoint_verify_rows_carry_the_decode_logits() {
     );
     let n = slots_for(&widths);
     let mut m = Qwen4ExpGpu::load_with_slots(&exec, &dir, 8192, n).expect("load checkpoint");
+    banded_where_measured(&m, &exec);
     // the 12-bit copies come with the head, and the cost knee with them
     assert_eq!(m.spec_row_knee(), None);
     m.attach_mtp_in_file().expect("attach the in-file MTP head");
@@ -575,6 +597,7 @@ fn gguf_picture_verify_rows_carry_the_decode_logits() {
     let tok = GgufTokenizer::from_gguf(map.gguf()).expect("tokenizer");
     drop(map);
     let mut m = Qwen4ExpGpu::load_gguf_with_slots(&exec, &path, 8192, 5).expect("load gguf");
+    banded_where_measured(&m, &exec);
     m.attach_vision(&MappedGguf::open(&mmproj).expect("open mmproj"))
         .expect("attach the tower");
     m.attach_mtp(std::path::Path::new(&path))

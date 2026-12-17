@@ -192,10 +192,37 @@ pub fn state_plane(vals: &[f32]) -> Vec<f32> {
         .collect()
 }
 
+/// The values such a plane holds, read back.
+pub fn state_values(words: &[f32]) -> Vec<f32> {
+    if GpuExecutor::dn_state_esz() != 2 {
+        return words.to_vec();
+    }
+    let value = |v: u32| half::f16::from_bits(v as u16).to_f32();
+    words
+        .iter()
+        .flat_map(|w| [value(w.to_bits() & 0xffff), value(w.to_bits() >> 16)])
+        .collect()
+}
+
 /// f32 words `elems` state elements take at the process's state class: host
 /// slices of a state plane count these, kernel offsets count elements.
 pub fn state_words(elems: usize) -> usize {
     (elems * GpuExecutor::dn_state_esz() as usize).div_ceil(4)
+}
+
+/// [`gpu`] with the recurrent state in f16, as the engine elects it for Qwen4:
+/// a process picks its class once, so a binary whose tests all open with this
+/// has picked before anything asks. `PADDOCK_DN_STATE_F16=0` keeps f32.
+pub fn gpu_f16_state() -> Option<GpuExecutor> {
+    static CLASS: std::sync::Once = std::sync::Once::new();
+    CLASS.call_once(|| {
+        if std::env::var_os("PADDOCK_DN_STATE_F16").is_none() {
+            // SAFETY: the binary's tests begin here, none reads the
+            // environment before the others are let through
+            unsafe { std::env::set_var("PADDOCK_DN_STATE_F16", "1") };
+        }
+    });
+    gpu()
 }
 
 pub fn gpu() -> Option<GpuExecutor> {

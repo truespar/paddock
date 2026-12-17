@@ -10935,6 +10935,30 @@ pub struct KernelTableV1 {
     /// 1056-1058 take them: e4m3 codes `[expert][output][K]` and an f32 scale
     /// a 128 x 128. The rows stay in f16, where those take them to e4m3.
     pub f8g_moe_band: Option<F8gMoeBandFn>,
+    /// Slot 1190: `pd_gdn_band_slot` - `(k_heads, v_heads, head_dim, taps,
+    /// run)`: the bytes a slot of slots 1191 and 1192 has of a GDN layer of
+    /// that shape with runs of up to `run` rows. 0 where the device does not
+    /// elect the launch, the layer is not its own or the state class is
+    /// neither f16 nor f32.
+    pub gdn_band_slot: Option<unsafe extern "C" fn(u32, u32, u32, u32, u32) -> u64>,
+    /// Slot 1191: `pd_gdn_band` - the linear attention of a decode walk from
+    /// its projections to the out projection's rows `out [rows, v_heads *
+    /// head_dim]` in one launch: the gates off the block input `x`, the conv,
+    /// the unit norms, the recurrence and the gated norm. `runs [n_runs, 8]`:
+    /// each a slot's next rows `(slot, off, len, pos, base, since, fresh,
+    /// to)`; `band` holds the slot's state as of `base`, in f16, and its rows
+    /// since. A `fresh` run takes the state off `state`, which is in the
+    /// state class; that and the conv window `win` stay as they are. A run 16
+    /// or more rows behind `base` moves the state on by 16. A row's bits
+    /// depend neither on the rows beside it nor on how its sequence came in
+    /// runs. -1: declined, nothing touched.
+    pub gdn_band: Option<GdnBandFn>,
+    /// Slot 1192: `pd_gdn_band_leave` - what slot 1191's slots stand for:
+    /// each run's state at its `pos` (in the state class) and the conv's last
+    /// inputs (f32) into slot `to` of `to_state` and `to_win` (which may be
+    /// `win`). No run is `fresh`: the launch has no state to take one from.
+    /// The band stays as it is. -1: declined, nothing touched.
+    pub gdn_band_leave: Option<GdnBandLeaveFn>,
 }
 
 /// See [`KernelTableV1::qkv_norm_rope_batch_q16i`] (slot 1122).
@@ -16168,7 +16192,7 @@ pub type AddRmsnormQ8XnFn = unsafe extern "C" fn(
 /// the copy to the smaller of declared and expected, so an old pack against a
 /// new engine (or the reverse) reads missing entries as None rather than a
 /// shifted slot.
-pub const KERNEL_TABLE_SLOTS: usize = 1175;
+pub const KERNEL_TABLE_SLOTS: usize = 1178;
 
 const _: () = assert!(
     core::mem::size_of::<KernelTableV1>() == 8 + KERNEL_TABLE_SLOTS * 8,
@@ -18152,6 +18176,45 @@ pub type Nvf4GemmStreamFn = unsafe extern "C" fn(
     bits: u32,
     room: *mut core::ffi::c_void,
     turn: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// A decode walk's linear attention in one launch (see
+/// `KernelTableV1::gdn_band`).
+pub type GdnBandFn = unsafe extern "C" fn(
+    x: *const core::ffi::c_void,
+    qkv: *const core::ffi::c_void,
+    z: *const core::ffi::c_void,
+    ab: *const core::ffi::c_void,
+    ssm_a: *const core::ffi::c_void,
+    dt: *const core::ffi::c_void,
+    conv: *const core::ffi::c_void,
+    norm_w: *const core::ffi::c_void,
+    state: *const core::ffi::c_void,
+    win: *const core::ffi::c_void,
+    band: *mut core::ffi::c_void,
+    out: *mut core::ffi::c_void,
+    runs: *const core::ffi::c_void,
+    n_runs: u32,
+    eps: f32,
+    hidden: u32,
+    k_heads: u32,
+    v_heads: u32,
+    tiled: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// What a band's slots stand for (see `KernelTableV1::gdn_band_leave`).
+pub type GdnBandLeaveFn = unsafe extern "C" fn(
+    win: *const core::ffi::c_void,
+    band: *const core::ffi::c_void,
+    runs: *const core::ffi::c_void,
+    n_runs: u32,
+    to_state: *mut core::ffi::c_void,
+    to_win: *mut core::ffi::c_void,
+    k_heads: u32,
+    v_heads: u32,
+    tiled: u32,
     stream: *mut core::ffi::c_void,
 ) -> KernelStatus;
 
