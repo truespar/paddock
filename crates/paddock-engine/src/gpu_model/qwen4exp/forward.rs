@@ -387,6 +387,24 @@ fn sk_split() -> u32 {
     })
 }
 
+/// Two planes of halves a prompt walk has beside its f16 state, for walks of
+/// up to `t` rows: what the n-gram layer works in (`ple_layer::walk_halves`).
+struct Halves {
+    /// `[t, hidden]` the layer's values
+    bi: CudaSlice<half::f16>,
+    /// `[t, hidden]` the embedding's halves
+    out: CudaSlice<half::f16>,
+}
+
+impl Halves {
+    fn new(e: &GpuExecutor, c: &Qwen4ExpConfig, t: usize) -> Result<Self, GpuModelError> {
+        Ok(Self {
+            bi: e.alloc_f16(t * c.hidden)?,
+            out: e.alloc_f16(t * c.hidden)?,
+        })
+    }
+}
+
 struct Scratch {
     d_tok: CudaSlice<u32>,
     d_pos: CudaSlice<u32>,
@@ -430,6 +448,8 @@ struct Scratch {
     /// the f16 state ([`walk_chain`]); `None` off the device's election and on
     /// the GGUF lanes
     hc_room: Option<crate::gpu::F16HcRoom>,
+    /// What the blocks of such a walk take and leave; `None` as `hc_room` is
+    halves: Option<Halves>,
     /// What the launches of a decode walk's mixes meet in ([`tick_chain`]);
     /// `None` where no walk runs them so: in a class without images, off the
     /// device's election, on the GGUF lanes, and under a dump, which reads a
@@ -3921,6 +3941,18 @@ impl Scratch {
             }
             yd
         };
+        // a prompt walk's hc state in f16, and what its mixes then need to run
+        // in one launch each
+        let h16 = e.has_hc_h16() && hc::hc_h16_enabled();
+        let hc_room = if h16 && !kq_lanes {
+            e.f16_hc_room(t, super::hc_shape(c))?
+        } else {
+            None
+        };
+        let halves = match &hc_room {
+            Some(_) => Some(Halves::new(e, c, t)?),
+            None => None,
+        };
         Ok(Self {
             d_tok: e.alloc_u32(t)?,
             d_pos: e.alloc_u32(t)?,
@@ -3945,18 +3977,11 @@ impl Scratch {
             qsa_rb,
             d_x: e.alloc(t * h)?,
             d_h: e.alloc(t * hw)?,
-            d_h16: if e.has_hc_h16() && hc::hc_h16_enabled() {
-                Some(e.alloc_f16(t * hw)?)
-            } else {
-                None
-            },
+            d_h16: h16.then(|| e.alloc_f16(t * hw)).transpose()?,
             h16: false,
             d_xn: e.alloc(t * hw)?,
-            hc_room: if kq_lanes {
-                None
-            } else {
-                e.f16_hc_room(t, super::hc_shape(c))?
-            },
+            halves,
+            hc_room,
             hc_words: if kq_lanes
                 || !super::dense_class_from_env().images()
                 || paddock_models::dev_var_os!("PADDOCK_Q38FN_DUMP").is_some()

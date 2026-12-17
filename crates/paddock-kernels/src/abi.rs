@@ -11037,6 +11037,66 @@ pub struct KernelTableV1 {
     /// the floats of `part`. 0 where the device does not elect it or the shape
     /// is not its own (hc 4, lr 256, hidden a multiple of 512).
     pub f16_hc_chain_size: Option<unsafe extern "C" fn(u32, u32, u32, u32, u32) -> u32>,
+    /// Slot 1201: `pd_q4x_ple_weigh` - the first of two passes that run a
+    /// prompt walk's PLE layer over the f16 state: off the keys
+    /// `[rows][hc][hidden]`, the state and the values `[rows][hidden]`, all
+    /// f16, each (row, stream)'s gate `g [rows][hc]` f32 (slot 510's) and `c =
+    /// g / rms(g * V)`. -1 unless `hidden % 4 == 0`.
+    pub q4x_ple_weigh: Option<
+        unsafe extern "C" fn(
+            key: *const core::ffi::c_void,
+            h: *const core::ffi::c_void,
+            value: *const core::ffi::c_void,
+            norm_key: *const core::ffi::c_void,
+            norm_query: *const core::ffi::c_void,
+            g: *mut core::ffi::c_void,
+            c: *mut core::ffi::c_void,
+            rows: u32,
+            hc: u32,
+            hidden: u32,
+            eps: f32,
+            stream: *mut core::ffi::c_void,
+        ) -> KernelStatus,
+    >,
+    /// Slot 1202: `pd_q4x_ple_add` - the second, over the rows of one
+    /// sequence: `h += g * V + silu(conv of P)`, `P[r][s] = c * V * (1 +
+    /// norm_conv[s])` the conv's source and `w [hc * hidden][k]` its taps.
+    /// `prev`: the `(k - 1) * dil` rows of P before the first, in order, f32;
+    /// null: zeros. A row's bits do not depend on where its walk began: the
+    /// taps add up in their order, each over the value slot 1203 writes. -1
+    /// unless `k == 4` and `hidden % 8 == 0`.
+    pub q4x_ple_add: Option<
+        unsafe extern "C" fn(
+            h: *mut core::ffi::c_void,
+            value: *const core::ffi::c_void,
+            g: *const core::ffi::c_void,
+            c: *const core::ffi::c_void,
+            w: *const core::ffi::c_void,
+            norm_conv: *const core::ffi::c_void,
+            prev: *const core::ffi::c_void,
+            rows: u32,
+            hc: u32,
+            hidden: u32,
+            k: u32,
+            dil: u32,
+            stream: *mut core::ffi::c_void,
+        ) -> KernelStatus,
+    >,
+    /// Slot 1203: `pd_q4x_ple_source` - rows of that P in f32, `out
+    /// [rows][hc][hidden]`: what the window behind a walk and the checkpoints
+    /// inside it keep.
+    pub q4x_ple_source: Option<
+        unsafe extern "C" fn(
+            value: *const core::ffi::c_void,
+            c: *const core::ffi::c_void,
+            norm_conv: *const core::ffi::c_void,
+            out: *mut core::ffi::c_void,
+            rows: u32,
+            hc: u32,
+            hidden: u32,
+            stream: *mut core::ffi::c_void,
+        ) -> KernelStatus,
+    >,
 }
 
 /// See [`KernelTableV1::qkv_norm_rope_batch_q16i`] (slot 1122).
@@ -16270,7 +16330,7 @@ pub type AddRmsnormQ8XnFn = unsafe extern "C" fn(
 /// the copy to the smaller of declared and expected, so an old pack against a
 /// new engine (or the reverse) reads missing entries as None rather than a
 /// shifted slot.
-pub const KERNEL_TABLE_SLOTS: usize = 1186;
+pub const KERNEL_TABLE_SLOTS: usize = 1189;
 
 const _: () = assert!(
     core::mem::size_of::<KernelTableV1>() == 8 + KERNEL_TABLE_SLOTS * 8,

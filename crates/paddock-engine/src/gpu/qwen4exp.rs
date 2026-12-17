@@ -1636,6 +1636,185 @@ impl GpuExecutor {
         })
     }
 
+    /// Whether the pack runs a prompt walk's PLE layer over the f16 state
+    /// (slots 1201 - 1203), for a conv of `k` taps over streams of `hidden`.
+    pub fn has_q4x_ple_walk(&self, k: usize, hidden: usize) -> bool {
+        let t = &self.kernels;
+        t.q4x_ple_weigh.is_some()
+            && t.q4x_ple_add.is_some()
+            && t.q4x_ple_source.is_some()
+            && k == 4
+            && hidden.is_multiple_of(8)
+    }
+
+    /// Slot 1201, the first of them: each (row, stream)'s gate `g`
+    /// ([`Self::q4x_ple_gate`]'s) and `c = g / rms(g * V)`, `[rows, hc]`, off
+    /// the keys `[rows, hc * hidden]`, the state and the values `[rows,
+    /// hidden]`. `norms`: the keys' and the state's.
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4x_ple_weigh(
+        &self,
+        key: &CudaSlice<half::f16>,
+        h: &CudaSlice<half::f16>,
+        value: &CudaSlice<half::f16>,
+        norms: (&CudaSlice<f32>, &CudaSlice<f32>),
+        (g, c): (&mut CudaSlice<f32>, &mut CudaSlice<f32>),
+        rows: usize,
+        (hc, hidden): (usize, usize),
+        eps: f32,
+    ) -> Result<(), GpuError> {
+        let f = self
+            .kernels
+            .q4x_ple_weigh
+            .ok_or(GpuError::MissingOp("q4x_ple_weigh"))?;
+        let hw = hc * hidden;
+        if key.len() < rows * hw
+            || h.len() < rows * hw
+            || value.len() < rows * hidden
+            || norms.0.len() < hw
+            || norms.1.len() < hw
+            || g.len() < rows * hc
+            || c.len() < rows * hc
+        {
+            return Err(GpuError::Unsupported(format!(
+                "q4x_ple_weigh: {rows} rows of {hc} x {hidden} against undersized planes"
+            )));
+        }
+        let st = &self.stream;
+        let (kp, _g1) = key.device_ptr(st);
+        let (hp, _g2) = h.device_ptr(st);
+        let (vp, _g3) = value.device_ptr(st);
+        let (nk, _g4) = norms.0.device_ptr(st);
+        let (nq, _g5) = norms.1.device_ptr(st);
+        let (gp, _g6) = g.device_ptr_mut(st);
+        let (cp, _g7) = c.device_ptr_mut(st);
+        // SAFETY: ABI contract (slot 1201); sizes checked above
+        check(unsafe {
+            f(
+                kp as *const _,
+                hp as *const _,
+                vp as *const _,
+                nk as *const _,
+                nq as *const _,
+                gp as *mut _,
+                cp as *mut _,
+                rows as u32,
+                hc as u32,
+                hidden as u32,
+                eps,
+                self.stream_ptr(),
+            )
+        })
+    }
+
+    /// Slot 1202, the second, over `rows` of the walk, all of one sequence: the
+    /// state takes `g * V` and the conv (`conv`: its taps `[hc * hidden, k]`
+    /// and its source's norm) of `g * V` over its own rms. `before`: the `(k -
+    /// 1) * dil` rows of that source before the first, in order; None: zeros.
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4x_ple_add(
+        &self,
+        h: &mut CudaSlice<half::f16>,
+        value: &CudaSlice<half::f16>,
+        (g, c): (&CudaSlice<f32>, &CudaSlice<f32>),
+        conv: (&CudaSlice<f32>, &CudaSlice<f32>),
+        before: Option<&CudaSlice<f32>>,
+        rows: std::ops::Range<usize>,
+        (hc, hidden): (usize, usize),
+        (k, dil): (usize, usize),
+    ) -> Result<(), GpuError> {
+        let f = self
+            .kernels
+            .q4x_ple_add
+            .ok_or(GpuError::MissingOp("q4x_ple_add"))?;
+        let hw = hc * hidden;
+        if h.len() < rows.end * hw
+            || value.len() < rows.end * hidden
+            || g.len() < rows.end * hc
+            || c.len() < rows.end * hc
+            || conv.0.len() < hw * k
+            || conv.1.len() < hw
+            || before.is_some_and(|b| b.len() < (k - 1) * dil * hw)
+        {
+            return Err(GpuError::Unsupported(format!(
+                "q4x_ple_add: rows {rows:?} of {hc} x {hidden} against undersized planes"
+            )));
+        }
+        let st = &self.stream;
+        let (hp, _g1) = h.device_ptr_mut(st);
+        let (vp, _g2) = value.device_ptr(st);
+        let (gp, _g3) = g.device_ptr(st);
+        let (cp, _g4) = c.device_ptr(st);
+        let (wp, _g5) = conv.0.device_ptr(st);
+        let (np, _g6) = conv.1.device_ptr(st);
+        let before = before.map(|b| b.device_ptr(st));
+        let at = |values: usize, bytes: usize| (rows.start * values * bytes) as u64;
+        // SAFETY: ABI contract (slot 1202); sizes checked above
+        check(unsafe {
+            f(
+                (hp + at(hw, 2)) as *mut _,
+                (vp + at(hidden, 2)) as *const _,
+                (gp + at(hc, 4)) as *const _,
+                (cp + at(hc, 4)) as *const _,
+                wp as *const _,
+                np as *const _,
+                before.as_ref().map_or(0, |b| b.0) as *const _,
+                rows.len() as u32,
+                hc as u32,
+                hidden as u32,
+                k as u32,
+                dil as u32,
+                self.stream_ptr(),
+            )
+        })
+    }
+
+    /// Slot 1203: `rows` of the conv's source `c * V * (1 + norm_conv)` in f32,
+    /// at their own places in `out`.
+    pub fn q4x_ple_source(
+        &self,
+        value: &CudaSlice<half::f16>,
+        c: &CudaSlice<f32>,
+        norm_conv: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        rows: std::ops::Range<usize>,
+        (hc, hidden): (usize, usize),
+    ) -> Result<(), GpuError> {
+        let f = self
+            .kernels
+            .q4x_ple_source
+            .ok_or(GpuError::MissingOp("q4x_ple_source"))?;
+        let hw = hc * hidden;
+        if value.len() < rows.end * hidden
+            || c.len() < rows.end * hc
+            || norm_conv.len() < hw
+            || out.len() < rows.end * hw
+        {
+            return Err(GpuError::Unsupported(format!(
+                "q4x_ple_source: rows {rows:?} of {hc} x {hidden} against undersized planes"
+            )));
+        }
+        let st = &self.stream;
+        let (vp, _g1) = value.device_ptr(st);
+        let (cp, _g2) = c.device_ptr(st);
+        let (np, _g3) = norm_conv.device_ptr(st);
+        let (op, _g4) = out.device_ptr_mut(st);
+        let at = |values: usize, bytes: usize| (rows.start * values * bytes) as u64;
+        // SAFETY: ABI contract (slot 1203); sizes checked above
+        check(unsafe {
+            f(
+                (vp + at(hidden, 2)) as *const _,
+                (cp + at(hc, 4)) as *const _,
+                np as *const _,
+                (op + at(hw, 4)) as *mut _,
+                rows.len() as u32,
+                hc as u32,
+                hidden as u32,
+                self.stream_ptr(),
+            )
+        })
+    }
+
     /// Dilated causal depthwise conv1d + silu over a token sequence, fresh
     /// state. `w` is `[dim, k]`; `src` and `out` must be distinct buffers
     /// (every output row reads earlier input rows).
