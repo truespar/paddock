@@ -354,7 +354,7 @@ impl Qwen4ExpGpu {
         {
             return;
         }
-        let (map, name) = match &self.st {
+        let (map, name) = match &*self.st {
             PleSource::Gguf { map, name, .. } => (map, name),
             PleSource::St(st) => {
                 // the safetensors lane warmed its table at load; keep its
@@ -432,18 +432,18 @@ impl Qwen4ExpGpu {
             // these very runs over these very tokens - the key is all the rows
             // are a function of, so a prefetch another staging passes by (a
             // decode band's rows) waits for its walk
-            let hit = self.ple_pre.as_ref().is_some_and(|(l, key, _)| {
-                *l == li && key.0 == runs && key.1 == ple_stream_hash(&self.stream, runs)
+            let hit = self.ple_pre.as_ref().is_some_and(|p| {
+                p.layer == li && p.runs == runs && p.streams == ple_stream_hash(&self.stream, runs)
             });
-            let threads = match self.ple_pre.take() {
-                Some((_, _, pre)) if hit => {
+            let pre = if hit { self.ple_pre.take() } else { None };
+            let threads = match pre.and_then(PlePrefetch::rows) {
+                Some(pre) => {
                     // the staging buffer it replaces is the next prefetch's
                     let spare = std::mem::replace(&mut self.ple_stage, pre);
-                    self.ple_pre = Some((usize::MAX, (Vec::new(), 0), spare));
+                    self.ple_pre = Some(PlePrefetch::spare(spare));
                     0
                 }
-                other => {
-                    self.ple_pre = other;
+                None => {
                     self.ple_stage.clear();
                     self.ple_stage.resize(rows * rb, 0);
                     host.gather(&self.st, &ids, &mut self.ple_stage)?
@@ -490,10 +490,11 @@ impl Qwen4ExpGpu {
 impl Qwen4ExpGpu {
     /// Gather the host-lane PLE rows a walk over `runs` (as `stage_ple`
     /// takes them) will stage, ahead of it: called while the walk before it
-    /// runs - the host waits on that walk next - so the walk's staging finds
-    /// its rows gathered instead of holding the GPU idle for the gather
-    /// (~35-39 ms a 4096-row walk on GB10, warm). The first host-lane PLE
-    /// layer only (Qwen4 has one); a walk over other runs gathers as before.
+    /// runs, so the walk's staging finds its rows gathered instead of holding
+    /// the GPU idle for the gather (~35-39 ms a 4096-row walk on GB10, warm).
+    /// On a thread of its own: the host goes on meanwhile.
+    /// The first host-lane PLE layer only (Qwen4 has one); a walk over other
+    /// runs gathers as before.
     pub(super) fn ple_prefetch(
         &mut self,
         runs: &[(usize, usize, usize)],
@@ -511,25 +512,101 @@ impl Qwen4ExpGpu {
             for &(sl, first, n) in runs {
                 ids.extend(ple_row_ids(&self.cfg, ple, &self.stream[sl], first, n)?);
             }
-            let t0 = std::time::Instant::now();
-            let mut rows = self.ple_pre.take().map(|p| p.2).unwrap_or_default();
-            rows.clear();
-            rows.resize(ids.len() * host.row_bytes(), 0);
-            // as many threads as the walk's own gather: rows the page cache
-            // dropped come off the disk, and two threads took 0.8-3.9 s for
-            // a walk's rows on GB10 where eight took ~80 ms
-            host.gather(&self.st, &ids, &mut rows)?;
-            let key = (runs.to_vec(), ple_stream_hash(&self.stream, runs));
-            self.ple_pre = Some((li, key, rows));
-            tracing::debug!(
-                rows = ids.len(),
-                ms = t0.elapsed().as_secs_f64() * 1e3,
-                "qwen4exp PLE prefetch"
-            );
+            // (one still under way is for a walk that another took the place
+            // of: its thread goes on and its buffer with it)
+            let buf = match self.ple_pre.take().map(|p| p.held) {
+                Some(Held::Rows(b)) => b,
+                _ => Vec::new(),
+            };
+            self.ple_pre = Some(PlePrefetch {
+                layer: li,
+                runs: runs.to_vec(),
+                streams: ple_stream_hash(&self.stream, runs),
+                held: gather_aside(host.clone(), self.st.clone(), ids, buf)?,
+            });
             return Ok(());
         }
         Ok(())
     }
+}
+
+/// A walk's host-lane rows ahead of it (`Qwen4ExpGpu::ple_prefetch`), or the
+/// buffer for the next ones.
+pub(super) struct PlePrefetch {
+    /// the layer whose table they come from
+    layer: usize,
+    /// what they are a function of: the walk's runs, and a hash of the runs'
+    /// streams
+    runs: Vec<(usize, usize, usize)>,
+    streams: u64,
+    held: Held,
+}
+
+enum Held {
+    Rows(Vec<u8>),
+    /// a thread is at them; None: the gather failed
+    Coming(std::thread::JoinHandle<Option<Vec<u8>>>),
+}
+
+impl PlePrefetch {
+    /// A buffer to gather into, no walk's rows.
+    fn spare(buf: Vec<u8>) -> Self {
+        Self {
+            layer: usize::MAX,
+            runs: Vec::new(),
+            streams: 0,
+            held: Held::Rows(buf),
+        }
+    }
+
+    /// The rows, once they are there. None: the walk gathers its own.
+    fn rows(self) -> Option<Vec<u8>> {
+        match self.held {
+            Held::Rows(b) => Some(b),
+            Held::Coming(t) => t.join().unwrap_or_else(|_| {
+                tracing::warn!(
+                    "qwen4exp PLE prefetch: the gather's thread panicked; the walk gathers \
+                     its own rows"
+                );
+                None
+            }),
+        }
+    }
+}
+
+/// `host.gather` of `ids` into `buf`, on a thread of its own.
+fn gather_aside(
+    host: Arc<PleHostTable>,
+    src: Arc<PleSource>,
+    ids: Vec<u32>,
+    mut buf: Vec<u8>,
+) -> Result<Held, GpuModelError> {
+    let gather = move || {
+        let t0 = std::time::Instant::now();
+        // (what the buffer holds of an earlier walk's is written over)
+        buf.resize(ids.len() * host.row_bytes(), 0);
+        // as many threads as the walk's own gather: rows the page cache
+        // dropped come off the disk, and two threads took 0.8-3.9 s for a
+        // walk's rows on GB10 where eight took ~80 ms
+        let done = host.gather(&src, &ids, &mut buf);
+        tracing::debug!(
+            rows = ids.len(),
+            ms = t0.elapsed().as_secs_f64() * 1e3,
+            "qwen4exp PLE prefetch"
+        );
+        match done {
+            Ok(_) => Some(buf),
+            Err(e) => {
+                tracing::debug!("qwen4exp PLE prefetch: {e}");
+                None
+            }
+        }
+    };
+    std::thread::Builder::new()
+        .name("ple-gather".into())
+        .spawn(gather)
+        .map(Held::Coming)
+        .map_err(|e| GpuModelError::Unsupported(format!("PLE prefetch thread: {e}")))
 }
 
 /// With its runs, what a walk's PLE rows are a function of: every token of

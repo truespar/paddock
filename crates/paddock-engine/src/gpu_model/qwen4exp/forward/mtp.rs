@@ -619,7 +619,7 @@ impl Qwen4ExpGpu {
     /// model's own GGUF when it carries the head; a safetensors checkpoint
     /// that carries its own takes `attach_mtp_in_file` instead.
     pub fn attach_mtp(&mut self, path: &Path) -> Result<(), GpuModelError> {
-        if !matches!(self.st, PleSource::Gguf { .. }) {
+        if !matches!(*self.st, PleSource::Gguf { .. }) {
             return Err(GpuModelError::Unsupported(
                 "a sideloaded qwen4exp MTP head attaches to the GGUF lane only; the \
                  safetensors lane carries its own under mtp.*"
@@ -643,7 +643,7 @@ impl Qwen4ExpGpu {
     /// dense with a resident-but-unused drafter, which is exactly the silent
     /// class the load-time warning in `service::run_batched` now names.
     pub fn attach_mtp_in_file(&mut self) -> Result<(), GpuModelError> {
-        let PleSource::St(st) = &self.st else {
+        let PleSource::St(st) = &*self.st else {
             return Err(GpuModelError::Unsupported(
                 "the in-file qwen4exp MTP head is a safetensors-lane feature".into(),
             ));
@@ -713,7 +713,7 @@ impl Qwen4ExpGpu {
         let wide = Q8Wide::new(e, c, SEED_CHUNK.min(t), q8, f8)?;
         // The added-token tail: the trailing run of non-normal token types
         // (control / user-defined) above the BPE ids - 276 on this tokenizer.
-        let draft_tail = match &self.st {
+        let draft_tail = match &*self.st {
             PleSource::Gguf { map, .. } => {
                 match map.gguf().metadata.get("tokenizer.ggml.token_type") {
                     Some(paddock_models::gguf::Value::Array(tt)) => tt
