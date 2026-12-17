@@ -88,7 +88,7 @@ pub(super) fn qsa_attend(
 /// every row of `rows` into `d_qsa_sel` / `d_qsa_cnt`, scored in batches of
 /// `qsa_rb` rows.
 #[allow(clippy::too_many_arguments)]
-fn qsa_select(
+pub(super) fn qsa_select(
     e: &GpuExecutor,
     c: &Qwen4ExpConfig,
     sc: &mut Scratch,

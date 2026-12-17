@@ -53,8 +53,8 @@ pub(super) fn attn_pass(
     row0: usize,
     fork_ok: bool,
     // append the rows' K / V and index keys and stop: the MTP head's fed
-    // rows, whose only product is the cache (the same kernels in the same
-    // order up to the appends, so the cached bytes are the full pass's)
+    // rows, whose only product is the cache (by rows where the pack has that,
+    // at any depth: a code may then lie a step beside the full pass's)
     kv_only: bool,
     // an MTP chain step's view under index sharing (`ChainSee`)
     see: Option<&ChainSee>,
@@ -62,6 +62,30 @@ pub(super) fn attn_pass(
     let (nh, nkv, hd) = (c.n_heads, c.n_kv_heads, c.head_dim);
     let (kv_dim, q_dim) = (nkv * hd, nh * hd);
     let yarn = yarn_params(c);
+    // a sparse walk of the decode band, where the pack has it by rows
+    let idx = match idx {
+        Some(held) if (qsa || kv_only) && !kv4 => {
+            if let Some(run) = qsa_row::takes(w, sc, stage, n, phase, runs) {
+                return qsa_row::attn_pass(
+                    e,
+                    c,
+                    w,
+                    sc,
+                    stage,
+                    (kc, vc),
+                    held,
+                    max_ctx,
+                    (tab, bps),
+                    (n, run),
+                    fork_ok,
+                    kv_only,
+                    see,
+                );
+            }
+            Some(held)
+        }
+        other => other,
+    };
     // q and the k/v pair are independent from `d_bi` down to the attention
     // kernel: same fork shape as the GDN and MoE blocks above.
     // One-launch q|k|v (slot 424, the rival's qkv_proj shape): q rows first,

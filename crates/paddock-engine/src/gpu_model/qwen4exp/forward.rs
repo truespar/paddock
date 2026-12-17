@@ -412,6 +412,9 @@ struct Scratch {
     d_qsa_cnt: CudaSlice<u32>,
     d_qsa_po: CudaSlice<f32>,
     d_qsa_pml: CudaSlice<f32>,
+    /// What a decode walk's attention works in where it goes by rows
+    /// (`qsa_row`)
+    qsa_room: Option<CudaSlice<u8>>,
     qsa_rb: usize,
     d_x: CudaSlice<f32>,
     d_h: CudaSlice<f32>,
@@ -3893,6 +3896,7 @@ impl Scratch {
             d_qsa_cnt: e.alloc_u32(t)?,
             d_qsa_po: e.alloc(t * q_dim)?,
             d_qsa_pml: e.alloc(t * c.n_heads * 2)?,
+            qsa_room: qsa_row::room(e, c)?,
             qsa_rb,
             d_x: e.alloc(t * h)?,
             d_h: e.alloc(t * hw)?,
@@ -4155,6 +4159,7 @@ mod ple;
 mod ple_layer;
 mod probes;
 mod qsa;
+mod qsa_row;
 mod sample;
 mod spec;
 mod wave;
