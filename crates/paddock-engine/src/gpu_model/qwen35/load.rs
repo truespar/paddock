@@ -2614,8 +2614,9 @@ impl GpuQwen35 {
             // What remains as slack after both groups is genuine allocator
             // rounding - the 7-8% class the estimator models.
             let hashing = paddock_models::dev_var_os!("PADDOCK_LOAD_CHECKSUM").is_some();
+            let land = hashing.then(|| exec.stream.clone());
             let mut bb = AuSum {
-                hashing,
+                hashing: land.clone(),
                 ..Default::default()
             };
             for l in &layers {
@@ -2628,7 +2629,7 @@ impl GpuQwen35 {
                 bb.ffn(&l.ffn);
             }
             let mut mt = AuSum {
-                hashing,
+                hashing: land.clone(),
                 ..Default::default()
             };
             if let Some(m) = &mtp {
@@ -2642,7 +2643,7 @@ impl GpuQwen35 {
                 mt.ffn(&m.ffn);
             }
             let mut hd = AuSum {
-                hashing,
+                hashing: land.clone(),
                 ..Default::default()
             };
             hd.qw(&output);
@@ -2652,7 +2653,7 @@ impl GpuQwen35 {
             hd.h(&sinks);
             // derived lanes, by group
             let mut dv_f8ffn = AuSum {
-                hashing,
+                hashing: land.clone(),
                 ..Default::default()
             };
             for e in bs_f8ffn_planes
@@ -2672,7 +2673,7 @@ impl GpuQwen35 {
                 }
             }
             let mut dv_proj = AuSum {
-                hashing,
+                hashing: land.clone(),
                 ..Default::default()
             };
             for w in bs_w8.iter().chain(bs_nv4.iter()) {
@@ -2702,14 +2703,14 @@ impl GpuQwen35 {
                 }
             }
             let mut dv_fused = AuSum {
-                hashing,
+                hashing: land.clone(),
                 ..Default::default()
             };
             for p in bs_gu_planes.iter().chain(bs_dn_planes.iter()).flatten() {
                 dv_fused.q8(p);
             }
             let mut dv_head = AuSum {
-                hashing,
+                hashing: land.clone(),
                 ..Default::default()
             };
             if let Some((p, _, _)) = &out_f8 {

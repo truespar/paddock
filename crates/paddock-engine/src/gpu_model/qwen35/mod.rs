@@ -2481,27 +2481,28 @@ fn kq_nc_off() -> bool {
 /// audit: every CudaSlice counts its true length, every slice is one
 /// cudaMalloc. The audit line compares this against the free-VRAM ledger to
 /// expose CUDA heap granularity (small planes reserve page-class chunks).
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 struct AuSum {
     bytes: u64,
     allocs: u32,
     /// Dev-only (`PADDOCK_LOAD_CHECKSUM=1`): fold every visited slice's
-    /// bytes into an FNV-1a hash, downloaded synchronously. The load-time
+    /// bytes into an FNV-1a hash, downloaded synchronously on this executor
+    /// stream (so the read lands as `gpu/landing.rs` says). The load-time
     /// determinism probe - two processes loading the same files must print
     /// the same hashes, or the planes themselves differ (GB10, 2026-09-08:
     /// greedy text differed across restarts while three requests inside one
     /// process were bit-identical - the hashes are how load was separated
     /// from compute).
-    hashing: bool,
+    hashing: Option<crate::gpu::Stream>,
     hash: u64,
 }
 
 impl AuSum {
     fn h<T: cudarc::driver::DeviceRepr + Default + Clone>(&mut self, s: &CudaSlice<T>) {
-        if !self.hashing {
+        let Some(stream) = &self.hashing else {
             return;
-        }
-        let Ok(v) = s.stream().clone_dtoh(s) else {
+        };
+        let Ok(v) = stream.clone_dtoh(s) else {
             return;
         };
         // SAFETY: a Vec<T> of plain device-repr values viewed as its bytes.

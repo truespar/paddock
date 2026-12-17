@@ -166,13 +166,13 @@ impl GpuExecutor {
             ty,
             act128,
         } = dev;
-        let mut data_m = HostMirror::new(self.stream.clone(), data.len(), name)?;
+        let mut data_m = HostMirror::new(Arc::clone(&self.stream), data.len(), name)?;
         {
             let (p, _g) = data.device_ptr(&self.stream);
             data_m.fill_from_device(p)?;
         }
         drop(data);
-        let mut scales_m = HostMirror::new(self.stream.clone(), scales.len(), name)?;
+        let mut scales_m = HostMirror::new(Arc::clone(&self.stream), scales.len(), name)?;
         {
             let (p, _g) = scales.device_ptr(&self.stream);
             scales_m.fill_from_device(p)?;
