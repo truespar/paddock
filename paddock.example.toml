@@ -95,6 +95,9 @@
 #               VRAM back, because no drafter is loaded at all.
 #   "on"        the tuned per-batch ladder. This is the default when the key
 #               is absent, so an endpoint that never sets `spec` is running it.
+#               Qwen4's NVFP4 checkpoint on a DGX Spark also drafts from the
+#               request's own context while a reply quotes it, under this
+#               setting alone.
 #   "adaptive"  closed loop: the engine re-picks the draft length every round
 #               to maximize goodput, including 0 when speculation is not
 #               paying at the current load. It pays an exploration toll on

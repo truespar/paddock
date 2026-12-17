@@ -557,8 +557,9 @@ pub(super) fn moe_pass(
 /// Widest verify walk the routed experts serve on the GEMV band rather than the
 /// W4A4 pair: a depth-1 round over 16 live slots. The pair is faster there, but
 /// its rows are not the tick's (GB10, greedy requests at 16 live, tok/s a
-/// stream: 20.1 on the pair, 17.6 here).
-const VERIFY_BAND_ROWS: usize = 32;
+/// stream: 20.1 on the pair, 17.6 here). The service keeps the rounds it
+/// lengthens on its own (copy drafts) inside it too (`spec_exact_rows`).
+pub(super) const VERIFY_BAND_ROWS: usize = 32;
 
 /// The shared expert's scalar gate on its own: the router plane's row
 /// `n_expert` over the block input, one value a row into `d_shgate`.

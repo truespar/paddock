@@ -8,13 +8,26 @@
 //! depth 1 (16-row walks - the decode-band arms) and 32 at depth 1 (64-row
 //! walks - the widest round the serve runs).
 //!
+//! A width can also verify COPY chunks (`slots:depth:copies:len`): the serve
+//! lengthens a copying slot's chunk with the tokens that followed the same
+//! text before (service/copy_draft.rs), up to 8 rows beside the head's 2 or 3.
+//! The first `copies` slots verify the plain stream's own next `len` tokens,
+//! one of them made wrong at a position that moves round to round (or none),
+//! so the rounds accept every run length from 0 to `len`, and the rollbacks
+//! behind each partial accept meet the rounds and the tick that follow; the
+//! other slots draft with the head as the serve does. The checkpoint's leg
+//! runs three such widths by default (1:3:1:7, 4:2:1:7 and 8:1:2:7): on the
+//! NVFP4 checkpoint the serve elects copies (`spec_copy_drafts`). The cost leg
+//! (ignored, as a measurement is: `-- --ignored` runs it) times
+//! device-sampled rounds by their rows - the price a copy chunk pays.
+//!
 //! The picture leg walks a prompt carrying a synthetic picture the same way: a
 //! picture slot's rows sit at multimodal rope positions and its head passes
 //! splice the picture's embeddings; at one slot it also interleaves k=0
 //! anchor ticks with the rounds, as the serve's controller does.
 //!
 //! Switches (all optional): `QWEN4_VERIFY_LONG=0|1` one prompt length,
-//! `QWEN4_VERIFY_WIDTHS=slots:depth,..`, `QWEN4_VERIFY_N=<tokens>` (picture
+//! `QWEN4_VERIFY_WIDTHS=slots:depth[:copies:len],..`, `QWEN4_VERIFY_N=<tokens>` (picture
 //! leg), `QWEN4_VERIFY_PIC_LONG=1` a page-sized picture past QSA's window,
 //! `QWEN4_VERIFY_PIC_ADMIT=1` the service's batched admission.
 //!
@@ -27,6 +40,7 @@ mod common;
 
 use paddock_engine::generator::Generator;
 use paddock_engine::gpu_model::qwen4exp::Qwen4ExpGpu;
+use paddock_engine::sampler::DevicePlan;
 use paddock_models::mapped::MappedGguf;
 use paddock_tokenizer::GgufTokenizer;
 
@@ -43,6 +57,73 @@ fn argmax(v: &[f32]) -> u32 {
         }
     }
     b as u32
+}
+
+/// One width of a gate: `slots` slots drafting with the head at `depth`, the
+/// first `copies` of them verifying copy chunks of `len` drafts instead.
+#[derive(Clone, Copy, Debug)]
+struct Width {
+    slots: usize,
+    depth: usize,
+    copies: usize,
+    len: usize,
+}
+
+const fn width(slots: usize, depth: usize, copies: usize, len: usize) -> Width {
+    Width {
+        slots,
+        depth,
+        copies,
+        len,
+    }
+}
+
+/// `var` as `slots:depth[:copies:len],..`, or `default`.
+fn widths_from_env(var: &str, default: &[Width]) -> Vec<Width> {
+    let Ok(v) = std::env::var(var) else {
+        return default.to_vec();
+    };
+    let ws: Vec<Width> = v
+        .split(',')
+        .filter_map(|w| {
+            let f: Vec<usize> = w
+                .split(':')
+                .map(|x| x.parse().ok())
+                .collect::<Option<_>>()?;
+            match f[..] {
+                [s, d] => Some(width(s, d, 0, 0)),
+                [s, d, c, l] => Some(width(s, d, c, l)),
+                _ => None,
+            }
+        })
+        .collect();
+    for w in &ws {
+        // a copy chunk is pending + len rows, inside the serve's 16-row chunk
+        assert!(w.copies <= w.slots && w.len < 16, "{var}: {w:?}");
+    }
+    ws
+}
+
+/// Prefill `toks` into `slot` through mixed ticks: the logits after the last.
+fn prefill_slot(m: &mut Qwen4ExpGpu, slot: usize, toks: Vec<u32>) -> Vec<f32> {
+    m.prefill_begin(slot, toks).expect("prefill_begin");
+    loop {
+        let (_, fin) = m.forward_mixed(&[], 4096).expect("mixed tick");
+        if let Some((_, l, _)) = fin.into_iter().find(|f| f.0 == slot) {
+            return l;
+        }
+    }
+}
+
+/// A copy chunk's drafts: the plain stream's next `len` tokens, the one at
+/// `miss` made wrong when `miss < len` - a round accepts exactly `miss` of
+/// them (all, past the end).
+fn copy_drafts(next: &[u32], len: usize, miss: usize, vocab: usize) -> Vec<u32> {
+    next[..len]
+        .iter()
+        .enumerate()
+        .map(|(j, &t)| if j == miss { (t + 1) % vocab as u32 } else { t })
+        .collect()
 }
 
 #[test]
@@ -69,19 +150,12 @@ fn gguf_verify_rows_carry_the_decode_logits() {
         Ok("1") => vec![true],
         _ => vec![false, true],
     };
-    // `QWEN4_VERIFY_WIDTHS=slots:depth,..` narrows a failure (default
-    // 1:3,8:1,32:1)
-    let widths: Vec<(usize, usize)> = std::env::var("QWEN4_VERIFY_WIDTHS")
-        .ok()
-        .map(|v| {
-            v.split(',')
-                .filter_map(|w| {
-                    let (a, b) = w.split_once(':')?;
-                    Some((a.parse().ok()?, b.parse().ok()?))
-                })
-                .collect()
-        })
-        .unwrap_or_else(|| vec![(1, 3), (8, 1), (32, 1)]);
+    // `QWEN4_VERIFY_WIDTHS=slots:depth[:copies:len],..` narrows a failure
+    // (default 1:3,8:1,32:1)
+    let widths = widths_from_env(
+        "QWEN4_VERIFY_WIDTHS",
+        &[width(1, 3, 0, 0), width(8, 1, 0, 0), width(32, 1, 0, 0)],
+    );
     let n = slots_for(&widths);
     let mut m = Qwen4ExpGpu::load_gguf_with_slots(&exec, &path, 8192, n).expect("load gguf");
     // the GGUF's own nextn block, attached off the file as the runner does
@@ -95,15 +169,15 @@ fn gguf_verify_rows_carry_the_decode_logits() {
             TEXT.to_string()
         };
         let p: Vec<u32> = tok.encode(&text).expect("encode");
-        for (slots, depth, off) in text_gate(&mut m, n, &p, &widths) {
-            fails.push((p.len(), slots, depth, off));
+        for (w, off) in text_gate(&mut m, n, &p, &widths) {
+            fails.push((p.len(), w, off));
         }
         // every slot back for the next prompt
         m.release_inactive_slots(&vec![false; n]);
     }
     assert!(
         fails.is_empty(),
-        "verify rows parted from the decode tick (prompt, slots, depth, rows): {fails:?}"
+        "verify rows parted from the decode tick (prompt, width, rows): {fails:?}"
     );
 }
 
@@ -120,19 +194,24 @@ fn fp8_checkpoint_verify_rows_carry_the_decode_logits() {
         return;
     };
     let tok = GgufTokenizer::from_hf_dir(&dir).expect("tokenizer");
-    let widths: Vec<(usize, usize)> = std::env::var("QWEN4_VERIFY_WIDTHS")
-        .ok()
-        .map(|v| {
-            v.split(',')
-                .filter_map(|w| {
-                    let (a, b) = w.split_once(':')?;
-                    Some((a.parse().ok()?, b.parse().ok()?))
-                })
-                .collect()
-        })
-        .unwrap_or_else(|| vec![(1, 3), (8, 1), (32, 1)]);
+    // (default 1:3,8:1,32:1,1:3:1:7,4:2:1:7,8:1:2:7): the NVFP4 checkpoint's
+    // serve elects copy drafts (`spec_copy_drafts`), so three widths verify copy
+    // chunks: a slot alone, one beside drafted slots, and two
+    let widths = widths_from_env(
+        "QWEN4_VERIFY_WIDTHS",
+        &[
+            width(1, 3, 0, 0),
+            width(8, 1, 0, 0),
+            width(32, 1, 0, 0),
+            width(1, 3, 1, 7),
+            width(4, 2, 1, 7),
+            width(8, 1, 2, 7),
+        ],
+    );
     let n = slots_for(&widths);
     let mut m = Qwen4ExpGpu::load_with_slots(&exec, &dir, 8192, n).expect("load checkpoint");
+    // the 12-bit copies come with the head, and the cost knee with them
+    assert_eq!(m.spec_row_knee(), None);
     m.attach_mtp_in_file().expect("attach the in-file MTP head");
     let mut fails = Vec::new();
     for long in [false, true] {
@@ -142,48 +221,149 @@ fn fp8_checkpoint_verify_rows_carry_the_decode_logits() {
             TEXT.to_string()
         };
         let p: Vec<u32> = tok.encode(&text).expect("encode");
-        for (slots, depth, off) in text_gate(&mut m, n, &p, &widths) {
-            fails.push((p.len(), slots, depth, off));
+        for (w, off) in text_gate(&mut m, n, &p, &widths) {
+            fails.push((p.len(), w, off));
         }
         m.release_inactive_slots(&vec![false; n]);
     }
     assert!(
         fails.is_empty(),
-        "verify rows parted from the decode tick (prompt, slots, depth, rows): {fails:?}"
+        "verify rows parted from the decode tick (prompt, width, rows): {fails:?}"
     );
+}
+
+/// What a verify round costs by its rows - the price a copy chunk pays, and
+/// what the copy policy's row room is set from. Each width prefills its
+/// slots, then times 16 device-sampled greedy rounds (the serve's round for
+/// unconstrained slots) whose drafts are the plain stream itself, every one
+/// accepted: `slots` slots `depth` deep, the first `copies` of them `len`
+/// deep instead. Prints the median and fastest round a width with the rows it
+/// verified; asserts only that the rounds accepted what they were given.
+/// `-- --ignored` with `QWEN4_FP8_DIR`; `QWEN4_VERIFY_COST_WIDTHS` in the
+/// gate's `slots:depth:copies:len` form.
+#[test]
+#[ignore = "measurement, not a gate"]
+fn fp8_checkpoint_verify_round_cost() {
+    if !common::heavy() {
+        return;
+    }
+    let Some(dir) = std::env::var_os("QWEN4_FP8_DIR").map(std::path::PathBuf::from) else {
+        common::missing("QWEN4_FP8_DIR");
+        return;
+    };
+    let Some(exec) = common::gpu_arc() else {
+        return;
+    };
+    let tok = GgufTokenizer::from_hf_dir(&dir).expect("tokenizer");
+    let widths = widths_from_env(
+        "QWEN4_VERIFY_COST_WIDTHS",
+        &[
+            width(1, 2, 0, 0),
+            width(1, 2, 1, 4),
+            width(1, 2, 1, 7),
+            width(4, 2, 0, 0),
+            width(4, 2, 1, 4),
+            width(4, 2, 1, 6),
+            width(4, 2, 1, 7),
+            width(4, 2, 2, 6),
+            width(4, 2, 2, 7),
+            width(4, 2, 4, 7),
+            width(8, 1, 0, 0),
+            width(8, 1, 1, 7),
+            width(8, 1, 2, 7),
+        ],
+    );
+    let n = slots_for(&widths);
+    let mut m = Qwen4ExpGpu::load_with_slots(&exec, &dir, 8192, n).expect("load checkpoint");
+    m.attach_mtp_in_file().expect("attach the in-file MTP head");
+    let p: Vec<u32> = tok.encode(TEXT).expect("encode");
+    const ROUNDS: usize = 16;
+    let l0 = prefill_slot(&mut m, 0, p.to_vec());
+    let mut plain = vec![argmax(&l0)];
+    while plain.len() < ROUNDS * run_rows(&widths) + 2 {
+        let d = m
+            .decode_step_batch(&[(0, *plain.last().expect("one"))])
+            .expect("decode")
+            .remove(0);
+        plain.push(argmax(&d));
+    }
+    for w in widths {
+        let ss: Vec<usize> = (1..=w.slots).collect();
+        for &s in &ss {
+            prefill_slot(&mut m, s, p.to_vec());
+        }
+        let mut done = vec![1usize; w.slots];
+        let (mut ms, mut rows, mut parted) = (Vec::with_capacity(ROUNDS), 0usize, 0usize);
+        for _ in 0..ROUNDS {
+            let reqs: Vec<(usize, usize, Vec<u32>)> = (0..w.slots)
+                .map(|i| {
+                    let k = if i < w.copies { w.len } else { w.depth };
+                    let chunk = plain[done[i] - 1..done[i] + k].to_vec();
+                    (ss[i], m.slot_position(ss[i]), chunk)
+                })
+                .collect();
+            rows = reqs.iter().map(|r| r.2.len()).sum();
+            let plans = vec![DevicePlan::Greedy; rows];
+            let t = std::time::Instant::now();
+            let picks = m
+                .forward_spec_batch_plans(&reqs, &plans)
+                .expect("verify round")
+                .expect("the verify round declined");
+            ms.push(t.elapsed().as_secs_f64() * 1e3);
+            let mut base = 0usize;
+            for (i, r) in reqs.iter().enumerate() {
+                let len = r.2.len();
+                // the drafts are the plain stream, so every row picks the
+                // stream's next token, the last row's bonus pick included
+                if picks[base..base + len] != plain[done[i]..done[i] + len] {
+                    parted += 1;
+                }
+                done[i] += len;
+                base += len;
+            }
+        }
+        ms.sort_by(f64::total_cmp);
+        eprintln!(
+            "cost {} slot(s), depth {}, {} copying {}: {rows} rows, median {:.2} ms a round \
+             (fastest {:.2})",
+            w.slots,
+            w.depth,
+            w.copies,
+            w.len,
+            ms[ROUNDS / 2],
+            ms[0]
+        );
+        assert_eq!(parted, 0, "{w:?}: rounds parted from the plain stream");
+        let keep: Vec<bool> = (0..n).map(|s| s == 0).collect();
+        m.release_inactive_slots(&keep);
+    }
 }
 
 /// Slots a load needs for `widths`: the plain stream's slot 0 beside the
 /// widest width (the cold reference prefill borrows the last one).
-fn slots_for(widths: &[(usize, usize)]) -> usize {
-    widths.iter().map(|w| w.0).max().unwrap_or(1).max(8) + 1
+fn slots_for(widths: &[Width]) -> usize {
+    widths.iter().map(|w| w.slots).max().unwrap_or(1).max(8) + 1
 }
 
-/// One prompt: the plain stream on slot 0, then each (slots, depth) width on
-/// slots 1.. of the `n` the model holds - the widths whose verify rows parted
-/// from the tick, with how many did.
-fn text_gate(
-    m: &mut Qwen4ExpGpu,
-    n: usize,
-    p: &[u32],
-    widths: &[(usize, usize)],
-) -> Vec<(usize, usize, usize)> {
+/// The rows of the longest run that `widths` verify: a token and its drafts.
+fn run_rows(widths: &[Width]) -> usize {
+    let deepest = widths.iter().map(|w| w.depth.max(w.len)).max();
+    deepest.unwrap_or(0) + 1
+}
+
+/// One prompt: the plain stream on slot 0, then each width on slots 1.. of the
+/// `n` the model holds - the widths whose verify rows parted from the tick,
+/// with how many did (`usize::MAX`: the tick after the rounds did).
+fn text_gate(m: &mut Qwen4ExpGpu, n: usize, p: &[u32], widths: &[Width]) -> Vec<(Width, usize)> {
     let vocab = m.config().vocab;
     eprintln!("prompt {} tokens", p.len());
-    let prefill = |m: &mut Qwen4ExpGpu, slot: usize, toks: Vec<u32>| -> Vec<f32> {
-        m.prefill_begin(slot, toks).expect("prefill_begin");
-        loop {
-            let (_, fin) = m.forward_mixed(&[], 4096).expect("mixed tick");
-            if let Some((_, l, _)) = fin.into_iter().find(|f| f.0 == slot) {
-                return l;
-            }
-        }
-    };
+    let prefill = prefill_slot;
     const N: usize = 96;
     let l0 = prefill(m, 0, p.to_vec());
     let mut plain = vec![argmax(&l0)];
     let mut logits = vec![l0];
-    while plain.len() < N + 8 {
+    // (the last round starts before N and reads a run's rows on)
+    while plain.len() < N + run_rows(widths) {
         let d = m
             .decode_step_batch(&[(0, *plain.last().expect("one"))])
             .expect("decode")
@@ -213,7 +393,13 @@ fn text_gate(
         maxd(&logits[1], &reference1)
     );
     let mut fails = Vec::new();
-    for &(slots, depth) in widths {
+    for &w in widths {
+        let Width {
+            slots,
+            depth,
+            copies,
+            len,
+        } = w;
         assert!(
             slots < n,
             "the model holds {} spec slots beside the plain one",
@@ -228,9 +414,12 @@ fn text_gate(
             );
         }
         let (mut rows, mut exact) = (0usize, 0usize);
+        // the head's drafts, and beside them the copy chunks'
         let (mut drafted, mut taken) = (0usize, 0usize);
+        let (mut copied, mut kept) = (0usize, 0usize);
         let mut first_off: Option<(usize, usize, usize, f32)> = None;
         let mut done = vec![1usize; slots];
+        let mut round = 0usize;
         while done.iter().any(|&d| d < N) {
             let live: Vec<usize> = (0..slots).filter(|&i| done[i] < N).collect();
             let pend: Vec<(usize, u32)> =
@@ -244,10 +433,18 @@ fn text_gate(
                 .zip(&drafts)
                 .map(|(&i, d)| {
                     let mut chunk = vec![plain[done[i] - 1]];
-                    chunk.extend(d.iter().copied());
+                    if i < copies {
+                        // the head drafted for it too, as in the serve; the
+                        // copy takes its place
+                        let miss = (round + i) % (len + 2);
+                        chunk.extend(copy_drafts(&plain[done[i]..], len, miss, vocab));
+                    } else {
+                        chunk.extend(d.iter().copied());
+                    }
                     (ss[i], m.slot_position(ss[i]), chunk)
                 })
                 .collect();
+            round += 1;
             let lv = m
                 .forward_spec_verify(&reqs)
                 .expect("verify round")
@@ -279,27 +476,36 @@ fn text_gate(
                     }
                 }
                 off += chunk.len();
-                drafted += chunk.len() - 1;
-                taken += a;
+                if i < copies {
+                    copied += chunk.len() - 1;
+                    kept += a;
+                } else {
+                    drafted += chunk.len() - 1;
+                    taken += a;
+                }
                 commits.push((a + 1) as u32);
                 done[i] += a + 1;
             }
             m.spec_commit(&commits).expect("commit");
         }
         eprintln!(
-            "  {slots} slot(s), depth {depth}: {exact} of {rows} verify rows bit-identical to \
-             the decode tick; first deviating row {first_off:?} (stream index, chunk row, runs, \
-             max |d|); {taken} of {drafted} drafts taken"
+            "  {slots} slot(s), depth {depth}, {copies} copying {len}: {exact} of {rows} verify \
+             rows bit-identical to the decode tick; first deviating row {first_off:?} (stream \
+             index, chunk row, runs, max |d|); {taken} of {drafted} drafts taken, {kept} of \
+             {copied} copied tokens"
         );
         if exact != rows {
-            fails.push((slots, depth, rows - exact));
+            fails.push((w, rows - exact));
         }
         // A head that drafts nothing, or nothing the target takes, passes all
         // of the above: every row is right and every round commits its one
         // token. The serve would not say so either (a failed draft pass is
-        // no draft), so it is said here.
+        // no draft), so it is said here. Of the head's drafts alone: a copy
+        // chunk is the plain stream's own tokens, which the target takes
+        // whatever the head does, so the copying slots are counted apart, and
+        // a width of them alone verifies no draft of the head's.
         assert!(
-            taken > 0,
+            taken > 0 || copies == slots,
             "{slots} slot(s), depth {depth}: the target took none of {drafted} drafts"
         );
         // a plain decode tick on a slot the rounds just walked: its state is
@@ -316,7 +522,7 @@ fn text_gate(
                 "  {slots} slot(s): the decode tick after the rounds is {:.4} off at stream index {s0}",
                 maxd(&tick, &logits[s0])
             );
-            fails.push((slots, depth, usize::MAX));
+            fails.push((w, usize::MAX));
         }
         // free the spec slots (slot 0 keeps the plain stream) for the next width
         let keep: Vec<bool> = (0..n).map(|s| s == 0).collect();

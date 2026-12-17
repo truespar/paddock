@@ -709,6 +709,40 @@ pub trait Generator: Send {
         usize::MAX
     }
 
+    /// The widest verify round, in rows, whose every row this backend
+    /// computes on the decode tick's own numerics - the logits a one-row tick
+    /// gives at that position, bit for bit. A wider round is still a correct
+    /// round (its rows carry the wide walk's numerics), so the row budget may
+    /// pass it; what the service drafts of its own accord - copy spans
+    /// ([`Self::spec_copy_drafts`]) - stays inside it, so that a copy never
+    /// moves a stream off the tick's numerics. None = no such band: the
+    /// backend promises no tick-exact rows, or every width is exact.
+    fn spec_exact_rows(&self) -> Option<usize> {
+        None
+    }
+
+    /// Whether the service may draft a slot from its own context - the tokens
+    /// that followed the slot's current suffix where it occurred before
+    /// (`NgramDraft::copy_span`) - past the model drafter's proposal, which a
+    /// copy only lengthens, when the slot is visibly copying: quoting a file
+    /// it read, repeating a tool's output. A copy chunk is longer than the
+    /// drafter's, so a backend turns this on once it has measured what the
+    /// extra rows cost it. In a development build `PADDOCK_SPEC_COPY=0|1`
+    /// overrides, for an A/B. False = model drafts only.
+    fn spec_copy_drafts(&self) -> bool {
+        false
+    }
+
+    /// The verify row count past which a round's rows get dearer: the next
+    /// row pays a step on top of its own cost (Qwen4's NVFP4 lane: its dense
+    /// planes' 12-bit copies serve 16 rows, and from the 17th every dense
+    /// plane reads bf16). A policy that lengthens rounds - copy drafts - stops
+    /// at it, unless the round is past it already or drafts it is sure of fill
+    /// several rows there. `None`: the cost has no such step.
+    fn spec_row_knee(&self) -> Option<usize> {
+        None
+    }
+
     /// DEVICE-SAMPLED speculative round: verify the chunks, sample every row
     /// on device with the pre-drawn per-row plans (flat in request order, one
     /// plan per chunk row - exact for greedy/temperature-only samplers, the

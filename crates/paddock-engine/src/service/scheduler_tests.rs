@@ -280,7 +280,7 @@ impl Generator for Failing {
 }
 
 /// The tokens a request was sent, and whether it heard of an error.
-fn heard(rx: &mut tokio::sync::mpsc::UnboundedReceiver<TokenEvent>) -> (Vec<u32>, bool) {
+pub(super) fn heard(rx: &mut tokio::sync::mpsc::UnboundedReceiver<TokenEvent>) -> (Vec<u32>, bool) {
     let mut said = Vec::new();
     let mut failed = false;
     while let Ok(event) = rx.try_recv() {
@@ -590,7 +590,7 @@ impl Generator for Recorder {
     }
 }
 
-fn request(
+pub(super) fn request(
     prompt: Vec<u32>,
     max_tokens: usize,
     background: bool,
