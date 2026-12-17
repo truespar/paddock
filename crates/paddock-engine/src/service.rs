@@ -27,7 +27,7 @@ use crate::spec::NgramDraft;
 use crate::spec_policy::{RoundTally, SpecController, SpecPolicy, synchronous_draft_budget};
 
 mod admission;
-use admission::preempt_or_fail_mixed;
+use admission::preempt_or_fail;
 mod commit;
 mod dump;
 use commit::{commit_device_token, sample_slot_row, send_stop_masks, send_verify_masks, tok_trace};
@@ -2587,6 +2587,66 @@ fn finish_prefill_any(
     }
 }
 
+/// A prompt's finish that a launched mixed round put off to the next: its
+/// slot, what it sampled, its rows, and the plan peeked at launch.
+type DeferredFinish = (
+    usize,
+    crate::generator::FinishSample,
+    usize,
+    Option<crate::sampler::DevicePlan>,
+);
+
+/// Hand the finishes a launched round put off to their slots, which decode from
+/// here on.
+fn settle_deferred(
+    generator: &mut dyn Generator,
+    slots: &mut [Option<Slot>],
+    chunking: &mut std::collections::HashSet<usize>,
+    mix_deferred: &mut Vec<DeferredFinish>,
+    metrics: &EngineMetrics,
+) {
+    for (k, fs, rows, plan) in mix_deferred.drain(..) {
+        finish_prefill_any(generator, slots, k, fs, plan, rows as u32, metrics);
+        chunking.remove(&k);
+    }
+}
+
+/// A failed tick fails every request in a slot, and whatever holds one of
+/// their prompts lets go of it: a tick that walks none of them may run beside
+/// them, and a prompt left behind would be read to its end and answered to
+/// whoever holds its slot by then. Three places hold one: the backend's queue
+/// (`chunking`), its picture encoder (`mm_encoding`), and the finishes a
+/// launched round put off to the next (`mix_deferred`).
+///
+/// An encoder may not drop a picture at once (`prefill_abort`'s "not now").
+/// Its slot then stays seated, answered and with its channel closed, as a
+/// client that hung up mid-upload leaves one: no request is seated over it,
+/// and the loop's sweep reclaims it.
+fn fail_all(
+    generator: &mut dyn Generator,
+    slots: &mut [Option<Slot>],
+    chunking: &mut std::collections::HashSet<usize>,
+    mm_encoding: &mut std::collections::HashSet<usize>,
+    mix_deferred: &mut Vec<DeferredFinish>,
+    e: &GenError,
+) {
+    for (k, slot) in slots.iter_mut().enumerate() {
+        let Some(s) = slot.as_mut() else { continue };
+        let _ = s.events.send(TokenEvent::Error(EngineError::from_gen(e)));
+        if mm_encoding.contains(&k) && !generator.prefill_abort(k) {
+            s.events = tokio::sync::mpsc::unbounded_channel().0;
+            continue;
+        }
+        mm_encoding.remove(&k);
+        *slot = None;
+    }
+    // a prompt whose finish was put off has left the backend's queue
+    for (k, ..) in mix_deferred.drain(..) {
+        chunking.remove(&k);
+    }
+    abort_backend_chunks(generator, chunking);
+}
+
 /// Drop the failed slots' chunked prefills in the backend too, then forget
 /// them here. Clearing only our set left the backend's queue holding them:
 /// every later prefill_begin on those slots refused with "slot already has a
@@ -3008,12 +3068,7 @@ fn run_batched(
     // boundaries). A deferred slot stays in `chunking` (no readmit)
     // and is not `prefilled` (no decode rows) until its finish runs - one
     // idle round for that slot, bounded and safe.
-    let mut mix_deferred: Vec<(
-        usize,
-        crate::generator::FinishSample,
-        usize,
-        Option<crate::sampler::DevicePlan>,
-    )> = Vec::new();
+    let mut mix_deferred: Vec<DeferredFinish> = Vec::new();
     // [mix-bnd] timestamp: set when a mixed round's service work completes,
     // read at the next round's draft entry (boundary attribution)
     let mut mix_bnd: Option<std::time::Instant> = None;
@@ -3927,10 +3982,13 @@ fn run_batched(
         // window; settle it now (the common path drains it inside the next
         // round's GPU window instead).
         if !mix_deferred.is_empty() && chunking.len() == mix_deferred.len() {
-            for (k, fs, rows, plan) in std::mem::take(&mut mix_deferred) {
-                finish_prefill_any(generator, &mut slots, k, fs, plan, rows as u32, metrics);
-                chunking.remove(&k);
-            }
+            settle_deferred(
+                generator,
+                &mut slots,
+                &mut chunking,
+                &mut mix_deferred,
+                metrics,
+            );
         }
         // Text prompts on the classic path collect into one batched call: each
         // reuses its cached prefix, then all divergent tails run together so
@@ -4308,23 +4366,27 @@ fn run_batched(
                 let launched = match launched {
                     Ok(l) => l,
                     Err(crate::generator::GenError::PoolExhausted) => {
-                        preempt_or_fail_mixed(
+                        preempt_or_fail(
                             generator,
                             &mut slots,
                             &mut preempted,
                             &mut chunking,
+                            &mut mix_deferred,
                             pool_stats,
+                            metrics,
                         );
                         continue;
                     }
                     Err(e) => {
                         tracing::warn!("serve: unified_span_launch failed: {e}");
-                        for slot in slots.iter_mut() {
-                            if let Some(s) = slot.take() {
-                                let _ = s.events.send(TokenEvent::Error(EngineError::from_gen(&e)));
-                            }
-                        }
-                        abort_backend_chunks(generator, &mut chunking);
+                        fail_all(
+                            generator,
+                            &mut slots,
+                            &mut chunking,
+                            &mut mm_encoding,
+                            &mut mix_deferred,
+                            &e,
+                        );
                         continue;
                     }
                 };
@@ -4366,23 +4428,26 @@ fn run_batched(
                             }
                         }
                         Err(crate::generator::GenError::PoolExhausted) => {
-                            preempt_or_fail_mixed(
+                            preempt_or_fail(
                                 generator,
                                 &mut slots,
                                 &mut preempted,
                                 &mut chunking,
+                                &mut mix_deferred,
                                 pool_stats,
+                                metrics,
                             );
                         }
                         Err(e) => {
                             tracing::warn!("serve: unified_span_finish failed: {e}");
-                            for slot in slots.iter_mut() {
-                                if let Some(s) = slot.take() {
-                                    let _ =
-                                        s.events.send(TokenEvent::Error(EngineError::from_gen(&e)));
-                                }
-                            }
-                            abort_backend_chunks(generator, &mut chunking);
+                            fail_all(
+                                generator,
+                                &mut slots,
+                                &mut chunking,
+                                &mut mm_encoding,
+                                &mut mix_deferred,
+                                &e,
+                            );
                         }
                     }
                 }
@@ -4628,18 +4693,13 @@ fn run_batched(
                     if let Ok(true) = launched {
                         let t_df = std::time::Instant::now();
                         let ndf = mix_deferred.len();
-                        for (k, fs, rows, plan) in mix_deferred.drain(..) {
-                            finish_prefill_any(
-                                generator,
-                                &mut slots,
-                                k,
-                                fs,
-                                plan,
-                                rows as u32,
-                                metrics,
-                            );
-                            chunking.remove(&k);
-                        }
+                        settle_deferred(
+                            generator,
+                            &mut slots,
+                            &mut chunking,
+                            &mut mix_deferred,
+                            metrics,
+                        );
                         if ndf > 0 && paddock_models::dev_var_os!("PADDOCK_SPEC_DEBUG").is_some() {
                             let ms = t_df.elapsed().as_secs_f64() * 1e3;
                             if ms > 1.0 {
@@ -4802,26 +4862,14 @@ fn run_batched(
                             if async_mk.is_some() {
                                 let _ = generator.spec_draft_fetch();
                             }
-                            // deferred slots look "stuck chunking" to the
-                            // preemptor - settle them first
-                            for (k, fs, rows, plan) in mix_deferred.drain(..) {
-                                finish_prefill_any(
-                                    generator,
-                                    &mut slots,
-                                    k,
-                                    fs,
-                                    plan,
-                                    rows as u32,
-                                    metrics,
-                                );
-                                chunking.remove(&k);
-                            }
-                            preempt_or_fail_mixed(
+                            preempt_or_fail(
                                 generator,
                                 &mut slots,
                                 &mut preempted,
                                 &mut chunking,
+                                &mut mix_deferred,
                                 pool_stats,
+                                metrics,
                             );
                             continue;
                         }
@@ -4829,21 +4877,18 @@ fn run_batched(
                             if async_mk.is_some() {
                                 let _ = generator.spec_draft_fetch();
                             }
-                            // fail-all kills every slot below - deferred
-                            // entries would point at dead slots
-                            mix_deferred.clear();
                             tracing::warn!(
                                 "serve: forward_mixed_spec_plans failed ({} decode rows): {e}",
                                 dec.len()
                             );
-                            for slot in slots.iter_mut() {
-                                if let Some(s2) = slot.take() {
-                                    let _ = s2
-                                        .events
-                                        .send(TokenEvent::Error(EngineError::from_gen(&e)));
-                                }
-                            }
-                            abort_backend_chunks(generator, &mut chunking);
+                            fail_all(
+                                generator,
+                                &mut slots,
+                                &mut chunking,
+                                &mut mm_encoding,
+                                &mut mix_deferred,
+                                &e,
+                            );
                             continue;
                         }
                     }
@@ -5045,12 +5090,14 @@ fn run_batched(
                         }
                     }
                     Err(crate::generator::GenError::PoolExhausted) => {
-                        preempt_or_fail_mixed(
+                        preempt_or_fail(
                             generator,
                             &mut slots,
                             &mut preempted,
                             &mut chunking,
+                            &mut mix_deferred,
                             pool_stats,
+                            metrics,
                         );
                     }
                     Err(e) => {
@@ -5059,12 +5106,14 @@ fn run_batched(
                             "serve: forward_mixed_sampled failed ({} decode rows): {e}",
                             dec.len()
                         );
-                        for slot in slots.iter_mut() {
-                            if let Some(s) = slot.take() {
-                                let _ = s.events.send(TokenEvent::Error(EngineError::from_gen(&e)));
-                            }
-                        }
-                        abort_backend_chunks(generator, &mut chunking);
+                        fail_all(
+                            generator,
+                            &mut slots,
+                            &mut chunking,
+                            &mut mm_encoding,
+                            &mut mix_deferred,
+                            &e,
+                        );
                     }
                 }
                 st[1].0 += 1;
@@ -5133,12 +5182,14 @@ fn run_batched(
                     }
                 }
                 Err(crate::generator::GenError::PoolExhausted) => {
-                    preempt_or_fail_mixed(
+                    preempt_or_fail(
                         generator,
                         &mut slots,
                         &mut preempted,
                         &mut chunking,
+                        &mut mix_deferred,
                         pool_stats,
+                        metrics,
                     );
                 }
                 Err(e) => {
@@ -5150,12 +5201,14 @@ fn run_batched(
                         "serve: forward_mixed failed ({} decode rows): {e}",
                         dec.len()
                     );
-                    for slot in slots.iter_mut() {
-                        if let Some(s) = slot.take() {
-                            let _ = s.events.send(TokenEvent::Error(EngineError::from_gen(&e)));
-                        }
-                    }
-                    abort_backend_chunks(generator, &mut chunking);
+                    fail_all(
+                        generator,
+                        &mut slots,
+                        &mut chunking,
+                        &mut mm_encoding,
+                        &mut mix_deferred,
+                        &e,
+                    );
                 }
             }
             // Phase marks for the straggler self-report: this arm returns
@@ -5440,11 +5493,14 @@ fn run_batched(
                     }
                     Ok(None) => {}
                     Err(e) => {
-                        for slot in slots.iter_mut() {
-                            if let Some(s) = slot.take() {
-                                let _ = s.events.send(TokenEvent::Error(EngineError::from_gen(&e)));
-                            }
-                        }
+                        fail_all(
+                            generator,
+                            &mut slots,
+                            &mut chunking,
+                            &mut mm_encoding,
+                            &mut mix_deferred,
+                            &e,
+                        );
                         continue;
                     }
                 }
@@ -5883,13 +5939,14 @@ fn run_batched(
                             }
                             Err(e) => {
                                 let _ = generator.spec_draft_fetch();
-                                for slot in slots.iter_mut() {
-                                    if let Some(s) = slot.take() {
-                                        let _ = s
-                                            .events
-                                            .send(TokenEvent::Error(EngineError::from_gen(&e)));
-                                    }
-                                }
+                                fail_all(
+                                    generator,
+                                    &mut slots,
+                                    &mut chunking,
+                                    &mut mm_encoding,
+                                    &mut mix_deferred,
+                                    &e,
+                                );
                                 continue;
                             }
                         }
@@ -5992,13 +6049,14 @@ fn run_batched(
                                 if async_k.is_some() {
                                     let _ = generator.spec_draft_fetch();
                                 }
-                                for slot in slots.iter_mut() {
-                                    if let Some(s) = slot.take() {
-                                        let _ = s
-                                            .events
-                                            .send(TokenEvent::Error(EngineError::from_gen(&e)));
-                                    }
-                                }
+                                fail_all(
+                                    generator,
+                                    &mut slots,
+                                    &mut chunking,
+                                    &mut mm_encoding,
+                                    &mut mix_deferred,
+                                    &e,
+                                );
                                 continue;
                             }
                         }
@@ -6174,13 +6232,14 @@ fn run_batched(
                                 // before the commit snapshots past the call
                                 drain_reply_pins(generator, &mut slots);
                                 if let Err(e) = generator.spec_commit(&committed) {
-                                    for slot in slots.iter_mut() {
-                                        if let Some(s) = slot.take() {
-                                            let _ = s
-                                                .events
-                                                .send(TokenEvent::Error(EngineError::from_gen(&e)));
-                                        }
-                                    }
+                                    fail_all(
+                                        generator,
+                                        &mut slots,
+                                        &mut chunking,
+                                        &mut mm_encoding,
+                                        &mut mix_deferred,
+                                        &e,
+                                    );
                                     continue;
                                 }
                                 for k in dead {
@@ -6197,13 +6256,14 @@ fn run_batched(
                                 spec_retry_at = spec_ticks + 256
                             }
                             Err(e) => {
-                                for slot in slots.iter_mut() {
-                                    if let Some(s) = slot.take() {
-                                        let _ = s
-                                            .events
-                                            .send(TokenEvent::Error(EngineError::from_gen(&e)));
-                                    }
-                                }
+                                fail_all(
+                                    generator,
+                                    &mut slots,
+                                    &mut chunking,
+                                    &mut mm_encoding,
+                                    &mut mix_deferred,
+                                    &e,
+                                );
                                 continue;
                             }
                         }
@@ -6573,13 +6633,14 @@ fn run_batched(
                             }
                             Err(e) => {
                                 tracing::warn!("serve: decode_pipe_drain failed: {e}");
-                                for slot in slots.iter_mut() {
-                                    if let Some(s) = slot.take() {
-                                        let _ = s
-                                            .events
-                                            .send(TokenEvent::Error(EngineError::from_gen(&e)));
-                                    }
-                                }
+                                fail_all(
+                                    generator,
+                                    &mut slots,
+                                    &mut chunking,
+                                    &mut mm_encoding,
+                                    &mut mix_deferred,
+                                    &e,
+                                );
                             }
                         }
                         if let Some(req) = admit_req {
@@ -6651,13 +6712,14 @@ fn run_batched(
                                     }
                                     Err(e) => {
                                         tracing::warn!("serve: decode_pipe_drain failed: {e}");
-                                        for slot in slots.iter_mut() {
-                                            if let Some(s) = slot.take() {
-                                                let _ = s.events.send(TokenEvent::Error(
-                                                    EngineError::from_gen(&e),
-                                                ));
-                                            }
-                                        }
+                                        fail_all(
+                                            generator,
+                                            &mut slots,
+                                            &mut chunking,
+                                            &mut mm_encoding,
+                                            &mut mix_deferred,
+                                            &e,
+                                        );
                                     }
                                 }
                                 break;
@@ -6665,12 +6727,14 @@ fn run_batched(
                         }
                         Err(e) => {
                             tracing::warn!("serve: decode_pipe_next failed: {e}");
-                            for slot in slots.iter_mut() {
-                                if let Some(s) = slot.take() {
-                                    let _ =
-                                        s.events.send(TokenEvent::Error(EngineError::from_gen(&e)));
-                                }
-                            }
+                            fail_all(
+                                generator,
+                                &mut slots,
+                                &mut chunking,
+                                &mut mm_encoding,
+                                &mut mix_deferred,
+                                &e,
+                            );
                             break;
                         }
                     }
@@ -6727,30 +6791,33 @@ fn run_batched(
                     // P5b-3 preemption on the SAMPLED decode path (G4b) - gpt-oss
                     // decodes here (device sampling), so this is the exhaustion
                     // point the unsampled handler below never sees. Preempt the
-                    // NEWEST active sequence, free its KV for recompute, and let
+                    // NEWEST active sequence (never one whose prompt is still
+                    // being read), free its KV for recompute, and let
                     // survivors proceed; the reconcile at the next tick top
                     // returns its blocks and the retried step fits. Preempting the
                     // newest keeps recompute sequences (re-admitted into low slots)
                     // off the preemption target - no livelock. A sampled step that
                     // hit PoolExhausted did so in ensure_pool_rows before any KV
                     // write (growth precedes run_layers), so no row half-advanced.
-                    if let Some(k) = admission::pressure_victim(&slots[..high_water], |_| true) {
-                        let need = slots[k].as_mut().expect("present").preempt_for_recompute();
-                        preempted.push(slots[k].take().expect("present"));
-                        if pool_stats {
-                            tracing::warn!(
-                                "pool: PREEMPTED slot {k} for recompute ({need} blocks), {} queued",
-                                preempted.len()
-                            );
-                        }
-                    }
+                    preempt_or_fail(
+                        generator,
+                        &mut slots,
+                        &mut preempted,
+                        &mut chunking,
+                        &mut mix_deferred,
+                        pool_stats,
+                        metrics,
+                    );
                 }
                 Err(e) => {
-                    for slot in slots.iter_mut() {
-                        if let Some(s) = slot.take() {
-                            let _ = s.events.send(TokenEvent::Error(EngineError::from_gen(&e)));
-                        }
-                    }
+                    fail_all(
+                        generator,
+                        &mut slots,
+                        &mut chunking,
+                        &mut mm_encoding,
+                        &mut mix_deferred,
+                        &e,
+                    );
                 }
             }
             continue;
@@ -6767,29 +6834,32 @@ fn run_batched(
             Err(crate::generator::GenError::PoolExhausted) => {
                 // P5b-3 preemption: the pool couldn't grow every slot this step.
                 // Preempt the NEWEST active sequence (highest slot ~ last
-                // admitted) - free its KV for recompute and let the survivors
+                // admitted; never one whose prompt is still being read) -
+                // free its KV for recompute and let the survivors
                 // proceed. The reconcile at the next tick top returns its blocks;
                 // the retried step then fits. Re-admission (above) resumes it.
                 // Preempting the newest keeps recompute sequences (which re-admit
                 // into low slots) from being re-preempted - avoiding livelock.
-                if let Some(k) = admission::pressure_victim(&slots[..high_water], |_| true) {
-                    let need = slots[k].as_mut().expect("present").preempt_for_recompute();
-                    preempted.push(slots[k].take().expect("present"));
-                    if pool_stats {
-                        tracing::warn!(
-                            "pool: PREEMPTED slot {k} for recompute ({need} blocks), {} queued",
-                            preempted.len()
-                        );
-                    }
-                }
+                preempt_or_fail(
+                    generator,
+                    &mut slots,
+                    &mut preempted,
+                    &mut chunking,
+                    &mut mix_deferred,
+                    pool_stats,
+                    metrics,
+                );
                 continue;
             }
             Err(e) => {
-                for slot in slots.iter_mut() {
-                    if let Some(s) = slot.take() {
-                        let _ = s.events.send(TokenEvent::Error(EngineError::from_gen(&e)));
-                    }
-                }
+                fail_all(
+                    generator,
+                    &mut slots,
+                    &mut chunking,
+                    &mut mm_encoding,
+                    &mut mix_deferred,
+                    &e,
+                );
                 continue;
             }
         };

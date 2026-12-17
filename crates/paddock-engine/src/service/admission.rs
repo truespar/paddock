@@ -22,7 +22,10 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::Duration;
 
-use super::{EngineError, GenRequest, Generator, Slot, TokenEvent, abort_backend_chunks};
+use super::{
+    DeferredFinish, EngineError, EngineMetrics, GenRequest, Generator, Slot, TokenEvent,
+    abort_backend_chunks, settle_deferred,
+};
 
 /// The scheduler's request queue: the engine channel drained into a live and
 /// a background queue. `try_recv` / `recv_timeout` mirror the channel's own
@@ -115,21 +118,28 @@ impl<'a> Inbox<'a> {
     }
 }
 
-/// May this slot give its place to a live request? Background, no chunk in
-/// flight, and either
+/// May this slot give its place to a live request? A background one that can
+/// start over: a picture slot keeps its place and the live request takes the
+/// next slot that frees.
+fn preemptible(s: &Slot, k: usize, chunking: &HashSet<usize>) -> bool {
+    s.background && can_start_over(s, k, chunking)
+}
+
+/// Can this slot's request go back to the queue and be answered as if it had
+/// kept its place? No chunk in flight, and either
 /// - decoding text: a picture's rows are not in the token history, so a
-///   recompute could not rebuild them - a picture slot keeps its place and
-///   the live request takes the next slot that frees; or
+///   recompute could not rebuild them. (A text slot's history is its rows and
+///   the pending token: `pos` at its length is a one-row picture's.) Or
 /// - not started (its prompt or picture still untouched - held while live
 ///   work runs, see `hold_bg`): nothing to rebuild, it just queues again.
 ///
 /// A prompt the picture encoder or a chunk already took is neither.
-fn preemptible(s: &Slot, k: usize, chunking: &HashSet<usize>) -> bool {
-    if !s.background || chunking.contains(&k) {
+fn can_start_over(s: &Slot, k: usize, chunking: &HashSet<usize>) -> bool {
+    if chunking.contains(&k) {
         return false;
     }
     if s.prefilled {
-        s.pos as usize <= s.history.len()
+        (s.pos as usize) < s.history.len()
     } else {
         !s.prompt.is_empty() || s.mm.is_some()
     }
@@ -205,54 +215,65 @@ pub(super) fn next_resume(preempted: &[Slot], inbox: &mut Inbox<'_>) -> Option<u
 /// prefilled for the same reason.
 pub(super) fn pressure_victim(
     slots: &[Option<Slot>],
-    eligible: impl Fn(usize) -> bool,
+    eligible: impl Fn(usize, &Slot) -> bool,
 ) -> Option<usize> {
     (0..slots.len())
         .rev()
         .find(|&k| {
-            eligible(k)
-                && slots[k]
-                    .as_ref()
-                    .is_some_and(|s| s.background && s.prefilled)
+            slots[k]
+                .as_ref()
+                .is_some_and(|s| s.background && s.prefilled && eligible(k, s))
         })
         .or_else(|| {
             (0..slots.len())
                 .rev()
-                .find(|&k| eligible(k) && slots[k].is_some())
+                .find(|&k| slots[k].as_ref().is_some_and(|s| eligible(k, s)))
         })
 }
 
-/// G4b mixed-tick preemption: a mixed (chunked-prefill + decode) pass couldn't
-/// grow the budget pool. Preempt a DECODE slot (`pressure_victim`) - never a
-/// chunking slot, whose prefill is making progress - so the retried tick fits
-/// with its blocks freed; `chunking` stays intact and the reconcile at the next
-/// tick top returns the victim's blocks. No KV half-advanced: a mixed pass hits
-/// PoolExhausted inside ensure_pool_rows, before run_layers writes anything. If
-/// every active slot is mid-prefill (no decode victim to relieve the pool - a
-/// watermark-should-prevent pathological case), fail the stuck chunking slots so
-/// the server recovers instead of spinning.
-pub(super) fn preempt_or_fail_mixed(
+/// G4b pool-pressure preemption: a mixed (chunked-prefill + decode) pass, or a
+/// plain tick, couldn't grow the budget pool. Preempt a slot
+/// (`pressure_victim`) so the retried tick fits with its blocks freed - never
+/// one that cannot start over: a chunking slot, whose prefill is making
+/// progress beside either kind of tick, or a picture's. (One that had not
+/// started frees none: the next tick is short too, and takes another.) A finish
+/// that a launched round put off is handed over first: its slot looks like a
+/// stuck chunk here, and decodes. `chunking` stays intact and the reconcile at
+/// the next tick top returns the victim's blocks. No KV half-advanced: a pass
+/// hits PoolExhausted inside ensure_pool_rows, before run_layers writes
+/// anything. If no slot can start over (a watermark-should-prevent pathological
+/// case), fail a picture that is being answered, or with every active slot
+/// mid-prefill the stuck chunking slots, so the server recovers instead of
+/// spinning.
+pub(super) fn preempt_or_fail(
     generator: &mut dyn Generator,
     slots: &mut [Option<Slot>],
     preempted: &mut Vec<Slot>,
     chunking: &mut HashSet<usize>,
+    mix_deferred: &mut Vec<DeferredFinish>,
     pool_stats: bool,
+    metrics: &EngineMetrics,
 ) {
-    match pressure_victim(slots, |k| !chunking.contains(&k)) {
+    settle_deferred(generator, slots, chunking, mix_deferred, metrics);
+    match pressure_victim(slots, |k, s| can_start_over(s, k, chunking)) {
         Some(k) => {
             let need = slots[k].as_mut().expect("present").preempt_for_recompute();
             preempted.push(slots[k].take().expect("present"));
             if pool_stats {
                 tracing::warn!(
-                    "pool: PREEMPTED slot {k} (mixed) for recompute ({need} blocks), {} queued",
+                    "pool: PREEMPTED slot {k} for recompute ({need} blocks), {} queued",
                     preempted.len()
                 );
             }
         }
         None => {
-            let stuck: Vec<usize> = chunking.iter().copied().collect();
+            let picture = pressure_victim(slots, |_, s| s.prefilled);
+            let stuck: Vec<usize> = match picture {
+                Some(k) => vec![k],
+                None => chunking.iter().copied().collect(),
+            };
             tracing::warn!(
-                "serve: mixed pool-exhausted with no decode victim; failing {} chunking slot(s)",
+                "serve: pool exhausted with no slot to preempt; failing {} slot(s)",
                 stuck.len()
             );
             for k in stuck {
@@ -262,7 +283,9 @@ pub(super) fn preempt_or_fail_mixed(
                     )));
                 }
             }
-            abort_backend_chunks(generator, chunking);
+            if picture.is_none() {
+                abort_backend_chunks(generator, chunking);
+            }
         }
     }
 }
