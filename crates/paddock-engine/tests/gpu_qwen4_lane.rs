@@ -211,10 +211,14 @@ fn tick(m: &mut Qwen4ExpGpu, i: usize, live: &[(usize, u32, u32)]) -> Vec<(Vec<f
                     (s, p as usize, chunk)
                 })
                 .collect();
-            let lv = m
-                .forward_spec_verify(&reqs)
-                .expect("verify round")
-                .expect("the verify round declined");
+            // (every second round: a row's best, and then the row)
+            let lv = if i % 8 == 7 {
+                by_heads(m, &reqs, i % 16 == 15)
+            } else {
+                m.forward_spec_verify(&reqs)
+                    .expect("verify round")
+                    .expect("the verify round declined")
+            };
             let (mut off, mut out, mut commits) = (0, Vec::new(), Vec::new());
             for (_, _, chunk) in &reqs {
                 let rows = &lv[off * v..(off + chunk.len()) * v];
@@ -233,6 +237,40 @@ fn tick(m: &mut Qwen4ExpGpu, i: usize, live: &[(usize, u32, u32)]) -> Vec<(Vec<f
             out
         }
     }
+}
+
+/// A round's verify rows, asked for one by one behind their best tokens
+/// (`forward_spec_verify_heads`), whose logits must be the rows' own.
+fn by_heads(m: &mut Qwen4ExpGpu, reqs: &[(usize, usize, Vec<u32>)], far: bool) -> Vec<f32> {
+    // as far as top-k 20 and top-p 0.95 reach at temperature 1; or `far` past
+    // what the head's copy has over its floor or reads for a row: such a round
+    // makes its logits after all
+    let reach = vec![if far { 29.0 } else { 400f32.ln() }; reqs.len()];
+    let mut heads = Vec::new();
+    let open = m.forward_spec_verify_heads(reqs, &reach, &mut heads);
+    assert!(open.expect("verify round"), "the verify round declined");
+    let rows: usize = reqs.iter().map(|r| r.2.len()).sum();
+    let (mut out, mut row) = (Vec::new(), Vec::new());
+    for (r, head) in heads.chunks_exact(heads.len() / rows).enumerate() {
+        m.spec_verify_row(r, &mut row).expect("a row, whole");
+        let best = head
+            .iter()
+            .fold(head[0], |b, &h| if h.1 > b.1 { h } else { b });
+        assert_eq!(
+            row[best.0 as usize],
+            row[argmax(&row) as usize],
+            "row {r}'s best"
+        );
+        for &(id, l) in head.iter().filter(|h| h.1.is_finite()) {
+            assert_eq!(
+                row[id as usize].to_bits(),
+                l.to_bits(),
+                "row {r}, token {id}"
+            );
+        }
+        out.extend_from_slice(&row);
+    }
+    out
 }
 
 /// Slots 1 and 2's next tick.
@@ -430,6 +468,11 @@ fn walk(
     }
     if !on("QWEN4_LANE_NO_MTP") {
         m.attach_mtp_in_file().expect("attach the in-file MTP head");
+        // (`by_heads` cannot tell a head read off the copy from one off the row)
+        let class = m.dense_class();
+        let copied =
+            matches!(class, "b8" | "nvfp4") && std::env::var_os("PADDOCK_Q4X_HEAD_PICK").is_none();
+        assert_eq!(m.head_copied(), copied, "the copy of a head in {class}");
     }
     m.attach_vision_hf(dir).expect("the checkpoint's tower");
     assert!(

@@ -5273,6 +5273,24 @@ struct KernelTableV1 {
                        const void*, const void*, uint32_t, const void*, const void*, void*, void*,
                        uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, uint32_t,
                        uint32_t, uint32_t, float, float, uint32_t, void*);
+    // 1196 head_pick_room: (in_dim, vocab) - the bytes of the room slot 1197 works in over output
+    // heads of up to `vocab` rows; 0 where the device does not elect it or the head is not its own
+    unsigned long long (*head_pick_room)(uint32_t, uint32_t);
+    // 1197 head_pick: (image, data, scale, scale2, bits, x, in_dim, vocab, rows, margin, out, room,
+    // stream) - the 64 best of the ids it reads of each of 1 to 32 f32 rows x[rows][in_dim] over
+    // the first `vocab` outputs of a head in NVFP4 (bits 4) or B8 (bits 8), in slot 434's order of
+    // slot 1185's logits: out[rows][64][2] = (id, the logit's bits), here best first, ids up among
+    // equals. No logits are made: `image`, the head's copy in two bits a weight
+    // (gemm/head_pick.cuh), tells which ids lie within margin[row] logits of a row's best, 64 at
+    // least and 1024 at most, and the head is read for those. An id the copy puts lower than that
+    // is missed, so the 64 are slot 434's only where the copy read all of those: a tie or
+    // near-tie of the 64th that it did not read is not among them. margin: host bytes, null for 8
+    // each. A row the copy cannot tell - fewer than 64 ids it counts, more than 1024 to read, or a
+    // margin that reaches under the ids it counts - is 0xFFFFFFFF and -inf throughout: nothing is
+    // trimmed. A row's result depends neither on the rows beside it nor on their number. `room`:
+    // slot 1196's bytes, zero at first, one stream's. -1: declined, nothing touched
+    int (*head_pick)(const void*, const void*, const void*, float, uint32_t, const void*, uint32_t,
+                     uint32_t, uint32_t, const uint8_t*, void*, void*, void*);
 };
 
 } // extern "C"

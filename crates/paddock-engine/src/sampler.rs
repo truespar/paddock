@@ -755,6 +755,26 @@ impl Sampler {
         p.temperature > 0.0 && (1..=SPEC_HEAD_K).contains(&p.top_k) && self.is_spec_safe()
     }
 
+    /// How many logits below a row's best a token of a head-sampled round can
+    /// lie and still be in its nucleus. At `d` below, it and the up to `top_k`
+    /// beneath it hold `top_k e^(-d / T)` of the best's mass at most; a nucleus
+    /// ends before them once that is under `1 - top_p`. Infinite without one
+    /// (top-p 1): any of the row's top_k may be drawn. A min-p ends a draw
+    /// `T ln(1 / min_p)` below the best, and that is not counted here: it is
+    /// exact - a token right at it is drawn with `min_p` of the best's mass -
+    /// where the nucleus' bound counts one token as `top_k`, and what a
+    /// backend allows for an estimate's error on top of the reach (qwen4exp's
+    /// `COPY_SCREEN_ERROR`) was measured beside the nucleus' alone. A draw
+    /// under both is a part of the nucleus' draw.
+    pub fn head_reach(&self) -> f32 {
+        let p = &self.params;
+        if p.top_p < 1.0 {
+            p.temperature * (p.top_k.max(1) as f32 / (1.0 - p.top_p)).ln()
+        } else {
+            f32::INFINITY
+        }
+    }
+
     /// [`Self::draw_row`] over the row's best entries instead of the row:
     /// `head` holds them as (id, raw logit) - the row's best by [`by_rank`],
     /// at least `top_k` of them outside `struck` (the stops a block masks),
@@ -766,9 +786,16 @@ impl Sampler {
     /// `pd_topk_rows`' is, but for its documented ties-class (a boundary of
     /// more than 512 logits that agree in their top 22 key bits, of which it
     /// keeps any 512; 256 where its one-block kernel runs, `PD_TOPK_MB_ECAP`
-    /// and `PD_TOPK_ECAP`). None, with the stream untouched, where the
-    /// constraint leaves no legal token in the nucleus: the row's own draw
-    /// walks the whole row for the best legal one (`highest_legal`).
+    /// and `PD_TOPK_ECAP`). A head off the output head's copy
+    /// (`head_pick`) is the row's best only where the copy read all of it:
+    /// past the sampler's reach ([`Self::head_reach`]) and the copy's own
+    /// allowance it reads an id only among its 64 nearest, so an id of the
+    /// row's top_k that it puts further down is missed, and the pick may then
+    /// not be the row's (qwen4exp's `COPY_SCREEN_ERROR` says how often that
+    /// was measured to cost a drawable token). None, with the stream
+    /// untouched, where the constraint leaves no legal token in the nucleus:
+    /// the row's own draw walks the whole row for the best legal one
+    /// (`highest_legal`).
     fn draw_head(
         &mut self,
         head: &[(u32, f32)],
@@ -1608,6 +1635,29 @@ mod tests {
             assert_eq!(plannable, planned, "corner {i}: plannable != plan");
             assert_eq!(peeked, planned, "corner {i}: peek != plan");
         }
+    }
+
+    /// A draw reaches as far as its nucleus lets it and has no end without
+    /// one: a min-p shortens no reach, and is none by itself.
+    #[test]
+    fn a_draw_reaches_as_far_as_its_truncation() {
+        let reach = |top_k: usize, top_p: f32, min_p: f32| {
+            Sampler::new(SamplingParams {
+                temperature: 0.7,
+                top_k,
+                top_p,
+                min_p,
+                ..SamplingParams::default()
+            })
+            .head_reach()
+        };
+        assert_eq!(reach(20, 1.0, 0.0), f32::INFINITY);
+        let by_p = reach(20, 0.95, 0.0);
+        assert!((by_p - 0.7 * (20.0f32 / 0.05).ln()).abs() < 1e-3, "{by_p}");
+        assert_eq!(reach(20, 1.0, 0.05), f32::INFINITY);
+        assert_eq!(reach(20, 0.95, 0.05), by_p);
+        // a nucleus near 1 reaches as far as it does, not a floor's way
+        assert!(reach(64, 0.9999, 0.0) > 0.7 * (64.0f32 / 1e-3).ln());
     }
 
     /// Two neighbouring logits that 1/T rounds to one value keep their raw

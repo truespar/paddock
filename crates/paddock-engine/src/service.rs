@@ -6279,7 +6279,11 @@ fn run_batched(
                                 .iter()
                                 .all(|&k| slots[k].as_ref().expect("live").sampler.head_ok());
                         let opened = if by_head {
-                            generator.forward_spec_verify_heads(&reqs, &mut spec_heads)
+                            let reach: Vec<f32> = live
+                                .iter()
+                                .map(|&k| slots[k].as_ref().expect("live").sampler.head_reach())
+                                .collect();
+                            generator.forward_spec_verify_heads(&reqs, &reach, &mut spec_heads)
                         } else {
                             generator.forward_spec_verify_into(&reqs, &mut spec_rows)
                         };

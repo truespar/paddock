@@ -250,6 +250,10 @@ pub enum DensePlane {
         /// its B8 image under `DenseClass::B8`, where the decode band's
         /// stream takes the plane: as `nv4`, and never beside it
         b8: Option<Box<crate::gpu::B8Plane>>,
+        /// the output head's copy in two bits a weight
+        /// (`load::seat_head_copy`), which finds a row's best ids for a reader
+        /// that wants no more (`DensePlane::best`)
+        copy: Option<Box<crate::gpu::HeadCopy>>,
         in_dim: usize,
         out_dim: usize,
     },
@@ -379,6 +383,9 @@ pub struct DenseStage {
     /// counters are allocated zeroed and the kernel returns them to zero.
     pub sk_part: CudaSlice<f32>,
     pub sk_cnt: CudaSlice<u32>,
+    /// what the reads of the output head's copy work in (`DensePlane::best`),
+    /// where the head has one
+    pub best: Option<CudaSlice<u8>>,
     /// What the streamed launches of the walk's two streams work in
     /// (`nv4_stream_plane`): theirs where the class has images, else none
     pub rooms: crate::gpu::StreamRooms,
@@ -429,7 +436,7 @@ impl DenseStage {
     /// row-exact walk lands a row of, `kq` whether the lane carries Q8_0 /
     /// k-quant planes (their quantize, tile and K-split planes; one element
     /// otherwise). Every flag starts off - the lane sets its own, and its
-    /// `rooms` where it streams planes.
+    /// `best` and `rooms` where it streams planes.
     pub(crate) fn alloc(
         exec: &GpuExecutor,
         rows: usize,
@@ -468,6 +475,7 @@ impl DenseStage {
             // and the counters are the same plane one word per (row, out).
             sk_part: exec.alloc(kq_or(SK_MAX_BATCH * SK_MAX_OUT * SK_MAX_SPLIT))?,
             sk_cnt: exec.alloc_u32(kq_or(SK_MAX_BATCH * SK_MAX_OUT))?,
+            best: None,
             rooms: crate::gpu::StreamRooms::none(exec)?,
             x16: exec.alloc_f16(rows * width)?,
             xb16: exec.stream_alloc_bf16(rows * width)?,
@@ -2099,6 +2107,47 @@ impl DensePlane {
         Ok(true)
     }
 
+    /// The room of the plane's [`Self::best`], where it has a copy: what a
+    /// stream's `DenseStage::best` holds.
+    pub(crate) fn best_room(&self, e: &GpuExecutor) -> Result<Option<CudaSlice<u8>>, GpuError> {
+        match self {
+            DensePlane::Dual { copy: Some(c), .. } => e.head_pick_room(c).map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    /// The best of each of the rows `x` over the output head's first `vocab`
+    /// outputs, a margin a row (`GpuExecutor::head_pick`; an id that the copy
+    /// puts under it is missed): the ids and the bits
+    /// [`Self::matmul`]'s logits have, with none of the other logits made.
+    /// `Ok(false)`, nothing run, for a plane without its copy and where the walk
+    /// does not stream it ([`Self::streamed`]).
+    #[track_caller]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn best(
+        &self,
+        e: &GpuExecutor,
+        x: &CudaSlice<f32>,
+        vocab: usize,
+        margins: &[u8],
+        out: &mut CudaSlice<u32>,
+        stage: &mut DenseStage,
+    ) -> Result<bool, GpuError> {
+        let site = std::panic::Location::caller();
+        let DensePlane::Dual { copy: Some(c), .. } = self else {
+            return Ok(false);
+        };
+        let Some(words) = self.streamed(e, stage, margins.len()) else {
+            return Ok(false);
+        };
+        let Some(room) = stage.best.as_mut() else {
+            return Ok(false);
+        };
+        dense_site(site, self.in_out().0, vocab, margins.len(), "head_pick");
+        e.head_pick(c, words, x, vocab, margins, out, room)?;
+        Ok(true)
+    }
+
     pub fn matmul(
         &self,
         e: &GpuExecutor,
@@ -2597,10 +2646,12 @@ impl DensePlane {
                 b12,
                 nv4,
                 b8,
+                copy,
                 ..
             } => {
                 in_dim * out_dim * 4
                     + b12.as_ref().map_or(0, |p| p.bytes())
+                    + copy.as_ref().map_or(0, |c| c.bytes())
                     // e2m1 nibbles and one e4m3 scale per 16
                     + nv4.as_ref().map_or(0, |_| in_dim * out_dim * 9 / 16)
                     + b8.as_ref().map_or(0, |p| p.bytes())

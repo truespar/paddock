@@ -54,6 +54,7 @@ mod fp8_tiled;
 mod fused_gemv;
 mod graph;
 mod hadamard;
+mod head_pick;
 mod inkling2;
 mod inkling2_draft;
 mod inkling2_prefix;
@@ -68,6 +69,7 @@ pub use attention::PfQ;
 pub use b8::{B8Plane, PlaneWords, b8_to_bf16, bf16_to_b8};
 pub use canvas::CanvasStatus;
 pub use hadamard::HadamardGdnHeads;
+pub use head_pick::{HEAD_PICKS, HeadCopy, bf16_to_head_copy, head_copy_bytes};
 pub use inkling2::{
     INKLING2_KV_F32, Inkling2Act, Inkling2AttnOut, Inkling2Experts, Inkling2KvLayout,
     Inkling2PrepKv, Inkling2PrepQ, Inkling2Q8Experts, Inkling2Sorted,

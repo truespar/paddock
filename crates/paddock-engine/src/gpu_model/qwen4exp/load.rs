@@ -386,6 +386,7 @@ fn dual_plane(
         b12: None,
         nv4: None,
         b8: None,
+        copy: None,
         in_dim: k,
         out_dim: n,
     })
@@ -505,6 +506,7 @@ fn image_plane(
         b12: None,
         nv4: nv4.map(Box::new),
         b8: b8.map(Box::new),
+        copy: None,
         in_dim: k,
         out_dim: n,
     })
@@ -628,8 +630,9 @@ fn nv4_file() -> Result<Option<&'static SafetensorsFile>, GpuModelError> {
     .map_err(|e| GpuModelError::Unsupported(e.clone()))
 }
 
-/// What the 12-bit copies leave free for what a load takes after them: the
-/// picture tower with its workspace (2 GiB), and the captured decode graphs.
+/// What the 12-bit copies, and the output head's in two bits, leave free for
+/// what a load takes after them: the picture tower with its workspace (2 GiB),
+/// and the captured decode graphs.
 const B12_SPARE: u64 = 4 << 30;
 
 /// Gives `planes` the 12-bit copies the verify's multi-row GEMV reads
@@ -711,6 +714,84 @@ pub(crate) fn dense_head(
     k: usize,
 ) -> Result<DensePlane, GpuModelError> {
     dense(exec, st, name, n, k)
+}
+
+/// Gives `head`, the output head `name`, its copy in two bits a weight
+/// ([`crate::gpu::HeadCopy`]) in the classes whose decode band streams the
+/// head: what a round that samples its rows finds their best tokens by, in
+/// place of their logits. It saves time and nothing else, so it is made from
+/// what the KV pool left, as the 12-bit copies are ([`seat_b12`]).
+/// `PADDOCK_Q4X_HEAD_PICK=0` leaves it out (a development build's switch).
+pub(super) fn seat_head_copy(
+    exec: &GpuExecutor,
+    st: &ShardedSafetensors,
+    name: &str,
+    head: &mut DensePlane,
+) {
+    let DensePlane::Dual {
+        nv4,
+        b8,
+        copy,
+        in_dim,
+        out_dim,
+        ..
+    } = head
+    else {
+        return;
+    };
+    let (k, n) = (*in_dim, *out_dim);
+    let pin = paddock_models::dev_var!("PADDOCK_Q4X_HEAD_PICK").ok();
+    if (nv4.is_none() && b8.is_none()) || matches!(pin.as_deref(), Some("0") | Some("off")) {
+        return;
+    }
+    if !exec.head_pick_takes(k, n) {
+        // (another board, or a head of another width, is an election, not a loss)
+        if exec.compute_capability() == (12, 1) && !exec.has_head_pick() {
+            tracing::warn!(
+                "qwen4exp: the kernel pack has no reads of the output head's best tokens (slots \
+                 1196 and 1197): rounds that sample their rows make its logits"
+            );
+        }
+        return;
+    }
+    let mb = |bytes: u64| bytes as f64 / 1e6;
+    let need = crate::gpu::head_copy_bytes(k, n) as u64 + B12_SPARE;
+    let left = exec.vram_headroom().unwrap_or(0);
+    if left < need {
+        eprintln!(
+            "[q4x-head] {name}: no copy in two bits: {:.1} MB of memory left, {:.1} wanted",
+            mb(left),
+            mb(need)
+        );
+        return;
+    }
+    let t0 = std::time::Instant::now();
+    let made = bf16_bytes(st, name, n * k).and_then(|raw| {
+        crate::gpu::bf16_to_head_copy(raw, k)
+            .map(|image| Ok(exec.head_copy_upload(&image, k, n)?))
+            .transpose()
+    });
+    let why = match made {
+        Ok(Some(c)) => {
+            eprintln!(
+                "[q4x-head] {name}: a copy in two bits, {:.1} MB, finds a row's best tokens ({} \
+                 ms)",
+                mb(c.bytes() as u64),
+                t0.elapsed().as_millis()
+            );
+            *copy = Some(Box::new(c));
+            return;
+        }
+        // (the device had taken the shape: this head is the odd one)
+        Ok(None) => "a weight that is not finite, or a shape that is not whole tasks of whole \
+                     units"
+            .to_string(),
+        Err(e) => e.to_string(),
+    };
+    tracing::warn!(
+        "qwen4exp: no copy in two bits of the output head {name} ({why}): rounds that sample \
+         their rows make its logits"
+    );
 }
 
 pub(crate) fn hc_weights(

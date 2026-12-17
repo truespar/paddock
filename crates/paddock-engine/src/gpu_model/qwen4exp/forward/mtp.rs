@@ -854,6 +854,7 @@ impl Qwen4ExpGpu {
         );
         self.mtp = Some(Box::new(m));
         self.seat_b12();
+        self.seat_head_copy();
         Ok(())
     }
 
@@ -877,6 +878,31 @@ impl Qwen4ExpGpu {
             &self.exec,
             trunk.chain(out).chain([&mut self.lm_head]).chain(head),
         );
+    }
+
+    /// The output head's copy (`load::seat_head_copy`) and each stream's room
+    /// for its launches. The rounds that sample their rows read it and nothing
+    /// else does, so it comes with the draft head as the 12-bit copies do.
+    fn seat_head_copy(&mut self) {
+        if std::env::var_os("PADDOCK_NO_SPEC").is_some() {
+            return;
+        }
+        let PleSource::St(st) = &*self.st else {
+            return;
+        };
+        super::super::load::seat_head_copy(&self.exec, st, "lm_head.weight", &mut self.lm_head);
+        let mut rooms = || -> Result<(), GpuModelError> {
+            self.stage.best = self.lm_head.best_room(&self.exec)?;
+            self.lane
+                .as_mut()
+                .map_or(Ok(()), |l| l.seat_best(&self.lm_head))
+        };
+        if let Err(e) = rooms() {
+            tracing::warn!(
+                "qwen4exp: no room for the reads of the output head's copy: {e}: the rounds of a \
+                 lane without one make the logits"
+            );
+        }
     }
 
     /// A prompt is about to walk into `slot` from `start` (0 = fresh); `ids`
