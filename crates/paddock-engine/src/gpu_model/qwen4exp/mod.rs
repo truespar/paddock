@@ -3493,6 +3493,13 @@ pub struct HcW {
     /// and its norm weight. `None` without both images, or where the device
     /// does not elect the launch.
     pub chain4: Option<crate::gpu::Nvf4HcMix>,
+    /// The mix's f16 planes as a prompt walk's one launch over the f16 state
+    /// reads them (`hc::walk_chain`): a second pair beside the mix's own,
+    /// `[lr + hc, hc * hidden]` and `[hc * hidden, lr]` in f16 (8.5 MB a mix of
+    /// Qwen4). `None` for a mixer that injects nothing, off the f16 class,
+    /// where the device does not elect the launch, and for a mix whose planes
+    /// the launch cannot take (the load says which).
+    pub chain16: Option<crate::gpu::F16HcMix>,
 }
 
 /// The shape of every hyper-connection mix of `c`.

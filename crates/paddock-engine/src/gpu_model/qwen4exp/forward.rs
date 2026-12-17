@@ -426,6 +426,10 @@ struct Scratch {
     /// the walk under way keeps its hc state in `d_h16`
     h16: bool,
     d_xn: CudaSlice<f32>,
+    /// What a prompt walk's mixes work in where each runs in one launch over
+    /// the f16 state ([`walk_chain`]); `None` off the device's election and on
+    /// the GGUF lanes
+    hc_room: Option<crate::gpu::F16HcRoom>,
     /// What the launches of a decode walk's mixes meet in ([`tick_chain`]);
     /// `None` where no walk runs them so: in a class without images, off the
     /// device's election, on the GGUF lanes, and under a dump, which reads a
@@ -3948,6 +3952,11 @@ impl Scratch {
             },
             h16: false,
             d_xn: e.alloc(t * hw)?,
+            hc_room: if kq_lanes {
+                None
+            } else {
+                e.f16_hc_room(t, super::hc_shape(c))?
+            },
             hc_words: if kq_lanes
                 || !super::dense_class_from_env().images()
                 || paddock_models::dev_var_os!("PADDOCK_Q38FN_DUMP").is_some()

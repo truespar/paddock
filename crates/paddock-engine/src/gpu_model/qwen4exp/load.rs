@@ -895,6 +895,24 @@ pub(crate) fn hc_weights(
             _ => nv4_words(down4.as_deref()).zip(nv4_words(up.nv4())),
         };
         let chain4 = hc_chain4(exec, c, images, Some((inject, &inj_name)), &norm)?;
+        // the folded rows again for the prompt walks' one launch
+        let chain16 = match &up {
+            DensePlane::Dual { w16, .. } if exec.f16_hc_chain_takes(hc_shape(c)) => {
+                let norm_w = f32_tensor(st, &format!("{pfx}.hc_norm.weight"), hw)?;
+                let mix = exec
+                    .f16_hc_mix(&bf16_to_f32(&raw), w16, &norm_w, hc_shape(c))
+                    .map_err(GpuModelError::from)?;
+                if mix.is_none() {
+                    tracing::warn!(
+                        "qwen4exp: {pfx}: no planes for the mix in one launch (a folded weight \
+                         is not finite in f16, or the pack declined the up's row order): prompt \
+                         walks keep this mix's passes"
+                    );
+                }
+                mix
+            }
+            _ => None,
+        };
         // the folded hc down plane is a byte concatenation, so it is bf16-only;
         // under Dual it keeps the bf16 half and simply never takes the f16
         // twin (it is a 2-segment store, which has no f16 entry anyway)
@@ -920,6 +938,7 @@ pub(crate) fn hc_weights(
             inject: None,
             inject_q8: None,
             chain4,
+            chain16,
         });
     }
     let inject = inject
@@ -947,6 +966,7 @@ pub(crate) fn hc_weights(
         inject,
         inject_q8: None,
         chain4,
+        chain16: None,
     })
 }
 

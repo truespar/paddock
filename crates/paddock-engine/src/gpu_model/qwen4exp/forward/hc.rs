@@ -5,7 +5,7 @@
 //! [`hs`] / [`hs_mut`]); the passes take whichever plane the walk keeps.
 
 use super::*;
-use crate::gpu::{HcBlock, HcPlane, HcPlaneMut, Nvf4HcChain};
+use crate::gpu::{HcBlock, HcChain, HcPlane, HcPlaneMut, MixedRows, Nvf4HcChain};
 
 /// `PADDOCK_Q4X_HC_F32` keeps every walk's hc state in f32 (A/B).
 pub(super) fn hc_h16_enabled() -> bool {
@@ -73,14 +73,16 @@ impl Combined {
 }
 
 /// Whether a combine ran, or is the mix's to launch with its own passes: that
-/// mix reads nothing but the state ([`tick_chain_runs`]), and nothing reads the
-/// state or the block's output between the two.
+/// mix reads nothing but the state ([`tick_chain_runs`], [`walk_chain_runs`]),
+/// and nothing reads the state or the block's output between the two.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) enum Left {
     #[default]
     Ran,
     /// a decode walk's, all of them in one launch ([`tick_chain`])
     Tick,
+    /// a prompt walk's, likewise ([`walk_chain`])
+    Walk,
 }
 
 /// What reads the state a combine writes, as far as the combine can fuse it.
@@ -92,8 +94,8 @@ pub(super) struct NextMix<'a> {
     /// the final mixer's or the MTP head's, whose planes take the normalized
     /// state alone
     mix: Option<(&'a HcW, usize)>,
-    /// that mix whichever it is: what a decode walk runs in one launch
-    /// ([`tick_chain_runs`])
+    /// that mix whichever it is: what a walk may run in one launch with the
+    /// combine ([`Left`])
     w: Option<&'a HcW>,
 }
 
@@ -135,10 +137,15 @@ fn combine_leaves(
     if next.norm.is_none() {
         return Combined::default();
     }
-    // a decode walk's mix takes the combine with it
-    if matches!(inj, Inj::Separate) && next.w.is_some_and(|w| tick_chain_runs(w, sc, n, stage)) {
+    // a mix that runs in one launch takes the combine with it
+    let left = match next.w.filter(|_| matches!(inj, Inj::Separate)) {
+        Some(w) if tick_chain_runs(w, sc, n, stage) => Left::Tick,
+        Some(w) if walk_chain_runs(w, sc, stage) => Left::Walk,
+        _ => Left::Ran,
+    };
+    if left != Left::Ran {
         return Combined {
-            left: Left::Tick,
+            left,
             ..Combined::default()
         };
     }
@@ -439,6 +446,12 @@ pub(super) fn hc_mix_pass(
         // (the state a walk's first mix reads is complete, as behind a PLE)
         tick_chain(e, c, w, sc, stage, n, pre)?;
         pm_lap(e, "hc-tick");
+        return Ok(Inj::Separate);
+    }
+    if left == Left::Walk || (!pre_normed && walk_chain_runs(w, sc, stage)) {
+        // (likewise)
+        walk_chain(e, c, w, sc, stage, n, left)?;
+        pm_lap(e, "hc-walk");
         return Ok(Inj::Separate);
     }
     // `pre_normed`: the preceding combine already produced this mix's
@@ -832,6 +845,58 @@ pub(super) fn tick_chain(
             block: (pre.left == Left::Tick).then_some(block),
             inject: &mut sc.d_inj,
             out: &mut sc.d_bi,
+        },
+        n,
+        super::super::hc_shape(c),
+        c.eps,
+    )?;
+    stage.bi_q_ready = false;
+    Ok(())
+}
+
+/// Whether a prompt walk runs the mix `w` in one launch ([`walk_chain`]): over
+/// the f16 state, at every row count (inv.rs), where the mix has its planes.
+/// `PADDOCK_HC_CHAIN=0` is the pack's A/B arm.
+fn walk_chain_runs(w: &HcW, sc: &Scratch, stage: &DenseStage) -> bool {
+    w.chain16.is_some() && sc.hc_room.is_some() && sc.h16 && stage.inv
+}
+
+/// A prompt walk's mix in one launch over its f16 state (slot 1199): the
+/// block's output where the combine left that to it, the grouped norm, the down
+/// with the mix's inject logits, the silu, the up and the gated mix, each group
+/// of rows through all of them while its state is in the L2. The state,
+/// `d_inj` and `d_bi` hold what the passes leave there.
+///
+/// The passes go over the state or a normalized f32 copy of it at the memory's
+/// rate: the combine and the norm, the two projections' rows, the mix.
+fn walk_chain(
+    e: &GpuExecutor,
+    c: &Qwen4ExpConfig,
+    w: &HcW,
+    sc: &mut Scratch,
+    stage: &mut DenseStage,
+    n: usize,
+    left: Left,
+) -> Result<(), GpuModelError> {
+    let (Some(mix), Some(room), Some(state)) =
+        (w.chain16.as_ref(), sc.hc_room.as_mut(), sc.d_h16.as_mut())
+    else {
+        return Err(GpuModelError::Unsupported(
+            "a combine left its launch to a mix without the planes for it".into(),
+        ));
+    };
+    e.f16_hc_chain(
+        HcChain {
+            mix,
+            room,
+            state,
+            block: (left == Left::Walk).then_some(HcPlane::F32(&sc.d_mix)),
+            inject: &mut sc.d_inj,
+            low: &mut stage.x16,
+            out: MixedRows {
+                f32: Some(&mut sc.d_bi),
+                ..MixedRows::default()
+            },
         },
         n,
         super::super::hc_shape(c),

@@ -11014,6 +11014,29 @@ pub struct KernelTableV1 {
     /// depend on the rows beside it (a packed prompt walk's f16 planes).
     /// -2 = declined (in_dim % 8, or the wmma path forced).
     pub f16_gemm_inv: Option<F16GemmFn>,
+    /// Slot 1199: `pd_f16_hc_chain` - what stands between two blocks of a
+    /// prompt walk, over its f16 hyper-connection state in one launch: the
+    /// combine of the block's output, the grouped norm, the down with its
+    /// silu and its inject logits, the up + mix, each group of 128 rows
+    /// through them while its state is in the L2 and nothing normalized
+    /// stored. `down` holds the low-rank rows and then the `hc` inject rows,
+    /// each column times the norm's `1 + w`; `up` is in slot 530's row order;
+    /// both f16. The state and each stream's 1/rms (`nscale [rows][hc]`) are
+    /// slot 1067's bit for bit; with `out` null no block came before: the
+    /// state stands as it is and `inj` is not read. `m16 [rows][lr]` takes the
+    /// low-rank rows. The
+    /// mixed rows land in each of `bi` (f32), `bi16` (f16) and `q4` / `qs`
+    /// (NVFP4: slot 971's bytes against `gs`, or with `gs` 0
+    /// `quantize_nvf4`'s) that is not null. A row's bits depend neither on
+    /// the rows beside it nor on their number. `part` is scratch, `ctl` zero
+    /// between launches; slot 1200 has their sizes. -1 where it has none for
+    /// the shape, a plane it needs is null or a pointer is off 16 bytes.
+    pub f16_hc_chain: Option<F16HcChainFn>,
+    /// Slot 1200: `pd_f16_hc_chain_size` - `(what, rows, hc, hidden, lr)`: what
+    /// slot 1199 wants, 0 the u32 counters for walks of up to `rows` rows, 1
+    /// the floats of `part`. 0 where the device does not elect it or the shape
+    /// is not its own (hc 4, lr 256, hidden a multiple of 512).
+    pub f16_hc_chain_size: Option<unsafe extern "C" fn(u32, u32, u32, u32, u32) -> u32>,
 }
 
 /// See [`KernelTableV1::qkv_norm_rope_batch_q16i`] (slot 1122).
@@ -16247,7 +16270,7 @@ pub type AddRmsnormQ8XnFn = unsafe extern "C" fn(
 /// the copy to the smaller of declared and expected, so an old pack against a
 /// new engine (or the reverse) reads missing entries as None rather than a
 /// shifted slot.
-pub const KERNEL_TABLE_SLOTS: usize = 1184;
+pub const KERNEL_TABLE_SLOTS: usize = 1186;
 
 const _: () = assert!(
     core::mem::size_of::<KernelTableV1>() == 8 + KERNEL_TABLE_SLOTS * 8,
@@ -18162,6 +18185,34 @@ pub type Q4xRouteFrontFn = unsafe extern "C" fn(
     out_w: *mut core::ffi::c_void,
     cols: *mut core::ffi::c_void,
     tickets: *mut core::ffi::c_void,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// A prompt walk's hyper-connection chain in one launch (see
+/// `KernelTableV1::f16_hc_chain`).
+pub type F16HcChainFn = unsafe extern "C" fn(
+    h16: *mut core::ffi::c_void,
+    out: *const core::ffi::c_void,
+    out16: u32,
+    inj: *const core::ffi::c_void,
+    norm_w: *const core::ffi::c_void,
+    down: *const core::ffi::c_void,
+    up: *const core::ffi::c_void,
+    nscale: *mut core::ffi::c_void,
+    part: *mut core::ffi::c_void,
+    m16: *mut core::ffi::c_void,
+    inj_out: *mut core::ffi::c_void,
+    bi: *mut core::ffi::c_void,
+    bi16: *mut core::ffi::c_void,
+    q4: *mut core::ffi::c_void,
+    qs: *mut core::ffi::c_void,
+    gs: f32,
+    ctl: *mut core::ffi::c_void,
+    eps: f32,
+    rows: u32,
+    hc: u32,
+    hidden: u32,
+    lr: u32,
     stream: *mut core::ffi::c_void,
 ) -> KernelStatus;
 
