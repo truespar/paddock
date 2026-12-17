@@ -52,8 +52,8 @@ use bi_q::{attn_gate_out, bi_matmul, bi_preq, gdn_norm_out, qg_split};
 use gdn_state::alloc_recur;
 pub(super) use gdn_state::st_words;
 use hc::{
-    Combined, Left, NextMix, combine, dump_inj, final_mix_pass, hc_mix_pass, hs, mix_sums,
-    tick_chain,
+    Combined, Left, NextMix, combine, dump_inj, final_mix_pass, final_mix_rows, hc_mix_pass, hs,
+    mix_sums, tick_chain,
 };
 use moe_kq::kq_moe_routed;
 use moe_layer::{GateAt, moe_pass};
@@ -2650,11 +2650,22 @@ impl Qwen4ExpGpu {
             && !verify.as_ref().is_some_and(|v| v.active)
             && !dump.on();
 
-        // A prompt walk that ends inside its prompts has no row whose logits
-        // somebody reads: it skips the final mixer and the head, on every
-        // board (where its planes are read in one association at every row
-        // count, inv.rs).
-        let mid = stage.inv && !dump.on() && *walk_mid;
+        // The rows whose logits somebody reads, of a prompt walk: each run's
+        // last, and none of a walk that ends inside its prompts. The final
+        // mixer and the head go over those alone, their planes in one
+        // association at every row count (inv.rs). The rows' norm is then a
+        // launch of its own (256 threads a group) where the last combine
+        // carried it (a float4 a thread): a row's squares are added in
+        // another order, and its logits are not to the last bit those of the
+        // mixer over all rows. Elected on GB10, where it was measured; a walk
+        // in which no prompt ends has no such row, and skips the two on every
+        // board.
+        let elected = *walk_mid || e.compute_capability() == (12, 1);
+        let ends: Option<Vec<usize>> = (stage.inv && !dump.on() && elected).then(|| match phase {
+            _ if *walk_mid => Vec::new(),
+            Phase::PrefillRuns => cur_runs.iter().map(|r| r.off + r.len - 1).collect(),
+            _ => vec![n - 1],
+        });
 
         // ---- embed -> the 4-stream hyper-connection state -----------------
         match embed {
@@ -2862,8 +2873,8 @@ impl Qwen4ExpGpu {
             let next = match layers.get(li + 1) {
                 Some(l) if l.ple.is_some() => NextMix::default(),
                 Some(l) => NextMix::block(&l.attn_hc, 2 * (li + 1)),
-                // (no final mixer follows)
-                None if mid => NextMix::default(),
+                // (which takes its rows out of the state itself)
+                None if ends.is_some() => NextMix::default(),
                 None => NextMix::mixer(final_mix),
             };
             // ORDER: (.., fork_ok, decode, ..). Those two were swapped once, which
@@ -2898,12 +2909,15 @@ impl Qwen4ExpGpu {
         drop(sink);
 
         // ---- final mixer (no inject) -> lm_head on the last position -----
-        if !mid {
-            final_mix_pass(e, c, final_mix, sc, stage, n, pre)?;
+        match &ends {
+            Some(at) => final_mix_rows(e, c, final_mix, sc, stage, at)?,
+            None => final_mix_pass(e, c, final_mix, sc, stage, n, pre)?,
         }
         pm.lap(e, "final_mix");
-        if mid {
-            // nobody reads a logit of this walk
+        if let Some(at) = &ends {
+            if !at.is_empty() {
+                inv::head(e, lm_head, &sc.d_bi, &mut sc.d_out, at.len(), stage)?;
+            }
         } else if matches!(phase, Phase::DecodeBatch) {
             // every row is a live sequence's next-token distribution
             lm_head.matmul(e, &sc.d_bi, &mut sc.d_out, n, stage)?;
