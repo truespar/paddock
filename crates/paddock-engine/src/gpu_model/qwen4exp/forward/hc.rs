@@ -735,6 +735,48 @@ pub(super) fn final_mix_pass(
     Ok(())
 }
 
+/// [`final_mix_pass`] over the rows `at` of a prompt walk's state alone, row
+/// `j` of `d_bi` that of `at[j]`. The state stays as the last combine left it,
+/// for the drafter that reads it next.
+///
+/// Over all rows of a walk the mixer reads the whole state and writes it
+/// normalized (134 MB in f32 at 4096 rows), for the one row the output head
+/// reads.
+pub(super) fn final_mix_rows(
+    e: &GpuExecutor,
+    c: &Qwen4ExpConfig,
+    w: &HcW,
+    sc: &mut Scratch,
+    stage: &mut DenseStage,
+    at: &[usize],
+) -> Result<(), GpuModelError> {
+    if at.is_empty() {
+        return Ok(());
+    }
+    let (n, hw) = (at.len(), c.hc_width());
+    for (j, &r) in at.iter().enumerate() {
+        match sc.d_h16.as_ref().filter(|_| sc.h16) {
+            Some(p) => e.q4x_hc_widen_h16(p, r * hw, &mut sc.d_gate, j * hw, hw)?,
+            None => e.copy_region(&sc.d_h, r * hw, &mut sc.d_gate, j * hw, hw)?,
+        }
+    }
+    e.q4x_group_norm_1p(
+        &sc.d_gate,
+        &w.norm.buf,
+        &mut sc.d_xn,
+        None,
+        n,
+        c.hc_count,
+        c.hidden,
+        c.eps,
+    )?;
+    let pre = Combined {
+        normed: true,
+        ..Combined::default()
+    };
+    final_mix_pass(e, c, w, sc, stage, n, pre)
+}
+
 /// Whether a walk of `n` rows runs the mix `w` in one launch ([`tick_chain`]):
 /// the rows whose planes the decode band reads as NVFP4 images
 /// ([`DensePlane::reads_image`]) - the tick, every row of a verify walk, a batch
