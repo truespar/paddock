@@ -3740,6 +3740,29 @@ pub struct MoeW {
     pub sh_gu: Option<QuantTensor>,
     pub sh_up: DensePlane,
     pub sh_down: DensePlane,
+    /// what a prompt walk reads where it runs the layer over halves
+    /// (forward/moe_walk.rs); `None` where the device, the experts' class or
+    /// shape or one of the planes does not
+    pub walk: Option<MoeWalkW>,
+}
+
+/// The narrower planes of a MoE layer that prompt walks run over halves
+/// ([`MoeW::walk`]).
+pub struct MoeWalkW {
+    /// `[n_expert + 1, hidden]` the router, the shared expert's gate its last
+    /// row
+    pub router: CudaSlice<half::f16>,
+    /// the shared expert's gate and up as `f16_gemm_h_swiglu` reads them: eight
+    /// rows of the one, eight of the other
+    pub gate_up: crate::gpu::HalfTensor,
+}
+
+/// The shape of every MoE layer's routed experts: hidden width, their ff, how
+/// many, picks a token.
+pub(crate) fn moe_shape(
+    c: &paddock_models::qwen4exp::Qwen4ExpConfig,
+) -> (usize, usize, usize, usize) {
+    (c.hidden, c.moe_ff, c.n_expert, c.n_active)
 }
 
 /// PLE n-gram layer (decoder index 1): projections + the 51 GB fp8 table.

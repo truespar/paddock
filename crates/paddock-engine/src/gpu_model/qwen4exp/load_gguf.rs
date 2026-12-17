@@ -670,6 +670,7 @@ pub(super) fn load_layer(
             h,
             c.shared_ff,
         )?,
+        walk: None,
     };
     Ok(Qwen4ExpLayer {
         attn_hc: hc_weights(exec, map, c, &format!("{p}.hc_attn"), true)?,

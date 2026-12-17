@@ -5482,6 +5482,24 @@ struct KernelTableV1 {
     // 1236 q4x_gdn_seg_blk_takes: (k_heads, v_heads, k_dim, v_dim, taps) - whether slot 1235 walks
     // such heads on this device, in this state class. Asked once, at load
     int (*q4x_gdn_seg_blk_takes)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+    // 1237 nvf4_moe_walk_room: (rows, embd, ff, np) - the bytes of the room slot 1238 wants for
+    // walks of up to `rows` tokens, the same for every one; 0 where the experts are not its own:
+    // the device, their shape. Asked at load
+    unsigned long long (*nvf4_moe_walk_room)(uint32_t, uint32_t, uint32_t, uint32_t);
+    // 1238 nvf4_moe_walk: (gate, gate_scale, gate_scale2, up, up_scale, up_scale2, gs_mid, down,
+    // down_scale, down_scale2, sorted_row, sorted_slot, block_expert, xq, xs, topk_w, fq, fs,
+    // shared, gates, srs, out, room, embd, ff, np, rows, nb, stream) - the routed experts of a
+    // prompt walk and the layer's tail over moe_align_bm(64) blocks (moe/nvf4_flow.cuh): gate and
+    // up into fq / fs, slot 1084's bytes for a token's pick, then out[t] = the sum of t's picks'
+    // outputs (slot 408's, on the chip in fixed point) + shared[t] * sigmoid(gates[t * srs]). A
+    // row depends neither on the order the blocks come in nor on the walk's other tokens. shared
+    // and out in f16. room: slot 1237's bytes, zero at first and then this slot's alone. -1 as
+    // slot 1237's 0
+    int (*nvf4_moe_walk)(const void*, const void*, const void*, const void*, const void*,
+                         const void*, const void*, const void*, const void*, const void*,
+                         const void*, const void*, const void*, const void*, const void*,
+                         const void*, void*, void*, const void*, const void*, uint32_t, void*,
+                         void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void*);
 };
 
 } // extern "C"

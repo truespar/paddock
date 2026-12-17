@@ -108,8 +108,9 @@
 #include "src/moe/nvf4_w16r.cuh"   // the same pair over row-major planes, SwiGLU gate|up (needs nvf4_w16's tile + mma helpers)
 #include "src/gemm/nvf4_pf.cuh"    // W4A16 prefill tile: NVFP4 row planes x bf16 rows, dense + MoE (needs decode.cuh's PD_MOE_PAD; helpers its own)
 #include "src/gemm/f16_hc_chain.cuh"  // a prompt walk's hyper-connection chain in one launch, its rows a pipeline through the L2 (1230-1231; needs qwen4exp, f16_dense, e2m1)
-#include "src/gemm/b8.cuh"            // B8: a dense plane in eight bits a weight, exact in bf16 and f16; read by the two below
+#include "src/gemm/b8.cuh"            // B8: a dense plane in eight bits a weight, exact in bf16 and f16; read by nvf4_hc_chain and nvf4_stream below
 #include "src/gemm/nvf4_hc_chain.cuh"  // a decode walk's hyper-connection mix in one launch, a warp of each block bringing the NVFP4 or B8 planes' words for the others (1212-1214; needs qwen4exp's sigmoid, f16_dense's product)
+#include "src/moe/nvf4_flow.cuh"      // a prompt walk's routed experts and their layer's tail in two launches whose blocks stay (1237-1238; needs nvf4_sorted's layout, int8_mma's barriers, f16_dense's hinted copies, lanes)
 #include "src/gemm/nvf4_stream.cuh"  // the dense NVFP4 and B8 planes of a decode walk at the rate the memory brings them, 1 to 64 rows a launch (1215-1217; needs nvf4_hc_chain's PdStream)
 #include "src/gemm/head_pick.cuh"    // the best tokens of a decode walk's rows: the output head's copy in two bits finds them, the head itself is read for those alone (1227-1228; needs nvf4_stream's rows and products, nvf4_hc_chain's PdStream, stage2_sample's order of logits)
 #include "src/moe/band.cuh"           // a decode walk's routed experts, NVFP4 or FP8, in one launch, an expert read once for up to eight picks (1218-1220; needs nvf4_stream's codes and copies, nvf4_hc_chain's PdStream, f16_dense's device election)
