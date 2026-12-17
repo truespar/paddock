@@ -5256,6 +5256,23 @@ struct KernelTableV1 {
                           const void*, uint32_t, void*, void*, void*, void*, uint32_t, void*,
                           uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
                           uint32_t, float, uint32_t, uint32_t, uint32_t, float, uint32_t, void*);
+    // 1194 q4x_qsa_row_room: (k) - the bytes the launches of slot 1195 on one stream share, for
+    // rows of up to k picks; 0 where k is not a multiple of 4 from 4 to 512, or the device is
+    // another than GB10
+    uint32_t (*q4x_qsa_row_room)(uint32_t);
+    // 1195 q4x_qsa_row: (qg, q_norm, pool_k, pool_v, pos, mpos, slots, block_tables,
+    // blocks_per_slot, sel, cnt, out, room, rows, nh, nkv, hd, k, n_rot, theta_scale, s0, s1, s2,
+    // eps, scale, kv_dtype, stream) - the attention of a decode walk's rows over their picks
+    // sel[rows][k], ascending, and the tokens of the block each stands in (attn/qsa_row.cuh), from
+    // the q | gate projection's rows qg[rows][16][512] to out[rows][4096], gated: the norm and the
+    // turn of q, the 8-bit products, the softmax and the gate. The turn is pd_imrope's at
+    // freq_scale 1, ext_factor 0 and mscale 1: the launch takes none of the three. A row's bits
+    // depend neither on the rows beside it nor on their number. `room`: slot 1194's bytes, zero at
+    // first, one stream's. -1: declined, nothing touched
+    int (*q4x_qsa_row)(const void*, const void*, const void*, const void*, const void*, const void*,
+                       const void*, const void*, uint32_t, const void*, const void*, void*, void*,
+                       uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, uint32_t,
+                       uint32_t, uint32_t, float, float, uint32_t, void*);
 };
 
 } // extern "C"

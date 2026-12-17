@@ -755,6 +755,8 @@ extern "C" int pd_f8g_moe_band(const void*, const void*, const void*, const void
 extern "C" int pd_nvf4_moe_band(const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, uint32_t, void*, void*, void*, uint32_t, void*);
 extern "C" int pd_lane_share(const void*, uint32_t, uint32_t);
 extern "C" int pd_q4x_qsa_append(const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, uint32_t, void*, void*, void*, void*, uint32_t, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, uint32_t, uint32_t, uint32_t, float, uint32_t, void*);
+extern "C" uint32_t pd_q4x_qsa_row_room(uint32_t);
+extern "C" int pd_q4x_qsa_row(const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, uint32_t, const void*, const void*, void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, uint32_t, uint32_t, uint32_t, float, float, uint32_t, void*);
 extern "C" int pd_q4x_combine_norm(void*, const void*, const void*, const void*, void*, uint32_t, uint32_t, uint32_t, float, void*, void*);
 extern "C" int pd_bf16_gemv_nk_f32(const void*, const void*, const void*, void*, uint32_t, uint32_t, void*);
 extern "C" int pd_matvec_f32_sk(const void*, const void*, void*, void*, void*, uint32_t, uint32_t, uint32_t, void*);
@@ -2372,6 +2374,8 @@ static const KernelTableV1 PD_KERNELS = {
     pd_gdn_band,
     pd_gdn_band_leave,
     pd_q4x_qsa_append,
+    pd_q4x_qsa_row_room,
+    pd_q4x_qsa_row,
 };
 
 PD_EXPORT const PackInfo* paddock_pack_info(void) {

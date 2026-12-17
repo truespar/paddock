@@ -10972,6 +10972,20 @@ pub struct KernelTableV1 {
     /// of the three. Rows of one slot are neighbours at consecutive
     /// positions, at most `run` of them. -1: declined, nothing touched.
     pub q4x_qsa_append: Option<Q4xQsaAppendFn>,
+    /// Slot 1194: `pd_q4x_qsa_row_room` - the bytes the launches of slot 1195
+    /// on one stream share, for rows of up to `k` picks. 0 where `k` is not a
+    /// multiple of 4 from 4 to 512, or the device is another than GB10.
+    pub q4x_qsa_row_room: Option<unsafe extern "C" fn(k: u32) -> u32>,
+    /// Slot 1195: `pd_q4x_qsa_row` - the attention of a decode walk's rows
+    /// over their picks `sel [rows, k]`, ascending, and the tokens of the
+    /// block each stands in, from the q | gate projection's rows `qg [rows,
+    /// 16, 512]` to `out [rows, 4096]`, gated: the norm and the turn of q, the
+    /// 8-bit products, the softmax and the gate. The turn is `pd_imrope`'s at
+    /// `freq_scale` 1, `ext_factor` 0 and `mscale` 1: the launch takes none
+    /// of the three. A row's bits depend neither on the rows beside it nor on
+    /// their number. `room`: slot 1194's bytes, zero at first, one stream's.
+    /// -1: declined, nothing touched.
+    pub q4x_qsa_row: Option<Q4xQsaRowFn>,
 }
 
 /// See [`KernelTableV1::qkv_norm_rope_batch_q16i`] (slot 1122).
@@ -16205,7 +16219,7 @@ pub type AddRmsnormQ8XnFn = unsafe extern "C" fn(
 /// the copy to the smaller of declared and expected, so an old pack against a
 /// new engine (or the reverse) reads missing entries as None rather than a
 /// shifted slot.
-pub const KERNEL_TABLE_SLOTS: usize = 1179;
+pub const KERNEL_TABLE_SLOTS: usize = 1181;
 
 const _: () = assert!(
     core::mem::size_of::<KernelTableV1>() == 8 + KERNEL_TABLE_SLOTS * 8,
@@ -18285,6 +18299,38 @@ pub type Q4xQsaAppendFn = unsafe extern "C" fn(
     s1: u32,
     s2: u32,
     eps: f32,
+    kv_dtype: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// The attention of a decode walk's rows over their picks (see
+/// `KernelTableV1::q4x_qsa_row`).
+pub type Q4xQsaRowFn = unsafe extern "C" fn(
+    qg: *const core::ffi::c_void,
+    q_norm: *const core::ffi::c_void,
+    pool_k: *const core::ffi::c_void,
+    pool_v: *const core::ffi::c_void,
+    pos: *const core::ffi::c_void,
+    mpos: *const core::ffi::c_void,
+    slots: *const core::ffi::c_void,
+    block_tables: *const core::ffi::c_void,
+    blocks_per_slot: u32,
+    sel: *const core::ffi::c_void,
+    cnt: *const core::ffi::c_void,
+    out: *mut core::ffi::c_void,
+    room: *mut core::ffi::c_void,
+    rows: u32,
+    nh: u32,
+    nkv: u32,
+    hd: u32,
+    k: u32,
+    n_rot: u32,
+    theta_scale: f32,
+    s0: u32,
+    s1: u32,
+    s2: u32,
+    eps: f32,
+    scale: f32,
     kv_dtype: u32,
     stream: *mut core::ffi::c_void,
 ) -> KernelStatus;

@@ -1,6 +1,7 @@
-//! The sparse attention of a decode walk by rows (pack slot 1193;
-//! attn/qsa_append.cuh): one launch between the projections and the blocks'
-//! scores.
+//! The sparse attention of a decode walk by rows (pack slots 1193 to 1195;
+//! attn/qsa_append.cuh, attn/qsa_row.cuh): one launch between the projections
+//! and the blocks' scores, one between the picks and the out projection. A
+//! row's bits are the same whichever rows are beside it.
 
 use cudarc::driver::{CudaSlice, DevicePtr, DevicePtrMut};
 
@@ -34,6 +35,13 @@ impl QsaShape {
     /// A row of the index projection: its queries, then a raw key.
     fn index(&self) -> usize {
         (self.idx.0 + 1) * self.idx.1
+    }
+    /// Whether the launches by rows (slots 1193 and 1195) are written for it:
+    /// Qwen4's, 16 query heads of 256 over two kv heads, 64 of a head's values
+    /// turned, an index of four query heads of 128 over blocks of four tokens.
+    fn by_rows(&self) -> bool {
+        (self.heads, self.kv_heads, self.head_dim, self.rotary.0) == (16, 2, 256, 64)
+            && (self.idx, self.block) == ((4, 128), 4)
     }
 }
 
@@ -172,5 +180,139 @@ impl GpuExecutor {
         }
         check(rc)?;
         Ok(true)
+    }
+
+    /// What [`Self::q4x_qsa_row`]'s launches on one stream share, zero at
+    /// first; `None` where the pack does not take the layers' shape on this
+    /// device or lacks the launches.
+    pub fn q4x_qsa_row_room(&self, s: &QsaShape) -> Result<Option<CudaSlice<u8>>, GpuError> {
+        let t = &self.kernels;
+        let bytes = match (t.q4x_qsa_row_room, t.q4x_qsa_row) {
+            // SAFETY: ABI contract (slot 1194): a function of its argument
+            (Some(f), Some(_)) if s.by_rows() => (unsafe { f(s.picks as u32) }) as usize,
+            _ => 0,
+        };
+        if bytes == 0 {
+            return Ok(None);
+        }
+        Ok(Some(self.alloc_u8(bytes)?))
+    }
+
+    /// The attention of a walk's rows over their picks `sel [rows, picks]`
+    /// (ascending, `cnt [rows]` of them) and the tokens of the block each
+    /// stands in (slot 1195): from the q | gate projection's rows `qg [rows,
+    /// heads, 2, head_dim]` to `out [rows, heads * head_dim]`, normalized and
+    /// gated. `scale`: the scores'. False: declined, nothing touched.
+    #[allow(clippy::too_many_arguments)]
+    pub fn q4x_qsa_row(
+        &self,
+        s: &QsaShape,
+        at: QsaAt<'_>,
+        (qg, q_norm): (&CudaSlice<f32>, &CudaSlice<f32>),
+        (kc, vc, kv_dtype): (&CudaSlice<u8>, &CudaSlice<u8>, KvDtype),
+        (sel, cnt): (&CudaSlice<u32>, &CudaSlice<u32>),
+        out: &mut CudaSlice<f32>,
+        room: &mut CudaSlice<u8>,
+        scale: f32,
+    ) -> Result<bool, GpuError> {
+        let name = "q4x_qsa_row";
+        let Some(f) = self.kernels.q4x_qsa_row else {
+            return Ok(false);
+        };
+        let (n, width) = (at.rows, s.heads * s.head_dim);
+        // what `q4x_qsa_row_room` sizes the room by for rows of these picks
+        let needs = self
+            .kernels
+            .q4x_qsa_row_room
+            // SAFETY: ABI contract (slot 1194): a function of its argument
+            .map_or(0, |f| (unsafe { f(s.picks as u32) }) as usize);
+        if !at.holds()
+            || qg.len() < n * 2 * width
+            || q_norm.len() < s.head_dim
+            || sel.len() < n * s.picks
+            || cnt.len() < n
+            || out.len() < n * width
+            || room.len() < needs
+        {
+            return Err(GpuError::Unsupported(format!(
+                "{name}: {n} rows of {s:?} against undersized planes (a room of {} of {needs})",
+                room.len()
+            )));
+        }
+        let st = &self.stream;
+        let (gp, _g1) = qg.device_ptr(st);
+        let (wp, _g2) = q_norm.device_ptr(st);
+        let (kp, _g3) = kc.device_ptr(st);
+        let (vp, _g4) = vc.device_ptr(st);
+        let (pp, _g5) = at.pos.device_ptr(st);
+        let (rp, _g6) = at.rope.device_ptr(st);
+        let (sp, _g7) = at.slots.device_ptr(st);
+        let (tp, _g8) = at.pages.device_ptr(st);
+        let (lp, _g9) = sel.device_ptr(st);
+        let (np, _g10) = cnt.device_ptr(st);
+        let (op, _g11) = out.device_ptr_mut(st);
+        let (mp, _g12) = room.device_ptr_mut(st);
+        let (turned, theta, [s0, s1, s2]) = s.rotary;
+        // SAFETY: ABI contract (slot 1195); planes and room sized as checked
+        // above
+        let rc = unsafe {
+            f(
+                gp as *const _,
+                wp as *const _,
+                kp as *const _,
+                vp as *const _,
+                pp as *const _,
+                rp as *const _,
+                sp as *const _,
+                tp as *const _,
+                at.pages_per_slot as u32,
+                lp as *const _,
+                np as *const _,
+                op as *mut _,
+                mp as *mut _,
+                n as u32,
+                s.heads as u32,
+                s.kv_heads as u32,
+                s.head_dim as u32,
+                s.picks as u32,
+                turned as u32,
+                theta,
+                s0,
+                s1,
+                s2,
+                s.eps,
+                scale,
+                kv_dtype as u32,
+                self.stream_ptr(),
+            )
+        };
+        if rc == -1 {
+            return Ok(false);
+        }
+        check(rc)?;
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_launches_by_rows_are_for_one_shape() {
+        let qwen4 = QsaShape {
+            heads: 16,
+            kv_heads: 2,
+            head_dim: 256,
+            idx: (4, 128),
+            block: 4,
+            picks: 512,
+            rotary: (64, 1.0, [11, 11, 10]),
+            eps: 1e-6,
+        };
+        assert!(qwen4.by_rows());
+        // Qwen3.8-Flash-Next's query heads, over the same kv heads
+        let more = QsaShape { heads: 24, ..qwen4 };
+        assert!(!more.by_rows());
     }
 }
