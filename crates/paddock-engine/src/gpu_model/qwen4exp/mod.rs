@@ -746,6 +746,17 @@ pub(crate) fn gu_group_on(e: &GpuExecutor) -> bool {
         })
 }
 
+/// Whether a decode walk's routed NVFP4 or FP8 experts run as one launch that
+/// reads an expert once ([`GpuExecutor::moe_band`], slots 1188 and 1189)
+/// where the device elects it: the tick's row, a verify walk's and a batch's,
+/// one class.
+/// `PADDOCK_Q4X_NO_MOE_BAND=1` keeps gate|up and down apart.
+pub(crate) fn moe_band_on() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_Q4X_NO_MOE_BAND").is_none())
+}
+
 /// The routing front's arm for a verify walk ([`GpuExecutor::q4x_route_front`],
 /// slot 1179): one launch for the router's rows-exact logits, the top-k and
 /// the grouped gate|up's columns, each the three launches' bits.

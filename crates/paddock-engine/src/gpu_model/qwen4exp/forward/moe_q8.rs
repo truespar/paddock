@@ -449,7 +449,8 @@ fn mma_pair(e: &GpuExecutor) -> bool {
 /// `f8g_bm` tokens, gate|up + SwiGLU (landing as the down's records), the
 /// down into per-pair partials, the fixed-order slot combine. Every width
 /// runs the same tile, so there is no row-exact arm to elect: a verify row
-/// already lands where the decode tick lands it.
+/// already lands where the decode tick lands it. (Where the device elects
+/// `moe_layer::band_rows`, every decode walk takes that launch instead.)
 #[allow(clippy::too_many_arguments)]
 pub(super) fn f8g_moe_routed(
     e: &GpuExecutor,

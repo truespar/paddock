@@ -3,8 +3,58 @@
 //! expert, and their gated sum into `d_mix`.
 
 use super::*;
+use crate::gpu::{BandExperts, MOE_BAND_ROWS};
 
-/// 512-expert top-10 NVFP4 MoE + the bf16 sigmoid-gated shared expert.
+/// Where the logits of the shared expert's gate lie, one a row.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum GateAt {
+    /// in a plane of their own, `d_shgate`
+    Own,
+    /// in the router's rows in `d_logits`: the first one's place, and from row
+    /// to row
+    Router { first: usize, stride: usize },
+}
+
+/// The routed `experts` of a decode walk's `n` rows into `d_mix`, in launches
+/// of up to [`MOE_BAND_ROWS`] rows that read an expert once for all of them
+/// ([`GpuExecutor::moe_band`]); `false` where no launch takes them. With
+/// `leave` the rows' picks stay apart in `d_moe_part` ([`mix_sums`]). A row's
+/// bits are the same in any walk.
+fn band_rows(
+    e: &GpuExecutor,
+    c: &Qwen4ExpConfig,
+    experts: BandExperts<'_>,
+    sc: &mut Scratch,
+    n: usize,
+    leave: bool,
+) -> Result<bool, GpuModelError> {
+    let Some(room) = sc.moe_band.as_mut() else {
+        return Ok(false);
+    };
+    let (h, k) = (c.hidden, c.n_active);
+    for t0 in (0..n).step_by(MOE_BAND_ROWS) {
+        let m = (n - t0).min(MOE_BAND_ROWS);
+        e.moe_band(
+            experts,
+            &sc.d_idx,
+            &sc.d_topw,
+            &sc.d_bi,
+            &mut sc.d_act,
+            &mut sc.d_moe_part,
+            room,
+            (t0, m),
+        )?;
+        if !leave {
+            e.moe_slot_combine_init_at(&sc.d_moe_part, &mut sc.d_mix, t0, h, k, m)?;
+        }
+    }
+    Ok(true)
+}
+
+/// 512-expert top-10 NVFP4 MoE + the bf16 sigmoid-gated shared expert, their
+/// sum in `d_mix`. Where the caller takes it in parts (`leave`: [`mix_sums`])
+/// and the experts ran in the launch that leaves them, the sum is not taken:
+/// then it says where the gate's logits are.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn moe_pass(
     e: &GpuExecutor,
@@ -19,10 +69,12 @@ pub(super) fn moe_pass(
     // into the fold (513-row alignment trap) and the sh 2seg - the lone
     // RFOLD+SH leg ran -6.8% vs base while both arms win at decode widths.
     decode: bool,
+    // the mix behind the layer sums its parts
+    leave: bool,
     // sorted-expert scratch for a Q8_0 seat above token-batch widths (the MTP
     // head seeding a prompt, a Q8_0 GGUF's trunk); None on other seats
     mut wide: Option<&mut Q8Wide>,
-) -> Result<bool, GpuModelError> {
+) -> Result<Option<GateAt>, GpuModelError> {
     let (h, k, sff) = (c.hidden, c.n_active, c.shared_ff);
     // Router: softmax over all experts, top-k, renormalized over the picks -
     // which is exactly moe_topk_batch's local softmax over the selected logits
@@ -127,8 +179,10 @@ pub(super) fn moe_pass(
         //
         // The routing front runs this walk, the top-k below and the grouped
         // gate|up's columns as one launch: each boundary was a drain and a
-        // dependent's start on every layer's critical branch.
+        // dependent's start on every layer's critical branch. (The experts'
+        // one launch lays out columns of its own.)
         let cols = matches!(w.seats, ExpertSeats::Nvf4 { .. })
+            && sc.moe_band.is_none()
             && n >= GU_GROUP_MIN_ROWS
             && super::super::gu_group_on(e);
         routed = route_front(e, c, w, sc, n, cols)?;
@@ -161,6 +215,13 @@ pub(super) fn moe_pass(
     // the shared expert it looks like.
     pm_lap(e, "router");
     let folded_wide = !fused_router && router_folded;
+    // The shared expert's gate asks for a launch of its own where the router's
+    // plane does not hold it.
+    let own_gate = !fused_router && !folded_wide;
+    // Where the mix sums the layer's parts, the shared expert goes ahead of the
+    // routed ones on the walk's own stream: their launch then ends the layer,
+    // and the mix, which waits for no second stream, is up as it does.
+    let ahead = leave || fronted.is_some();
     // The shared expert reads `d_bi` and never touches the routed chain - the
     // two only meet at the gated add below. The routed chain is ~64 us/layer
     // (topk + gu_swiglu + down_acc) and the shared chain ~30 us, so running
@@ -173,18 +234,14 @@ pub(super) fn moe_pass(
         || [&w.sh_gate, &w.sh_up, &w.sh_down]
             .iter()
             .all(|p| p.exact_twin(e));
-    let moe_forked = fork_ok
-        && fronted.is_none()
-        && twins
-        && super::super::gdn_fork_enabled()
-        && e.side_fork().is_ok();
+    let moe_forked =
+        fork_ok && !ahead && twins && super::super::gdn_fork_enabled() && e.side_fork().is_ok();
     // until the join no plane may stage rows one at a time (`DenseStage::forked`)
     stage.forked = moe_forked;
-    // (its scalar gate with it on GB10, where that was measured: on another
-    // board the gate of a tick the router does not fold stays on the walk's
-    // stream, as it was)
-    let gate_forked =
-        moe_forked && !fused_router && !folded_wide && e.compute_capability() == (12, 1);
+    // whether the gate's logits are there, in either place, and whether in
+    // `d_shgate`, the one place the plain gated add reads them
+    let mut gated = !own_gate;
+    let mut shgate = false;
     if moe_forked {
         // shared expert: swiglu, then a per-token sigmoid scalar gate.
         // gate|up ride one 2-segment launch when the fused plane is loaded
@@ -228,10 +285,12 @@ pub(super) fn moe_pass(
         }
         w.sh_down.matmul(e, &sc.d_shg, &mut sc.d_shd, n, stage)?;
         // its scalar gate too, where the router did not fold it (a verify
-        // walk, an unfolded batch) and the board is GB10: one more
-        // latency-bound launch the routed chain no longer waits behind
-        if gate_forked {
+        // walk, an unfolded batch) and the board is GB10, where that was
+        // measured: one more latency-bound launch the routed chain no longer
+        // waits behind. Another board runs it on the walk's stream, below
+        if !gated && e.compute_capability() == (12, 1) {
             shared_gate(e, c, w, sc, n)?;
+            (gated, shgate) = (true, true);
         }
         e.side_end()?;
     }
@@ -265,11 +324,20 @@ pub(super) fn moe_pass(
     }
     pm_lap(e, "route");
     let fused = false;
+    // the routed experts' sum is the mix's behind the layer
+    let mut left = false;
     // the Q8_0 pair left its partials in f16 for the fused tail below
     let mut tail16 = false;
     // the block input's int8 rows once for the shared expert and the routed
     // pair (bi_q.rs)
     let bq = !moe_forked && bi_preq(e, sc, &[&w.sh_gate, &w.sh_up], h, n, stage)?;
+    if ahead && fronted.is_none() {
+        shared_rows(e, c, w, sc, stage, n, decode, bq)?;
+        if !gated {
+            shared_gate(e, c, w, sc, n)?;
+            shgate = true;
+        }
+    }
     match &w.seats {
         ExpertSeats::Nvf4 {
             gate,
@@ -424,6 +492,11 @@ pub(super) fn moe_pass(
                     e.moe_slot_combine_init_at(&sc.d_nvf4_part, &mut sc.d_mix, t0, h, k + 1, m)?;
                     t0 += m;
                 }
+            } else if band_rows(e, c, BandExperts::Nvf4([gate, up, down]), sc, n, leave)? {
+                // in d_mix, or left in parts. The GEMV pair below reads an
+                // expert's down once a pick, and waits for a block's words
+                // before the first of its products.
+                left = leave;
             } else {
                 // from 3 rows enough picks share an expert that walking its
                 // slots in one column wins; at 2 the column launch costs more
@@ -513,53 +586,34 @@ pub(super) fn moe_pass(
             )?;
         }
         ExpertSeats::F8g { gate, up, down } => {
-            f8g_moe_routed(e, c, gate, up, down, sc, n, wide.as_deref_mut())?
+            // the tick's row, a verify walk's and a batch's in one class,
+            // however many: prompt walks take the sorted tiles, and so does a
+            // longer pass of the MTP head. (The launch reads a row in f16; the
+            // tiles round it to e4m3 by 128, the checkpoint's scheme)
+            let experts = BandExperts::F8g([gate, up, down]);
+            let band = !stage.inv && (n <= MOE_BAND_ROWS || decode || stage.row_exact);
+            if band && band_rows(e, c, experts, sc, n, leave)? {
+                left = leave;
+            } else {
+                f8g_moe_routed(e, c, gate, up, down, sc, n, wide.as_deref_mut())?
+            }
         }
     }
     if moe_forked {
         e.side_join()?;
         stage.forked = false;
-    } else if fronted.is_none() {
-        // shared expert (unforked twin): same fused arm, same fallback
-        // slot 546 (PADDOCK_Q38FN_SH2): at n=1 the gate|up pair + swiglu run
-        // as one dual-plane GEMV writing silu(g)*u into d_shg directly.
-        let sh2 = n == 1
-            && !stage.inv
-            && !stage.exact_band
-            && super::super::sh2_on()
-            && !w.sh_gate.reads_image(stage, n)
-            && match (
-                super::super::plane_bytes(&w.sh_gate),
-                super::super::plane_bytes(&w.sh_up),
-            ) {
-                (Some(wg), Some(wu)) => {
-                    e.bf16_gemv2_swiglu(&wg.bytes, &wu.bytes, &sc.d_bi, &mut sc.d_shg, h, sff, n)?
-                }
-                _ => false,
-            };
-        let sh_fused = !sh2
-            && n >= 2
-            && decode
-            && !stage.exact_band
-            && match &w.sh_gu {
-                Some(f) => {
-                    e.bf16_gemm_2seg(f, &sc.d_bi, &mut sc.d_shg, &mut sc.d_shu, sff, sff, n)?
-                }
-                None => false,
-            };
-        if !sh2 && !sh_fused {
-            let q = bq.then_some(&sc.d_hcq);
-            let pair = &mut [(&w.sh_gate, &mut sc.d_shg), (&w.sh_up, &mut sc.d_shu)];
-            if q.is_some() || !DensePlane::matmul_together(e, pair, &sc.d_bi, n, stage)? {
-                bi_matmul(e, &w.sh_gate, &sc.d_bi, q, &mut sc.d_shg, n, stage)?;
-                bi_matmul(e, &w.sh_up, &sc.d_bi, q, &mut sc.d_shu, n, stage)?;
-            }
-        }
-        if sh2 {
-            w.sh_down.matmul(e, &sc.d_shg, &mut sc.d_shd, n, stage)?;
+    } else if !ahead {
+        shared_rows(e, c, w, sc, stage, n, decode, bq)?;
+    }
+    if left {
+        return Ok(Some(if own_gate {
+            GateAt::Own
         } else {
-            super::bi_q::swiglu_down(e, sc, &w.sh_down, n, sff, stage)?;
-        }
+            GateAt::Router {
+                first: c.n_expert,
+                stride: router_rs,
+            }
+        }));
     }
     if fused {
         // the shared row rides the fused combine_norm's gather instead
@@ -578,7 +632,9 @@ pub(super) fn moe_pass(
     {
         // gate came out of the folded router plane; nothing else to launch
     } else {
-        if !gate_forked {
+        // (the router's plane may hold the logits and the strided add above
+        // have declined them)
+        if !shgate {
             shared_gate(e, c, w, sc, n)?;
         }
         match wide.as_deref().filter(|_| tail16) {
@@ -597,7 +653,7 @@ pub(super) fn moe_pass(
             None => e.q4x_add_gated_row(&mut sc.d_mix, &sc.d_shd, &sc.d_shgate, n, h)?,
         }
     }
-    Ok(fused)
+    Ok(None)
 }
 
 /// Widest verify walk the routed experts serve on the GEMV band rather than the
@@ -606,6 +662,61 @@ pub(super) fn moe_pass(
 /// stream: 20.1 on the pair, 17.6 here). The service keeps the rounds it
 /// lengthens on its own (copy drafts) inside it too (`spec_exact_rows`).
 pub(super) const VERIFY_BAND_ROWS: usize = 32;
+
+/// The shared expert over the block input's `n` rows into `d_shd` on the
+/// walk's own stream; `bq`: the layer has its input's mmq rows for it.
+#[allow(clippy::too_many_arguments)]
+fn shared_rows(
+    e: &GpuExecutor,
+    c: &Qwen4ExpConfig,
+    w: &super::super::MoeW,
+    sc: &mut Scratch,
+    stage: &mut DenseStage,
+    n: usize,
+    decode: bool,
+    bq: bool,
+) -> Result<(), GpuModelError> {
+    let (h, sff) = (c.hidden, c.shared_ff);
+    // the forked twin's arms, same fallback.
+    // slot 546 (PADDOCK_Q38FN_SH2): at n=1 the gate|up pair + swiglu run
+    // as one dual-plane GEMV writing silu(g)*u into d_shg directly.
+    let sh2 = n == 1
+        && !stage.inv
+        && !stage.exact_band
+        && super::super::sh2_on()
+        && !w.sh_gate.reads_image(stage, n)
+        && match (
+            super::super::plane_bytes(&w.sh_gate),
+            super::super::plane_bytes(&w.sh_up),
+        ) {
+            (Some(wg), Some(wu)) => {
+                e.bf16_gemv2_swiglu(&wg.bytes, &wu.bytes, &sc.d_bi, &mut sc.d_shg, h, sff, n)?
+            }
+            _ => false,
+        };
+    let sh_fused = !sh2
+        && n >= 2
+        && decode
+        && !stage.exact_band
+        && match &w.sh_gu {
+            Some(f) => e.bf16_gemm_2seg(f, &sc.d_bi, &mut sc.d_shg, &mut sc.d_shu, sff, sff, n)?,
+            None => false,
+        };
+    if !sh2 && !sh_fused {
+        let q = bq.then_some(&sc.d_hcq);
+        let pair = &mut [(&w.sh_gate, &mut sc.d_shg), (&w.sh_up, &mut sc.d_shu)];
+        if q.is_some() || !DensePlane::matmul_together(e, pair, &sc.d_bi, n, stage)? {
+            bi_matmul(e, &w.sh_gate, &sc.d_bi, q, &mut sc.d_shg, n, stage)?;
+            bi_matmul(e, &w.sh_up, &sc.d_bi, q, &mut sc.d_shu, n, stage)?;
+        }
+    }
+    if sh2 {
+        w.sh_down.matmul(e, &sc.d_shg, &mut sc.d_shd, n, stage)?;
+    } else {
+        super::bi_q::swiglu_down(e, sc, &w.sh_down, n, sff, stage)?;
+    }
+    Ok(())
+}
 
 /// The fewest rows a verify walk's routed gate|up walks expert-grouped.
 const GU_GROUP_MIN_ROWS: usize = 3;

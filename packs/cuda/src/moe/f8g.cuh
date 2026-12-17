@@ -21,6 +21,9 @@
 //     so a token's values do not move with the block it rides in or the
 //     tokens beside it: a verify row is the decode tick's, and a prefill
 //     row is too.
+// (Where the engine elects slot 1189, moe/band.cuh, the ticks and the verify
+// walks take that launch, which reads their rows in f16: these tiles are the
+// prompt walks' there.)
 // The fold is once per 128 K (a Q8_0 tile folds per 32 and converts every
 // int32 partial), so the tile runs at the e4m3 MMA's class.
 //

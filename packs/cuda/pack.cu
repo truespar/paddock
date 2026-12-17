@@ -103,6 +103,7 @@
 #include "src/gemm/b8.cuh"            // B8: a dense plane in eight bits a weight, exact in bf16 and f16; read by the two below
 #include "src/gemm/nvf4_hc_chain.cuh"  // a decode walk's hyper-connection mix in one launch, a warp of each block bringing the NVFP4 or B8 planes' words for the others (1181-1183; needs qwen4exp's sigmoid, f16_dense's product)
 #include "src/gemm/nvf4_stream.cuh"  // the dense NVFP4 and B8 planes of a decode walk at the rate the memory brings them, 1 to 64 rows a launch (1184-1186; needs nvf4_hc_chain's PdStream)
+#include "src/moe/band.cuh"           // a decode walk's routed experts, NVFP4 or FP8, in one launch, an expert read once for up to eight picks (1187-1189; needs nvf4_stream's codes and copies, nvf4_hc_chain's PdStream, f16_dense's device election)
 #include "src/moe/q8.cuh"
 #include "src/moe/q8_pf.cuh"   // the sorted Q8_0 pair's prefill bodies (async-staged gate|up, resident-activation down) and its exported launchers that route wide walks to them; needs moe/q8
 #include "src/moe/q8_xm.cuh"   // expert-major twins of the token-batched Q8_0 routed pair (1050-1051): per-pair math verbatim, each expert read once a block (the row-exact verify); needs moe/q8 + decode's PD_MOE_PAD

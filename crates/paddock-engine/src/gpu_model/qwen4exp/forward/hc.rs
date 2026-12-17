@@ -49,6 +49,27 @@ pub(super) struct Combined {
     pub(super) rn: Option<(usize, bool)>,
     /// whether the combine itself ran
     pub(super) left: Left,
+    /// With [`Left::Tick`]: the block before was a MoE layer that left its
+    /// output in parts ([`mix_sums`]) instead of summed in `d_mix`, and where
+    /// its shared expert's gate logits lie
+    pub(super) parts: Option<GateAt>,
+}
+
+impl Combined {
+    /// With what the MoE layer before it left in parts ([`mix_sums`]). Only a
+    /// combine that is the mix's to launch sums them: one that ran has read a
+    /// `d_mix` that nothing wrote, which is an error here.
+    pub(super) fn with_parts(mut self, parts: Option<GateAt>) -> Result<Self, GpuModelError> {
+        if parts.is_some() && self.left != Left::Tick {
+            return Err(GpuModelError::Unsupported(
+                "qwen4exp: a MoE layer left its output in parts for a combine that ran \
+                 without them"
+                    .into(),
+            ));
+        }
+        self.parts = parts;
+        Ok(self)
+    }
 }
 
 /// Whether a combine ran, or is the mix's to launch with its own passes: that
@@ -98,7 +119,8 @@ impl<'a> NextMix<'a> {
 }
 
 /// What a [`combine`] leaves the mix behind it. The widths, the planes and the
-/// device decide that, none of the rows.
+/// device decide that, none of the rows: the sublayer in front of a combine
+/// asks the same question before it runs ([`mix_sums`]).
 #[allow(clippy::too_many_arguments)]
 fn combine_leaves(
     e: &GpuExecutor,
@@ -147,7 +169,37 @@ fn combine_leaves(
         preq,
         rn,
         left: Left::Ran,
+        parts: None,
     }
+}
+
+/// Whether the MoE layer about to run may leave its output in the parts its
+/// launches make: `picks` a row in `d_moe_part`, the shared expert's in
+/// `d_shd` under its gate. The mix behind it takes the combine with it
+/// ([`tick_chain`]) and sums them where it reads them: the two launches that
+/// would do that leave the memory idle, and the mix comes up behind them.
+/// `PADDOCK_Q4X_MIX_SUMS=0` is the A/B.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn mix_sums(
+    e: &GpuExecutor,
+    sc: &Scratch,
+    inj: Inj,
+    next: NextMix<'_>,
+    n: usize,
+    hc: usize,
+    hidden: usize,
+    picks: usize,
+    stage: &DenseStage,
+) -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            paddock_models::dev_var!("PADDOCK_Q4X_MIX_SUMS").as_deref(),
+            Ok("0")
+        )
+    }) && sc.hc_words.as_ref().is_some_and(|w| w.sums(n, picks))
+        && combine_leaves(e, sc, inj, next, n, hc, hidden, stage).left == Left::Tick
 }
 
 /// Apply the combine against whichever place the mix left its inject, FUSING
@@ -381,6 +433,7 @@ pub(super) fn hc_mix_pass(
         preq,
         rn,
         left,
+        ..
     } = pre;
     if left == Left::Tick || (!pre_normed && tick_chain_runs(w, sc, n, stage)) {
         // (the state a walk's first mix reads is complete, as behind a PLE)
@@ -693,11 +746,11 @@ pub(super) fn tick_chain_runs(w: &HcW, sc: &Scratch, n: usize, stage: &DenseStag
 }
 
 /// A decode walk's mix in one launch (slot 1183): the block's output into the
-/// f32 state where the combine `pre` left that to it ([`Left::Tick`]), the
-/// grouped norm, the down with the mix's inject logits, the silu, the up and
-/// the gated mix. The state, `d_inj` and `d_bi` hold what the combine's and the
-/// mix's own passes leave there; the planes between them (`d_xn`, `d_m`) are
-/// not written.
+/// f32 state where the combine `pre` left that to it ([`Left::Tick`]), summed
+/// on the way where it is still in parts, the grouped norm, the down with the
+/// mix's inject logits, the silu, the up and the gated mix. The state, `d_inj`
+/// and `d_bi` hold what the combine's and the mix's own passes leave there;
+/// the planes between them (`d_xn`, `d_m`) are not written.
 ///
 /// Those passes are launches of 35.0 us together at four rows on GB10 and 46.8
 /// at eight, where the two 4-bit planes are 10 us of its memory: here a warp
@@ -718,12 +771,23 @@ pub(super) fn tick_chain(
             "a combine left its launch to a mix without the planes for it".into(),
         ));
     };
+    let block = match pre.parts {
+        Some(at) => HcBlock::Experts {
+            picks: &sc.d_moe_part,
+            shared: &sc.d_shd,
+            gate: match at {
+                GateAt::Own => (&sc.d_shgate, 0, 1),
+                GateAt::Router { first, stride } => (&sc.d_logits, first, stride),
+            },
+        },
+        None => HcBlock::Rows(&sc.d_mix),
+    };
     e.nvf4_hc_chain(
         Nvf4HcChain {
             mix,
             words,
             state: &mut sc.d_h,
-            block: (pre.left == Left::Tick).then_some(HcBlock::Rows(&sc.d_mix)),
+            block: (pre.left == Left::Tick).then_some(block),
             inject: &mut sc.d_inj,
             out: &mut sc.d_bi,
         },

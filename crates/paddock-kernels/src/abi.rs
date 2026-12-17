@@ -10916,6 +10916,25 @@ pub struct KernelTableV1 {
     /// Slot 1186: `pd_nvf4_gemm_stream_room` - the bytes of the room that slot
     /// 1185's launches on one stream share.
     pub nvf4_gemm_stream_room: Option<unsafe extern "C" fn() -> u64>,
+    /// Slot 1187: `pd_moe_band_room` - `(embd, ff, experts, k)`: the bytes of
+    /// the room slots 1188 and 1189 work in. 0 where the device does not elect
+    /// them or the experts' shape is not their own.
+    pub moe_band_room: Option<unsafe extern "C" fn(u32, u32, u32, u32) -> u64>,
+    /// Slot 1188: `pd_nvf4_moe_band` - a decode walk's routed NVFP4 experts in
+    /// one launch: `part [rows * k, embd]` = `topk_w * (silu(gate x) * up x)
+    /// down^T` for 1 to 64 f32 rows `x [rows, embd]` and their picks `idx
+    /// [rows, k]`, each expert read once for up to eight of them; the sum over
+    /// a row's picks is the caller's (slot 485). `act [rows * k, ff]`: what
+    /// lies between, in an order of its own. A pick's bits depend neither on
+    /// the rows beside it nor on their number. `room`: slot 1187's bytes, zero
+    /// at first, then this slot's and slot 1189's alone; `turn`: one more from
+    /// launch to launch. The experts' shape is the one slot 1187 was asked
+    /// with: the launch takes none. -1: declined, nothing touched.
+    pub nvf4_moe_band: Option<Nvf4MoeBandFn>,
+    /// Slot 1189: `pd_f8g_moe_band` - slot 1188 over FP8 experts as slots
+    /// 1056-1058 take them: e4m3 codes `[expert][output][K]` and an f32 scale
+    /// a 128 x 128. The rows stay in f16, where those take them to e4m3.
+    pub f8g_moe_band: Option<F8gMoeBandFn>,
 }
 
 /// See [`KernelTableV1::qkv_norm_rope_batch_q16i`] (slot 1122).
@@ -16149,7 +16168,7 @@ pub type AddRmsnormQ8XnFn = unsafe extern "C" fn(
 /// the copy to the smaller of declared and expected, so an old pack against a
 /// new engine (or the reverse) reads missing entries as None rather than a
 /// shifted slot.
-pub const KERNEL_TABLE_SLOTS: usize = 1172;
+pub const KERNEL_TABLE_SLOTS: usize = 1175;
 
 const _: () = assert!(
     core::mem::size_of::<KernelTableV1>() == 8 + KERNEL_TABLE_SLOTS * 8,
@@ -18131,6 +18150,49 @@ pub type Nvf4GemmStreamFn = unsafe extern "C" fn(
     in_dim: u32,
     batch: u32,
     bits: u32,
+    room: *mut core::ffi::c_void,
+    turn: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// A decode walk's routed FP8 experts in one launch (see
+/// `KernelTableV1::f8g_moe_band`).
+pub type F8gMoeBandFn = unsafe extern "C" fn(
+    gate: *const core::ffi::c_void,
+    gate_scale: *const core::ffi::c_void,
+    up: *const core::ffi::c_void,
+    up_scale: *const core::ffi::c_void,
+    down: *const core::ffi::c_void,
+    down_scale: *const core::ffi::c_void,
+    idx: *const core::ffi::c_void,
+    topk_w: *const core::ffi::c_void,
+    x: *const core::ffi::c_void,
+    rows: u32,
+    act: *mut core::ffi::c_void,
+    part: *mut core::ffi::c_void,
+    room: *mut core::ffi::c_void,
+    turn: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// A decode walk's routed experts in one launch (see
+/// `KernelTableV1::nvf4_moe_band`).
+pub type Nvf4MoeBandFn = unsafe extern "C" fn(
+    gate: *const core::ffi::c_void,
+    gate_scale: *const core::ffi::c_void,
+    gate_scale2: *const core::ffi::c_void,
+    up: *const core::ffi::c_void,
+    up_scale: *const core::ffi::c_void,
+    up_scale2: *const core::ffi::c_void,
+    down: *const core::ffi::c_void,
+    down_scale: *const core::ffi::c_void,
+    down_scale2: *const core::ffi::c_void,
+    idx: *const core::ffi::c_void,
+    topk_w: *const core::ffi::c_void,
+    x: *const core::ffi::c_void,
+    rows: u32,
+    act: *mut core::ffi::c_void,
+    part: *mut core::ffi::c_void,
     room: *mut core::ffi::c_void,
     turn: u32,
     stream: *mut core::ffi::c_void,
