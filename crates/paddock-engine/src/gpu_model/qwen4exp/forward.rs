@@ -199,7 +199,8 @@ pub struct Qwen4ExpGpu {
     /// the context: KV, state and index caches hold this many positions a slot
     max_tokens: usize,
     /// the most rows one device walk carries - every per-row scratch plane's
-    /// size (`super::walk_rows()`, capped at the context); longer walks split
+    /// size (`load_walk_rows`: `super::walk_rows`, capped at the context's
+    /// pages); longer walks split
     walk_rows: usize,
     sc: Scratch,
     /// per-layer GDN recurrent state `[v_heads][k_dim][v_dim]`, None on attn layers
@@ -997,7 +998,7 @@ impl Qwen4ExpGpu {
         // sized from leftover headroom, not weights, and is correctly outside
         // this number.
         let weights_bytes = exec.settled_mem_used();
-        let walk_rows = max_tokens.min(super::walk_rows());
+        let walk_rows = load_walk_rows(max_tokens, super::walk_rows());
         let mut sc = Scratch::new(
             exec,
             &cfg,
@@ -1534,16 +1535,24 @@ impl Qwen4ExpGpu {
         }
     }
 
+    /// The latest end of the walk that starts at row `a` of a prompt
+    /// ([`piece_bound`]).
+    pub(super) fn piece_bound(&self, a: usize) -> usize {
+        piece_bound(self.walk_rows, a)
+    }
+
     /// Walk `ids[from..to]` of `slot` - its state already the state after
-    /// `from` - in walks of at most `walk_rows`, split at ABSOLUTE multiples
-    /// of it, so a resumed walk meets exactly the boundaries the cold walk
-    /// did. Each walk seeds the MTP head with its own rows. `cuts` are the
-    /// in-walk checkpoints (absolute position, reserved pool index): each
-    /// rides the walk it falls strictly inside, and that walk starts from a
-    /// state an exact re-send can start it from again (`walk_origin`); one
-    /// landing ON a boundary is the state that walk ends in - filed by a
-    /// snapshot publish there, and its reservation given back (removed from
-    /// `cuts`). The last walk's final-row logits are returned.
+    /// `from` - in walks of at most `walk_rows` from `from` on
+    /// (`piece_bound`): a cold prompt splits at the absolute multiples of it,
+    /// a resumed one at its resume point's, and a re-send of either meets
+    /// the boundaries its first run did. Each walk seeds the MTP head with
+    /// its own rows. `cuts` are the in-walk checkpoints (absolute position,
+    /// reserved pool index): each rides the walk it falls strictly inside,
+    /// and that walk starts from a state an exact re-send can start it from
+    /// again (`walk_origin`); one landing ON a boundary is the state that
+    /// walk ends in - filed by a snapshot publish there, and its reservation
+    /// given back (removed from `cuts`). The last walk's final-row logits
+    /// are returned.
     fn walk_bounded(
         &mut self,
         slot: usize,
@@ -1552,10 +1561,9 @@ impl Qwen4ExpGpu {
         to: usize,
         cuts: &mut Vec<(usize, u32)>,
     ) -> Result<Vec<f32>, GpuModelError> {
-        let w = self.walk_rows;
         let mut a = from;
         loop {
-            let b = to.min((a / w + 1) * w);
+            let b = to.min(self.piece_bound(a));
             let inside: Vec<(usize, u32)> = cuts
                 .iter()
                 .filter(|&&(c, _)| c > a && c < b)
@@ -3380,6 +3388,47 @@ fn down_cols_min_rows() -> usize {
 /// pair's gate/up alone is one 0.94 GB pass (6.1 ms, flat in the block count -
 /// an expert's blocks after its first hit L2), so every extra wave re-pays it.
 const NVF4_BS_MAX_ROWS: usize = 32768;
+
+/// The rows a walk of this load carries: the lane's election, or the context
+/// where that is shorter - in whole KV pages, so that a walk of them from any
+/// row reaches a page boundary (`piece_bound`). A context that ends inside a
+/// page is given that page's rows too: at most 15 rows of scratch, and a
+/// prompt as long as the context stays one walk.
+fn load_walk_rows(max_tokens: usize, elected: usize) -> usize {
+    max_tokens.next_multiple_of(BLOCK_TOKENS).min(elected)
+}
+
+/// The latest end of the walk that starts at row `a` of a read, in walks of
+/// `walk_rows` (whole KV pages: `load_walk_rows`, `cap_walk_rows`): that many
+/// rows on, to a KV page boundary, whatever row the read starts on - a piece
+/// boundary is where a checkpoint may be filed.
+///
+/// So a read walks in pieces of a walk from its own first row: a cold prompt at
+/// the absolute multiples of it, a resumed one from its resume point, and one
+/// that fits a walk is one walk wherever it lies (from a row inside a page the
+/// first piece ends on a page, up to 15 rows short of a walk). The pieces used
+/// to end at the absolute multiples whatever the read's start, so that a
+/// resumed walk met the boundaries the cold walk did. A conversation resumes at
+/// a cut inside its last walk, though, where no cold walk has a boundary, and
+/// what the split bought there was a second walk: a walk streams every touched
+/// expert's planes and the dense planes once however few rows ride it (GB10,
+/// the NVFP4 class: a turn of 4,047 new rows went as walks of 3,792 and ~255,
+/// and as one walk its first token comes about 50 ms sooner). On a recorded
+/// agent session of 21 requests (opencode, 103K new prompt tokens) 15 resumed
+/// reads crossed a multiple of 4096 rows - a 16-row walk and then a 1254-row
+/// one, 144 rows and then 630 - 46 walks where 38 carry the rows. No read
+/// takes more walks than it did, and no walk more rows.
+///
+/// An exact re-send that is read as its first run was still repeats that run's
+/// last walk alone, bit for bit: the walk starts at the resume point or at the
+/// checkpoint filed where the piece before it ended (`walk_origin`), which is a
+/// piece of the read's own. (Beside decoding requests a read walks in spans,
+/// `chunk_rows`, as it always did; what holds between a walk and its spans is
+/// `gpu_qwen4exp_batch_inv`'s to say.)
+fn piece_bound(walk_rows: usize, a: usize) -> usize {
+    debug_assert!(walk_rows >= BLOCK_TOKENS && walk_rows.is_multiple_of(BLOCK_TOKENS));
+    (a + walk_rows) / BLOCK_TOKENS * BLOCK_TOKENS
+}
 
 fn grp_align_blocks(rows: usize, n_expert: usize, bm: usize) -> usize {
     (rows + n_expert * (bm - 1)).div_ceil(bm).min(rows)

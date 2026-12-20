@@ -25,9 +25,9 @@
 //! row per span.
 //!
 //! Span geometry: FIFO over the queue under the tick's row budget, a span
-//! never crossing an absolute multiple of `walk_rows` (the single-slot walk
-//! splits there too). A span that starts on a page boundary takes its
-//! prompt's checkpoint cuts (`prefix::ckpt_cuts`: the last two page
+//! never past its walk's bound (`piece_bound`: the single-slot walk's pieces,
+//! so both walk a prompt alike). A span that starts on a page boundary takes
+//! its prompt's checkpoint cuts (`prefix::ckpt_cuts`: the last two page
 //! boundaries and the back-off one) IN the walk (`walk_cuts`): alone, the
 //! single-slot walk exactly as `prefill_from` takes them - an idle server's
 //! lone prompt runs the walk it always did, from where an exact re-send can
@@ -263,9 +263,9 @@ impl Qwen4ExpGpu {
     }
 
     /// Where `slot`'s span may end this tick, and whether it takes its cuts
-    /// in the walk: at most `room` rows past its cursor, never across an
-    /// absolute multiple of `walk_rows` (the single-slot walk splits there,
-    /// so both walk a long prompt in the same pieces), and - unless `inwalk`
+    /// in the walk: at most `room` rows past its cursor, never past its
+    /// walk's bound (`piece_bound`: the single-slot walk splits there, so
+    /// both walk a long prompt in the same pieces), and - unless `inwalk`
     /// lets it take the cuts strictly inside it in the walk (from a page
     /// boundary, at most `blobs` of them: where a re-send starts the walk
     /// again, `walk_origin`) - never past its next checkpoint cut. With the
@@ -279,7 +279,7 @@ impl Qwen4ExpGpu {
     fn span_end(&self, qi: usize, room: usize, inwalk: bool, blobs: usize) -> (usize, bool, usize) {
         let c = &self.chunked[qi];
         let len = c.tokens.len();
-        let bound = (c.cursor / self.walk_rows + 1) * self.walk_rows;
+        let bound = self.piece_bound(c.cursor);
         let mut to = (c.cursor + room).min(len).min(bound);
         if (self.prefix.is_some() || narrow_spans()) && to < len && to < bound {
             let paged = to / BLOCK_TOKENS * BLOCK_TOKENS;
@@ -381,15 +381,15 @@ impl Qwen4ExpGpu {
     }
 
     /// Whether the queue's head can finish inside this tick's `room` but not
-    /// in the tick's walk: its rest crosses an absolute multiple of
-    /// `walk_rows` (where its span ends), or - on a pack whose runs walk
-    /// takes no cuts in the walk - a checkpoint cut (each would end the span:
-    /// a prompt's tail cuts cost it a tick each, ~1.3 s of 1024-row ticks
+    /// in the tick's walk: on a pack whose runs walk takes no cuts in the
+    /// walk, its rest crosses a checkpoint cut (each would end the span: a
+    /// prompt's tail cuts cost it a tick each, ~1.3 s of 1024-row ticks
     /// before its first token). Alone, `walk_bounded` takes the cuts inside
-    /// its walks and splits at the multiples exactly as the single-slot lane
-    /// does, so the head's first token streams this tick for one or two more
-    /// weight streams. Not for a lone prompt on an idle tick, whose own walk
-    /// already takes its cuts.
+    /// its walk as the single-slot lane does, so the head's first token
+    /// streams this tick for one more weight stream. Not for a lone prompt on
+    /// an idle tick, whose own walk already takes its cuts. (A rest that fits
+    /// the room from a page boundary fits its walk too, `piece_bound`: the
+    /// room is never more than a walk.)
     fn head_finishes_alone(&self, nd: usize, room: usize) -> bool {
         if nd == 0 && self.chunked.len() <= 1 {
             return false;
@@ -410,12 +410,11 @@ impl Qwen4ExpGpu {
         if !c.cursor.is_multiple_of(BLOCK_TOKENS) || len - c.cursor > room {
             return false;
         }
-        let crosses_cut = self.prefix.is_some()
+        self.prefix.is_some()
             && !self.inwalk_caps(nd).1
             && super::super::prefix::ckpt_cuts(len)
                 .iter()
-                .any(|&ct| ct > c.cursor && ct < len);
-        crosses_cut || c.cursor / self.walk_rows != (len - 1) / self.walk_rows
+                .any(|&ct| ct > c.cursor && ct < len)
     }
 
     /// Walk the queue's head to its end alone (`walk_bounded`, the cuts taken
@@ -534,10 +533,8 @@ impl Qwen4ExpGpu {
             off += len;
             left -= len;
             // a span that ran out of budget ends the tick's prompt rows (the
-            // loop's head check); one that stopped at a cut, at a walk_rows
-            // multiple or at its end leaves the rest to the next prompt - a
-            // stop at a multiple used to end the tick's prompt rows too, and
-            // an 8K prompt's 144 rows up to it walked alone as a whole tick
+            // loop's head check); one that stopped at a cut, at its walk's
+            // bound or at its end leaves the rest to the next prompt
         }
         // a queued picture prompt's tower runs ahead of its first span
         for s in &spans {
@@ -773,8 +770,7 @@ impl Qwen4ExpGpu {
         let Some(c) = self.chunked.iter().find(|c| c.slot == slot) else {
             return;
         };
-        let bound = (from / self.walk_rows + 1) * self.walk_rows;
-        let to = (from + self.walk_rows).min(c.tokens.len()).min(bound);
+        let to = c.tokens.len().min(self.piece_bound(from));
         if to > from
             && let Err(e) = self.ple_prefetch(&[(slot, 2 + from, to - from)])
         {
