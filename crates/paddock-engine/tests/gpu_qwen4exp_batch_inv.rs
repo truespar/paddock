@@ -1,8 +1,9 @@
 //! Batch invariance of qwen4exp prompt walks: a prompt's logits are the same
 //! bits whether it walks alone or packed beside other prompts, at every walk
 //! width a route election crosses (16 / 33 / 256 / 384 rows, the MoE group
-//! and sorted crossovers, 1024+). Each probe's reference is its own cold
-//! single-slot walk; every packed walk must reproduce it bit for bit.
+//! and sorted crossovers, 1024+, and 6000 and 8192 where a load walks 8192
+//! rows). Each probe's reference is its own cold single-slot walk; every
+//! packed walk must reproduce it bit for bit.
 //!
 //! Heavy: `QWEN4EXP_INV_MODEL=<GGUF first shard | safetensors dir>`; on a
 //! unified-memory box also `QWEN38FN_MOE_DEVICE=1`. The prefix cache is off:
@@ -64,21 +65,35 @@ const FILLERS: [&str; 2] = [
 
 /// Walk widths the packed walks land on (probe + fillers).
 const WIDTHS: [usize; 10] = [12, 20, 40, 120, 300, 420, 700, 1100, 2100, 3500];
+/// And past 4096 rows, where a load walks 8192 (`walk_rows`: Qwen4 over
+/// NVFP4 experts on GB10), whose elections up there are served too.
+const WIDE: [usize; 2] = [6000, 8192];
+
+/// The context a gate of the wide walks loads: 8192 tokens on GB10, where
+/// a load can walk that wide, and the 4096 the lane walks everywhere else.
+fn wide_ctx(exec: &paddock_engine::gpu::GpuExecutor) -> usize {
+    if exec.compute_capability() == (12, 1) {
+        8192
+    } else {
+        4096
+    }
+}
 
 fn load(
     exec: &std::sync::Arc<paddock_engine::gpu::GpuExecutor>,
     path: &std::path::Path,
     seats: usize,
+    ctx: usize,
 ) -> (GgufTokenizer, Qwen4ExpGpu) {
     let (tok, mut m) = if path.is_dir() {
         let tok = GgufTokenizer::from_hf_dir(path).expect("tokenizer");
-        let m = Qwen4ExpGpu::load_with_slots(exec, path, 4096, seats).expect("load");
+        let m = Qwen4ExpGpu::load_with_slots(exec, path, ctx, seats).expect("load");
         (tok, m)
     } else {
         let map = MappedGguf::open(path).expect("open gguf");
         let tok = GgufTokenizer::from_gguf(map.gguf()).expect("tokenizer");
         drop(map);
-        let m = Qwen4ExpGpu::load_gguf_with_slots(exec, path, 4096, seats).expect("load");
+        let m = Qwen4ExpGpu::load_gguf_with_slots(exec, path, ctx, seats).expect("load");
         (tok, m)
     };
     let headroom = exec.vram_headroom().unwrap_or(0);
@@ -131,8 +146,24 @@ fn packed_prompts_walk_as_they_walk_alone() {
     // every finishing prompt that fits walks in one walk (no first-token
     // scheduling), so the widths below are the walks' own
     unsafe { std::env::set_var("PADDOCK_Q4X_WALK_PACK", "all") };
-    let (tok, mut m) = load(&exec, &path, 3);
+    let (tok, mut m) = load(&exec, &path, 3, wide_ctx(&exec));
     unsafe { std::env::remove_var("PADDOCK_NO_PREFIX_CACHE") };
+    // the wide walks where the load takes them; elsewhere a walk holds 4096
+    // rows at most
+    let wide = m.walk_rows() == 8192;
+    let budget = if wide { 8192 } else { 4096 };
+    if !wide {
+        let what = format!("widths {WIDE:?} (walks of 8192 rows)");
+        if m.config().qwen4 && m.nvf4_experts() {
+            // GB10 elects the wide walk for this load: there its widths
+            // must run
+            common::gb10_only(&exec, &what);
+        } else {
+            // only Qwen4 over NVFP4 experts was measured wide; over a GGUF's
+            // k-quant experts the wide walk is the slower one
+            common::not_for_this_load(&what);
+        }
+    }
 
     // `INV_PROBE=<i,..>` / `INV_WIDTHS=<w,..>` narrow a run to the walks a
     // dump-diff triage needs
@@ -150,7 +181,10 @@ fn packed_prompts_walk_as_they_walk_alone() {
         }
         let probe = prompt(&tok, text, len);
         let reference = m.prefill_slot(0, &probe).expect("reference");
-        let mine = widths.clone().unwrap_or_else(|| WIDTHS.to_vec());
+        let mine = widths.clone().unwrap_or_else(|| {
+            let past = WIDE.iter().filter(|_| wide);
+            WIDTHS.iter().chain(past).copied().collect()
+        });
         for &width in mine.iter().filter(|&&w| w > len) {
             // one filler up to 2100 rows, two past it (three runs a walk)
             let rest = width - len;
@@ -177,7 +211,7 @@ fn packed_prompts_walk_as_they_walk_alone() {
                 for (slot, p) in order.iter().enumerate() {
                     m.prefill_begin(slot, p.clone()).expect("prefill_begin");
                 }
-                let (_, finished) = m.forward_mixed(&[], 4096).expect("mixed tick");
+                let (_, finished) = m.forward_mixed(&[], budget).expect("mixed tick");
                 assert_eq!(
                     finished.len(),
                     order.len(),
@@ -217,7 +251,10 @@ fn packed_prompts_walk_as_they_walk_alone() {
 /// land on the bits of the prompt's own cold walk - the prefix cache on, so
 /// spans end and resume on page boundaries, where a narrow GDN state class
 /// settles in every walk. (A resume inside a DECODED reply is another class
-/// by design: decode ticks are not prompt walks.)
+/// by design: decode ticks are not prompt walks.) Where a load walks 8192
+/// rows its span beside riders is still 4096 (`chunk_rows`), so a prompt
+/// between the two is one walk on an idle server and two spans on a busy
+/// one: that pair is held to the same bits too.
 #[test]
 fn split_and_resumed_prompts_walk_as_one() {
     if !common::heavy() {
@@ -237,7 +274,7 @@ fn split_and_resumed_prompts_walk_as_one() {
     unsafe { std::env::remove_var("PADDOCK_Q4X_WALK_PACK") };
     // the cold references, cache off: each prompt in one walk
     unsafe { std::env::set_var("PADDOCK_NO_PREFIX_CACHE", "1") };
-    let (tok, mut m) = load(&exec, &path, 3);
+    let (tok, mut m) = load(&exec, &path, 3, wide_ctx(&exec));
     unsafe { std::env::remove_var("PADDOCK_NO_PREFIX_CACHE") };
     // past the QSA line (2051 visible tokens): its spans there and its
     // re-send are small walks at depth, which QSA serves
@@ -248,10 +285,16 @@ fn split_and_resumed_prompts_walk_as_one() {
     let rider = prompt(&tok, PROBES[1].0, 64);
     let ref_whole = m.prefill_slot(0, &whole).expect("whole");
     let ref_longer = m.prefill_slot(0, &longer).expect("longer");
+    // where the load walks 8192 rows: a prompt of one such walk, longer
+    // than the span it gets beside a rider (a text of its own, so that the
+    // cache-on instance reads it cold)
+    let wide = m.walk_rows() == 8192;
+    let long = prompt(&tok, PROBES[2].0, 6000);
+    let ref_long = wide.then(|| m.prefill_slot(0, &long).expect("long"));
     drop(m);
 
     // the same prompts on a cache-on instance
-    let (_, mut m) = load(&exec, &path, 3);
+    let (_, mut m) = load(&exec, &path, 3, wide_ctx(&exec));
     let mut ok = true;
     // a busy server: the rider decodes every tick, the prompt walks in
     // spans of at most 200 rows
@@ -301,5 +344,32 @@ fn split_and_resumed_prompts_walk_as_one() {
         &resumed,
         &ref_longer,
     );
+    if let Some(ref_long) = ref_long {
+        // the rider still decodes; the prompt takes the lane's own span
+        let span = m.prefill_tick_cap(1);
+        assert!(span < long.len(), "a span of {span} rows holds the prompt");
+        m.prefill_begin(0, long.clone()).expect("prefill_begin");
+        let mut ticks = 0;
+        let chunked = loop {
+            let decodes = vec![(1usize, cur, m.slot_position(1) as u32)];
+            let (logits, finished) = m.forward_mixed(&decodes, span).expect("mixed tick");
+            ticks += 1;
+            cur = logits
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0 as u32;
+            if let Some((_, l, _)) = finished.into_iter().find(|f| f.0 == 0) {
+                break l;
+            }
+            assert!(ticks < 1000, "the long prompt never finished");
+        };
+        ok &= same_bits(
+            &format!("{} rows in {ticks} spans beside a rider", long.len()),
+            &chunked,
+            &ref_long,
+        );
+    }
     assert!(ok, "a split or resumed prompt parted from its cold walk");
 }

@@ -1088,19 +1088,12 @@ impl Qwen4ExpGpu {
         // sized from leftover headroom, not weights, and is correctly outside
         // this number.
         let weights_bytes = exec.settled_mem_used();
-        let walk_rows = load_walk_rows(max_tokens, super::walk_rows());
-        let mut sc = Scratch::new(
-            exec,
-            &cfg,
-            walk_rows,
-            max_tokens,
-            slots,
-            kq_lanes,
-            q8_experts,
-            nvf4_experts,
-        )?;
-        // two walks' worth of picture rows, as the qwen35 lane budgets its store
-        let picture_budget = (2 * walk_rows * cfg.hidden * std::mem::size_of::<f32>()) as u64;
+        // the wide walk: measured on GB10 alone, over the experts' launches for
+        // prompt walks; other loads keep the older election until measured
+        let wide = cfg.qwen4
+            && exec.compute_capability() == (12, 1)
+            && layers.iter().all(|l| l.moe.walk.is_some());
+        let mut walk_rows = load_walk_rows(max_tokens, super::walk_rows(wide));
         let (q8, f8) = moe_q8::wide_kinds(layers.iter().map(|l| &l.moe.seats));
         let trunk_wide = (q8 || f8)
             .then(|| Q8Wide::new(exec, &cfg, walk_rows, q8, f8))
@@ -1132,9 +1125,25 @@ impl Qwen4ExpGpu {
             ple_host[li] = Some(Arc::new(host));
         }
         let raw_row = ple_host.iter().flatten().map(|h| h.row_bytes()).max();
-        let ple_raw = exec.alloc_u8((raw_row.unwrap_or(0) * walk_rows * cfg.ple_heads()).max(1))?;
-        hcaux_init(exec, &cfg, &layers, &mut sc)?;
-        let stage = dense_stage(exec, &cfg, walk_rows, kq_lanes)?;
+        // what a walk of `rows` rows works in: its scratch, the dense planes'
+        // staging, the n-gram layer's raw rows
+        let walk_planes = |rows: usize| -> Result<_, GpuModelError> {
+            let mut sc = Scratch::new(
+                exec,
+                &cfg,
+                rows,
+                max_tokens,
+                slots,
+                kq_lanes,
+                q8_experts,
+                nvf4_experts,
+            )?;
+            hcaux_init(exec, &cfg, &layers, &mut sc)?;
+            let stage = dense_stage(exec, &cfg, rows, kq_lanes)?;
+            let raw = raw_row.unwrap_or(0) * rows * cfg.ple_heads();
+            Ok((sc, stage, exec.alloc_u8(raw.max(1))?))
+        };
+        let (mut sc, mut stage, mut ple_raw) = walk_planes(walk_rows)?;
         // the decode lane's walk planes, in the ledger before the pool plans;
         // a lane that cannot be built (no memory left for it, no room in the
         // pack's table of streams) leaves the load without one: speed is all
@@ -1188,7 +1197,24 @@ impl Qwen4ExpGpu {
                 geo.map(|g| (g.bytes(), 4 * g.staging_f32(slots) as u64)),
             )
         };
-        let plan = match (planned(geo), lane.take()) {
+        let mut plan = planned(geo);
+        // the wide walk saves time and nothing else, and less than the lane: a
+        // window that fits only beside the narrower one's planes gets those
+        let narrow = load_walk_rows(max_tokens, super::walk_rows(false));
+        if narrow < walk_rows && matches!(plan, Err(GpuModelError::WontFit(_))) {
+            drop((sc, stage, ple_raw));
+            exec.trim_mem_pool();
+            tracing::warn!(
+                "qwen4exp: prompt walks of {narrow} rows, not {walk_rows} - the KV pool needs the \
+                 memory; a smaller max_ctx or max_batch leaves room for the wider ones"
+            );
+            walk_rows = narrow;
+            (sc, stage, ple_raw) = walk_planes(narrow)?;
+            plan = planned(geo);
+        }
+        // two walks' worth of picture rows, as the qwen35 lane budgets its store
+        let picture_budget = (2 * walk_rows * cfg.hidden * std::mem::size_of::<f32>()) as u64;
+        let plan = match (plan, lane.take()) {
             // the lane saves time and nothing else: a window that fits only
             // without its planes is served without it
             (Err(GpuModelError::WontFit(_)), Some(l)) => {
@@ -2343,6 +2369,13 @@ impl Qwen4ExpGpu {
     /// Position cursor of one slot.
     pub fn slot_position(&self, slot: usize) -> usize {
         self.pos[slot]
+    }
+
+    /// The most rows one walk of this load carries: what the load elected
+    /// (`super::walk_rows`) and its KV pool left the memory for, or what
+    /// `cap_walk_rows` lowered it to.
+    pub fn walk_rows(&self) -> usize {
+        self.walk_rows
     }
 
     /// Lower the walk budget - a GATE instrument, so one loaded model can
@@ -3718,7 +3751,7 @@ fn down_cols_min_rows() -> usize {
 /// elected for prefill. Prefill is unaffected (at 2050 rows the first term
 /// already wins).
 /// Widest token wave the W4A4 routed pair runs at once. The partials plane is
-/// sized to the walk (`walk_rows`, 4096 by default) up to this, so a prefill
+/// sized to the walk ([`super::walk_rows`]) up to this, so a prefill
 /// walk runs the pair ONCE and every expert's weights stream from DRAM once
 /// per walk - the SOTA shape (vLLM runs its fused MoE over up to 32768 tokens
 /// a chunk; nobody re-reads the experts inside a batch). A walk wider than the

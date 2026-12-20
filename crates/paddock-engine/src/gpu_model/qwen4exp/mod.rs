@@ -1395,13 +1395,17 @@ pub(crate) fn q8_launch_rows(in_dim: usize, yq_len: usize) -> usize {
 /// the lever that would change the trade).
 ///
 /// The span is a TIME as much as a row count, and Qwen4-35B-A3B prefills
-/// ~10x faster than the 125B it was elected on: its 1024-row tick is ~0.4 s,
-/// a whole 4096-row walk ~1.1 s - the ~1 s a full tick holds a rider on the
-/// other lanes. So Qwen4 takes the whole walk as its span (the pacer's knee
-/// and depth trims still apply from there): a burst's prompts ingest at the
-/// walk's rate instead of 1024-row ticks at ~2/3 of it.
+/// ~10x faster than the 125B it was elected on: when this was chosen its
+/// 1024-row tick took ~0.4 s and a whole 4096-row walk ~1.1 s, the ~1 s a full
+/// tick holds a rider on the other lanes. So Qwen4 takes that 4096-row walk as
+/// its span (the pacer's knee and depth trims still apply from there): a
+/// burst's prompts ingest at the walk's rate instead of 1024-row ticks at ~2/3
+/// of it. The span stays there where the walk itself is wider ([`walk_rows`]):
+/// it is the time a row in a mixed tick is held. A riderless tick takes the
+/// whole walk.
 /// `PADDOCK_Q38FN_CHUNK_ROWS` overrides (A/B sweeps).
 const CHUNK_ROWS_DEFAULT: usize = 1024;
+const CHUNK_ROWS_QWEN4: usize = 4096;
 pub(crate) fn chunk_rows(qwen4: bool, walk_rows: usize) -> usize {
     use std::sync::OnceLock;
     static V: OnceLock<Option<usize>> = OnceLock::new();
@@ -1411,7 +1415,11 @@ pub(crate) fn chunk_rows(qwen4: bool, walk_rows: usize) -> usize {
             .and_then(|v| v.parse().ok())
             .filter(|&n: &usize| (16..=8192).contains(&n))
     })
-    .unwrap_or(if qwen4 { walk_rows } else { CHUNK_ROWS_DEFAULT })
+    .unwrap_or(if qwen4 {
+        walk_rows.min(CHUNK_ROWS_QWEN4)
+    } else {
+        CHUNK_ROWS_DEFAULT
+    })
 }
 
 /// The most rows one device walk of this lane carries - the size of every
@@ -1426,16 +1434,30 @@ pub(crate) fn chunk_rows(qwen4: bool, walk_rows: usize) -> usize {
 /// the lane was built and measured in (the 4K x 32 serving config, whose
 /// scratch this equals). `PADDOCK_Q38FN_WALK_ROWS` overrides (sweeps);
 /// multiples of 16 only (a walk boundary is a KV page boundary).
+///
+/// Qwen4 35B-A3B over NVFP4 experts on GB10 (`wide`) walks the tick's whole
+/// row budget (the service's `prefill_tick_rows`, 8192): a walk streams every
+/// touched expert's planes once however many rows ride it, and half the walks
+/// is half that traffic. Beside riders the span stays 4096 rows
+/// ([`chunk_rows`]). Measured on GB10 alone, so the load asks for the wide
+/// walk there only: other boards keep 4096 until measured, and so does a load
+/// over a GGUF's k-quant experts, which the wide walk read slower. A load whose
+/// KV pool needs the memory of the wider walk's planes has 4096 too.
 const WALK_ROWS_DEFAULT: usize = 4096;
-pub(crate) fn walk_rows() -> usize {
+const WALK_ROWS_WIDE: usize = 8192;
+pub(crate) fn walk_rows(wide: bool) -> usize {
     use std::sync::OnceLock;
-    static V: OnceLock<usize> = OnceLock::new();
-    *V.get_or_init(|| {
+    static V: OnceLock<Option<usize>> = OnceLock::new();
+    V.get_or_init(|| {
         paddock_models::dev_var!("PADDOCK_Q38FN_WALK_ROWS")
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|&n: &usize| (256..=65536).contains(&n) && n.is_multiple_of(16))
-            .unwrap_or(WALK_ROWS_DEFAULT)
+    })
+    .unwrap_or(if wide {
+        WALK_ROWS_WIDE
+    } else {
+        WALK_ROWS_DEFAULT
     })
 }
 
