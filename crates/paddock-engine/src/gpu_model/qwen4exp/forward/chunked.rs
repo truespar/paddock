@@ -802,11 +802,12 @@ impl Qwen4ExpGpu {
 
     /// Gather the next tick's PLE rows while this tick's walk runs - the
     /// host waits on it next (`ple_prefetch`). The guess is the next tick's
-    /// likeliest walk: the head's next span alone and to its walk boundary,
+    /// likeliest walk: the head's next span alone, of the `room` rows this
+    /// tick could take and no further than its walk boundary (`span_end`),
     /// from where this tick leaves it, or the first prompt this tick did not
     /// touch when every span here finishes. A wrong guess costs host time
     /// the wait holds anyway; the walk then gathers its own rows.
-    pub(super) fn prefetch_next_walk(&mut self, w: &MixedWalk) {
+    pub(super) fn prefetch_next_walk(&mut self, w: &MixedWalk, room: usize) {
         if paddock_models::dev_var_os!("PADDOCK_Q4X_NO_PLE_PREFETCH").is_some() {
             return;
         }
@@ -827,7 +828,10 @@ impl Qwen4ExpGpu {
         let Some(c) = self.chunked.iter().find(|c| c.slot == slot) else {
             return;
         };
-        let to = c.tokens.len().min(self.piece_bound(from));
+        let mut to = c.tokens.len().min(self.piece_bound(from));
+        if from + room < to {
+            to = (from + room) / BLOCK_TOKENS * BLOCK_TOKENS;
+        }
         if to > from
             && let Err(e) = self.ple_prefetch(&[(slot, 2 + from, to - from)])
         {

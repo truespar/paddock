@@ -356,7 +356,8 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         self.settle_flight();
         let mut w = self.mixed_walk(decodes, budget).map_err(q4x_gen_err)?;
         // the host waits on the walk below: gather the next one's PLE rows
-        self.prefetch_next_walk(&w);
+        let room = budget.min(self.prefill_tick_cap_impl(decodes.len()));
+        self.prefetch_next_walk(&w, room);
         let logits = if w.nd > 0 {
             self.exec
                 .to_host_len(&self.sc.d_out, w.nd * self.cfg.vocab)
@@ -400,7 +401,8 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         }
         let mut w = self.mixed_walk(decodes, budget).map_err(q4x_gen_err)?;
         // the host waits on the walk below: gather the next one's PLE rows
-        self.prefetch_next_walk(&w);
+        let room = budget.min(self.prefill_tick_cap_impl(decodes.len()));
+        self.prefetch_next_walk(&w, room);
         let at: Vec<usize> = (0..w.nd).collect();
         let (ids, host_rows) = self
             .sample_out_rows(&plans[..w.nd], &at)
@@ -445,6 +447,14 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         self.settle_flight();
         let Some(picks) = self.verify_round_plans(reqs, plans).map_err(q4x_gen_err)? else {
             return Ok((None, Vec::new()));
+        };
+        // the streams wait for this walk too, though none rides in it: it takes
+        // the rows a tick with riders does, which is what paces it. (The
+        // Flash-Next lane takes a whole walk here, as it did.)
+        let budget = if self.cfg.qwen4 {
+            budget.min(self.prefill_tick_cap_impl(reqs.len()))
+        } else {
+            budget
         };
         let (_, finished) = self.forward_mixed_sampled(&[], budget, &[], fin_plans)?;
         Ok((Some(picks), finished))

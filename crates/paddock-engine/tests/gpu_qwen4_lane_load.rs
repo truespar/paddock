@@ -123,6 +123,37 @@ fn a_lane_that_cannot_be_built_leaves_the_load_without_one() {
     );
 }
 
+/// The planes of a walk of 8192 rows only save time as well, and less than the
+/// lane: a KV pool that needs their memory gets it, and the load walks 4096 rows
+/// beside its lane. The budget goes down from what a load held, a GiB at a time:
+/// those planes are three over the narrower walk's.
+#[test]
+fn a_pool_that_needs_the_wide_walks_memory_gets_it() {
+    let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some((dir, exec)) = setup() else {
+        return;
+    };
+    let m = Qwen4ExpGpu::load_with_slots(&exec, &dir, 8192, 2).expect("load checkpoint");
+    if !lane_load(&m) {
+        return;
+    }
+    assert_eq!(m.walk_rows(), 8192, "a load with memory to spare");
+    let held = exec.process_mem_used().expect("the driver's reading");
+    drop(m);
+    for less in 0..5 {
+        exec.trim_mem_pool();
+        exec.set_vram_budget(held - (less << 30));
+        let mut m = Qwen4ExpGpu::load_with_slots(&exec, &dir, 8192, 2)
+            .unwrap_or_else(|e| panic!("{less} GiB less than a load held: {e}"));
+        assert!(m.supports_span_lane(), "the lane went before the wide walk");
+        if m.walk_rows() == 4096 {
+            reads(&mut m, 1000..);
+            return;
+        }
+    }
+    panic!("no budget took the wide walk's planes");
+}
+
 #[test]
 fn a_load_dropped_mid_span_waits_for_its_walk() {
     let _one = ONE.lock().unwrap_or_else(PoisonError::into_inner);

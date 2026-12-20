@@ -1086,7 +1086,7 @@ fn an_exact_resend_repeats_its_first_walk() {
     );
 }
 
-/// A prompt longer than one walk (`walk_rows`, 4096) takes its checkpoints
+/// A prompt longer than one walk (4096 rows here) takes its checkpoints
 /// inside its LAST walk, and an exact re-send of it repeats that walk alone:
 /// it resumes at the walk's start - a checkpoint filed at that boundary for
 /// the purpose - rather than going cold, and still lands on its first run's
@@ -1106,6 +1106,8 @@ fn a_long_resend_repeats_only_its_last_walk() {
     };
     common::qwen4exp_exact_kv();
     let mut m = Qwen4ExpGpu::load_with_slots(&exec, &dir, 16384, 2).expect("load qwen4exp");
+    // the walk this test splits at, whichever the checkpoint's own is
+    m.cap_walk_rows(4096).expect("cap");
     let n = 4096 + 700;
     let pa: Vec<u32> = PROMPT_B.iter().copied().cycle().take(n).collect();
     let l1 = m.prefill_slot(0, &pa).expect("cold");

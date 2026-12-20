@@ -631,7 +631,7 @@ impl Qwen4ExpGpu {
         fenced?;
         w.early = early;
         // nothing waits on the walk here: gather the next one's PLE rows
-        self.prefetch_next_walk(&w);
+        self.prefetch_next_walk(&w, budget.min(self.span_room()));
         let l = self.lane.as_ref().expect("a lane");
         l.done.record(&self.exec.stream).map_err(from_driver)?;
         Ok(w)
