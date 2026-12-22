@@ -153,11 +153,15 @@ struct Recorder {
     decodes: usize,
     inject_at: usize,
     inject: Option<(std::sync::mpsc::Sender<GenRequest>, GenRequest)>,
+    max_ctx: usize,
 }
 impl Generator for Recorder {
     fn reset(&mut self) {}
     fn vocab(&self) -> usize {
         2
+    }
+    fn max_context(&self) -> usize {
+        self.max_ctx
     }
     fn forward(&mut self, _: u32) -> Result<Vec<f32>, GenError> {
         Ok(vec![0., 1.])
@@ -233,6 +237,7 @@ fn a_live_request_takes_a_background_slot_and_the_batch_still_finishes() {
         decodes: 0,
         inject_at: 5,
         inject: Some((send.clone(), live)),
+        max_ctx: usize::MAX,
     };
     drop(send);
     run_batched(
@@ -311,4 +316,280 @@ fn a_never_started_slot_yields_as_a_fresh_admission() {
     slot.preempt_for_recompute();
     assert!(slot.recompute);
     assert_eq!(slot.prompt.len(), 41);
+}
+
+/// `batch` background requests of forty tokens over a context of 64, and a live
+/// one of three that comes in at the thirtieth decode step and takes a slot
+/// from one of them: what each was sent, the live one last.
+fn yield_to_a_live_request(slots: usize, batch: usize) -> Vec<(usize, bool)> {
+    let (send, requests) = std::sync::mpsc::channel();
+    let mut streams = Vec::new();
+    for _ in 0..batch {
+        let (req, rx) = request(vec![3; 8], 40, true);
+        send.send(req).unwrap();
+        streams.push(rx);
+    }
+    let (live, rx) = request(vec![7; 5], 3, false);
+    streams.push(rx);
+    let mut g = Recorder {
+        log: Vec::new(),
+        decodes: 0,
+        inject_at: 30,
+        inject: Some((send.clone(), live)),
+        max_ctx: 64,
+    };
+    drop(send);
+    run_batched(
+        &mut g,
+        &requests,
+        slots,
+        2,
+        &Arc::new(EngineMetrics::default()),
+        &ShutdownCtl::new(),
+        None,
+    );
+    streams.iter_mut().map(outcome).collect()
+}
+
+/// The live request ends with nothing else in a slot: the one that yielded goes
+/// on by itself.
+#[test]
+fn a_request_that_yielded_goes_on_without_a_new_arrival() {
+    assert_eq!(yield_to_a_live_request(1, 1), [(40, true), (3, true)]);
+}
+
+/// The same with the next batch line waiting: it is not dropped for want of a
+/// slot, but served when the first is through.
+#[test]
+fn a_request_that_yielded_does_not_cost_the_next_one() {
+    let all = [(40, true), (40, true), (3, true)];
+    assert_eq!(yield_to_a_live_request(1, 2), all);
+}
+
+/// The context holds the prompt and forty tokens: the recompute's longer prefill
+/// does not take the ones already sent off the limit again.
+#[test]
+fn a_request_that_yielded_gets_all_its_tokens() {
+    let all = [(40, true), (40, true), (3, true)];
+    assert_eq!(yield_to_a_live_request(2, 2), all);
+}
+
+/// Decodes token 1 forever through the pipe, on up to two slots; the held
+/// request comes in at its third tick.
+struct Piped {
+    ticks: usize,
+    held: Option<(std::sync::mpsc::Sender<GenRequest>, GenRequest)>,
+    /// the pipe's ticks when the last prompt was read
+    last_prefill: usize,
+}
+impl Generator for Piped {
+    fn reset(&mut self) {}
+    fn vocab(&self) -> usize {
+        2
+    }
+    fn forward(&mut self, _: u32) -> Result<Vec<f32>, GenError> {
+        Ok(vec![0., 1.])
+    }
+    fn forward_prefill_batch(
+        &mut self,
+        items: &[(usize, Vec<u32>)],
+    ) -> Result<Vec<Vec<f32>>, GenError> {
+        self.last_prefill = self.ticks;
+        Ok(items.iter().map(|_| vec![0., 1.]).collect())
+    }
+    fn supports_device_sampling(&self) -> bool {
+        true
+    }
+    fn forward_batch_sampled(
+        &mut self,
+        tokens: &[u32],
+        _: &[u32],
+        _: &[RowSample],
+    ) -> Result<crate::generator::SampledStep, GenError> {
+        Ok(crate::generator::SampledStep {
+            ids: vec![1; tokens.len()],
+            host_rows: vec![],
+        })
+    }
+    fn supports_decode_pipe(&self) -> bool {
+        true
+    }
+    fn decode_pipe_begin(&mut self, _: &[u32], _: &[u32], _: &[RowSample]) -> Result<(), GenError> {
+        Ok(())
+    }
+    fn decode_pipe_next(&mut self, plans: &[RowSample]) -> Result<Vec<u32>, GenError> {
+        self.ticks += 1;
+        if self.ticks == 3 {
+            let (tx, req) = self.held.take().expect("sent once");
+            tx.send(req).unwrap();
+        }
+        Ok(vec![1; plans.len()])
+    }
+    fn decode_pipe_drain(&mut self) -> Result<Vec<u32>, GenError> {
+        Ok(vec![1; 2])
+    }
+}
+
+/// One slot, and a reply running in the pipe: a request that comes in waits for
+/// the slot.
+#[test]
+fn the_pipe_takes_no_request_without_a_free_slot() {
+    let (send, requests) = std::sync::mpsc::channel();
+    let (first, mut rx_first) = request(vec![1; 4], 40, false);
+    let (next, mut rx_next) = request(vec![1; 4], 3, false);
+    send.send(first).unwrap();
+    let mut g = Piped {
+        ticks: 0,
+        held: Some((send.clone(), next)),
+        last_prefill: 0,
+    };
+    drop(send);
+    run_batched(
+        &mut g,
+        &requests,
+        1,
+        2,
+        &Arc::new(EngineMetrics::default()),
+        &ShutdownCtl::new(),
+        None,
+    );
+    assert!(g.held.is_none(), "the pipe never ran");
+    assert_eq!(outcome(&mut rx_first), (40, true));
+    assert_eq!(outcome(&mut rx_next), (3, true));
+}
+
+/// Two batch lines, and a live request that takes a slot from one of them and
+/// ends in the pipe: that line goes on there and then, not when the other one is
+/// through.
+#[test]
+fn the_pipe_gives_a_slot_that_frees_to_the_request_that_waits() {
+    let (send, requests) = std::sync::mpsc::channel();
+    let (one, mut rx_one) = request(vec![1; 4], 400, true);
+    let (two, mut rx_two) = request(vec![1; 4], 400, true);
+    let (live, mut rx_live) = request(vec![1; 4], 30, false);
+    send.send(one).unwrap();
+    send.send(two).unwrap();
+    let mut g = Piped {
+        ticks: 0,
+        held: Some((send.clone(), live)),
+        last_prefill: 0,
+    };
+    drop(send);
+    run_batched(
+        &mut g,
+        &requests,
+        2,
+        2,
+        &Arc::new(EngineMetrics::default()),
+        &ShutdownCtl::new(),
+        None,
+    );
+    assert_eq!(outcome(&mut rx_live), (30, true));
+    assert_eq!(outcome(&mut rx_one), (400, true));
+    assert_eq!(outcome(&mut rx_two), (400, true));
+    assert!(g.last_prefill < 100, "it waited {} ticks", g.last_prefill);
+}
+
+/// Decodes token 1 forever over a pool of forty pages, and is dry when the
+/// slots' rows need more.
+struct SmallPool {
+    rows: Vec<usize>,
+    dry: usize,
+}
+impl SmallPool {
+    const PAGES: usize = 40;
+    fn pages(rows: &[usize]) -> usize {
+        rows.iter()
+            .map(|n| n.div_ceil(crate::kv_pool::BLOCK_TOKENS))
+            .sum()
+    }
+}
+impl Generator for SmallPool {
+    fn reset(&mut self) {}
+    fn vocab(&self) -> usize {
+        2
+    }
+    fn forward(&mut self, _: u32) -> Result<Vec<f32>, GenError> {
+        Ok(vec![0., 1.])
+    }
+    fn forward_prefill_batch(
+        &mut self,
+        items: &[(usize, Vec<u32>)],
+    ) -> Result<Vec<Vec<f32>>, GenError> {
+        for (k, prompt) in items {
+            self.rows[*k] = prompt.len();
+        }
+        assert!(Self::pages(&self.rows) <= Self::PAGES);
+        Ok(items.iter().map(|_| vec![0., 1.]).collect())
+    }
+    fn forward_batch(&mut self, tokens: &[u32], positions: &[u32]) -> Result<Vec<f32>, GenError> {
+        let mut rows = self.rows.clone();
+        for (n, &pos) in rows.iter_mut().zip(positions).filter(|(n, _)| **n > 0) {
+            *n = pos as usize + 1;
+        }
+        if Self::pages(&rows) > Self::PAGES {
+            self.dry += 1;
+            assert!(self.dry < 100, "it asks the full pool again and again");
+            return Err(GenError::PoolExhausted);
+        }
+        self.rows = rows;
+        Ok(tokens.iter().flat_map(|_| [0., 1.]).collect())
+    }
+    fn pool_free_blocks(&self) -> Option<usize> {
+        Some(Self::PAGES - Self::pages(&self.rows))
+    }
+    fn release_inactive_slots(&mut self, occupied: &[bool]) {
+        for (n, _) in self.rows.iter_mut().zip(occupied).filter(|(_, o)| !**o) {
+            *n = 0;
+        }
+    }
+}
+
+/// Requests of so many prompt rows for so many tokens, on two slots over the
+/// small pool: what each was sent, and whether it ended.
+fn over_a_small_pool(asked: &[(usize, usize)]) -> Vec<(usize, bool)> {
+    let (send, requests) = std::sync::mpsc::channel();
+    let mut streams = Vec::new();
+    for &(rows, tokens) in asked {
+        let (req, rx) = request(vec![1; rows], tokens, false);
+        send.send(req).unwrap();
+        streams.push(rx);
+    }
+    drop(send);
+    run_batched(
+        &mut SmallPool {
+            rows: vec![0; 2],
+            dry: 0,
+        },
+        &requests,
+        2,
+        2,
+        &Arc::new(EngineMetrics::default()),
+        &ShutdownCtl::new(),
+        None,
+    );
+    streams.iter_mut().map(outcome).collect()
+}
+
+/// The long one gives way in the ninth step. Its 38 pages and the headroom are
+/// more than the pool has: it goes back in once the slots are empty.
+#[test]
+fn a_request_that_nearly_fills_the_pool_goes_back_in() {
+    let both = over_a_small_pool(&[(16, 40), (600, 40)]);
+    assert_eq!(both, [(40, true), (40, true)]);
+}
+
+/// Alone, and the pool is full of it: the reply ends there.
+#[test]
+fn a_request_that_fills_the_pool_ends_there() {
+    assert_eq!(over_a_small_pool(&[(620, 40)]), [(21, true)]);
+}
+
+/// The first one's next row needs a page in the very turn in which its neighbour
+/// is through with one token, and in the next turn again. Both times it is the
+/// only one left, over a pool that the neighbour's 33 pages have yet to return to.
+#[test]
+fn a_neighbour_that_ends_beside_a_dry_tick_does_not_end_the_reply() {
+    let all = over_a_small_pool(&[(112, 40), (528, 1), (528, 1)]);
+    assert_eq!(all, [(40, true), (1, true), (1, true)]);
 }
