@@ -187,6 +187,13 @@ impl DiffusionLane {
                     "the diffusion lane transposes the raw Q8_0 rows".into(),
                 ));
             }
+            // only Muse Glimmer's ModelOpt release ships one - not this arch
+            EmbdTable::Nvf4(_) => {
+                return Err(LoadError::Tensor(
+                    "token_embd.weight".into(),
+                    "the diffusion lane does not transpose an NVFP4 embedding".into(),
+                ));
+            }
         }
         let embd_t = QuantTensor {
             bytes,
@@ -380,7 +387,7 @@ impl GpuGemma4 {
             up(&bounds, &mut sc.pf_attn_pos)?;
             up(&slots, &mut sc.pf_slots)?;
             // x = embed(ids) * sqrt(embd)
-            EmbdTable::of(&self.token_embd, &self.head).gather(
+            EmbdTable::of(&self.token_embd, &self.embd_nvf4, &self.head).gather(
                 &exec,
                 &sc.pf_toks,
                 &mut sc.pf_x,
@@ -817,7 +824,7 @@ impl GpuGemma4 {
             up(&positions, &mut sc.pf_pos)?;
             up(&bounds, &mut sc.pf_attn_pos)?;
             up(&slot_rows, &mut sc.pf_slots)?;
-            EmbdTable::of(&self.token_embd, &self.head).gather(
+            EmbdTable::of(&self.token_embd, &self.embd_nvf4, &self.head).gather(
                 &exec,
                 &sc.pf_toks,
                 &mut sc.pf_x,

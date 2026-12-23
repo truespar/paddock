@@ -3806,6 +3806,130 @@ kv_default = "fp8_e4m3"
     sha256 = "187aca6e2e8d01daa77e6faf64189ba015a5616f1627fdf2f4f2392d592bf5da"
     size = 22732
 
+# Bonsai 2.5 27B: Prism ML's own repo again (prism-ml/Ternary-Bonsai-2.5-27B-GGUF,
+# revision 28a7093cc25bc151cc2b284c5570f12ce343fdcf), the same Qwen3.8-27B
+# body, the same PTQ1_0 packing and the same block-1024 Walsh-Hadamard basis
+# (`prism.hadamard.*` identical in shape to Bonsai 2's), re-trained by Prism
+# for agentic work. It rides the qwen35 lane exactly as Bonsai 2 does: the
+# residency audit is the same plane for plane (backbone 5.43 GB / 1200 allocs,
+# head + norms 0.28, 5.98 GB live). sha256 = the upstream LFS oid, re-verified
+# on download and at upload (2026-12-15).
+#
+# Parity (same weights) against Prism's newest fork release, prism-b12368
+# (vulkan-arm64 prebuilt; stock llama.cpp cannot read PTQ1_0): step-0 18/18 at
+# f16 KV (delta-margin median 0.0157 nats) and at fp8 KV (0.0195); greedy
+# generations 4/5 byte-identical at f16, the fifth parting at a late near-tie
+# with the same answer.
+#
+# Speed on GB10 is Bonsai 2's within noise (one binary, 32K x 4): c1 decode
+# ~30 tok/s, c4 ~90 aggregate, TTFT 0.40 / 1.33 / 12.1 s at 100 / 600 /
+# 6400 words; a picture page at c1 3.3 s.
+#
+# The card's sampling (thinking temperature 1.0 / top_p 0.95 / top_k 20 /
+# min_p 0, instruct 0.7 / 0.80 / 20) is the qwen35 row; the header's min_p 0.05
+# is llama.cpp's default, which the card says to override, so it is not read.
+#
+# Not here yet: the `-mtp` variant (blk.64 nextn head, Q4_0, outside the
+# rotated basis) - the qwen35 spec walks refuse a rotated basis today - and
+# the macOS MLX package, which is unmeasured on Metal.
+#
+# Vision: the mmproj is byte-identical to Bonsai 2's (same sha256), the Qwen
+# 3.8 27B tower with no rotation. BF16 only. Apache-2.0; Prism ML's NOTICE
+# rides with the weights.
+[[model]]
+id = "bonsai-2.5-27b"
+vendor = "Prism ML"
+display = "Bonsai 2.5 27B"
+family = "bonsai"
+capability = ["chat", "vision", "tools", "reasoning"]
+license = "apache-2.0"
+revision = "2026-12-15"
+# the CUDA engine pools this line's KV at fp8-e4m3 when nothing overrides it
+# (gpu_model/qwen35/load.rs, the rotated-basis election) - keep in step with
+# the engine
+kv_default = "fp8_e4m3"
+
+  [model.specs]
+  params = "27B"
+  context = "256K"
+  homepage = "https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF"
+  published_at = "2026-11-24"
+  published_source = "https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF"
+  about = "A 27B reasoning model for agents in ternary weights, created using Bonsai by Prism ML. The 6.0 GB PTQ1 GGUF runs on NVIDIA with an optional 0.9 GB vision companion."
+  strengths = [
+    "Compact ternary weights: a 6.0 GB GGUF",
+    "Built for agents: Prism ML reports tool calling within a point of the full-precision model",
+    "256K context on the Qwen 3.8 hybrid backbone",
+  ]
+  tradeoffs = [
+    "Ternary weights: close to the original, not identical",
+    "Image input requires a separate 0.9 GB download",
+    "No speculative decoding yet: its MTP head is not served",
+    "Long prompts prefill slower than decode-class models of its size",
+  ]
+
+  [[model.artifact]]
+  id = "ptq1"
+  kind = "weights"
+  format = "gguf"
+  label = "Ternary"
+  quant = "PTQ1_0"
+  default = true
+
+  [model.artifact.runtime]
+  backends = ["cuda"]
+
+  [model.artifact.shape]
+  weight_bytes = 5982828640
+  kind = "generative"
+  vocab = 248320
+  max_ctx = 262144
+  source = "measured"
+  kv_layers = [
+    { k_dim = 1024, v_dim = 1024, count = 16 },
+  ]
+
+    [model.artifact.shape.recurrent]
+    layers = 48
+    state_elems = 786432
+    conv_elems = 30720
+    conv_dim = 10240
+    elem_bytes = 4
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Ternary-Bonsai-2.5-27B-GGUF/Ternary-Bonsai-2.5-27B-PTQ1_0.gguf"
+    dest = "Ternary-Bonsai-2.5-27B-GGUF/Ternary-Bonsai-2.5-27B-PTQ1_0.gguf"
+    sha256 = "929560ec9d37cf3cadd4b00cc87b51c570082a628dd830b4692dc0b2ed18dbbe"
+    size = 5993834848
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Ternary-Bonsai-2.5-27B-GGUF/LICENSE"
+    dest = "Ternary-Bonsai-2.5-27B-GGUF/LICENSE"
+    sha256 = "69849221bfb90053de2134ef5e6d540287b4b98062326492f1f96f5da685524b"
+    size = 10174
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Ternary-Bonsai-2.5-27B-GGUF/NOTICE.txt"
+    dest = "Ternary-Bonsai-2.5-27B-GGUF/NOTICE.txt"
+    sha256 = "b0b9b627d531fbd3d9d39946ffa61dd386d94878dac8f809daacb8c1d6227196"
+    size = 665
+
+  [[model.artifact]]
+  id = "vision"
+  kind = "vision"
+  format = "gguf"
+  label = "Vision (image input)"
+  default = true
+
+  [model.artifact.runtime]
+  backends = ["cuda"]
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Ternary-Bonsai-2.5-27B-GGUF/Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf"
+    dest = "Ternary-Bonsai-2.5-27B-GGUF/Ternary-Bonsai-2.5-27B-mmproj-BF16.gguf"
+    sha256 = "e287342d92332fa3577ed1d42e921dac9370c08da58ba9337fa450f6cc76cfd7"
+    size = 931145856
+
 # MiniCPM5-2B: OpenBMB's own GGUF conversion (official repo, Apache-2.0), a
 # plain `llama`-arch dense stack that the engine serves through the granite
 # graph with its scalars at identity. Both files are the upstream bytes -
@@ -7887,6 +8011,306 @@ kv_default = "fp8_e4m3"
     dest = "Muse-Glimmer-30B-MLX-4bit/tokenizer.json"
     sha256 = "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d"
     size = 28129897
+
+# Meta's Muse Glimmer 1.5 30B, the official ModelOpt NVFP4 build (Meta's QAD
+# checkpoint, the Blackwell default): the MLP gate / up / down NVFP4 W4A4 on
+# the checkpoint's static input scales, the attention projections, embeddings
+# and head NVFP4 W4A16, norms BF16 - 17.4 GB in 5 shards. Same text body as
+# 1.0 (52 layers, three 2048-window layers to every global one, GQA 32 / 2);
+# 1.5 adds 1M-token training, a graded reasoning effort, deferred tool
+# rendering and video: frame PAIRS through the tower's temporal patch, 2 x 2
+# pooled. CUDA serves the checkpoint's own bytes through a zero-copy GGUF view
+# on the gemma4 family's muse lane. Same-token parity, 12 prompts: Paddock,
+# llama.cpp b13494 (unsloth's NVFP4 GGUF of these bytes) and vLLM (the
+# ModelOpt artifact) sit in one envelope - top-1 |dlogprob| median ~0.001,
+# top-2 0.13-0.22 between every pair, the W4A4 class's own spread. Mirrored
+# under models/Muse-Glimmer-1.5-30B-NVFP4/ - the shards and their index,
+# configs, tokenizer, chat template, quantization spec, LICENSE, usage policy
+# and card, every byte matching revision 10be8b0a's LFS ids and git blobs
+# (.gitattributes left out).
+[[model]]
+id = "muse-glimmer-1.5-30b"
+# KV8 by default, the muse lane's class
+kv_default = "fp8_e4m3"
+vendor = "Meta"
+display = "Muse Glimmer 1.5 30B"
+family = "muse-glimmer"
+capability = ["chat", "vision", "video", "tools", "reasoning", "speculative"]
+license = "apache-2.0"
+revision = "2026-12-21"
+
+  [model.specs]
+  params = "30B dense"
+  context = "1M native; 256K default on CUDA"
+  published_at = "2026-12-18"
+  published_source = "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4/commit/10be8b0abc62ea899ac715f7d9ad29517b203604"
+  homepage = "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B"
+  about = "Meta's Apache-2.0 reasoning model, version 1.5 - watches video and reads pictures, calls tools, thinks as long as you ask it to, and ships its own draft model for extra speed."
+  strengths = [
+    "Watches video - MP4 or QuickTime clips, up to five minutes in full (600 frames at 2 a second), with the times things happen",
+    "Reads pictures at up to 4096 tokens each: screenshots, charts, documents",
+    "Tool calls (several at once) and a thinking effort from low to xhigh",
+    "Its own DFlash2 draft model speculates for it - code chats decode about three times faster",
+  ]
+  tradeoffs = [
+    "Needs a Blackwell card (NVFP4) and about 23 GB with the vision tower and draft model",
+    "Always reasons first - even low effort writes a short thought",
+    "A long video takes minutes to read the first time (five minutes of video ~2 minutes on a DGX Spark); questions about it after that answer in under a second",
+  ]
+
+  [[model.artifact]]
+  id = "nvfp4"
+  kind = "weights"
+  format = "safetensors"
+  label = "NVFP4 (Blackwell)"
+  quant = "NVFP4"
+  default = true
+  # sm_120a or better: the W4A4 block-scaled fp4 GEMMs and the e2m1 GEMVs
+  # compile under PD_BS_OK.
+  min_cc = [12, 0]
+  # The engine's own report serving these files at 262144 x 4 on GB10
+  # (2026-12-22), drafter and tower attached, before any request:
+  # 42,072,907,856 bytes, less the weights (21,384,120,576 - the text below,
+  # the tower's planes and the drafter's) and the KV store (14,450,655,232 -
+  # the pool with its prefix retention and the sliding rings) = the 8192-row
+  # prompt scratch (with the bf16 residual's two planes since 2026-12-22),
+  # the batch planes, the drafter's round state and the prefix checkpoints
+  # (each carries the drafter's window beside the SWA one since 2026-12-21).
+  workspace = 6238132048
+
+  [model.artifact.source]
+  repo = "meta-models/Muse-Glimmer-1.5-30B-NVFP4"
+  base_model = "meta-models/Muse-Glimmer-1.5-30B"
+  revision = "10be8b0abc62ea899ac715f7d9ad29517b203604"
+  license = "apache-2.0"
+  license_url = "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4/blob/10be8b0abc62ea899ac715f7d9ad29517b203604/LICENSE"
+
+  [model.artifact.runtime]
+  backends = ["cuda"]
+  checkpoint_dir = true
+  companions = ["vision", "drafter"]
+  # 256K for four sessions: 76 GiB of the box free once warm, and three cold
+  # videos at once (a 330 s clip at its 600-frame cap, 78K tokens, beside two
+  # 13.7K-token ones) never took it below 75.8 GiB
+  default_max_ctx = 262144
+  default_max_batch = 4
+
+  # weight_bytes is the device-resident text count: the engine's weights
+  # figure less the tower's 3662 MiB and the drafter's 1,870,223,840 bytes.
+  # KV: 13 global layers in the paged pool; the 39 windowed layers keep
+  # per-slot rings of the 2048 window plus the prompt span (0.46 GiB at four
+  # slots measured = 6144 rows).
+  [model.artifact.shape]
+  weight_bytes = 15674011424
+  kind = "generative"
+  vocab = 202048
+  max_ctx = 1048576
+  nextn_bytes = 0
+  source = "measured"
+  kv_layers = [
+    { k_dim = 256, v_dim = 256, window = 6144, count = 39 },
+    { k_dim = 256, v_dim = 256, count = 13 },
+  ]
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Muse-Glimmer-1.5-30B-NVFP4/model-00001-of-00005.safetensors"
+    dest = "Muse-Glimmer-1.5-30B-NVFP4/model-00001-of-00005.safetensors"
+    sha256 = "577b775ce43d7b3d25bc5e4ee0e7d816ec7ad5c0c9228e1381c6c8bb4c426ebc"
+    size = 4453729620
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Muse-Glimmer-1.5-30B-NVFP4/model-00002-of-00005.safetensors"
+    dest = "Muse-Glimmer-1.5-30B-NVFP4/model-00002-of-00005.safetensors"
+    sha256 = "902df414111bb503977d1f9b37543d4bd4e97790344dfe4729e61f0952cb383d"
+    size = 4486716256
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Muse-Glimmer-1.5-30B-NVFP4/model-00003-of-00005.safetensors"
+    dest = "Muse-Glimmer-1.5-30B-NVFP4/model-00003-of-00005.safetensors"
+    sha256 = "e7f1b594a42bf44e5777fd34736b5825ce87b7625dbc70d1577d95623d8dfddd"
+    size = 4486716240
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Muse-Glimmer-1.5-30B-NVFP4/model-00004-of-00005.safetensors"
+    dest = "Muse-Glimmer-1.5-30B-NVFP4/model-00004-of-00005.safetensors"
+    sha256 = "8d18a0b35eaf0d2d4a0cb6d1bc4a5b5642e4659ae7e1e5b275006110d1aa8b4b"
+    size = 2243357852
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Muse-Glimmer-1.5-30B-NVFP4/model-00005-of-00005.safetensors"
+    dest = "Muse-Glimmer-1.5-30B-NVFP4/model-00005-of-00005.safetensors"
+    sha256 = "331a47e37b049a1bc10e1c37bcc30ae8558046618ec048a491d5fac7f3fad32b"
+    size = 1730909928
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Muse-Glimmer-1.5-30B-NVFP4/LICENSE"
+    dest = "Muse-Glimmer-1.5-30B-NVFP4/LICENSE"
+    sha256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    size = 11358
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Muse-Glimmer-1.5-30B-NVFP4/README.md"
+    dest = "Muse-Glimmer-1.5-30B-NVFP4/README.md"
+    sha256 = "341fc6ee5b4c0e707aac3893b02a668926624e358d8ae3fb81488993ab64b6bf"
+    size = 17607
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Muse-Glimmer-1.5-30B-NVFP4/USAGE_POLICY.md"
+    dest = "Muse-Glimmer-1.5-30B-NVFP4/USAGE_POLICY.md"
+    sha256 = "d04f6dc1bba1bdef906c089b0e1b773dbdcc2189165f8ee776ba8f54081056af"
+    size = 5238
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Muse-Glimmer-1.5-30B-NVFP4/chat_template.jinja"
+    dest = "Muse-Glimmer-1.5-30B-NVFP4/chat_template.jinja"
+    sha256 = "ea996e9c9830d740c1527fbd51a3dd88ef2633bbfce9a6e969b2d617af5f5be3"
+    size = 17034
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Muse-Glimmer-1.5-30B-NVFP4/config.json"
+    dest = "Muse-Glimmer-1.5-30B-NVFP4/config.json"
+    sha256 = "9d3946613433099a0ef754071e75d04ffec69cc844d839bd2c91602bc9fa869e"
+    size = 93229
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Muse-Glimmer-1.5-30B-NVFP4/generation_config.json"
+    dest = "Muse-Glimmer-1.5-30B-NVFP4/generation_config.json"
+    sha256 = "2d4f50d0d337945659503d0f6398e624cb38b7d43f9efb61272dac9851c6cff9"
+    size = 178
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Muse-Glimmer-1.5-30B-NVFP4/hf_quant_config.json"
+    dest = "Muse-Glimmer-1.5-30B-NVFP4/hf_quant_config.json"
+    sha256 = "40ee23b2b9371dd31100261f0e070316a8b95f3e7675224fc7716bebe1fc87d8"
+    size = 88082
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Muse-Glimmer-1.5-30B-NVFP4/model.safetensors.index.json"
+    dest = "Muse-Glimmer-1.5-30B-NVFP4/model.safetensors.index.json"
+    sha256 = "a2fa2095e1b2ee844f0f03075c9672191a03893433689fe7b1b77197707e309a"
+    size = 269062
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Muse-Glimmer-1.5-30B-NVFP4/processor_config.json"
+    dest = "Muse-Glimmer-1.5-30B-NVFP4/processor_config.json"
+    sha256 = "784f0c92dc2a04ba1656d5b7f76be180d3d53a28eb20be83d1b11f8bee6849f8"
+    size = 1119
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Muse-Glimmer-1.5-30B-NVFP4/qat_quantization_spec.json"
+    dest = "Muse-Glimmer-1.5-30B-NVFP4/qat_quantization_spec.json"
+    sha256 = "aac15dad631f6ffce224498f9621789baa22209c10be31049cac835bb39d32bf"
+    size = 4126
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Muse-Glimmer-1.5-30B-NVFP4/tokenizer.json"
+    dest = "Muse-Glimmer-1.5-30B-NVFP4/tokenizer.json"
+    sha256 = "c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d"
+    size = 28129897
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Muse-Glimmer-1.5-30B-NVFP4/tokenizer_config.json"
+    dest = "Muse-Glimmer-1.5-30B-NVFP4/tokenizer_config.json"
+    sha256 = "69a5398d64dd4b539c8dda2cd66a36397950241d6846acd3e24c75ef3586137f"
+    size = 79967
+  # The tower: unsloth's BF16 mmproj, llama.cpp's own conversion of Meta's
+  # BF16 tower (projector muse-glimmer-1.5) - byte-identical to Meta's shard
+  # modulo the converter's documented transforms (q / k rope un-permute, the
+  # patch embedding split into its two temporal slabs, MM MLP renames). Held
+  # at f16 with f32 accumulation. Gated against transformers' tower in
+  # float64: pictures 8-38x and video pairs 17-21x closer to it than the
+  # reference's own bfloat16. The same bytes at revisions 1491ead8 and
+  # 3fd47b68.
+  [[model.artifact]]
+  id = "vision"
+  runtime = { backends = ["cuda"] }
+  kind = "vision"
+  format = "gguf"
+  label = "Vision (pictures and video)"
+  default = true
+  # the engine's reserve for a tower pass and the picture store (0.91 + 0.41
+  # GiB); a 13.7K-token video took 0.35 GB of it, three at once 0.44 GB
+  workspace = 1417339208
+
+  [model.artifact.source]
+  repo = "unsloth/Muse-Glimmer-1.5-30B-GGUF"
+  base_model = "meta-models/Muse-Glimmer-1.5-30B"
+  revision = "1491ead86f7115fd71108463163dbe4382e749d1"
+  license = "apache-2.0"
+  license_url = "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4/blob/10be8b0abc62ea899ac715f7d9ad29517b203604/LICENSE"
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Muse-Glimmer-1.5-30B-GGUF/mmproj-Muse-Glimmer-1.5-30B-BF16.gguf"
+    dest = "Muse-Glimmer-1.5-30B-GGUF/mmproj-Muse-Glimmer-1.5-30B-BF16.gguf"
+    sha256 = "96ae317bb6741636efe642451abe709c223b6d435977b0ba3134e0483ad2f057"
+    size = 3852786720
+  # Meta's DFlash2 assistant for this checkpoint (NVFP4 W4A16; its convs,
+  # candidate selector, embeddings and head unquantized): 16-token blocks, a
+  # 2-tap grouped convolution and a rank-256 top-16 candidate selector over
+  # five of the target's layers. Speculation is lossless - the verify judges
+  # every token - so it is an artifact of this model, not a second one. On
+  # GB10, greedy, 8 drafts a round: code 13.1 -> 36.8-40.3 tok/s (3.38
+  # accepted a round), a story 13.1 -> 18.6-20.3. Mirrored under
+  # models/Muse-Glimmer-1.5-30B-NVFP4-assistant/, every byte matching revision
+  # 29586efd's LFS ids and git blobs.
+  [[model.artifact]]
+  id = "drafter"
+  kind = "drafter"
+  format = "safetensors"
+  label = "Speed boost (DFlash2)"
+  default = true
+  min_cc = [12, 0]
+  runtime = { backends = ["cuda"] }
+
+  [model.artifact.source]
+  repo = "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant"
+  base_model = "meta-models/Muse-Glimmer-1.5-30B"
+  revision = "29586efd3008f8df8f0c6fd573ec283e3cd85e43"
+  license = "apache-2.0"
+  license_url = "https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant/blob/29586efd3008f8df8f0c6fd573ec283e3cd85e43/LICENSE"
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Muse-Glimmer-1.5-30B-NVFP4-assistant/model.safetensors"
+    dest = "Muse-Glimmer-1.5-30B-NVFP4-assistant/model.safetensors"
+    sha256 = "afc273ea55477d3a64e32082ad3b06f4b55004146d4f7e96e4f990eef0a07cfe"
+    size = 1870223840
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Muse-Glimmer-1.5-30B-NVFP4-assistant/LICENSE"
+    dest = "Muse-Glimmer-1.5-30B-NVFP4-assistant/LICENSE"
+    sha256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    size = 11358
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Muse-Glimmer-1.5-30B-NVFP4-assistant/README.md"
+    dest = "Muse-Glimmer-1.5-30B-NVFP4-assistant/README.md"
+    sha256 = "98fd0b062bd5634243d4f2cdd85ef9665f120e8cccc30e0795f36114a1fedddd"
+    size = 17584
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Muse-Glimmer-1.5-30B-NVFP4-assistant/USAGE_POLICY.md"
+    dest = "Muse-Glimmer-1.5-30B-NVFP4-assistant/USAGE_POLICY.md"
+    sha256 = "d04f6dc1bba1bdef906c089b0e1b773dbdcc2189165f8ee776ba8f54081056af"
+    size = 5238
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Muse-Glimmer-1.5-30B-NVFP4-assistant/config.json"
+    dest = "Muse-Glimmer-1.5-30B-NVFP4-assistant/config.json"
+    sha256 = "f9fc7c8777e92da5c9802b34b0940f57500080cb78f413ac59a867b2c6e45b53"
+    size = 1473
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Muse-Glimmer-1.5-30B-NVFP4-assistant/hf_quant_config.json"
+    dest = "Muse-Glimmer-1.5-30B-NVFP4-assistant/hf_quant_config.json"
+    sha256 = "fcb7a7553b54ad019a26b22b97ec0adac44c7144d0504f1f1ff124e17acfb397"
+    size = 333
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/Muse-Glimmer-1.5-30B-NVFP4-assistant/model.safetensors.index.json"
+    dest = "Muse-Glimmer-1.5-30B-NVFP4-assistant/model.safetensors.index.json"
+    sha256 = "0d7703c703be551e4c570f26189fc97e44ab3d14f13a5d4ec10f80feb0c37bc2"
+    size = 9831
+
 
 # ── NVIDIA's hybrid mamba/attention MoE  ──────────────────────────
 #
@@ -14389,3 +14813,109 @@ revision = "2026-11-25"
     dest = "Inkling-2-Mini/tokenizer_config.json"
     sha256 = "bf09342d285139fd37ce10c70878af1d52cb390e9901e10248654293a80ee636"
     size = 13235
+
+  # unsloth's GGUF of the same release (unsloth/Inkling-2-Mini-GGUF,
+  # UD-Q4_K_XL in the layout mainline llama.cpp reads - the repo's
+  # Mainline_Support/ copy, renamed .gguf as its README says; the root copy
+  # is the same tensors under Unsloth's own names). The release's NVFP4
+  # experts byte for byte in ggml's 64-value blocks; the dense planes, the
+  # embeddings and head, and the release's MXFP8 expert layers (20-23)
+  # re-quantized to Q8_0 by the export. Served from its own bytes: the NVFP4
+  # experts repacked to the release's layout on the same W4A4 kernels, the
+  # Q8_0 planes on the 8-bit dense and expert classes, the planes the export
+  # widened to F32 narrowed back to the release's bf16 exactly - all 1030
+  # planes it carries from the release land on the device as the release's
+  # lane lands them, picture tower included. Teacher-forced against vLLM on
+  # the release: 96.0% top-1 (the release's lane 95.9%, same corpus); same
+  # weights against llama.cpp b13099: step-0 18/18 at a 0.64-nat median
+  # margin (its activations are int8 against these NVFP4 experts, the
+  # export's declared class here is W4A4). Mirrored under
+  # models/unsloth/<rev>/Inkling-2-Mini-GGUF/ with the release's Apache-2.0
+  # text beside it (the repo ships none). No draft on this lane yet.
+  [[model.artifact]]
+  id = "ud-q4"
+  kind = "weights"
+  format = "gguf"
+  label = "GGUF (UD-Q4_K_XL)"
+  quant = "UD-Q4_K_XL"
+  default = false
+  min_cc = [12, 0]
+  # 262144 x 4 with the tower, the engine's own report serving this file
+  # (GB10, 2026-12-15): scratch 6,313,628,440 bytes, less the tower's planes
+  # and pass workspace (1,914,435,584 - the vision companion's) = the 4096-row
+  # prompt scratch, the Q8_0 expert and part planes, each slot's conv states
+  # and the prefix cache's checkpoint pool.
+  workspace = 4399192856
+
+  [model.artifact.runtime]
+  backends = ["cuda"]
+  capability = ["chat", "vision", "tools", "reasoning"]
+  default_max_ctx = 262144
+  default_max_batch = 4
+
+  [model.artifact.source]
+  repo = "unsloth/Inkling-2-Mini-GGUF"
+  revision = "8078d149286eec7193795413b9e0643da6d11fa1"
+  base_model = "thinkingmachines/Inkling-2-Mini"
+  license = "apache-2.0"
+  license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+
+  # weight_bytes: the engine's own count serving this file (device-resident).
+  # KV: the 8 full-attention visits in the paged pool; the 40 sliding visits
+  # keep per-slot rings of next_pow2(1024 + the 4096-row chunk) = 8192 rows.
+  [model.artifact.shape]
+  weight_bytes = 17551653552
+  kind = "generative"
+  vocab = 201024
+  max_ctx = 1048576
+  nextn_bytes = 0
+  source = "measured"
+  kv_layers = [
+    { k_dim = 1024, v_dim = 1024, count = 8 },
+    { k_dim = 1024, v_dim = 1024, window = 8192, count = 40 },
+  ]
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/unsloth/8078d149286eec7193795413b9e0643da6d11fa1/Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf"
+    dest = "Inkling-2-Mini-GGUF/Inkling-2-Mini-UD-Q4_K_XL.gguf"
+    sha256 = "e64276656f072e9b2197a61723667cbdb71da66a716ffd966e572c21088f3cd3"
+    size = 17629760736
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/unsloth/8078d149286eec7193795413b9e0643da6d11fa1/Inkling-2-Mini-GGUF/LICENSE"
+    dest = "Inkling-2-Mini-GGUF/LICENSE"
+    sha256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+    size = 11358
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/unsloth/8078d149286eec7193795413b9e0643da6d11fa1/Inkling-2-Mini-GGUF/README.md"
+    dest = "Inkling-2-Mini-GGUF/README.md"
+    sha256 = "f3ef315925ac98f55e512193b08929c77c890b6be2cc1e222063b745cff973ce"
+    size = 56469
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/unsloth/8078d149286eec7193795413b9e0643da6d11fa1/Inkling-2-Mini-GGUF/README-mainline.md"
+    dest = "Inkling-2-Mini-GGUF/README-mainline.md"
+    sha256 = "432f942d1431363cbbbf39edb50db82536f81880f2074c6a38c494f352acae19"
+    size = 5733
+
+  # The GGUF artifact's picture tower: the export's mmproj (inkling2v), the
+  # release's tower bit for bit once its patch embedding is read back from
+  # conv order. workspace: the tower's pass workspace for the largest picture
+  # (8192 tokens + its class row).
+  [[model.artifact]]
+  id = "vision"
+  kind = "vision"
+  format = "gguf"
+  label = "Vision (image input)"
+  default = true
+  workspace = 1275099136
+
+  [model.artifact.runtime]
+  backends = ["cuda"]
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/unsloth/8078d149286eec7193795413b9e0643da6d11fa1/Inkling-2-Mini-GGUF/mmproj-BF16.gguf"
+    dest = "Inkling-2-Mini-GGUF/mmproj-BF16.gguf"
+    sha256 = "2c165c78790e78a3f45a2d1e9e931083e52ee69d45ff2a0dc9c281fdf1a666e7"
+    size = 641805760

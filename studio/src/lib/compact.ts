@@ -48,6 +48,7 @@ function renderTranscript(messages: Message[], model: string): string {
       if (p.type === 'file') notes.push(`[file: ${p.name}]`)
       // A mic recording has no name; say what it was rather than nothing.
       if (p.type === 'audio') notes.push(`[audio: ${p.name || 'recording'}]`)
+      if (p.type === 'video') notes.push(`[video: ${p.name || 'video'}]`)
     }
     for (const c of m.toolCalls ?? []) notes.push(`[used tool ${c.name}]`)
     const text = messageText(m).trim()

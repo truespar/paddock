@@ -87,6 +87,7 @@ import {
   PhCamera,
   PhWrench,
   PhX,
+  PhVideo,
 } from '@phosphor-icons/vue'
 
 // App icon `name` -> Phosphor (regular weight) component. Call sites keep the
@@ -121,6 +122,7 @@ const MAP: Record<string, Component> = {
   'panel-left': PhSidebarSimple,
   paperclip: PhPaperclip,
   image: PhImage,
+  video: PhVideo,
   'arrow-down': PhArrowDown,
   'arrow-up': PhArrowUp,
   // Reads: a fixed list of questions, each answered - the checklist glyph.

@@ -75,6 +75,9 @@ pub(crate) fn preopen() -> bool {
 /// across streaming re-parses.
 const HEADER_MAX: usize = 96;
 
+/// What `render_atem` writes before a call's name - the grammar's arming
+/// trigger too (`ToolSyntax::AtemXml`).
+const CALL_OPEN: &str = "<atem:function_calls>\n<atem:invoke name=\"";
 const INVOKE_OPEN: &str = "<atem:invoke name=\"";
 const INVOKE_CLOSE: &str = "</atem:invoke>";
 const PARAM_OPEN: &str = "<atem:parameter name=\"";
@@ -186,7 +189,9 @@ pub fn parse(text: &str, thinking_open: bool, hints: Option<&ToolHints>) -> Pars
             // invoke - or a request that declared no tools - keeps its text
             // as content: this dialect never drops what the model wrote.
             Some(_) => {
-                if !hints.is_some_and(|h| scan_atem(body, h, &mut out)) {
+                let open = end == body_start.len();
+                if !hints.is_some_and(|h| scan_atem(body, h, &mut out) || opener_typing(body, open))
+                {
                     push(&mut content, body.trim());
                 }
             }
@@ -271,6 +276,21 @@ fn partial_header(t: &str) -> bool {
     }
     t.strip_prefix("to=")
         .is_some_and(|r| !r.contains(char::is_whitespace))
+}
+
+/// Is this still-open tool-addressed body a call typing its opener? Until the
+/// name's closing quote lands `scan_atem` finds nothing, and a body shown as
+/// content then could never be retracted once it does - the stream would
+/// carry `<atem:function_calls>` markup ahead of the call (measured on 1.5,
+/// which often writes a one-line answer message before calling). So it is
+/// withheld while open, as an unterminated `<tool_call>` block is in the
+/// other dialects. A body that leaves the opener's shape, or a message that
+/// closes without a call, is visible text as before.
+fn opener_typing(body: &str, open: bool) -> bool {
+    let b = body.trim_start();
+    open && (CALL_OPEN.starts_with(b)
+        || b.strip_prefix(CALL_OPEN)
+            .is_some_and(|name| !name.contains('"')))
 }
 
 /// Pull every `<atem:invoke>` out of one tool-addressed message body.
@@ -538,6 +558,71 @@ mod tests {
         let args: Value = serde_json::from_str(&p.tool_calls[0].arguments).expect("args parse");
         assert_eq!(args["city"], "Paris");
         assert!(args.get("days").is_none());
+    }
+
+    #[test]
+    fn a_call_being_typed_never_streams_as_content() {
+        // 1.5's common shape: a one-line answer message, then the call. Grown
+        // token by token, the call's opener must not reach content before the
+        // name lands, and content must only ever grow.
+        let toks = [
+            "need weather",
+            EOM,
+            START,
+            "assistant",
+            MESSAGE,
+            "Checking Paris.",
+            EOM,
+            START,
+            "assistant",
+            " to",
+            "=weather.get",
+            MESSAGE,
+            "<atem",
+            ":function",
+            "_calls>\n<",
+            "atem:invoke",
+            " name=\"",
+            "weather",
+            ".get",
+            "\">\n<atem:parameter name=\"city\">",
+            "Paris</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+            EOT,
+        ];
+        let hints = hints_weather();
+        let (mut acc, mut c_prev) = (String::new(), String::new());
+        for t in toks {
+            acc.push_str(t);
+            let p = parse(&acc, true, hints.as_ref());
+            let c = p.content.unwrap_or_default();
+            assert!(!c.contains("atem"), "markup streamed at {t:?}: {c:?}");
+            assert!(c.starts_with(&c_prev), "content shrank at {t:?}");
+            c_prev = c;
+        }
+        let p = parse(&acc, true, hints.as_ref());
+        assert_eq!(p.content.as_deref(), Some("Checking Paris."));
+        assert_eq!((p.tool_calls.len(), p.complete_calls), (1, 1));
+        assert_eq!(p.tool_calls[0].name, "weather.get");
+    }
+
+    #[test]
+    fn a_tool_body_that_is_no_call_still_shows() {
+        // withheld only while it can still become a call: prose to a tool
+        // recipient shows as soon as it leaves the opener's shape, and a
+        // closed message whose opener never named a tool shows whole
+        let h = hints_weather();
+        let t = "x<|eom|><|start|>assistant to=weather.get<|message|>I will look";
+        let p = parse(t, true, h.as_ref());
+        assert_eq!(p.content.as_deref(), Some("I will look"));
+        let t = "x<|eom|><|start|>assistant to=weather.get<|message|>\
+                 <atem:function_calls>\n<atem:invoke name=\"weath<|eot|>";
+        let p = parse(t, true, h.as_ref());
+        assert!(
+            p.content
+                .as_deref()
+                .expect("content")
+                .contains("<atem:invoke")
+        );
     }
 
     #[test]

@@ -301,6 +301,16 @@ pub(super) fn ffn_plane(
     pad_out: bool,
     align: usize,
 ) -> Result<Plane, LoadError> {
+    if let Some(p) = nvf4_plane(exec, map, name, false)? {
+        let w = if pad_out { p.dims()[1] } else { p.dims()[0] };
+        if w % align != 0 {
+            return Err(LoadError::Tensor(
+                name.into(),
+                format!("NVFP4 FFN plane at a ragged width ({w}, align {align})"),
+            ));
+        }
+        return Ok(p);
+    }
     let (info, bytes) = map.tensor_bytes(name).map_err(GpuError::from)?;
     let (in_dim, out) = (info.dims[0] as usize, info.dims[1] as usize);
     match plane_class(info.ggml_type) {
@@ -372,6 +382,75 @@ pub(super) fn ffn_plane(
         }
         .into()),
     }
+}
+
+/// A ModelOpt NVFP4 plane (Muse Glimmer 1.5's release through
+/// `paddock_models::muse_view`): `<stem>.weight` (the e2m1 codes, I8 `[in /
+/// 2, out]`) beside `.weight_scale` (e4m3, `[in / 16, out]`) and `.scale`
+/// (the f32 global), uploaded byte for byte; `.input_scale` makes it W4A4
+/// against that static scale. None for every other tensor.
+pub(super) fn nvf4_plane(
+    exec: &GpuExecutor,
+    map: &MappedGguf,
+    name: &str,
+    frag: bool,
+) -> Result<Option<Plane>, GpuError> {
+    let Some(stem) = name.strip_suffix(".weight") else {
+        return Ok(None);
+    };
+    let scale_name = format!("{stem}.weight_scale");
+    if map.tensor_info(&scale_name).is_none() {
+        return Ok(None);
+    }
+    let f32_of = |n: &str| -> Result<f32, GpuError> {
+        let (_, b) = map.tensor_bytes(n)?;
+        Ok(f32::from_le_bytes(b[..4].try_into().expect("4-byte f32")))
+    };
+    let (info, codes) = map.tensor_bytes(name)?;
+    let (_, scales) = map.tensor_bytes(&scale_name)?;
+    let (in_dim, out) = (2 * info.dims[0] as usize, info.dims[1] as usize);
+    let global = f32_of(&format!("{stem}.scale"))?;
+    let act = match map.tensor_info(&format!("{stem}.input_scale")) {
+        Some(_) => Some(f32_of(&format!("{stem}.input_scale"))?),
+        None => None,
+    };
+    // W4A16 GEMM planes (attention, the head) take the fragment layout: the
+    // tcv tile reads one conflict-free word a lane per k16 step there and
+    // decodes the activations once a stage (GB10, Muse Glimmer 1.5's o at 16
+    // rows 124 -> 75 us, the head 3.76 -> 3.26 ms), and slot 1106 lands it
+    // row-major for the prefill route. The embedding gather and the W4A4
+    // tiles read rows.
+    // W4A4 planes (the FFN) upload BLOCKED where the pack reads it: every
+    // weight box the f4 tiles stage is one contiguous run instead of 128 row
+    // pieces. PADDOCK_G4_NO_NVF4_BLOCKED keeps them row-major (A/B).
+    let blocked = act.is_some()
+        && exec.has_nvf4_blocked()
+        && paddock_models::dev_var_os!("PADDOCK_G4_NO_NVF4_BLOCKED").is_none();
+    let w = if frag && act.is_none() && in_dim.is_multiple_of(128) && frag_lane(exec) {
+        exec.nvf4_upload_frag(codes, scales, global, out, in_dim)?
+    } else if let Some(p) = blocked
+        .then(|| exec.nvf4_upload_blocked(codes, scales, global, out, in_dim))
+        .transpose()?
+        .flatten()
+    {
+        p
+    } else {
+        exec.nvf4_upload(codes, scales, global, out, in_dim)?
+    };
+    Ok(Some(Plane::Nvf4(Box::new(super::Nvf4Dense {
+        w,
+        dims: [in_dim, out],
+        act,
+    }))))
+}
+
+/// The fragment lane: its tile, one-row and multi-row GEMVs and the bf16
+/// decode the prefill route needs. PADDOCK_G4_NO_NVF4_TF keeps every plane
+/// row-major (the A/B surface).
+pub(crate) fn frag_lane(exec: &GpuExecutor) -> bool {
+    exec.has_nvf4_tf()
+        && exec.has_nvf4_dequant_bf16(crate::gpu::Nvf4Layout::Frag)
+        && paddock_models::dev_var_os!("PADDOCK_G4_NO_NVF4_TF").is_none()
 }
 
 pub(crate) fn plain_rope(freq_base: f32, head_dim: usize) -> (f32, f32, f32, f32, f32, f32) {
@@ -743,6 +822,23 @@ impl GpuGemma4 {
                 .iter()
                 .any(|t| class_of(&format!("blk.{i}.{t}.weight")) == Some(PlaneClass::Kq))
         });
+        // A ModelOpt NVFP4 release (`paddock_models::muse_view`) serves its
+        // planes as the lab shipped them, on the dense NVFP4 kernels: like a
+        // k-quant file, nothing below may convert it FROM Q8.
+        let file_nvf4 = map
+            .gguf()
+            .metadata
+            .contains_key(paddock_models::muse_view::KEY_MODELOPT);
+        if file_nvf4
+            && !(exec.has_nvf4_ckpt()
+                && exec.has_nvf4_gemv_batch()
+                && exec.has_nvf4_gemm_f4()
+                && exec.has_quantize_nvf4_gs())
+        {
+            return Err(LoadError::Gpu(GpuError::MissingOp(
+                "NVFP4 checkpoint lanes (the release ships ModelOpt NVFP4 planes)",
+            )));
+        }
         if file_kq && !exec.has_kquant() {
             return Err(LoadError::Gpu(GpuError::MissingOp(
                 "k-quant lanes (the file carries k-quant planes)",
@@ -889,6 +985,9 @@ impl GpuGemma4 {
         // of being requantized into another lane on the way in. Anything
         // outside the three classes still lands in a loud NoKernel.
         let plane = |name: &str| -> Result<Plane, GpuError> {
+            if let Some(p) = nvf4_plane(&exec, map, name, true)? {
+                return Ok(p);
+            }
             let (info, _) = map.tensor_bytes(name)?;
             match plane_class(info.ggml_type) {
                 Some(PlaneClass::Q8) => Ok(Plane::Q8(exec.repack_q8(map, name)?)),
@@ -931,7 +1030,24 @@ impl GpuGemma4 {
         // on the 31B. The diffusion lane transposes the raw rows once at load;
         // that copy drops once the lane is built (below).
         let q8r = tied && head.q8().is_some() && exec.has_embed_gather_q8r();
-        let mut token_embd = if !tied || (head.q8().is_some() && !q8r) || arch.is_diffusion() {
+        // A ModelOpt NVFP4 embedding (the 1.5 release) is gathered straight
+        // from its 4-bit rows (slot 1096) - no raw copy beside it.
+        let embd_nvf4 = match if tied {
+            None
+        } else {
+            nvf4_plane(&exec, map, "token_embd.weight", false)?
+        } {
+            Some(Plane::Nvf4(p)) => {
+                if !exec.has_nvf4_embed_gather() {
+                    return Err(GpuError::MissingOp("NVFP4 embedding gather (slot 1096)").into());
+                }
+                Some(p.w)
+            }
+            _ => None,
+        };
+        let mut token_embd = if embd_nvf4.is_some() {
+            None
+        } else if !tied || (head.q8().is_some() && !q8r) || arch.is_diffusion() {
             Some(exec.upload_raw(map, "token_embd.weight")?)
         } else {
             None
@@ -1030,6 +1146,7 @@ impl GpuGemma4 {
         // engages on a file with k-quant planes (`file_kq`), which serve as
         // loaded on the W4A8 lanes.
         let f8_pf_on = !file_kq
+            && !file_nvf4
             && paddock_models::dev_var_os!("PADDOCK_G4_NO_F8ROW").is_none()
             && (paddock_models::dev_var_os!("PADDOCK_G4_F8ROW").is_some()
                 || exec.compute_capability().0 == 10);
@@ -1526,6 +1643,7 @@ impl GpuGemma4 {
         // benchmark basis vs same-class rivals.
         let fp4 = paddock_models::dev_var_os!("PADDOCK_G4_FP4").is_some()
             && !file_kq
+            && !file_nvf4
             && n_expert == 0
             && exec.has_fp4_ladder()
             && gufuse
@@ -1546,6 +1664,7 @@ impl GpuGemma4 {
         // the s8-mma sorted class until the tcgen05 grouped GEMM lands.
         let f8r = n_expert == 0
             && !file_kq
+            && !file_nvf4
             && paddock_models::dev_var_os!("PADDOCK_G4_NO_F8R").is_none()
             && (paddock_models::dev_var_os!("PADDOCK_G4_F8R").is_some()
                 || (exec.has_f8_gemm_mma_ks() && exec.compute_capability().0 == 12));
@@ -1876,7 +1995,9 @@ impl GpuGemma4 {
         // ~1531 GB/s DRAM roof, and 71% of a whole draft round.
         // `bf16_to_f8row` is the missing edge - straight from the native
         // weights, no Q8 round trip (which would double-quantize).
-        let head_f8t = if f8t_dec && paddock_models::dev_var_os!("PADDOCK_NO_F8T_LMHEAD").is_none()
+        let head_f8t = if f8t_dec
+            && !head.is_nvf4()
+            && paddock_models::dev_var_os!("PADDOCK_NO_F8T_LMHEAD").is_none()
         {
             let (i, o) = (head.dims()[0], head.dims()[1]);
             let row = if i % 128 != 0 || o % 128 != 0 {
@@ -1922,7 +2043,10 @@ impl GpuGemma4 {
         // DRAM roof, and 71% of a DFlash draft round). Built only when the
         // tile plane is absent and
         // only for bf16; the Q8 heads already have their ladder.
+        // An NVFP4 head (the 1.5 release) serves as shipped - 4-bit already
+        // reads fewer bytes than an e4m3 twin would.
         let head_f8row = if head_f8t.is_none()
+            && !head.is_nvf4()
             && exec.has_f8row_gemm()
             && paddock_models::dev_var_os!("PADDOCK_NO_F8T_LMHEAD").is_none()
         {
@@ -2476,6 +2600,7 @@ impl GpuGemma4 {
         // slow path. The original bring-up NaN was the pf_e4q stub sizing
         // (fixed: the alloc predicate includes f8a), not F8A itself.
         let f8a = !file_kq
+            && !file_nvf4
             && paddock_models::dev_var_os!("PADDOCK_G4_NO_F8A").is_none()
             && exec.has_f8_gemm_w8()
             && exec.has_f8_gemv()
@@ -2960,6 +3085,13 @@ impl GpuGemma4 {
             f8a,
             f8t_dec,
             kq_dense: file_kq,
+            nvf4: file_nvf4,
+            bres: super::scratch::bres_on(
+                &exec,
+                arch == Arch::MuseGlimmer,
+                file_nvf4,
+                layers.iter().any(|l| l.moe.is_some()),
+            ),
             kq_moe: layers
                 .iter()
                 .any(|l| l.moe.as_ref().is_some_and(|m| m.experts.kq().is_some())),
@@ -2996,7 +3128,7 @@ impl GpuGemma4 {
             let lane = super::diffusion::DiffusionLane::load(
                 &exec,
                 map,
-                super::EmbdTable::of(&token_embd, &head),
+                super::EmbdTable::of(&token_embd, &embd_nvf4, &head),
                 n_embd,
                 n_vocab,
                 canvas_len,
@@ -3015,6 +3147,12 @@ impl GpuGemma4 {
         Ok(Self {
             hp: Hparams {
                 arch,
+                half_split_rope: matches!(
+                    map.gguf()
+                        .metadata
+                        .get(paddock_models::muse_view::KEY_HALF_SPLIT_ROPE),
+                    Some(Value::Bool(true))
+                ),
                 n_layer,
                 n_embd,
                 n_head,
@@ -3049,6 +3187,7 @@ impl GpuGemma4 {
             exec,
             layers,
             token_embd,
+            embd_nvf4,
             head,
             embd_ones,
             head_f8t,
@@ -3077,6 +3216,7 @@ impl GpuGemma4 {
             pictures: crate::gpu_model::picture_store::PictureStore::new(
                 (2 * pf_rows * n_embd * std::mem::size_of::<f32>()) as u64,
             ),
+            mm_steps: Default::default(),
             img_beg_id,
             img_end_id,
             aud_beg_id,

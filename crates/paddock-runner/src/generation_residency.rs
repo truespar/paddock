@@ -77,6 +77,14 @@ impl Handle {
             Inner::Loaded(e) => e.vision_budget(),
         }
     }
+    /// Video (frame pairs) on a loaded engine; a resident pool serves no
+    /// tower that takes video.
+    pub fn video_budget(&self) -> Option<paddock_engine::generator::VideoBudget> {
+        match &self.0 {
+            Inner::Resident(_) => None,
+            Inner::Loaded(e) => e.video_budget(),
+        }
+    }
     /// Word timestamps (Transcribe's CTC head), on a loaded engine only: a
     /// resident pool may release its engine - and the captures with it -
     /// between the reply and the alignment.

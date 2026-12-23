@@ -360,6 +360,46 @@ impl GpuExecutor {
         check(unsafe { f(xp as *mut _, gp as *const _, n as u32, self.stream_ptr()) })
     }
 
+    /// Slot 1109: [`Self::mul_sigmoid`]'s product landed as bf16 rows in
+    /// `x16` (the next GEMM's staged input, `convert_f32_bf16`'s rounding),
+    /// with `x` updated in place too only when `keep_x` - bit-identical to the
+    /// two passes. `Ok(false)` (nothing launched) without the slot or off its
+    /// contract (n % 4, unaligned planes): the caller runs the two passes.
+    pub fn mul_sigmoid_bf16(
+        &self,
+        x: &mut CudaSlice<f32>,
+        gate: &CudaSlice<f32>,
+        x16: &mut CudaSlice<half::bf16>,
+        n: usize,
+        keep_x: bool,
+    ) -> Result<bool, GpuError> {
+        let Some(f) = self.kernels.mul_sigmoid_bf16 else {
+            return Ok(false);
+        };
+        if x.len() < n || gate.len() < n || x16.len() < n {
+            return Ok(false);
+        }
+        let (xp, _g1) = x.device_ptr_mut(&self.stream);
+        let (gp, _g2) = gate.device_ptr(&self.stream);
+        let (hp, _g3) = x16.device_ptr_mut(&self.stream);
+        // SAFETY: ABI contract (slot 1109); every plane holds n, checked above
+        let rc = unsafe {
+            f(
+                xp as *mut _,
+                gp as *const _,
+                hp as *mut _,
+                n as u32,
+                u32::from(keep_x),
+                self.stream_ptr(),
+            )
+        };
+        if rc == -2 {
+            return Ok(false);
+        }
+        check(rc)?;
+        Ok(true)
+    }
+
     /// Laguna per-head softplus output gate in place:
     /// `x[r,h,d] *= softplus(gate[r,h])` (f32, broadcast over head_dim).
     pub fn mul_softplus_head(

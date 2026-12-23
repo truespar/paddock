@@ -349,6 +349,58 @@ pub struct DenseStage {
     pub f16_max: usize,
 }
 
+impl DenseStage {
+    /// Staging for a lane's dense planes: walks of up to `rows` rows whose
+    /// widest dense input is `width` floats, `out_max` the widest plane a
+    /// row-exact walk lands a row of, `kq` whether the lane carries Q8_0 /
+    /// k-quant planes (their quantize, tile and K-split planes; one element
+    /// otherwise). Every flag starts off - the lane sets its own.
+    pub(crate) fn alloc(
+        exec: &GpuExecutor,
+        rows: usize,
+        width: usize,
+        out_max: usize,
+        kq: bool,
+    ) -> Result<Self, GpuError> {
+        let kq_or = |n: usize| if kq { n } else { 1 };
+        Ok(Self {
+            row_exact: false,
+            exact_band: false,
+            wide_decode: false,
+            prefill: false,
+            inv: false,
+            bi_q_ready: false,
+            // every class takes a row-exact verify row by row (bf16 / MXFP8
+            // planes too, `DensePlane::matmul`), so every lane stages one row
+            xrow: Some(exec.alloc(width)?),
+            yrow: Some(exec.alloc(out_max.max(width))?),
+            q: exec.alloc_i8(rows * width)?,
+            xq8: exec.alloc_i8(rows * width)?,
+            xs8: exec.alloc_u8(rows * width / 32)?,
+            rs: exec.alloc(rows)?,
+            xs: exec.alloc(kq_or(rows * width / 32))?,
+            ssums: exec.alloc(kq_or(rows * width / 16))?,
+            // the > 64-row tile's mmq tiles for one KQ_TILE_ROWS-row chunk:
+            // 144 B per (128-wide k chunk, row), and 4 per-32 sums per pair
+            // (two KQ_TILE_ROWS of the widest input: a 992-row walk then
+            // launches every other plane once - `q8_launch_rows`)
+            yq: exec.alloc_u8(kq_or(width.div_ceil(128) * 2 * KQ_TILE_ROWS * 144))?,
+            xsums: exec.alloc(kq_or(width.div_ceil(128) * KQ_TILE_ROWS * 4))?,
+            // K-split partials (slot 588) for the narrow-out Q8 planes, sized
+            // by the rung's own caps: batch <= SK_MAX_BATCH rows of
+            // out <= SK_MAX_OUT, SK_MAX_SPLIT chunks each. 4 MB at the caps,
+            // and the counters are the same plane one word per (row, out).
+            sk_part: exec.alloc(kq_or(SK_MAX_BATCH * SK_MAX_OUT * SK_MAX_SPLIT))?,
+            sk_cnt: exec.alloc_u32(kq_or(SK_MAX_BATCH * SK_MAX_OUT))?,
+            x16: exec.alloc_f16(rows * width)?,
+            xb16: exec.stream_alloc_bf16(rows * width)?,
+            f16_ok: false,
+            lowm_ok: false,
+            f16_max: usize::MAX,
+        })
+    }
+}
+
 /// The batched-runs prefill wave (`forward_prefill_batch`). DEFAULT-ON;
 /// `PADDOCK_Q38FN_PREFILL_WAVE=0` restores the trait default (one prompt at a
 /// time), which is the A/B arm.
@@ -2151,6 +2203,77 @@ fn q8_int8_sk_matmul(
         batch,
         split,
     )
+}
+
+impl DensePlane {
+    /// Whether `matmul` runs this plane in an int8 decode class at `batch`
+    /// (`quantize_q8` of its input into the stage, then the dp4a GEMV or its
+    /// narrow split off that), so planes sharing one input can quantize it
+    /// once (`q8_hold`) and each take `matmul_held`: the same kernels on the
+    /// same codes (Inkling 2's q / gate / k / v off one normed row).
+    pub(crate) fn takes_int8(&self, e: &GpuExecutor, batch: usize, stage: &DenseStage) -> bool {
+        let DensePlane::Kq {
+            w: QuantW::Q8(q), ..
+        } = self
+        else {
+            return false;
+        };
+        !stage.inv
+            && (q8_int8_decode(e, q, batch, stage)
+                || q8_int8_narrow(e, q, 0, batch, stage).is_some())
+    }
+
+    /// `matmul`'s int8 decode call (see `takes_int8`) off the input
+    /// `q8_hold` left in the stage.
+    pub(crate) fn matmul_held(
+        &self,
+        e: &GpuExecutor,
+        y: &mut CudaSlice<f32>,
+        batch: usize,
+        stage: &mut DenseStage,
+    ) -> Result<(), GpuError> {
+        let DensePlane::Kq {
+            w: QuantW::Q8(q), ..
+        } = self
+        else {
+            return Err(GpuError::Unsupported(
+                "matmul_held: not a Q8_0 plane".into(),
+            ));
+        };
+        if q8_int8_decode(e, q, batch, stage) {
+            return if batch <= 8 {
+                e.q8_0_gemv_dp4a_rows(q, &stage.q, &stage.xs, y, batch)
+            } else {
+                e.q8_0_gemm_mt_dp4a_wide(q, &stage.q, &stage.xs, y, batch)
+            };
+        }
+        let Some(split) = q8_int8_narrow(e, q, 0, batch, stage) else {
+            return Err(GpuError::Unsupported("matmul_held: no int8 class".into()));
+        };
+        e.q8_0_gemv_dp4a_sk(
+            q,
+            None,
+            &stage.q,
+            &stage.xs,
+            y,
+            &mut stage.sk_part,
+            &mut stage.sk_cnt,
+            batch,
+            split,
+        )
+    }
+}
+
+/// `batch` rows of `x` ([batch][in_dim]) quantized into the stage for the
+/// planes' `matmul_held` calls - `q8_int8_matmul`'s own quantization.
+pub(crate) fn q8_hold(
+    e: &GpuExecutor,
+    x: &CudaSlice<f32>,
+    stage: &mut DenseStage,
+    in_dim: usize,
+    batch: usize,
+) -> Result<(), GpuError> {
+    e.quantize_q8(x, &mut stage.q, &mut stage.xs, batch * in_dim)
 }
 
 /// Two Q8_0 planes of one input in one slot 1081 launch - the

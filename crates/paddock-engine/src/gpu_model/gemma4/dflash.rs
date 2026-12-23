@@ -57,11 +57,12 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use cudarc::driver::CudaSlice;
+use cudarc::driver::{CudaSlice, DevicePtr};
 
 use super::GpuGemma4;
 use super::load::{LoadError, key_f32, key_u64, key_u64_array, plain_rope};
-use crate::gpu::{GpuError, KvDtype, QuantW};
+use crate::gpu::{GpuError, KvDtype, Nvf4Plane, QuantTensor, QuantW};
+use crate::gpu_model::prefix_cache::BLOCK_TOKENS;
 use crate::gpu_model::qwen35::{kq_mm_pre, mmq_pre_any, prefill_mm_pre_any};
 use paddock_models::mapped::MappedGguf;
 
@@ -105,6 +106,11 @@ fn conv_tside() -> bool {
     *T.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_DFLASH_CONV_TSIDE").is_some())
 }
 
+fn full_block() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_G4_DFLASH_FULL").is_some())
+}
+
 /// PADDOCK_DFLASH_NOFUSE=1 skips the per-tick tap/fusion entirely. Not a
 /// serving mode - the drafter's KV ring stops being fed, so every slot goes
 /// cold and nothing drafts. It exists to price what having a drafter ATTACHED
@@ -119,13 +125,97 @@ pub(crate) fn fuse_off() -> bool {
 /// PADDOCK_DFLASH_NOSELECT=1 drafts a v2 checkpoint by per-row argmax, the way
 /// v1 does, with the candidate selector loaded but unused. The conv still runs.
 /// Separates the selector's contribution from the conv's.
+/// PADDOCK_G4_NO_DFLASH_RUNS=1 launches the draft attention block by block
+/// (one 8-CTA grid each) instead of as one multi-run grid - A/B instrument.
+fn runs_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_G4_NO_DFLASH_RUNS").is_some())
+}
+
 fn sel_off() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OFF.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_DFLASH_NOSELECT").is_some())
 }
 
+/// A drafter plane in the class its checkpoint ships it in. The GGUF
+/// drafters (z-lab's for 1.0) are k-quant / Q8_0 and run on int8-staged
+/// rows; Muse Glimmer 1.5's assistant is ModelOpt NVFP4 W4A16 (attention,
+/// MLP, `fc`) beside BF16 (the conv projections and the selector), and both
+/// of those run on the f32 rows directly - no staging at all.
+pub(crate) enum DraftW {
+    Quant(QuantW),
+    Nvf4(Nvf4Plane),
+    Bf16(QuantTensor),
+}
+
+impl DraftW {
+    /// `[in, out]`; a Q8_0 repack pads `in` up to its tile.
+    fn dims(&self) -> [usize; 2] {
+        match self {
+            DraftW::Quant(QuantW::Q8(q)) => [q.dims[0], q.dims[1]],
+            DraftW::Quant(QuantW::Kq(q)) => [q.dims[0], q.dims[1]],
+            DraftW::Nvf4(p) => [p.in_dim, p.out_dim],
+            DraftW::Bf16(t) => [t.dims[0], t.dims[1]],
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        match self {
+            DraftW::Quant(w) => w.bytes(),
+            DraftW::Nvf4(p) => (p.data.len() + p.scale.len()) as u64,
+            DraftW::Bf16(t) => t.bytes.len() as u64,
+        }
+    }
+
+    /// Reads int8-staged rows (the quantized classes).
+    fn staged(&self) -> bool {
+        matches!(self, DraftW::Quant(_))
+    }
+}
+
+/// A plane that reads the f32 rows directly - NVFP4 W4A16 on the gemma4
+/// planes' own rungs, BF16 on its dense GEMM - or None for a staged one.
+fn f32_mm(
+    exec: &crate::gpu::GpuExecutor,
+    w: &DraftW,
+    x: &CudaSlice<f32>,
+    x16: Option<&mut CudaSlice<half::bf16>>,
+    y: &mut CudaSlice<f32>,
+    r: usize,
+) -> Option<Result<(), GpuError>> {
+    match w {
+        DraftW::Quant(_) => None,
+        DraftW::Nvf4(p) => Some(if p.layout == crate::gpu::Nvf4Layout::Frag {
+            // at verify widths the tile reads a bf16 copy of x (slot 1107,
+            // the same bits): staged here per call - the draft round's rows
+            match x16.filter(|b| {
+                r >= super::planes::tc16_rows()
+                    && b.len() >= r * p.in_dim
+                    && exec.has_nvf4_gemm_tc16()
+            }) {
+                Some(b) => exec
+                    .convert_f32_bf16(x, b, r * p.in_dim)
+                    .and_then(|_| exec.nvf4_gemm_tc16(p, b, y, r)),
+                None => exec.nvf4_gemm_tc(p, x, y, None, r),
+            }
+        } else if r == 1 {
+            exec.nvf4_gemv(p, x, y, None)
+        } else if r <= 8 || !exec.has_nvf4_gemm_tc() {
+            exec.nvf4_gemv_batch(p, x, y, None, r)
+        } else {
+            exec.nvf4_gemm_tc(p, x, y, None, r)
+        }),
+        DraftW::Bf16(t) => Some(if r == 1 {
+            exec.bf16_gemv(t, None, x, y)
+        } else {
+            exec.bf16_gemm(t, None, x, y, r)
+        }),
+    }
+}
+
 /// One drafter block - a plain Qwen3-style layer. Every projection is a
-/// `QuantW`, so Q4_K/Q6_K/Q8_0 all serve off the same call sites.
+/// `DraftW`, so the GGUF classes and the 1.5 assistant's serve off the same
+/// call sites.
 /// DFlash2's grouped dynamic convolution, one per sublayer. It runs twice
 /// around its sublayer - `prepare` before with base side 0, `finish` after
 /// with side 1 - which is exactly what the trailing 2 of the base tensor
@@ -136,7 +226,7 @@ pub(crate) struct DflashConv {
     pub base: CudaSlice<f32>,
     /// `[embd, 2*taps*num_groups]` - per-token, per-group deltas for both
     /// sides; the row splits into `[2][taps][num_groups]`.
-    pub proj: QuantW,
+    pub proj: DraftW,
 }
 
 /// DFlash2's candidate selector: a rank-r bilinear transition model that
@@ -145,25 +235,25 @@ pub(crate) struct DflashConv {
 /// the piece that answers v1's conditional-independence problem.
 pub(crate) struct DflashSelector {
     /// `[embd, rank]`
-    pub hidden: QuantW,
+    pub hidden: DraftW,
+    /// `[rank, vocab]` - k-quant (gathered by super-block) or BF16 rows
+    pub pred: DraftW,
     /// `[rank, vocab]`
-    pub pred: QuantW,
-    /// `[rank, vocab]`
-    pub succ: QuantW,
+    pub succ: DraftW,
 }
 
 pub(crate) struct DflashLayer {
     pub attn_norm: CudaSlice<f32>,
-    pub wq: QuantW,
-    pub wk: QuantW,
-    pub wv: QuantW,
-    pub wo: QuantW,
+    pub wq: DraftW,
+    pub wk: DraftW,
+    pub wv: DraftW,
+    pub wo: DraftW,
     pub q_norm: CudaSlice<f32>,
     pub k_norm: CudaSlice<f32>,
     pub ffn_norm: CudaSlice<f32>,
-    pub w_gate: QuantW,
-    pub w_up: QuantW,
-    pub w_down: QuantW,
+    pub w_gate: DraftW,
+    pub w_up: DraftW,
+    pub w_down: DraftW,
     /// DFlash2 only; `None` on a v1 checkpoint.
     pub attn_conv: Option<DflashConv>,
     pub ffn_conv: Option<DflashConv>,
@@ -182,10 +272,20 @@ pub(crate) struct DflashState {
     /// are baked into `d_bt` at build time and never re-read, so they live
     /// in the build log rather than here.)
     pub bps: usize,
+    /// ring depth in blocks per slot: logical block j sits at physical
+    /// `slot * ring + j % ring`
+    pub ring: usize,
     /// Fusion row capacity. Must cover a whole serving tick, else the tap
     /// cannot record every row the tick advanced and the affected slots go
     /// cold (`stale` below) rather than silently keeping a hole.
     pub cap: usize,
+    /// Rows at the head of the last tapped walk the taps skipped: a walk
+    /// wider than `cap` (a lone prompt run, chunked.rs) taps only its
+    /// trailing `cap` rows - all the ring can keep of one run is its last
+    /// `window + block` - so zacc row i is walk row `tap_off + i`. The
+    /// append reads and clears it; it refuses a skipped head that is not
+    /// one run (that tick goes cold, as an over-cap tick always did).
+    tap_off: usize,
     /// Per slot, the TOKENS whose features currently sit in the ring, in
     /// coverage order - `cov[slot][i]` is the token at position
     /// `feat[slot].0 + i`. Kept so a prefix restore can prove how much of
@@ -201,6 +301,15 @@ pub(crate) struct DflashState {
     tyq: CudaSlice<u8>,
     txs: CudaSlice<f32>,
     tss: CudaSlice<f32>,
+    /// bf16 copy of a draft-round plane's input, [rows, wide] - the
+    /// fragment tile's activations at verify widths (slot 1107)
+    x16: CudaSlice<half::bf16>,
+    /// bf16 copy of a tick's rows for the fusion's W4A16 planes, [cap, embd]
+    /// (one element when the bands are a staged class): a tap's input, then
+    /// the fused rows every feature K / V projection reads - the fragment
+    /// tile over them is the f32 entry's bits, a tick-wide walk at tcw's
+    /// rate instead of tcv's
+    zx16: CudaSlice<half::bf16>,
     /// feature K/V staging for the ring append, [cap, kv_dim]
     fk: CudaSlice<f32>,
     fkn: CudaSlice<f32>,
@@ -248,6 +357,10 @@ pub(crate) struct DflashState {
     part: CudaSlice<f32>,
     yq: CudaSlice<u8>,
     xsums: CudaSlice<f32>,
+    /// W4A4 NVFP4 staging stubs - the target head the drafter reads through
+    /// `Plane::gemm` is W4A16 at most, which stages nothing
+    nv_xq: CudaSlice<i8>,
+    nv_xs: CudaSlice<u8>,
     /// K-split fixup plane for the Q8_0 arm of `prefill_mm_pre_any` AND the
     /// f8t head. A stub when every drafter plane is k-quant and no f8t head
     /// exists; the k-quant rungs never touch it.
@@ -264,6 +377,17 @@ pub(crate) struct DflashState {
     /// attention BOUND per row (= block end, the non-causal block) - the
     /// same split the multimodal image splice uses
     d_apos: CudaSlice<u32>,
+    /// the draft blocks as attention runs, one table per rows-per-block:
+    /// `run_offs[rows][k] = k * rows` (the captured rounds are keyed by
+    /// rows, so each bakes its own table)
+    run_offs: Vec<CudaSlice<u32>>,
+    /// positions / slots of the rows a feature append writes (`cap` long),
+    /// staged from the caller's host mirrors: the passes that tapped them do
+    /// not share one device mirror (a decode or verify tick stages its slots
+    /// in the batch buffers, a prefill pass in the scratch), so the ring
+    /// writes must not read either
+    d_fpos: CudaSlice<u32>,
+    d_fslots: CudaSlice<u32>,
     d_slots: CudaSlice<u32>,
     d_out: CudaSlice<u32>,
     /// per-slot contiguous feature coverage [start, end): drafting at p is
@@ -283,7 +407,10 @@ pub(crate) struct DflashDrafter {
     /// `fc` split into `n_taps` [embd, embd] column bands, in
     /// `target_layers` order - band i multiplies the tap from
     /// `target_layers[i]`
-    pub fc_bands: Vec<QuantW>,
+    pub fc_bands: Vec<DraftW>,
+    /// some drafter plane reads int8-staged rows (the round and the feature
+    /// K / V quantize only then)
+    pub staged: bool,
     /// `enc.output_norm` - the encoder's norm after fc
     pub enc_norm: CudaSlice<f32>,
     /// the drafter's own final norm; the TARGET's head runs on top of it
@@ -324,14 +451,25 @@ impl GpuGemma4 {
     /// target it will draft for, splits `fc` into per-tap bands, and leaves
     /// serving untouched until `enable_batch` builds the rings.
     pub fn attach_dflash(&mut self, path: &Path) -> Result<(), LoadError> {
-        let file = if path.is_dir() {
+        // Muse Glimmer 1.5's assistant is a safetensors directory, seen as
+        // the same `dflash` GGUF through a zero-copy view
+        let view = path.is_dir() && paddock_models::muse_view::is_dflash_dir(path);
+        let file = if view {
+            path.join("model.safetensors")
+        } else if path.is_dir() {
             path.join("dflash-kquant.gguf")
         } else {
             path.to_path_buf()
         };
-        let map = MappedGguf::open(&file).map_err(|e| {
-            LoadError::Tensor(file.display().to_string(), format!("open dflash gguf: {e}"))
-        })?;
+        let map = if view {
+            paddock_models::muse_view::open_dflash_nvfp4(path).map_err(|e| {
+                LoadError::Tensor(path.display().to_string(), format!("dflash view: {e}"))
+            })?
+        } else {
+            MappedGguf::open(&file).map_err(|e| {
+                LoadError::Tensor(file.display().to_string(), format!("open dflash gguf: {e}"))
+            })?
+        };
         let arch = map
             .gguf()
             .metadata
@@ -459,17 +597,17 @@ impl GpuGemma4 {
         let vocab = self.hp.n_vocab;
 
         self.exec
-            .vram_load_gate(file.metadata().map(|m| m.len()).unwrap_or(0), "muse-dflash")
+            .vram_load_gate(
+                std::fs::metadata(&file).map(|m| m.len()).unwrap_or(0),
+                "muse-dflash",
+            )
             .map_err(|e| LoadError::WontFit(e.to_string()))?;
 
         let exec = self.exec.clone();
         let mut bytes = 0u64;
-        let mut plane = |name: &str, want: [usize; 2]| -> Result<QuantW, LoadError> {
-            let w = exec.load_quantw(&map, name)?;
-            let dims = match &w {
-                QuantW::Q8(q) => q.dims.clone(),
-                QuantW::Kq(q) => q.dims.clone(),
-            };
+        let mut plane = |name: &str, want: [usize; 2]| -> Result<DraftW, LoadError> {
+            let w = draft_plane(&exec, &map, name)?;
+            let dims = w.dims();
             // Q8_0 repack pads the in dim up to a tile multiple, so compare
             // the out dim exactly and the in dim as ">= what the file said".
             if dims.len() != 2 || dims[1] != want[1] || dims[0] < want[0] {
@@ -576,22 +714,27 @@ impl GpuGemma4 {
                             .into(),
                     ));
                 }
-                if rank % 256 != 0 {
-                    return Err(LoadError::BadKey(format!(
-                        "dflash2 selector_rank {rank} must be a multiple of 256 - the \
-                         codebook row-gather dequants whole k-quant super-blocks"
-                    )));
-                }
                 let (hidden, pred, succ) = (
                     plane("selector_hidden.weight", [embd, rank])?,
                     plane("selector_predecessor.weight", [rank, vocab])?,
                     plane("selector_successor.weight", [rank, vocab])?,
                 );
-                if !matches!((&pred, &succ), (QuantW::Kq(_), QuantW::Kq(_))) {
-                    return Err(LoadError::Tensor(
-                        "selector_predecessor/successor".into(),
-                        "codebook row-gather implements the k-quant classes only".into(),
-                    ));
+                match (&pred, &succ) {
+                    (DraftW::Quant(QuantW::Kq(_)), DraftW::Quant(QuantW::Kq(_))) => {
+                        if rank % 256 != 0 {
+                            return Err(LoadError::BadKey(format!(
+                                "dflash2 selector_rank {rank} must be a multiple of 256 - the \
+                                 k-quant codebook row-gather dequants whole super-blocks"
+                            )));
+                        }
+                    }
+                    (DraftW::Bf16(_), DraftW::Bf16(_)) => {}
+                    _ => {
+                        return Err(LoadError::Tensor(
+                            "selector_predecessor/successor".into(),
+                            "codebook row-gather implements the k-quant classes and BF16".into(),
+                        ));
+                    }
                 }
                 Some((DflashSelector { hidden, pred, succ }, rank, top_k))
             }
@@ -615,7 +758,11 @@ impl GpuGemma4 {
         } else {
             n_layer * 11 + 3
         };
-        let seen = map.tensor_infos().count();
+        // an NVFP4 plane lists its scales beside its codes - one tensor here
+        let seen = map
+            .tensor_infos()
+            .filter(|t| !t.name.ends_with(".weight_scale") && !t.name.ends_with(".scale"))
+            .count();
         if seen != expected {
             return Err(LoadError::BadKey(format!(
                 "dflash: {seen} tensors in file, {expected} consumed"
@@ -624,24 +771,41 @@ impl GpuGemma4 {
 
         // Serving spec knobs - one DFlash forward drafts the whole block, so
         // draft DEPTH is free, but verify rows are not: each costs a target
-        // row. block-1 = 15 drafts is what the reference allows; k is capped
-        // at the family's SPEC_K1_MAX so the verify shapes stay in the band
-        // the target's kernels are tuned for. Explicit env always wins.
+        // row. Explicit env always wins.
         // SAFETY: model load runs before the serving threads spawn.
-        let k_default = (block - 1).min(super::spec::SPEC_K1_MAX);
-        for (key, val) in [
-            ("PADDOCK_SPEC_MAX_K", k_default.to_string()),
-            ("PADDOCK_SPEC_K_MISS_FLOOR", k_default.to_string()),
-            // Spec ENGAGEMENT cap, DFlash-only. gemma4's uncapped default is
-            // sized for its MTP drafter, which commits ~2.78 rows per slot
-            // per round; DFlash commits ~1.2 at c8 and pays a per-tick fusion
-            // the MTP head does not, so the same default is wrong here.
-            // Capping engagement at 2 live slots (plus the width-gated
-            // fusion) is what keeps DFlash ahead under concurrency. c1 is
-            // untouched: one live slot is already inside the cap, so
-            // single-stream keeps the full speculation win.
-            ("PADDOCK_G4_SPEC_LIVE_MAX", "2".to_string()),
-        ] {
+        let knobs: Vec<(&str, String)> = if selector.is_some() {
+            // A candidate-selector drafter (Muse Glimmer 1.5's assistant)
+            // verifies its whole block at every width: k = block-1 = 15
+            // drafts, a 128-row round (8 x block: c8 keeps the full depth),
+            // no engagement cap. The verify buffers are sized by the block
+            // (`verify_k1_rows`).
+            let k = (block - 1).min(super::spec::DR_MAX_K - 1);
+            vec![
+                ("PADDOCK_SPEC_MAX_K", k.to_string()),
+                ("PADDOCK_SPEC_K_MISS_FLOOR", k.to_string()),
+                ("PADDOCK_SPEC_MAX_ROWS", (8 * block).to_string()),
+                // the verify round's W4A16 planes at 16-64 rows are starved
+                // grids (k / v 2 tiles, q / gate 32, o 52 on a 48-SM die):
+                // the pack's split-K arm for them (GB10 c1 round 110.8 ->
+                // 102.8 ms)
+                ("PADDOCK_NVF4_TCPSK", "1".to_string()),
+            ]
+        } else {
+            // A v1 / per-row-argmax drafter: k is capped at the family's
+            // SPEC_K1_MAX so the verify shapes stay in the band the target's
+            // kernels are tuned for, and engagement is capped at 2 live
+            // slots. gemma4's uncapped default is sized for its MTP drafter,
+            // which commits ~2.78 rows per slot per round; this drafter
+            // commits ~1.2 at c8 and pays a per-tick fusion the MTP head does
+            // not. c1 is untouched: one live slot is already inside the cap.
+            let k = (block - 1).min(super::spec::SPEC_K1_MAX);
+            vec![
+                ("PADDOCK_SPEC_MAX_K", k.to_string()),
+                ("PADDOCK_SPEC_K_MISS_FLOOR", k.to_string()),
+                ("PADDOCK_G4_SPEC_LIVE_MAX", "2".to_string()),
+            ]
+        };
+        for (key, val) in knobs {
             if std::env::var_os(key).is_none() {
                 crate::envset::set_env(key, &val);
             }
@@ -661,9 +825,18 @@ impl GpuGemma4 {
             },
         );
         self.weights_bytes = Some(self.weights_bytes.unwrap_or(0) + bytes);
+        let staged = layers.iter().any(|l| {
+            [&l.wq, &l.wk, &l.wv, &l.wo, &l.w_gate, &l.w_up, &l.w_down]
+                .iter()
+                .any(|w| w.staged())
+                || [&l.attn_conv, &l.ffn_conv]
+                    .iter()
+                    .any(|c| c.as_ref().is_some_and(|c| c.proj.staged()))
+        }) || selector.as_ref().is_some_and(|(s, _, _)| s.hidden.staged());
         self.dflash = Some(DflashDrafter {
             layers,
             fc_bands,
+            staged,
             enc_norm,
             final_norm,
             target_layers: taps,
@@ -694,7 +867,10 @@ impl GpuGemma4 {
         n_taps: usize,
         embd: usize,
         bytes: &mut u64,
-    ) -> Result<Vec<QuantW>, LoadError> {
+    ) -> Result<Vec<DraftW>, LoadError> {
+        if map.tensor_info("fc.weight_scale").is_some() {
+            return self.fc_bands_nvf4(map, n_taps, embd, bytes);
+        }
         let (info, _) = map.tensor_bytes("fc.weight").map_err(GpuError::from)?;
         let (fin, fout) = (info.dims[0] as usize, info.dims[1] as usize);
         if fin != n_taps * embd || fout != embd {
@@ -716,11 +892,60 @@ impl GpuGemma4 {
         Ok(bands
             .into_iter()
             .map(|b| {
-                let w = QuantW::Kq(b);
+                let w = DraftW::Quant(QuantW::Kq(b));
                 *bytes += w.bytes();
                 w
             })
             .collect())
+    }
+
+    /// An NVFP4 `fc` (the 1.5 assistant) split by K into one W4A16 plane per
+    /// tap: a row's codes and its 16-blocks' scales are contiguous along K,
+    /// so band t is bytes `[t * embd / 2, (t + 1) * embd / 2)` of every code
+    /// row and `[t * embd / 16, ...)` of every scale row - an exact slice
+    /// (no block straddles a band: embd is a multiple of 16), the global
+    /// scale shared.
+    fn fc_bands_nvf4(
+        &self,
+        map: &MappedGguf,
+        n_taps: usize,
+        embd: usize,
+        bytes: &mut u64,
+    ) -> Result<Vec<DraftW>, LoadError> {
+        let (info, codes) = map.tensor_bytes("fc.weight").map_err(GpuError::from)?;
+        let (_, scales) = map
+            .tensor_bytes("fc.weight_scale")
+            .map_err(GpuError::from)?;
+        let (_, g) = map.tensor_bytes("fc.scale").map_err(GpuError::from)?;
+        let global = f32::from_le_bytes(g[..4].try_into().expect("4-byte f32"));
+        let (fin, fout) = (2 * info.dims[0] as usize, info.dims[1] as usize);
+        if fin != n_taps * embd || fout != embd || !embd.is_multiple_of(32) {
+            return Err(LoadError::Tensor(
+                "fc.weight".into(),
+                format!("NVFP4 [{fin}, {fout}], want [{}, {embd}]", n_taps * embd),
+            ));
+        }
+        let (crow, srow) = (fin / 2, fin / 16);
+        let (cb, sb) = (embd / 2, embd / 16);
+        let mut out = Vec::with_capacity(n_taps);
+        for t in 0..n_taps {
+            let mut c = Vec::with_capacity(fout * cb);
+            let mut s = Vec::with_capacity(fout * sb);
+            for o in 0..fout {
+                c.extend_from_slice(&codes[o * crow + t * cb..o * crow + (t + 1) * cb]);
+                s.extend_from_slice(&scales[o * srow + t * sb..o * srow + (t + 1) * sb]);
+            }
+            let w = DraftW::Nvf4(
+                if embd.is_multiple_of(128) && super::load::frag_lane(&self.exec) {
+                    self.exec.nvf4_upload_frag(&c, &s, global, fout, embd)?
+                } else {
+                    self.exec.nvf4_upload(&c, &s, global, fout, embd)?
+                },
+            );
+            *bytes += w.bytes();
+            out.push(w);
+        }
+        Ok(out)
     }
 
     /// Is a DFlash drafter attached AND servable by this pack? Attach-time
@@ -730,6 +955,26 @@ impl GpuGemma4 {
     /// rounds `dflash_draft_batch` will decline anyway.
     pub(crate) fn dflash_attached(&self) -> bool {
         self.dflash.is_some() && self.exec.has_argmax_rows()
+    }
+
+    /// The trained block of a drafter that keeps it every round (the
+    /// candidate-selector DFlash2 assistant); `None` for a v1 drafter, which
+    /// drafts a runtime block of k+1 rows.
+    pub(crate) fn dflash_fixed_block(&self) -> Option<usize> {
+        self.dflash
+            .as_ref()
+            .filter(|d| d.selector.is_some())
+            .map(|d| d.block)
+            .filter(|_| self.dflash_attached())
+    }
+
+    /// Verify rows per slot the tick-path buffers hold: a DFlash round
+    /// verifies up to its whole block (the pending row + block-1 drafts),
+    /// an MTP chain up to `SPEC_K1_MAX`.
+    pub(crate) fn verify_k1_rows(&self) -> usize {
+        self.dflash.as_ref().map_or(super::spec::SPEC_K1_MAX, |d| {
+            d.block.max(super::spec::SPEC_K1_MAX)
+        })
     }
 
     /// Is the serving state live? Every tap/append/draft site keys on this.
@@ -749,16 +994,13 @@ impl GpuGemma4 {
         let e = self.exec.clone();
         let df = self.dflash.as_mut().expect("attached");
         let (kv_dim, q_dim) = (df.n_kv * df.hd, df.n_heads * df.hd);
-        let ff = match &df.layers[0].w_gate {
-            QuantW::Q8(w) => w.dims[1],
-            QuantW::Kq(w) => w.dims[1],
-        };
+        let ff = df.layers[0].w_gate.dims()[1];
         // block rows + window + a block of slack, same formula as the
         // target's own SWA ring
         let any_q8 = df.layers.iter().any(|l| {
             [&l.wq, &l.wk, &l.wv, &l.wo, &l.w_gate, &l.w_up, &l.w_down]
                 .iter()
-                .any(|w| matches!(w, QuantW::Q8(_)))
+                .any(|w| matches!(w, DraftW::Quant(QuantW::Q8(_))))
         });
         let f8t_head = self.head_f8t.is_some() || self.head_f8row.is_some();
         let ring = ((df.block + df.window).div_ceil(16) + 1).min(bps);
@@ -777,12 +1019,15 @@ impl GpuGemma4 {
         // Fusion width: one serving tick's rows. The window+block floor is
         // what makes a truncating tap harmless - anything older than that
         // falls outside every future query's window anyway.
-        let cap = super::batch::tick_row_cap(slots).max(df.window + df.block + 64);
+        let cap = super::chunked::tick_row_cap(slots, df.block).max(df.window + df.block + 64);
         let rows = max_blocks().min(slots) * df.block;
         let wide = embd.max(ff).max(q_dim);
         // 0 on a v1 checkpoint, which is what stubs both conv planes.
         let conv_dim = df.conv.map_or(0, |(taps, _, ng)| 2 * taps * ng);
         let n_blk = max_blocks().min(slots);
+        let run_offs = (0..=df.block)
+            .map(|b| e.to_device_u32(&(0..=n_blk as u32).map(|k| k * b as u32).collect::<Vec<_>>()))
+            .collect::<Result<Vec<_>, _>>()?;
         let (sel_r, sel_k) = df.selector.as_ref().map_or((0, 0), |(_, r, k)| (*r, *k));
         tracing::info!(
             "muse dflash state: {slots} slots x {ring} ring blocks x {} layers \
@@ -795,7 +1040,9 @@ impl GpuGemma4 {
             kv,
             d_bt,
             bps,
+            ring,
             cap,
+            tap_off: 0,
             zacc: e.alloc(cap * embd)?,
             ztmp: e.alloc(cap * embd)?,
             tq: e.alloc_i8(cap * embd)?,
@@ -803,6 +1050,8 @@ impl GpuGemma4 {
             tyq: e.alloc_u8(embd.div_ceil(128) * cap.next_multiple_of(128) * 144)?,
             txs: e.alloc(embd.div_ceil(128) * cap.next_multiple_of(128) * 4)?,
             tss: e.alloc(cap * embd / 16)?,
+            x16: e.stream_alloc_bf16(rows * wide)?,
+            zx16: e.stream_alloc_bf16(if df.staged { 1 } else { cap * embd })?,
             fk: e.alloc(cap * kv_dim)?,
             fkn: e.alloc(cap * kv_dim)?,
             fv: e.alloc(cap * kv_dim)?,
@@ -836,6 +1085,8 @@ impl GpuGemma4 {
             part: e.alloc(8 * 64 * wide)?,
             yq: e.alloc_u8(wide.div_ceil(128) * rows.next_multiple_of(128) * 144)?,
             xsums: e.alloc(wide.div_ceil(128) * rows.next_multiple_of(128) * 4)?,
+            nv_xq: e.alloc_i8(1)?,
+            nv_xs: e.alloc_u8(1)?,
             // the f8t head wants a real skfix too - its K-split election can
             // land nz>1 at row counts the target's own head never sees
             skfix: e.alloc(if any_q8 || f8t_head {
@@ -849,6 +1100,9 @@ impl GpuGemma4 {
             d_toks: e.alloc_u32(rows)?,
             d_pos: e.alloc_u32(rows)?,
             d_apos: e.alloc_u32(rows)?,
+            run_offs,
+            d_fpos: e.alloc_u32(cap)?,
+            d_fslots: e.alloc_u32(cap)?,
             d_slots: e.alloc_u32(rows)?,
             d_out: e.alloc_u32(rows)?,
             feat: vec![(0, 0); slots],
@@ -886,6 +1140,96 @@ impl GpuGemma4 {
             return false;
         };
         e as usize == p && (s as usize) <= p.saturating_sub(df.window)
+    }
+
+    /// Bytes a prefix checkpoint carries for the drafter: the feature K / V
+    /// of the window a warm slot needs (`dflash_warm`: coverage back to
+    /// p - window), every drafter layer, f16. 0 without a drafter.
+    pub(crate) fn dflash_ckpt_bytes(&self) -> usize {
+        self.dflash.as_ref().map_or(0, |d| {
+            let wb = d.window.div_ceil(BLOCK_TOKENS);
+            d.layers.len() * 2 * wb * BLOCK_TOKENS * d.n_kv * d.hd * 2
+        })
+    }
+
+    /// The drafter window `[pos - window, pos)` of `slot` as copy descriptors
+    /// (src, dst, bytes) into a checkpoint's drafter part at `dst`, laid out
+    /// like the SWA part: per layer K then V, `window / 16` block slots each.
+    /// `None` when the slot's ring does not hold that whole window (cold,
+    /// a hole, or already wrapped past it) - the checkpoint then carries no
+    /// drafter part and a resume from it starts the drafter cold.
+    pub(crate) fn dflash_ckpt_save(&self, slot: usize, pos: usize, dst: u64) -> Option<Vec<u64>> {
+        if !self.dflash_armed() || !pos.is_multiple_of(BLOCK_TOKENS) {
+            return None;
+        }
+        let d = self.dflash.as_ref()?;
+        let st = d.state.as_ref()?;
+        let (s, e) = *st.feat.get(slot)?;
+        let (s, e) = (s as usize, e as usize);
+        let wb = d.window.div_ceil(BLOCK_TOKENS);
+        let count = (pos / BLOCK_TOKENS).min(wb);
+        let first = pos / BLOCK_TOKENS - count;
+        if s > first * BLOCK_TOKENS || e < pos || e - first * BLOCK_TOKENS > st.ring * BLOCK_TOKENS
+        {
+            return None;
+        }
+        let bt = (BLOCK_TOKENS * d.n_kv * d.hd * 2) as u64;
+        let mut descs = Vec::with_capacity(st.kv.len() * 2 * count * 3);
+        let mut dst = dst;
+        for (k, v) in &st.kv {
+            for plane in [k, v] {
+                let (pp, _g) = plane.device_ptr(&self.exec.stream);
+                for i in 0..count {
+                    let src_blk = slot * st.ring + (first + i) % st.ring;
+                    descs.extend([pp + src_blk as u64 * bt, dst + i as u64 * bt, bt]);
+                }
+                dst += wb as u64 * bt;
+            }
+        }
+        Some(descs)
+    }
+
+    /// The inverse of [`Self::dflash_ckpt_save`]: descriptors landing a
+    /// checkpoint's drafter part at `src` into `slot`'s ring, and the slot's
+    /// coverage set to the restored window (`tokens` is the prompt the
+    /// checkpoint was cut from - its rows are what the features encode). The
+    /// caller enqueues the copy before anything drafts. `None` = no drafter.
+    pub(crate) fn dflash_ckpt_restore(
+        &mut self,
+        slot: usize,
+        pos: usize,
+        src: u64,
+        tokens: &[u32],
+    ) -> Option<Vec<u64>> {
+        if !self.dflash_armed() || pos > tokens.len() {
+            return None;
+        }
+        let exec = self.exec.clone();
+        let d = self.dflash.as_mut()?;
+        let (window, n_kv, hd) = (d.window, d.n_kv, d.hd);
+        let st = d.state.as_mut()?;
+        let wb = window.div_ceil(BLOCK_TOKENS);
+        let count = (pos / BLOCK_TOKENS).min(wb);
+        let first = pos / BLOCK_TOKENS - count;
+        let bt = (BLOCK_TOKENS * n_kv * hd * 2) as u64;
+        let mut descs = Vec::with_capacity(st.kv.len() * 2 * count * 3);
+        let mut src = src;
+        for (k, v) in &st.kv {
+            for plane in [k, v] {
+                let (pp, _g) = plane.device_ptr(&exec.stream);
+                for i in 0..count {
+                    let dst_blk = slot * st.ring + (first + i) % st.ring;
+                    descs.extend([src + i as u64 * bt, pp + dst_blk as u64 * bt, bt]);
+                }
+                src += wb as u64 * bt;
+            }
+        }
+        let lo = first * BLOCK_TOKENS;
+        *st.feat.get_mut(slot)? = (lo as u32, pos as u32);
+        let cov = st.cov.get_mut(slot)?;
+        cov.clear();
+        cov.extend_from_slice(&tokens[lo..pos]);
+        Some(descs)
     }
 
     /// Drop a slot's coverage (fresh sequence / release: the ring no longer
@@ -976,6 +1320,7 @@ impl GpuGemma4 {
         let (n_kv, hd, eps, rope, window, block) =
             (df.n_kv, df.hd, df.eps, df.rope, df.window, df.block);
         let kv_dim = n_kv * hd;
+        let staged = df.staged;
         let DflashDrafter {
             layers,
             enc_norm,
@@ -983,7 +1328,20 @@ impl GpuGemma4 {
             ..
         } = df;
         let st = state.as_mut().expect("armed");
-        if st.stale || r > st.cap {
+        // a wide lone walk tapped only its trailing rows: append those, when
+        // the skipped head and the tail are one run (one slot, consecutive
+        // positions); anything else cannot be described by them
+        let off = std::mem::take(&mut st.tap_off);
+        let one_run = off > 0
+            && spans.is_none()
+            && slots.iter().all(|&s| s == slots[0])
+            && positions.windows(2).all(|w| w[1] == w[0] + 1);
+        let (tokens, positions, slots, r) = if one_run {
+            (&tokens[off..], &positions[off..], &slots[off..], r - off)
+        } else {
+            (tokens, positions, slots, r)
+        };
+        if st.stale || r > st.cap || (off > 0 && !one_run) {
             // the tap could not record this tick - every slot it touched
             // loses coverage rather than keeping a hole
             if paddock_models::dev_var_os!("PADDOCK_SPEC_DEBUG").is_some() {
@@ -1009,9 +1367,11 @@ impl GpuGemma4 {
         // z = enc_norm(fc(concat taps)); the fc sum already landed in zacc
         // during the walk, so the encoder is one norm away.
         exec.rmsnorm_batch(&st.zacc, enc_norm, &mut st.ztmp, embd, eps, r)?;
-        exec.quantize_q8(&st.ztmp, &mut st.tq, &mut st.ts, r * embd)?;
-        if r > 64 {
-            exec.quantize_q8_mmq(&st.ztmp, &mut st.tyq, embd, r)?;
+        if staged {
+            exec.quantize_q8(&st.ztmp, &mut st.tq, &mut st.ts, r * embd)?;
+            if r > 64 {
+                exec.quantize_q8_mmq(&st.ztmp, &mut st.tyq, embd, r)?;
+            }
         }
 
         // Append units: explicit spans, or same-slot runs off the row
@@ -1051,11 +1411,24 @@ impl GpuGemma4 {
             }
         }
 
-        let (d_pos, d_slots) = (&self.scratch.pf_pos, &self.scratch.pf_slots);
+        for (host, dst) in [(positions, &mut st.d_fpos), (slots, &mut st.d_fslots)] {
+            let mut v = dst
+                .try_slice_mut(0..r)
+                .ok_or_else(|| GpuError::Driver("dflash feature row stage".into()))?;
+            exec.stream.memcpy_htod(host, &mut v).map_err(drv)?;
+        }
+        let (d_pos, d_slots) = (&st.d_fpos, &st.d_fslots);
+        // one bf16 staging of the fused rows serves every layer's K and V
+        let z16 = !staged && zx16_on(&exec, &st.zx16, embd, r);
+        if z16 {
+            exec.convert_f32_bf16(&st.ztmp, &mut st.zx16, r * embd)?;
+        }
+        let z16 = z16.then_some(&st.zx16);
         for (li, layer) in layers.iter().enumerate() {
-            prefill_mm_pre_any(
+            feat_mm(
                 &exec,
                 &layer.wk,
+                (&st.ztmp, z16),
                 &st.tq,
                 &st.ts,
                 &st.tyq,
@@ -1064,13 +1437,13 @@ impl GpuGemma4 {
                 &mut st.skfix,
                 &mut st.fk,
                 r,
-            )
-            .map_err(|e| GpuError::Driver(e.to_string()))?;
+            )?;
             exec.rmsnorm_batch(&st.fk, &layer.k_norm, &mut st.fkn, hd, eps, r * n_kv)?;
             exec.rope_yarn_batch(&mut st.fkn, d_pos, n_kv, hd, rope, r)?;
-            prefill_mm_pre_any(
+            feat_mm(
                 &exec,
                 &layer.wv,
+                (&st.ztmp, z16),
                 &st.tq,
                 &st.ts,
                 &st.tyq,
@@ -1079,8 +1452,7 @@ impl GpuGemma4 {
                 &mut st.skfix,
                 &mut st.fv,
                 r,
-            )
-            .map_err(|e| GpuError::Driver(e.to_string()))?;
+            )?;
             let (pool_k, pool_v) = &mut st.kv[li];
             for &(off, len) in &cuts {
                 exec.kv_append_batch_paged_rows(
@@ -1238,8 +1610,20 @@ impl GpuGemma4 {
         // n_block_tokens = n_draft + 1, positions n..n+n_draft) and its own
         // default n_draft is 3 against this checkpoint's block_size of 16.
         // Building all 16 rows to use k+1 of them pays 16 rows of attention,
-        // FFN and TARGET HEAD per round for nothing.
-        let rows = k.min(block - 1) + 1;
+        // FFN and TARGET HEAD per round for nothing. The candidate-selector
+        // drafter is the exception: it always drafts its trained block (the
+        // service takes the depth it verifies off the front), since a
+        // shorter non-causal block changes every row's prediction.
+        let rows = match self.dflash_fixed_block() {
+            // a round the width budget holds below the block (depth 7 at c8)
+            // drafts only the rows it verifies: half the drafter's walk and
+            // its head read, and the depth is the same every round (GB10
+            // salted 128x128 c8 283 -> 300 tok/s). PADDOCK_G4_DFLASH_FULL=1
+            // drafts the whole block anyway (the A/B surface).
+            Some(b) if !full_block() && k + 1 < b => k + 1,
+            Some(b) => b,
+            None => k.min(block - 1) + 1,
+        };
         let mut reqs: Vec<(usize, usize, u32)> = Vec::new();
         let mut which: Vec<usize> = Vec::new();
         for (i, &(slot, tok)) in pendings.iter().enumerate() {
@@ -1269,10 +1653,10 @@ impl GpuGemma4 {
         };
         if paddock_models::dev_var_os!("PADDOCK_SPEC_DEBUG").is_some() {
             tracing::info!(
-                "[dflash-draft] pendings={} eligible={} k={k} rows={rows} cap={cap} first={:?}",
+                "[dflash-draft] pendings={} eligible={} k={k} rows={rows} cap={cap} blocks={:?}",
                 pendings.len(),
                 reqs.len(),
-                blocks.first().map(|b: &Vec<u32>| b.as_slice())
+                blocks
             );
         }
         let mut out = vec![Vec::new(); pendings.len()];
@@ -1425,6 +1809,7 @@ impl GpuGemma4 {
         let scale = 1.0 / (hd as f32).sqrt();
         let conv = if conv_off() { None } else { df.conv };
         let (logit_scale, softcap) = (df.logit_scale, df.softcap);
+        let staged = df.staged;
         let use_sel = !sel_off();
         let DflashDrafter {
             layers,
@@ -1437,23 +1822,22 @@ impl GpuGemma4 {
             .then_some(())
             .and(selector.as_ref().map(|(s, r, k)| (s, *r, *k)));
         let st = state.as_mut().expect("armed");
-        let ff = match &layers[0].w_gate {
-            QuantW::Q8(w) => w.dims[1],
-            QuantW::Kq(w) => w.dims[1],
-        };
+        let ff = layers[0].w_gate.dims()[1];
 
         // RAW embedding rows from the target's table: llama.cpp's dflash
         // decoder is a plain `ggml_get_rows(tok_embd, tokens)` with no scale
         // and no embedding norm, whatever the target's own graph does with
         // its embeddings. The drafter was trained against that input.
-        super::EmbdTable::of(&self.token_embd, head)
+        super::EmbdTable::of(&self.token_embd, &self.embd_nvf4, head)
             .gather(&exec, &st.d_toks, &mut st.x, embd, r, 1.0)?;
 
         for (li, layer) in layers.iter().enumerate() {
             exec.rmsnorm_batch(&st.x, &layer.attn_norm, &mut st.xn, embd, eps, r)?;
-            exec.quantize_q8(&st.xn, &mut st.xq, &mut st.xs, r * embd)?;
-            if r > 64 {
-                exec.quantize_q8_mmq(&st.xn, &mut st.yq, embd, r)?;
+            if staged {
+                exec.quantize_q8(&st.xn, &mut st.xq, &mut st.xs, r * embd)?;
+                if r > 64 {
+                    exec.quantize_q8_mmq(&st.xn, &mut st.yq, embd, r)?;
+                }
             }
             // DFlash2 `prepare`: the projection reads the sublayer INPUT (this
             // norm's output, hence the quantize above serves it), then side 0
@@ -1464,6 +1848,7 @@ impl GpuGemma4 {
                 draft_mm(
                     &exec,
                     &cv.proj,
+                    &st.xn,
                     &st.xq,
                     &st.xs,
                     &st.yq,
@@ -1471,6 +1856,7 @@ impl GpuGemma4 {
                     &mut st.ssums,
                     &mut st.part,
                     &mut st.skfix,
+                    &mut st.x16,
                     &mut st.cvc,
                     r,
                 )?;
@@ -1487,9 +1873,11 @@ impl GpuGemma4 {
                     rows,
                     r,
                 )?;
-                exec.quantize_q8(&st.cvx, &mut st.xq, &mut st.xs, r * embd)?;
-                if r > 64 {
-                    exec.quantize_q8_mmq(&st.cvx, &mut st.yq, embd, r)?;
+                if staged {
+                    exec.quantize_q8(&st.cvx, &mut st.xq, &mut st.xs, r * embd)?;
+                    if r > 64 {
+                        exec.quantize_q8_mmq(&st.cvx, &mut st.yq, embd, r)?;
+                    }
                 }
             }
             for (w, dst) in [
@@ -1504,6 +1892,11 @@ impl GpuGemma4 {
                 draft_mm(
                     &exec,
                     w,
+                    if conv.is_some() && layer.attn_conv.is_some() {
+                        &st.cvx
+                    } else {
+                        &st.xn
+                    },
                     &st.xq,
                     &st.xs,
                     &st.yq,
@@ -1511,6 +1904,7 @@ impl GpuGemma4 {
                     &mut st.ssums,
                     &mut st.part,
                     &mut st.skfix,
+                    &mut st.x16,
                     dst,
                     r,
                 )?;
@@ -1557,8 +1951,21 @@ impl GpuGemma4 {
             // derived floor used to drop (a pack without the win_pos entries
             // falls back to that floor).
             let win = exec.has_win_pos().then_some(&st.d_pos);
-            for b in 0..n {
-                exec.attn_prefill_f16_rows_paged(
+            // every block in one launch where the pack takes runs: the
+            // blocks as attention runs (each packed CTA computes its own
+            // block's launch's sums), else one launch a block
+            let batched = n > 1 && !runs_off() && exec.has_pf_runs_register();
+            if batched {
+                exec.pf_runs_register(Some((&st.run_offs[rows], n as u32, rows as u32)))?;
+            }
+            let calls: Vec<(usize, usize)> = if batched {
+                vec![(0, r)]
+            } else {
+                (0..n).map(|b| (b * rows, rows)).collect()
+            };
+            let mut rc = Ok(());
+            for (off, len) in calls {
+                rc = exec.attn_prefill_f16_rows_paged(
                     &st.qn,
                     pool_k,
                     pool_v,
@@ -1574,19 +1981,29 @@ impl GpuGemma4 {
                     hd,
                     kv_dim,
                     window,
-                    b * rows,
-                    rows,
+                    off,
+                    len,
                     scale,
                     KvDtype::Fp16,
-                )?;
+                );
+                if rc.is_err() {
+                    break;
+                }
             }
-            exec.quantize_q8(&st.attn, &mut st.xq, &mut st.xs, r * q_dim)?;
-            if r > 64 {
-                exec.quantize_q8_mmq(&st.attn, &mut st.yq, q_dim, r)?;
+            if batched {
+                exec.pf_runs_register(None)?;
+            }
+            rc?;
+            if staged {
+                exec.quantize_q8(&st.attn, &mut st.xq, &mut st.xs, r * q_dim)?;
+                if r > 64 {
+                    exec.quantize_q8_mmq(&st.attn, &mut st.yq, q_dim, r)?;
+                }
             }
             draft_mm(
                 &exec,
                 &layer.wo,
+                &st.attn,
                 &st.xq,
                 &st.xs,
                 &st.yq,
@@ -1594,6 +2011,7 @@ impl GpuGemma4 {
                 &mut st.ssums,
                 &mut st.part,
                 &mut st.skfix,
+                &mut st.x16,
                 &mut st.proj,
                 r,
             )?;
@@ -1619,14 +2037,17 @@ impl GpuGemma4 {
             }
 
             exec.rmsnorm_batch(&st.x, &layer.ffn_norm, &mut st.xn, embd, eps, r)?;
-            exec.quantize_q8(&st.xn, &mut st.xq, &mut st.xs, r * embd)?;
-            if r > 64 {
-                exec.quantize_q8_mmq(&st.xn, &mut st.yq, embd, r)?;
+            if staged {
+                exec.quantize_q8(&st.xn, &mut st.xq, &mut st.xs, r * embd)?;
+                if r > 64 {
+                    exec.quantize_q8_mmq(&st.xn, &mut st.yq, embd, r)?;
+                }
             }
             if let (Some((taps, gsz, ng)), Some(cv)) = (conv, &layer.ffn_conv) {
                 draft_mm(
                     &exec,
                     &cv.proj,
+                    &st.xn,
                     &st.xq,
                     &st.xs,
                     &st.yq,
@@ -1634,6 +2055,7 @@ impl GpuGemma4 {
                     &mut st.ssums,
                     &mut st.part,
                     &mut st.skfix,
+                    &mut st.x16,
                     &mut st.cvc,
                     r,
                 )?;
@@ -1650,14 +2072,21 @@ impl GpuGemma4 {
                     rows,
                     r,
                 )?;
-                exec.quantize_q8(&st.cvx, &mut st.xq, &mut st.xs, r * embd)?;
-                if r > 64 {
-                    exec.quantize_q8_mmq(&st.cvx, &mut st.yq, embd, r)?;
+                if staged {
+                    exec.quantize_q8(&st.cvx, &mut st.xq, &mut st.xs, r * embd)?;
+                    if r > 64 {
+                        exec.quantize_q8_mmq(&st.cvx, &mut st.yq, embd, r)?;
+                    }
                 }
             }
             draft_mm(
                 &exec,
                 &layer.w_gate,
+                if conv.is_some() && layer.ffn_conv.is_some() {
+                    &st.cvx
+                } else {
+                    &st.xn
+                },
                 &st.xq,
                 &st.xs,
                 &st.yq,
@@ -1665,12 +2094,18 @@ impl GpuGemma4 {
                 &mut st.ssums,
                 &mut st.part,
                 &mut st.skfix,
+                &mut st.x16,
                 &mut st.ffn_gate,
                 r,
             )?;
             draft_mm(
                 &exec,
                 &layer.w_up,
+                if conv.is_some() && layer.ffn_conv.is_some() {
+                    &st.cvx
+                } else {
+                    &st.xn
+                },
                 &st.xq,
                 &st.xs,
                 &st.yq,
@@ -1678,17 +2113,21 @@ impl GpuGemma4 {
                 &mut st.ssums,
                 &mut st.part,
                 &mut st.skfix,
+                &mut st.x16,
                 &mut st.ffn_up,
                 r,
             )?;
             exec.swiglu(&mut st.ffn_gate, &st.ffn_up, r * ff)?;
-            exec.quantize_q8(&st.ffn_gate, &mut st.xq, &mut st.xs, r * ff)?;
-            if r > 64 {
-                exec.quantize_q8_mmq(&st.ffn_gate, &mut st.yq, ff, r)?;
+            if staged {
+                exec.quantize_q8(&st.ffn_gate, &mut st.xq, &mut st.xs, r * ff)?;
+                if r > 64 {
+                    exec.quantize_q8_mmq(&st.ffn_gate, &mut st.yq, ff, r)?;
+                }
             }
             draft_mm(
                 &exec,
                 &layer.w_down,
+                &st.ffn_gate,
                 &st.xq,
                 &st.xs,
                 &st.yq,
@@ -1696,6 +2135,7 @@ impl GpuGemma4 {
                 &mut st.ssums,
                 &mut st.part,
                 &mut st.skfix,
+                &mut st.x16,
                 &mut st.proj,
                 r,
             )?;
@@ -1754,6 +2194,17 @@ impl GpuGemma4 {
                 exec.quantize_e4m3_row(&st.xn, &mut st.e4q, &mut st.e4rs, embd, r)?;
                 exec.f8row_gemm(hr, &st.e4q, &st.e4rs, &mut st.logits, embd, vocab, r)?;
             }
+            // the target's head over a bf16 copy of the rows (slot 1107)
+            (None, None)
+                if head
+                    .nvf4()
+                    .is_some_and(|p| super::planes::tc16_takes(&exec, p, r))
+                    && st.x16.len() >= r * embd =>
+            {
+                let p = head.nvf4().expect("checked");
+                exec.convert_f32_bf16(&st.xn, &mut st.x16, r * embd)?;
+                exec.nvf4_gemm_tc16(&p.w, &st.x16, &mut st.logits, r)?;
+            }
             (None, None) => head.gemm(
                 &exec,
                 &mut super::planes::KqRows {
@@ -1763,6 +2214,9 @@ impl GpuGemma4 {
                     yq: &mut st.yq,
                     xsums: &mut st.xsums,
                     part: &mut st.part,
+                    nvq: &mut st.nv_xq,
+                    nvs: &mut st.nv_xs,
+                    pf16: None,
                 },
                 &st.xn,
                 &mut st.logits,
@@ -1796,21 +2250,37 @@ impl GpuGemma4 {
             r,
             vocab,
         )?;
-        let (QuantW::Kq(pw), QuantW::Kq(sw)) = (&sc.pred, &sc.succ) else {
-            unreachable!("selector codebooks are k-quant - attach refuses anything else")
-        };
         // One id plane feeds both gathers; pred also reads the anchor tail.
-        exec.kquant_gather(pw, &st.sel_ids, &mut st.sel_pred, rank, r * top_k + n)?;
-        exec.kquant_gather(sw, &st.sel_ids, &mut st.sel_succ, rank, r * top_k)?;
+        match (&sc.pred, &sc.succ) {
+            (DraftW::Quant(QuantW::Kq(pw)), DraftW::Quant(QuantW::Kq(sw))) => {
+                exec.kquant_gather(pw, &st.sel_ids, &mut st.sel_pred, rank, r * top_k + n)?;
+                exec.kquant_gather(sw, &st.sel_ids, &mut st.sel_succ, rank, r * top_k)?;
+            }
+            (DraftW::Bf16(pt), DraftW::Bf16(stb)) => {
+                exec.embed_gather_plane(
+                    pt,
+                    &st.sel_ids,
+                    &mut st.sel_pred,
+                    rank,
+                    r * top_k + n,
+                    1.0,
+                )?;
+                exec.embed_gather_plane(stb, &st.sel_ids, &mut st.sel_succ, rank, r * top_k, 1.0)?;
+            }
+            _ => unreachable!("selector codebooks: k-quant or BF16 - attach refuses the rest"),
+        }
         // The selector's hidden projection reads the same final-normed hidden
         // the head just consumed, so `xn` is still the right plane.
-        exec.quantize_q8(&st.xn, &mut st.xq, &mut st.xs, r * embd)?;
-        if r > 64 {
-            exec.quantize_q8_mmq(&st.xn, &mut st.yq, embd, r)?;
+        if staged {
+            exec.quantize_q8(&st.xn, &mut st.xq, &mut st.xs, r * embd)?;
+            if r > 64 {
+                exec.quantize_q8_mmq(&st.xn, &mut st.yq, embd, r)?;
+            }
         }
         draft_mm(
             &exec,
             &sc.hidden,
+            &st.xn,
             &st.xq,
             &st.xs,
             &st.yq,
@@ -1818,6 +2288,7 @@ impl GpuGemma4 {
             &mut st.ssums,
             &mut st.part,
             &mut st.skfix,
+            &mut st.x16,
             &mut st.sel_hs,
             r,
         )?;
@@ -1964,7 +2435,8 @@ impl GpuGemma4 {
 #[allow(clippy::too_many_arguments)]
 fn draft_mm(
     exec: &crate::gpu::GpuExecutor,
-    w: &QuantW,
+    w: &DraftW,
+    x: &CudaSlice<f32>,
     xq: &CudaSlice<i8>,
     xs: &CudaSlice<f32>,
     yq: &CudaSlice<u8>,
@@ -1972,9 +2444,16 @@ fn draft_mm(
     ssums: &mut CudaSlice<f32>,
     part: &mut CudaSlice<f32>,
     skfix: &mut CudaSlice<f32>,
+    x16: &mut CudaSlice<half::bf16>,
     y: &mut CudaSlice<f32>,
     r: usize,
 ) -> Result<(), GpuError> {
+    let w = match w {
+        DraftW::Quant(q) => q,
+        f32_class => {
+            return f32_mm(exec, f32_class, x, Some(x16), y, r).expect("an f32-row class");
+        }
+    };
     // 64 is both ladders' own boundary, so this picks the better-covered side
     // of each rather than introducing a threshold of its own. `yq` is only
     // populated above it (the caller guards the same way), which is exactly
@@ -1985,6 +2464,82 @@ fn draft_mm(
         mmq_pre_any(exec, w, xq, xs, ssums, part, y, r)
     }
     .map_err(|e| GpuError::Driver(e.to_string()))
+}
+
+/// A feature K / V projection over the fused rows: the staged classes on the
+/// prefill ladder (their int8 rows quantized once by the caller), the f32
+/// classes straight off `x`.
+#[allow(clippy::too_many_arguments)]
+fn feat_mm(
+    exec: &crate::gpu::GpuExecutor,
+    w: &DraftW,
+    (x, x16): (&CudaSlice<f32>, Option<&CudaSlice<half::bf16>>),
+    xq: &CudaSlice<i8>,
+    xs: &CudaSlice<f32>,
+    yq: &CudaSlice<u8>,
+    xsums: &mut CudaSlice<f32>,
+    ssums: &mut CudaSlice<f32>,
+    skfix: &mut CudaSlice<f32>,
+    y: &mut CudaSlice<f32>,
+    r: usize,
+) -> Result<(), GpuError> {
+    match w {
+        DraftW::Quant(q) => prefill_mm_pre_any(exec, q, xq, xs, yq, xsums, ssums, skfix, y, r)
+            .map_err(|e| GpuError::Driver(e.to_string())),
+        // the rows already staged as bf16 (`zx16_on`): the fragment tile
+        DraftW::Nvf4(p) if x16.is_some() && p.layout == crate::gpu::Nvf4Layout::Frag => {
+            exec.nvf4_gemm_tc16(p, x16.expect("checked"), y, r)
+        }
+        f32_class => f32_mm(exec, f32_class, x, None, y, r).expect("an f32-row class"),
+    }
+}
+
+/// Do `r` fusion rows ride the staged bf16 copy (`zx16`) into the W4A16
+/// fragment tile? The width the verify-band tile takes, a buffer that holds
+/// them, the slot loaded.
+fn zx16_on(
+    exec: &crate::gpu::GpuExecutor,
+    zx16: &CudaSlice<half::bf16>,
+    embd: usize,
+    r: usize,
+) -> bool {
+    r >= super::planes::tc16_rows() && zx16.len() >= r * embd && exec.has_nvf4_gemm_tc16()
+}
+
+/// One drafter plane in its checkpoint's class: a ModelOpt NVFP4 triple
+/// (`<stem>.weight` codes beside `.weight_scale` / `.scale` - the 1.5
+/// assistant's view) uploaded byte for byte, a BF16 plane as is, anything
+/// else onto the quantized ladder.
+fn draft_plane(
+    exec: &crate::gpu::GpuExecutor,
+    map: &MappedGguf,
+    name: &str,
+) -> Result<DraftW, GpuError> {
+    if let Some(stem) = name.strip_suffix(".weight")
+        && map.tensor_info(&format!("{stem}.weight_scale")).is_some()
+    {
+        let (info, codes) = map.tensor_bytes(name)?;
+        let (_, scales) = map.tensor_bytes(&format!("{stem}.weight_scale"))?;
+        let (_, g) = map.tensor_bytes(&format!("{stem}.scale"))?;
+        let global = f32::from_le_bytes(g[..4].try_into().expect("4-byte f32"));
+        let (in_dim, out) = (2 * info.dims[0] as usize, info.dims[1] as usize);
+        // the fragment layout where the lane has it - every drafter plane is
+        // W4A16, read by the tile / GEMV classes the target's attention uses
+        return Ok(DraftW::Nvf4(
+            if in_dim.is_multiple_of(128) && super::load::frag_lane(exec) {
+                exec.nvf4_upload_frag(codes, scales, global, out, in_dim)?
+            } else {
+                exec.nvf4_upload(codes, scales, global, out, in_dim)?
+            },
+        ));
+    }
+    if map
+        .tensor_info(name)
+        .is_some_and(|t| t.ggml_type == paddock_models::ggml_type::GgmlType::Bf16)
+    {
+        return Ok(DraftW::Bf16(exec.upload_raw(map, name)?));
+    }
+    Ok(DraftW::Quant(exec.load_quantw(map, name)?))
 }
 
 /// `r > cap` cannot record the tick, so it marks the state stale and the
@@ -2003,18 +2558,55 @@ pub(crate) fn tap_band(
     } = df;
     let st = state.as_mut().expect("armed");
     if r > st.cap {
-        st.stale = true;
+        // a lone walk past the fusion width: the trailing `cap` rows, on the
+        // tile that reads activations from a row offset (the W4A16 bands);
+        // any other class cannot, and the tick goes cold as before
+        let DraftW::Nvf4(p) = &fc_bands[band] else {
+            st.stale = true;
+            return Ok(());
+        };
+        let (n, off) = (st.cap, r - st.cap);
+        st.tap_off = off;
+        let dst = if band == 0 {
+            &mut st.zacc
+        } else {
+            &mut st.ztmp
+        };
+        exec.nvf4_gemm_tc_at(p, (pf_x, off), dst, None, n)?;
+        if band > 0 {
+            let (zacc, ztmp) = (&mut st.zacc, &st.ztmp);
+            exec.add(zacc, ztmp, n * embd)?;
+        }
         return Ok(());
     }
+    st.tap_off = 0;
+    let kw = match &fc_bands[band] {
+        DraftW::Quant(QuantW::Kq(kw)) => kw,
+        DraftW::Quant(QuantW::Q8(_)) => {
+            unreachable!("fc bands are k-quant or f32-row classes - attach refuses Q8_0")
+        }
+        f32_class => {
+            // band 0 writes the accumulator, the rest land in the twin and add
+            let dst = if band == 0 {
+                &mut st.zacc
+            } else {
+                &mut st.ztmp
+            };
+            let x16 = zx16_on(exec, &st.zx16, embd, r).then_some(&mut st.zx16);
+            f32_mm(exec, f32_class, pf_x, x16, dst, r).expect("an f32-row class")?;
+            if band > 0 {
+                let (zacc, ztmp) = (&mut st.zacc, &st.ztmp);
+                exec.add(zacc, ztmp, r * embd)?;
+            }
+            return Ok(());
+        }
+    };
     // Each band reads a different tap, so each quantizes its own rows; the
     // staging is shared only within one band's two forms.
     exec.quantize_q8(pf_x, &mut st.tq, &mut st.ts, r * embd)?;
     if r > 64 {
         exec.quantize_q8_mmq(pf_x, &mut st.tyq, embd, r)?;
     }
-    let QuantW::Kq(kw) = &fc_bands[band] else {
-        unreachable!("fc bands are k-quant - attach refuses anything else")
-    };
     // band 0 writes the accumulator, the rest land in the twin and add
     let dst = if band == 0 {
         &mut st.zacc

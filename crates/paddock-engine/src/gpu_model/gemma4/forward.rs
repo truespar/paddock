@@ -9,9 +9,9 @@ use cudarc::driver::CudaSlice;
 
 use crate::gpu::{GpuError, GpuExecutor, RepackedKQ};
 
-use super::pf_q8::{attn_q8_only, pf_gu_q8, pf_sandwich_q8};
 pub(super) use super::pf_q8::{pf_down_q8, pf_gu_q8_arm, pf_mmq}; // batch.rs takes these here
-use super::{EmbdTable, GpuGemma4, kq_rows, kq_stage, planes};
+use super::pf_q8::{pf_gu_q8, pf_sandwich_q8};
+use super::{EmbdTable, GpuGemma4, kq_rows, kq_rows16, kq_stage, planes};
 
 /// GEGLU -> e4m3 for the F8R down-GEMM input: fused single-pass kernel when
 /// the pack ships it (gate/up read once, the f32 activation never lands -
@@ -121,127 +121,6 @@ impl GpuGemma4 {
         exec.rmsnorm_batch_inplace(x, w, hp.n_embd, hp.eps, rows)
     }
 
-    /// muse-glimmer's attention output gate, applied in place to the
-    /// head-concatenated attention output before `wo`:
-    ///
-    /// ```text
-    ///   g   = W_gate @ attn_norm(x)          [rows, n_head*head_dim]
-    ///   out = out * sigmoid(g)
-    /// ```
-    ///
-    /// `W_gate` has the exact shape of `W_q` ([n_embd, n_head*head_dim]) and
-    /// eats the same post-`attn_norm` state the Q/K/V projections do - Not the
-    /// raw residual. Order matters: the sigmoid multiplies the concatenated
-    /// heads, so it has to land before the out-projection AND before whatever
-    /// activation quantize the chosen `wo` arm does.
-    ///
-    /// No-op (and not even a launch) on gemma4, which ships no gate planes.
-    ///
-    /// SOTA gap, deliberate: this is a separate GEMM re-reading the normed
-    /// activations, which is what the reference graph does but not what this
-    /// engine can do best. Because `attn_gate` is dimensionally identical to
-    /// `attn_q` and consumes the same input, it belongs as a fourth segment of
-    /// the fused q|k|v concat plane (`f8a_wqkv`/`f8t_qkv`) - one GEMM, one
-    /// activation quantize, one plane read instead of two. That needs the
-    /// offset-addressed consumers, `pf_q` sizing and the fused nra epilogue to
-    /// all learn a 4-segment layout, so it lands as a measured perf rung after
-    /// the correctness gate, not before it.
-    ///
-    /// What is not deferrable, and was: the gate had no fp8 arm at
-    /// all, so every batched prefill row fell to `q8_0_gemm_repacked` - a
-    /// GEMV-shaped kernel (one block per output column, 16-row tiles) running a
-    /// prefill-shaped GEMM. On the binding workload that is 15.86 ms per layer
-    /// versus 0.159 ms for `wo`, which has the identical 93.3 GFLOP - 5.9 vs
-    /// 587 TFLOP/s. At 52 layers that one plane was ~831 ms of a ~1180 ms
-    /// prefill. The gate now takes wq's tile plane, which is the same class
-    /// change already applied to q/k/v/o and the FFN on this model, so the
-    /// e4m3 quality gate covers one more plane rather than a new family.
-    ///
-    /// It rides the same Q8_0 weights, on the int8 tensor-core GEMMs `wo`
-    /// already uses - `mma_ks` through 192 rows (the `pf_xq` sizing cap), the
-    /// `mmq` tile ladder above. The weight class does not move at all, which is
-    /// the point: an e4m3 plane for this tensor was built and measured first,
-    /// and although it was slightly faster, it moved an answer on the
-    /// correctness gate (the reference's value survived but the surrounding
-    /// text drifted, which an unconditional criterion counts as a fail).
-    /// Same-weights int8 keeps the gate green AND costs no VRAM, so it is
-    /// strictly the better rung - the e4m3 plane is a measured, rejected
-    /// alternative.
-    ///
-    /// What does change vs the old fallback is the activation side: f32 rows
-    /// become int8 per-32, exactly as `wo`'s arms do. That is a far smaller
-    /// move than e4m3 (8 mantissa bits per block vs 3), and it is the class
-    /// every other Q8_0-lane projection on this model already runs.
-    ///
-    /// The quantize is the gate's own rather than the QKV block's: this runs
-    /// after attention, and the callers in between reuse this scratch for the
-    /// attention epilogue. Clobbering it back is safe in the other direction -
-    /// every `wo` arm downstream re-quantizes `pf_attn` into it before reading.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn attn_gate_apply(
-        exec: &GpuExecutor,
-        lw: &super::LayerWeights,
-        normed: &CudaSlice<f32>,
-        agate: &mut CudaSlice<f32>,
-        attn: &mut CudaSlice<f32>,
-        xq: &mut CudaSlice<i8>,
-        xs: &mut CudaSlice<f32>,
-        yq: &mut CudaSlice<u8>,
-        part: &mut CudaSlice<f32>,
-        e4q: &mut CudaSlice<i8>,
-        e4rs: &mut CudaSlice<f32>,
-        n_embd: usize,
-        q_dim: usize,
-        rows: usize,
-    ) -> Result<(), GpuError> {
-        let Some(wgp) = &lw.attn_gate else {
-            return Ok(());
-        };
-        debug_assert_eq!(wgp.dims()[0], n_embd, "attn_gate in-dim must match n_embd");
-        debug_assert_eq!(
-            wgp.dims()[1],
-            q_dim,
-            "attn_gate out-dim must match n_head*head_dim"
-        );
-        // the gate rides the Q8 rungs; no file ships it in another class
-        // today (muse-glimmer's UD-Q8_K_XL keeps it Q8_0), and its int8
-        // staging here carries no sums plane for a k-quant one
-        let Some(wg) = wgp.q8() else {
-            return Err(GpuError::Unsupported(
-                "attention output gate outside the Q8 class".into(),
-            ));
-        };
-        let r = rows;
-        if let Some(p) = lw.f8t_attn_gate.as_ref() {
-            // cc-10: ride the e4m3 tile GEMV like qkv/wo at every r.
-            // The o-gate was the last per-layer projection on the crippled int8
-            // path (dp4a at r==1, int8-mma/mmq at r>1) - ~52 us/layer, 17% of
-            // the c1 decode tick, and at c32 PREFILL the wide-chunk o-gate was
-            // still on Q8 int8 (the r<=64 cap this replaces). f8t_gemm serves
-            // every r for wq/wo (the decode plane covers r==1 through prefill),
-            // so the o-gate rides it too. r==1 +10% c1; the prefill band is the
-            // c32/TTFT reach. `part` doubles as the skfix. Gated behind the
-            // plane (PADDOCK_MUSE_OGATE_F8T); Q8 is the quality-safe fallback.
-            exec.quantize_e4m3_row(normed, e4q, e4rs, n_embd, r)?;
-            exec.f8t_gemm(p, e4q, e4rs, part, agate, n_embd, q_dim, r)?;
-        } else if r == 1 {
-            exec.q8_0_gemv_repacked(wg, None, normed, agate)?;
-        } else if paddock_models::dev_var_os!("PADDOCK_G4_NO_AGATE_TC").is_some() {
-            // A/B kill for this rung - the earlier route, which put every
-            // batched prefill row on a GEMV-shaped kernel: 15.86 ms per layer
-            // against wo's 0.159 ms for the identical 93.3 GFLOP (5.9 vs 587
-            // TFLOP/s), ~831 ms of a ~1180 ms prefill across 52 layers
-            exec.q8_0_gemm_repacked(wg, None, normed, agate, r)?;
-        } else if r <= 192 {
-            exec.quantize_q8(normed, xq, xs, r * n_embd)?;
-            exec.q8_0_gemm_mma_ks(wg, xq, xs, part, agate, r)?;
-        } else {
-            exec.quantize_q8_mmq(normed, yq, n_embd, r)?;
-            pf_mmq(exec, wg, yq, part, agate, r)?;
-        }
-        exec.mul_sigmoid(attn, agate, rows * q_dim)
-    }
-
     /// Device-side twin of `Hparams::logit_epilogue` - same order (scale, then
     /// cap), used by the staged head that must not sync to the host.
     fn logit_epilogue_dev(
@@ -271,7 +150,7 @@ impl GpuGemma4 {
         // the arch's preamble - gemma4 scales by sqrt(n_embd) (ggml: inpL =
         // get_rows(tok_embd) * sqrtf(n_embd)), muse-glimmer RMS-normalizes
         // instead. f32 throughout either way.
-        EmbdTable::of(&self.token_embd, &self.head).row(
+        EmbdTable::of(&self.token_embd, &self.embd_nvf4, &self.head).row(
             exec,
             token,
             &mut sc.embd_id,
@@ -669,10 +548,7 @@ impl GpuGemma4 {
                 &sc.normed,
                 &mut sc.agate,
                 &mut sc.attn,
-                &mut sc.pf_xq,
-                &mut sc.pf_xs,
-                &mut sc.pf_yq,
-                &mut sc.pf_skfix,
+                kq_rows!(sc),
                 &mut sc.pf_e4q,
                 &mut sc.pf_e4rs,
                 hp.n_embd,
@@ -910,7 +786,7 @@ impl GpuGemma4 {
             // fused post-norm + residual + layer_output_scale (see above);
             // 26B-A4B layers route through the hybrid two-branch tail
             if let Some(moe) = &lw.moe {
-                super::batch::g4_moe_tail(
+                super::moe_tail::g4_moe_tail(
                     exec,
                     sc,
                     moe,
@@ -1210,7 +1086,7 @@ impl GpuGemma4 {
             .map_err(|e| GpuError::Driver(e.to_string()))?;
 
         // rows: per-token dequant into pf_tmp, then one √n_embd scale
-        let embd = EmbdTable::of(&self.token_embd, &self.head);
+        let embd = EmbdTable::of(&self.token_embd, &self.embd_nvf4, &self.head);
         for (i, &t) in toks.iter().enumerate() {
             embd.row(exec, t, &mut sc.embd_id, &mut sc.pf_row, hp.n_embd)?;
             exec.copy_region(&sc.pf_row, 0, &mut sc.pf_tmp, i * hp.n_embd, hp.n_embd)?;
@@ -1370,13 +1246,28 @@ impl GpuGemma4 {
         // layer's input residual, which holds because muse never defers a
         // post-norm (every gated layer answers `fused_norm_ok() == false`).
         let mut dtap = self.dflash.as_mut().filter(|d| d.state.is_some());
-        // the previous layer's sandwich landed this layer's attention norm in pf_yq
-        let mut attn_yq_next = false;
+        // what the previous layer's sandwich landed of this layer's attention
+        // norm: the mmq-quantized form in pf_yq, or pf_normed + its bf16 copy
+        let mut next_norm = super::pf_q8::NextNorm::None;
+        // the bf16 residual stream (scratch.rs `bres_on`): pf_x brings the
+        // embeddings in, pf_xb carries the walk, pf_x takes it back out
+        let bres = sc.bres;
+        if bres {
+            exec.convert_f32_bf16(&sc.pf_x, &mut sc.pf_xb, r * hp.n_embd)?;
+        }
         for (li, lw) in self.layers.iter().enumerate() {
-            let attn_yq = std::mem::take(&mut attn_yq_next);
+            let prev = std::mem::replace(&mut next_norm, super::pf_q8::NextNorm::None);
+            let (attn_yq, attn_x16) = (
+                prev == super::pf_q8::NextNorm::Yq,
+                prev == super::pf_q8::NextNorm::X16,
+            );
             if let Some(df) = dtap.as_mut()
                 && let Some(band) = df.target_layers.iter().position(|&t| t == li)
             {
+                if bres {
+                    // the tap reads this layer's input residual as f32 rows
+                    exec.convert_bf16_f32(&sc.pf_xb, &mut sc.pf_x, r * hp.n_embd)?;
+                }
                 super::dflash::tap_band(exec, df, &sc.pf_x, band, hp.n_embd, r)?;
             }
             let kvl = &mut self.kv[li];
@@ -1434,7 +1325,14 @@ impl GpuGemma4 {
                 && lw.fused_norm_ok()  // its producer is a norm-fusion arm too
                 && exec.has_f8_gemm_w8_pc()
                 && exec.has_rmsnorm_e4m3_row();
-            if nqf_row_att || pc_qkv {
+            if bres && (nqf_row_att || pc_qkv || nqf_attn) {
+                return Err(GpuError::Unsupported(
+                    "bf16 residual: an e4m3 attention-norm arm reads the f32 residual".into(),
+                ));
+            }
+            if bres && !attn_yq && !attn_x16 {
+                super::pf_q8::bres_norm(exec, sc, &lw.attn_norm, hp, r)?;
+            } else if nqf_row_att || pc_qkv {
                 exec.rmsnorm_e4m3_row(
                     &sc.pf_x,
                     &lw.attn_norm,
@@ -1454,7 +1352,7 @@ impl GpuGemma4 {
                     r,
                     hp.eps,
                 )?;
-            } else if !attn_yq {
+            } else if !attn_yq && !attn_x16 {
                 exec.rmsnorm_batch(
                     &sc.pf_x,
                     &lw.attn_norm,
@@ -1689,7 +1587,27 @@ impl GpuGemma4 {
                 sx.wait_event(&exec.record_event()?)?;
             }
             let kvx = kv_side.unwrap_or(exec);
-            if f8t_att {
+            let pf16 =
+                attn_x16 || planes::pf16_stage(exec, &lw.wq, &sc.pf_normed, &mut sc.pf_x16, r)?;
+            // q / k / v (and the output gate where it fits) in one launch
+            // (slot 1112) - not beside a side stream's k / v overlap
+            // q16: q / k / v land bf16 (the c16 consumers' bf16 twins read
+            // them: the fused K / V appends and the q norm / rope)
+            let q16 = qk_fused && kvf && !c16 && super::attn_gate::q16_on(exec, sc);
+            let grouped = match pf16 && kv_side.is_none() {
+                true => super::attn_gate::qkvg_grouped(
+                    exec,
+                    lw,
+                    &sc.pf_x16,
+                    (&mut sc.pf_q, &mut sc.pf_k, &mut sc.pf_v, &mut sc.pf_agate),
+                    (r, q16),
+                )?,
+                false => None,
+            };
+            let q16 = q16 && grouped.is_some();
+            sc.agate_landed = grouped == Some(true);
+            if grouped.is_some() {
+            } else if f8t_att {
                 if !nqf_row_att {
                     exec.quantize_e4m3_row(
                         &sc.pf_normed,
@@ -1858,7 +1776,7 @@ impl GpuGemma4 {
                 // the class-generic form: the plain repacked GEMM for Q8, the
                 // W4A8 ladder for a k-quant plane
                 lw.wq
-                    .gemm(exec, kq_rows!(sc), &sc.pf_normed, &mut sc.pf_q, r)?;
+                    .gemm(exec, kq_rows16!(sc, pf16), &sc.pf_normed, &mut sc.pf_q, r)?;
             }
             // (norm+rope must run after the V GEMM - all three planes live;
             // fusing earlier read stale K/V and broke coherence on the
@@ -1885,7 +1803,8 @@ impl GpuGemma4 {
                 )?;
             }
 
-            if f8t_att {
+            if grouped.is_some() {
+            } else if f8t_att {
                 {
                     exec.f8t_gemm_off(
                         lw.f8t_qkv.as_ref().expect("f8t_qkv checked (f8t_att)"),
@@ -1979,11 +1898,11 @@ impl GpuGemma4 {
                 // a bf16 or k-quant k plane has no mmq rung - its own
                 // dispatch serves
                 lw.wk
-                    .gemm(exec, kq_rows!(sc), &sc.pf_normed, &mut sc.pf_k, r)?;
+                    .gemm(exec, kq_rows16!(sc, pf16), &sc.pf_normed, &mut sc.pf_k, r)?;
             }
             match &lw.wv {
-                // fused single launch already wrote pf_v
-                Some(_) if qkv_fused1 => {}
+                // fused single launch (or the grouped one) already wrote pf_v
+                Some(_) if qkv_fused1 || grouped.is_some() => {}
                 Some(_) if f8t_att => exec.f8t_gemm_off(
                     lw.f8t_qkv.as_ref().expect("f8t_qkv checked (f8t_att)"),
                     (hp.n_head * hd + kv_dim) / 128,
@@ -2071,7 +1990,7 @@ impl GpuGemma4 {
                     &mut sc.pf_v,
                     r,
                 )?,
-                Some(wv) => wv.gemm(exec, kq_rows!(sc), &sc.pf_normed, &mut sc.pf_v, r)?,
+                Some(wv) => wv.gemm(exec, kq_rows16!(sc, pf16), &sc.pf_normed, &mut sc.pf_v, r)?,
                 None => {
                     // v = copy of k - dead under the kv fold (the fused
                     // append reads the raw k plane for both outputs)
@@ -2089,6 +2008,18 @@ impl GpuGemma4 {
                 // join: norm+rope on the main lane reads pf_k/pf_v
                 exec.wait_event(&sx.record_event()?)?;
             }
+            // the gated store (slot 1118) lands the gate projection first; a
+            // paged walk over bf16 q / k / v writes its prefill rows' q as f16
+            // already scaled into pf_p16 for it (slots 1122 / 1121 - the
+            // halves its Q stage forms); a mixed tick's decode rows keep f32 q
+            let g16 =
+                !a16 && super::attn_gate::gate16_takes(exec, lw, sc, pf16, (r, hp.n_head * hd))?;
+            let mut attn_q16 = g16
+                && q16
+                && self.paging.is_some()
+                && self.gpool.is_some()
+                && sc.pf_p16.len() >= r * hp.n_head * hd
+                && super::attn_gate::attn_q16_on(exec, hp.rope_neox());
             if qk_fused && a16 {
                 // a16 twin: f16 q plane out (v3 register form, one rounding
                 // at the store); input class = c16 (bf16 o16 epilogue)
@@ -2113,27 +2044,14 @@ impl GpuGemma4 {
                     hp.rope_neox(),
                     hp.v_norm(),
                 )?;
-            } else if qk_fused && c16 {
+            } else if qk_fused && (c16 || q16) {
                 // c16 twin: pf_q holds bf16 from the o16 qkv epilogue
-                exec.qkv_norm_rope_batch_i16(
-                    &sc.pf_q,
-                    &sc.pf_k,
-                    &sc.pf_v,
-                    &lw.q_norm,
-                    &lw.k_norm,
-                    &mut sc.pf_qn,
-                    &mut sc.pf_kn,
-                    &mut sc.pf_vn,
-                    &sc.pf_pos,
-                    factors,
-                    hp.n_head,
-                    0,
-                    hd,
-                    hp.eps,
-                    rope,
-                    r,
-                    hp.rope_neox(),
-                    hp.v_norm(),
+                attn_q16 = super::attn_gate::q_norm_rope_i16(
+                    exec,
+                    (lw, hp, sc),
+                    (factors, rope, hd),
+                    (decode_rows, r, ascale),
+                    attn_q16,
                 )?;
             } else if qk_fused {
                 // kvf: q-only (n_kv=0 - the kernel never touches the k/v
@@ -2181,6 +2099,11 @@ impl GpuGemma4 {
             // on the side lane; the wo quantize (reads all pf_attn rows)
             // waits on it after the chunk-row attention
             let mut attn_join: Option<cudarc::driver::CudaEvent> = None;
+            // the output gate in the attention store (slot 1118) where its
+            // projection already landed - disarmed when the guard drops
+            let gate16 = g16.then(|| {
+                exec.attn_gate16_scope(&sc.pf_agate, &sc.pf_x16, attn_q16.then_some(&sc.pf_p16))
+            });
             if lw.is_swa
                 && let Some(pg) = &self.paging
             {
@@ -2203,7 +2126,7 @@ impl GpuGemma4 {
                         sx.wait_event(&exec.record_event()?)?;
                     }
                     let ax = att_side.unwrap_or(exec);
-                    if kvf && c16 {
+                    if kvf && (c16 || q16) {
                         ax.kv_nra_rows_i16(
                             &sc.pf_k,
                             lw.wv.as_ref().map(|_| &sc.pf_v),
@@ -2291,10 +2214,10 @@ impl GpuGemma4 {
                     // Kill: PADDOCK_G4_NO_MIXED_SPECFA.
                     let spec_arm = deco_k1
                         .filter(|_| {
-                            super::batch::mixed_specfa_on() && exec.has_attn_spec_batch_paged()
+                            super::attn_arms::mixed_specfa_on() && exec.has_attn_spec_batch_paged()
                         })
                         .filter(|&k1| {
-                            super::batch::spec_width_ok(
+                            super::attn_arms::spec_width_ok(
                                 decode_rows / k1,
                                 window,
                                 n_kv,
@@ -2458,7 +2381,8 @@ impl GpuGemma4 {
                                 decode_rows,
                             )?;
                         } else {
-                            ax.attn_partial_batch_paged(
+                            ax.attn_partial_verify_paged(
+                                deco_k1,
                                 &sc.pf_qn,
                                 &kvl.k,
                                 &kvl.v,
@@ -2467,14 +2391,8 @@ impl GpuGemma4 {
                                 &sc.pf_pos,
                                 Some(&sc.pf_slots),
                                 &pg.bt,
-                                pg.bps,
-                                hp.n_head,
-                                n_kv,
-                                hd,
-                                kv_dim,
-                                window,
-                                splits,
-                                decode_rows,
+                                (pg.bps, hp.n_head, n_kv, hd),
+                                (kv_dim, window, splits, decode_rows),
                                 ascale,
                                 kvl.dtype,
                             )?;
@@ -2540,7 +2458,7 @@ impl GpuGemma4 {
                 // rows (was 32 underfilled launches/layer, 10.9ms/pass).
                 let batched_append = pf_runs_batched && !a16 && kvf;
                 if batched_append {
-                    if c16 {
+                    if c16 || q16 {
                         exec.kv_nra_rows_i16(
                             &sc.pf_k,
                             lw.wv.as_ref().map(|_| &sc.pf_v),
@@ -2591,7 +2509,7 @@ impl GpuGemma4 {
                         let _ = (off, n);
                         break;
                     }
-                    if kvf && c16 {
+                    if kvf && (c16 || q16) {
                         exec.kv_nra_rows_i16(
                             &sc.pf_k,
                             lw.wv.as_ref().map(|_| &sc.pf_v),
@@ -2806,7 +2724,7 @@ impl GpuGemma4 {
                 }
             } else {
                 match self.gpool.as_ref().map(|gp| (&gp.d_bt, gp.bps)) {
-                    Some((bt, bps)) if kvf && c16 => {
+                    Some((bt, bps)) if kvf && (c16 || q16) => {
                         exec.kv_nra_rows_i16(
                             &sc.pf_k,
                             lw.wv.as_ref().map(|_| &sc.pf_v),
@@ -2926,10 +2844,16 @@ impl GpuGemma4 {
                     // bound, the sp election picks 4)
                     let spec_arm = deco_k1
                         .filter(|_| {
-                            super::batch::mixed_specfa_on() && exec.has_attn_spec_batch_paged()
+                            super::attn_arms::mixed_specfa_on() && exec.has_attn_spec_batch_paged()
                         })
                         .filter(|&k1| {
-                            super::batch::spec_width_ok(decode_rows / k1, 0, n_kv, hd, kvl.dtype)
+                            super::attn_arms::spec_width_ok(
+                                decode_rows / k1,
+                                0,
+                                n_kv,
+                                hd,
+                                kvl.dtype,
+                            )
                         });
                     if let Some(k1) = spec_arm {
                         let (ao, aml) = self
@@ -3050,7 +2974,8 @@ impl GpuGemma4 {
                                 decode_rows,
                             )?;
                         } else {
-                            ax.attn_partial_batch_paged(
+                            ax.attn_partial_verify_paged(
+                                deco_k1,
                                 &sc.pf_qn,
                                 &kvl.k,
                                 &kvl.v,
@@ -3059,14 +2984,8 @@ impl GpuGemma4 {
                                 &sc.pf_pos,
                                 Some(&sc.pf_slots),
                                 bt,
-                                bps,
-                                hp.n_head,
-                                n_kv,
-                                hd,
-                                kv_dim,
-                                0,
-                                splits,
-                                decode_rows,
+                                (bps, hp.n_head, n_kv, hd),
+                                (kv_dim, 0, splits, decode_rows),
                                 ascale,
                                 kvl.dtype,
                             )?;
@@ -3246,25 +3165,17 @@ impl GpuGemma4 {
             }
 
             // sigmoid output gate (muse-glimmer) - after the side-lane join,
-            // since it touches every pf_attn row, and before every wo arm.
-            // pf_normed is guaranteed f32-materialized here: the fused-norm
-            // arms above are gated off on gated layers (fused_norm_ok).
-            Self::attn_gate_apply(
-                exec,
-                lw,
-                &sc.pf_normed,
-                &mut sc.pf_agate,
-                &mut sc.pf_attn,
-                &mut sc.pf_xq,
-                &mut sc.pf_xs,
-                &mut sc.pf_yq,
-                &mut sc.pf_skfix,
-                &mut sc.pf_e4q,
-                &mut sc.pf_e4rs,
-                hp.n_embd,
-                hp.n_head * hd,
-                r,
-            )?;
+            // since it touches every pf_attn row, and before every wo arm. It
+            // reads the attention input as pf_normed or its bf16 staging (the
+            // fused-norm arms above are gated off on gated layers); o16 = a
+            // W4A16 wo's bf16 input landed by the same pass
+            let o16 = match gate16 {
+                Some(armed) => {
+                    drop(armed);
+                    super::attn_gate::gate16_done(exec, sc, (decode_rows, hp.n_head * hd))?
+                }
+                None => Self::attn_gate_pf(exec, lw, sc, pf16, (hp.n_embd, hp.n_head * hd, r))?,
+            };
 
             if f8a_pf {
                 let pc_wo = lw.wo_ws.is_some()
@@ -3428,13 +3339,21 @@ impl GpuGemma4 {
             } else if let (true, Some(wo)) = (mmq, lw.wo.q8()) {
                 exec.quantize_q8_mmq(&sc.pf_attn, &mut sc.pf_yq, hp.n_head * hd, r)?;
                 pf_mmq(exec, wo, &sc.pf_yq, &mut sc.pf_skfix, &mut sc.pf_proj, r)?;
+            } else if bres {
+                planes::wo_bres(exec, lw, sc, r, o16)?;
             } else {
+                let pf16 = o16 || planes::pf16_stage(exec, &lw.wo, &sc.pf_attn, &mut sc.pf_x16, r)?;
                 lw.wo
-                    .gemm(exec, kq_rows!(sc), &sc.pf_attn, &mut sc.pf_proj, r)?;
+                    .gemm(exec, kq_rows16!(sc, pf16), &sc.pf_attn, &mut sc.pf_proj, r)?;
             }
             // (n_ff and the FFN-side gates are hoisted above the qkv
             // section - the c16 stream gate needs them early)
             let mut ffn_yq = false; // pf_yq holds the FFN's quantized norm (pf_sandwich_q8)
+            if bres && (pc_gu || nqf_ffn || nqf_row_pf) {
+                return Err(GpuError::Unsupported(
+                    "bf16 residual: an e4m3 FFN-norm arm reads the f32 residual".into(),
+                ));
+            }
             if pc_gu && c16 {
                 exec.addnorm_e4m3_row_p16(
                     &mut sc.pf_x,
@@ -3488,8 +3407,11 @@ impl GpuGemma4 {
                 ffn_yq = true;
             } else {
                 // fused post-norm + residual (the decode walk's kernel, same
-                // bit-exact math): one pass instead of rmsnorm + add
-                {
+                // bit-exact math): one pass instead of rmsnorm + add - with
+                // the FFN norm in the same pass where the pack has slot 777
+                let ffn_n =
+                    !nqf_row_pf && !nqf_ffn && super::pf_q8::pf_sandwich_ffn(exec, sc, lw, hp, r)?;
+                if !ffn_n {
                     exec.rmsnorm_add_scale(
                         &mut sc.pf_x,
                         &sc.pf_proj,
@@ -3500,7 +3422,9 @@ impl GpuGemma4 {
                         r,
                     )?;
                 }
-                if nqf_row_pf {
+                if ffn_n {
+                    // pf_normed holds the FFN norm (slot 777)
+                } else if nqf_row_pf {
                     exec.rmsnorm_e4m3_row(
                         &sc.pf_x,
                         &lw.ffn_norm,
@@ -3839,10 +3763,7 @@ impl GpuGemma4 {
                     pf_mmq(exec, u8_, &sc.pf_yq, &mut sc.pf_skfix, &mut sc.pf_up, r)?;
                 }
             } else {
-                lw.ffn_gate
-                    .gemm(exec, kq_rows!(sc), &sc.pf_normed, &mut sc.pf_gate, r)?;
-                lw.ffn_up
-                    .gemm(exec, kq_rows!(sc), &sc.pf_normed, &mut sc.pf_up, r)?;
+                planes::gate_up(exec, lw, sc, (r, hp.glu_act()))?;
             }
             if f8t_pf2 {
                 // gu/geglu/down handled in the self-contained arm above
@@ -4028,61 +3949,15 @@ impl GpuGemma4 {
                 let yq = if gu_q8 { &sc.pf_yq_ff } else { &sc.pf_yq };
                 pf_mmq(exec, d8, yq, &mut sc.pf_skfix, &mut sc.pf_proj, r)?;
             } else {
-                exec.glu(&mut sc.pf_gate, &sc.pf_up, r * n_ff, hp.glu_act())?;
-                lw.ffn_down
-                    .gemm(exec, kq_rows!(sc), &sc.pf_gate, &mut sc.pf_proj, r)?;
+                planes::glu_down(exec, &lw.ffn_down, sc, (n_ff, r), hp.glu_act())?;
             }
-            // fused post-norm + residual + layer_output_scale: replaces
-            // rmsnorm + add + (swap/memset/scale_add) - the out_scale path
-            // alone round-tripped r x n_embd twice per layer. Same element
-            // order as the sequence (sum, then one multiply) - bit-exact.
-            // 26B-A4B layers route through the hybrid two-branch tail.
-            if let Some(moe) = &lw.moe {
-                super::batch::g4_moe_tail(
-                    exec,
-                    sc,
-                    moe,
-                    &lw.ffn_post_norm,
-                    hp,
-                    lw.out_scale,
-                    r,
-                    true,
-                )?;
-            } else if c16 {
-                // pf_proj holds bf16 (o16 down epilogue, or the b16 wide arm)
-                exec.rmsnorm_add_scale_p16(
-                    &mut sc.pf_x,
-                    &sc.pf_proj,
-                    &lw.ffn_post_norm,
-                    hp.n_embd,
-                    hp.post_norm_eps,
-                    lw.out_scale,
-                    r,
-                )?;
-            } else if let Some(nl) = self.layers.get(li + 1).filter(|nl| attn_q8_only(nl))
-                && pf_sandwich_q8(
-                    exec,
-                    sc,
-                    &lw.ffn_post_norm,
-                    &nl.attn_norm,
-                    hp,
-                    lw.out_scale,
-                    r,
-                )?
-            {
-                // the next layer's attention norm landed quantized in pf_yq
-                attn_yq_next = true;
-            } else {
-                exec.rmsnorm_add_scale(
-                    &mut sc.pf_x,
-                    &sc.pf_proj,
-                    &lw.ffn_post_norm,
-                    hp.n_embd,
-                    hp.post_norm_eps,
-                    lw.out_scale,
-                    r,
-                )?;
-            }
+            // the FFN post-norm + residual + layer scale, the next layer's
+            // attention norm fused in where it can land (pf_q8::pf_layer_tail)
+            next_norm =
+                super::pf_q8::pf_layer_tail(exec, sc, lw, self.layers.get(li + 1), hp, c16, r)?;
+        }
+        if bres {
+            exec.convert_bf16_f32(&sc.pf_xb, &mut sc.pf_x, r * hp.n_embd)?;
         }
 
         if pf_runs_batched {
@@ -4093,63 +3968,4 @@ impl GpuGemma4 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The prefill scratch is sized by `pf_rows` and every prefill lane chunks
-    /// at it, so the invariants that keep those two honest are worth pinning:
-    /// never above the ceiling (the allocation would grow past what any lane
-    /// can present), and never below one serving tick (a tick that cannot fit
-    /// the scratch is an out-of-bounds write, not a slow path).
-    #[test]
-    fn pf_rows_stays_between_one_tick_and_the_ceiling() {
-        for ctx in [512usize, 2048, 4096, 8192, 32768, 262144] {
-            let r = pf_rows(ctx);
-            assert!(r <= PF_ROWS, "ctx {ctx}: {r} over the {PF_ROWS} ceiling");
-            assert!(
-                r >= super::super::batch::mixed_tick_rows(),
-                "ctx {ctx}: {r} cannot hold one {}-row tick",
-                super::super::batch::mixed_tick_rows()
-            );
-        }
-    }
-
-    /// `enable_batch`'s chunk ladder halves toward the floor when the KV plan
-    /// cannot seat the configuration beside the scratch. It must reach the
-    /// floor exactly and never step under it: the planes are `[pf_rows, dim]`,
-    /// so a tick wider than the allocation is an out-of-bounds write.
-    #[test]
-    fn the_chunk_ladder_lands_on_one_tick_and_stops() {
-        let floor = pf_rows_floor();
-        for ctx in [4096usize, 16384, 262144] {
-            let mut chunk = pf_rows(ctx);
-            assert!(chunk >= floor, "ctx {ctx}: starts under the floor");
-            let mut steps = 0;
-            while chunk > floor {
-                chunk = (chunk / 2).max(floor);
-                assert!(chunk >= floor, "ctx {ctx}: stepped under one tick");
-                steps += 1;
-                assert!(steps < 32, "ctx {ctx}: ladder does not terminate");
-            }
-            assert_eq!(chunk, floor);
-        }
-    }
-
-    /// A small-context server is the whole point of the sizing: at ctx 4096 a
-    /// chunk can never be 8192 rows, and paying for them cost gemma-4-31B its
-    /// batch lane on a 48 GB card.
-    #[test]
-    fn a_small_context_server_does_not_pay_for_the_ceiling() {
-        assert!(pf_rows(4096) < PF_ROWS);
-        assert_eq!(pf_rows(262144), PF_ROWS);
-    }
-
-    /// The span ladder is walked widest-first and its rungs must be strictly
-    /// descending, or `find` would elect a narrower ring than one that fits.
-    #[test]
-    fn swa_span_ladder_descends_from_the_default() {
-        assert_eq!(SWA_SPAN_LADDER[0], SWA_SPAN_DEFAULT);
-        assert!(SWA_SPAN_LADDER.windows(2).all(|w| w[0] > w[1]));
-        assert!(SWA_SPAN_LADDER.iter().all(|&s| (64..=PF_ROWS).contains(&s)));
-    }
-}
+mod tests;

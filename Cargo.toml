@@ -91,7 +91,7 @@ half = "2.7.1"
 # KV-offload identity digests + payload integrity (kv_tier). BLAKE3 over sha2
 # because the checksum sits on the restore hot path: it must keep up with NVMe
 # read rate.
-blake3 = "1.8.7"
+blake3 = { version = "1.8.7", features = ["neon"] }
 # Added-token matching for chat-prompt pieces (paddock-tokenizer prompt.rs).
 aho-corasick = "1.1.5"
 rand = "0.10.2"

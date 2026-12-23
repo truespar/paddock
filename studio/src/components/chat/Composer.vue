@@ -41,6 +41,7 @@ import {
   isTiffFile,
   isTooLarge,
   isUnreadableImage,
+  isVideoFile,
   MAX_FILE_MB,
   pagesParam,
 } from '@/lib/attachments'
@@ -562,6 +563,12 @@ const audioMode = computed(() => {
 const audioOk = computed(
   () => sendTo.value.length > 0 && sendTo.value.every((id) => models.canTranscribe(id)),
 )
+/** Whether a movie can be attached: every lane must watch video (its
+ *  endpoint advertises it), or one would answer a refusal. Without that an
+ *  .mp4 keeps meaning what it always did here - a clip for a speech model. */
+const videoOk = computed(
+  () => sendTo.value.length > 0 && sendTo.value.every((id) => models.videoFor(id)),
+)
 /** One clip per turn - a transcription answers one piece of audio. */
 const audioFile = computed(() => files.value.find((f) => isAudioFile(f)))
 
@@ -1044,6 +1051,8 @@ watch(
       // A clip is not priced in context tokens - it is transcribed, and the
       // turn reports the encoder rows it actually cost when it comes back.
       if (isAudioFile(f)) continue
+      // a movie is sampled server-side; there is no document to price
+      if (isVideoFile(f)) continue
       // A .tvdb never reaches the model as content at all (it becomes the
       // graph session), so pricing it as a document is a guaranteed 400.
       if (isGraphFile(f)) continue
@@ -1181,6 +1190,10 @@ async function addFiles(list: File[]): Promise<void> {
         continue
       }
     }
+    if (videoOk.value && isVideoFile(f)) {
+      accepted.push(f)
+      continue
+    }
     if (isAudioFile(f)) {
       // Audio needs a model that can hear it. Refusing by name beats staging
       // a clip that would reach a text model as a note about a file it never
@@ -1226,7 +1239,12 @@ async function addFiles(list: File[]): Promise<void> {
 }
 // Exposed so the host (ChatView) can route dropped files through the same
 // accept/size/note path as the paperclip and paste.
-defineExpose({ addFiles, detailFor, docOptsFor, focus: () => editor.value?.commands.focus('end') })
+/** Whether a staged file rides as a VIDEO part - the same rule that staged
+ *  it, so the send cannot read an .mp4 differently from the tray. */
+function stagedAsVideo(f: File): boolean {
+  return videoOk.value && isVideoFile(f)
+}
+defineExpose({ addFiles, detailFor, docOptsFor, stagedAsVideo, focus: () => editor.value?.commands.focus('end') })
 function pick(): void {
   fileInput.value?.click()
 }
@@ -1865,6 +1883,7 @@ onBeforeUnmount(() => {
             @error="markBadPreview(f)"
           />
           <span v-else-if="isImageFile(f)" class="attach__doc"><Icon name="image" :size="16" /></span>
+          <span v-else-if="videoOk && isVideoFile(f)" class="attach__doc"><Icon name="video" :size="16" /></span>
           <span v-else class="attach__doc"><Icon name="file" :size="16" /></span>
           <div class="attach__text">
             <span class="attach__name">{{ f.name }}</span>

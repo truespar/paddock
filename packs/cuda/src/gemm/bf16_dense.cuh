@@ -1062,7 +1062,8 @@ __device__ unsigned int pd_bf16ks_ctr[PD_BF16KS_TILES];
 // to the plain arm on the same tile.
 template <uint32_t BM, uint32_t BN, uint32_t NWARP, uint32_t ST, uint32_t KT,
           uint32_t RG, uint32_t CG, bool QKV = false, bool KS = false,
-          bool KSF = false, bool HCMIX = false, bool RAST = false, bool XB = false>
+          bool KSF = false, bool HCMIX = false, bool RAST = false, bool XB = false,
+          bool SC = false>
 __global__ void __launch_bounds__(NWARP * 32) pd_bf16_gemm_mma_kernel(
         const __nv_bfloat16* __restrict__ W, const float* __restrict__ X,
         const float* __restrict__ bias, float* __restrict__ Y,
@@ -1278,6 +1279,20 @@ __global__ void __launch_bounds__(NWARP * 32) pd_bf16_gemm_mma_kernel(
         }
         return;
     } else {
+        // SC (plain arm only): the sums times one per-plane scale carried in
+        // OKV's bits - an NVFP4 plane's global scale, which factors out of
+        // its exactly-decoded weights (slot 1101). One rounding, then bias.
+        static_assert(!(SC && QKV), "the scaled landing is the plain arm's");
+        if constexpr (SC) {
+            const float s = __uint_as_float(OKV);
+            #pragma unroll
+            for (uint32_t rg = 0; rg < RG; ++rg)
+                #pragma unroll
+                for (uint32_t cg = 0; cg < CG; ++cg)
+                    #pragma unroll
+                    for (uint32_t e = 0; e < 4u; ++e)
+                        acc[rg][cg][e] = __fmul_rn(acc[rg][cg][e], s);
+        }
         #pragma unroll
         for (uint32_t rg = 0; rg < RG; ++rg) {
             const uint32_t r0 = row_base + wr + rg * 16u + g;
@@ -1870,7 +1885,7 @@ static int pd_bf16_qkv_cfg(const __nv_bfloat16* w, const float* x, float* yq,
 // the bf16 activations on the cp.async ring. QKV routes rows to their segment
 // planes exactly as the decode arm does; bias rides the plain arm only.
 template <uint32_t BM, uint32_t BN, uint32_t NW, uint32_t ST, uint32_t KT,
-          uint32_t RG, uint32_t CG, bool QKV, bool XB>
+          uint32_t RG, uint32_t CG, bool QKV, bool XB, bool SC = false>
 static int pd_bf16_pf_cfg(const __nv_bfloat16* w, const void* x, const float* bias,
                           float* y, float* yk, float* yv, uint32_t in_dim, uint32_t m,
                           uint32_t oq, uint32_t okv, uint32_t batch, cudaStream_t st) {
@@ -1878,7 +1893,7 @@ static int pd_bf16_pf_cfg(const __nv_bfloat16* w, const void* x, const float* bi
     constexpr uint32_t smem = ST * (BM * KPAD + BN * KPAD) * 2u;
     static_assert(smem <= 101376u, "past the per-block opt-in shared memory");
     auto kern = pd_bf16_gemm_mma_kernel<BM, BN, NW, ST, KT, RG, CG, QKV, false, false,
-                                        false, true, XB>;
+                                        false, true, XB, SC>;
     static bool set = false;
     if (!set) {
         cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, smem);

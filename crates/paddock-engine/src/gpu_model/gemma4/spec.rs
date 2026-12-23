@@ -63,7 +63,7 @@ pub(crate) struct SpecStats {
     /// Accept-depth histogram: depth[d] counts slot-rounds whose committed
     /// count (accepted drafts + 1, i.e. o[0]/a+1) was d. Exact per-depth
     /// conditional acceptance for the tree-verify arithmetic.
-    depth: [u64; SPEC_K1_MAX + 2],
+    depth: [u64; DR_MAX_K + 2],
 }
 
 impl SpecStats {
@@ -73,7 +73,7 @@ impl SpecStats {
         if spec_stat_interval() == 0 {
             return;
         }
-        self.depth[d.min(SPEC_K1_MAX + 1)] += 1;
+        self.depth[d.min(DR_MAX_K + 1)] += 1;
     }
 
     pub(crate) fn bump(&mut self, n: usize, rows: usize, committed: usize) {
@@ -122,9 +122,16 @@ impl SpecStats {
 pub(crate) const DR_MAX_ROWS: usize = 32;
 /// Drafter chain depth ceiling (service k cap is 15 for this family).
 pub(crate) const DR_MAX_K: usize = 16;
-/// Verify rows per slot the tick-path buffers are sized for when the
-/// drafter is attached: pending + up to SERVE_SPEC_MAX_K drafts.
+/// Verify rows per slot the tick-path buffers are sized for when the MTP
+/// drafter is attached: pending + up to SERVE_SPEC_MAX_K drafts. A DFlash
+/// drafter sizes them by its block instead (`verify_k1_rows`).
 pub(crate) const SPEC_K1_MAX: usize = 8;
+
+/// Rows per slot the k1-chunked verify attention arms hold (their per-row
+/// state is unrolled to 8); a deeper round's attention takes the per-row
+/// kernel. (Walking a 16-row slot as two chunks of 8 measured slower: GB10
+/// c4 round 132.8 -> 147.1 ms.)
+pub(crate) const SPEC_ATTN_K1_MAX: usize = 8;
 
 /// Spec engagement cap. Unlike the qwen35 drafter, which loses under
 /// concurrency, this one has no KV to warm - and gemma4's MTP head is
@@ -556,7 +563,7 @@ impl GpuGemma4 {
         // CPU each - 192/round of the wide round's 224 DtoD calls); the
         // stitch kernel is one launch, bit-identical movement.
         // PADDOCK_NO_SPEC_STITCH restores the loop.
-        super::EmbdTable::of(&self.token_embd, &self.head).gather(
+        super::EmbdTable::of(&self.token_embd, &self.embd_nvf4, &self.head).gather(
             &exec,
             &m.tok,
             &mut m.emb,

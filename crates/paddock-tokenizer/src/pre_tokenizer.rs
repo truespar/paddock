@@ -185,8 +185,10 @@ pub fn build(pre: &str) -> Result<PreTokenizerWrapper, TokenizerError> {
     }
     let pattern = match pre {
         // llama.cpp maps all of these onto the same o200k regex (verified in
-        // llama-vocab.cpp: gpt-4o, llama4, minimax-m2 share the GPT4O case)
-        "gpt-4o" | "llama4" | "minimax-m2" => O200K,
+        // llama-vocab.cpp: gpt-4o, llama4, minimax-m2 share the GPT4O case;
+        // Inkling 2's converter stamps pre="inkling2", which takes the same
+        // case, and the release's tokenizer.json split is this regex verbatim)
+        "gpt-4o" | "llama4" | "minimax-m2" | "inkling2" => O200K,
         // Qwen4 keeps the Qwen3.5 vocabulary; llama.cpp maps "qwen4" onto
         // its QWEN35 case (llama-vocab.cpp)
         "qwen35" | "qwen4" => QWEN35,

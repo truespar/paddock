@@ -13,11 +13,13 @@ use cudarc::driver::{CudaSlice, DevicePtr, DevicePtrMut};
 use paddock_models::ggml_type::GgmlType;
 
 use super::error::check;
-use super::{GpuError, GpuExecutor, QuantTensor};
+use super::{GpuError, GpuExecutor, QuantTensor, RepackedQ8};
 
 /// A layer's routed experts as shipped: gate|up rows interleaved
 /// (`[E][2 ff][..]`), down `[E][hidden][..]`. `fmt` 0 = NVFP4 (codes two a
 /// byte, e4m3 per 16, a per-expert factor), 1 = MXFP8 (e4m3, ue8m0 per 32).
+/// A GGUF export's Q8_0 layers (the release's MXFP8 ones, which its converter
+/// re-quantized) ride `q8` instead and leave the byte planes empty.
 pub struct Inkling2Experts {
     pub fmt: u32,
     pub w13: CudaSlice<u8>,
@@ -29,6 +31,15 @@ pub struct Inkling2Experts {
     pub n_expert: usize,
     pub hidden: usize,
     pub ff: usize,
+    pub q8: Option<Box<Inkling2Q8Experts>>,
+}
+
+/// A GGUF export's Q8_0 expert layer, repacked: gate and up split out of the
+/// file's gate|up plane (each `[hidden, ff, E]`), down `[ff, hidden, E]`.
+pub struct Inkling2Q8Experts {
+    pub gate: RepackedQ8,
+    pub up: RepackedQ8,
+    pub down: RepackedQ8,
 }
 
 /// A quantized activation plane at the experts' format (`rows` of `k`).
@@ -1339,6 +1350,31 @@ pub enum Inkling2KvLayout<'a> {
     Ring(usize),
 }
 
+/// Slot 1094's query side: `qrs` [rows][qs] (query heads at 0, the
+/// relative states at heads x 128), their bf16 scales and clips, and the
+/// position log scale's (alpha, floor) when `with_log`.
+pub struct Inkling2PrepQ<'a> {
+    pub qrs: &'a mut CudaSlice<f32>,
+    pub qs: usize,
+    pub heads: usize,
+    pub d_rel: usize,
+    pub q_scale: &'a CudaSlice<u8>,
+    pub rel_scale: &'a CudaSlice<u8>,
+    pub clip: (f32, f32),
+    pub with_log: bool,
+    pub log: (f32, f32),
+}
+
+/// Slot 1094's K or V side: the projections (`ss` a row), the conv taps,
+/// the carried conv state and the visit's store.
+pub struct Inkling2PrepKv<'a> {
+    pub src: &'a CudaSlice<f32>,
+    pub ss: usize,
+    pub w: &'a CudaSlice<u8>,
+    pub state: &'a mut CudaSlice<f32>,
+    pub store: &'a mut CudaSlice<u8>,
+}
+
 /// A K / V row class: 0 f16, 1 fp8 e4m3, 2 f32 (the reference class).
 pub const INKLING2_KV_F32: u32 = 2;
 
@@ -1397,6 +1433,130 @@ impl GpuExecutor {
                 dtype,
                 kv_dim as u32,
                 rows as u32,
+                self.stream_ptr(),
+            )
+        })
+    }
+
+    /// Slot 1094 is here.
+    pub fn has_inkling2_attn_prep(&self) -> bool {
+        self.kernels.inkling2_attn_prep.is_some()
+    }
+
+    /// Slot 1094: a decode pass's attention prep in one launch - slot 980
+    /// on `q`'s query and relative heads (`q.log`: the full layers' position
+    /// log scale), slot 981's K / V convs over runs of ONE row each, the
+    /// key's clip / the value's unit RMS and slot 989's store into `kv`,
+    /// bit-identical to those launches. `k` / `v`: the projections ([runs]
+    /// rows of `ss`, the dyn taps from column `kv_heads * 128` when `dyn`),
+    /// the conv taps and the carried state.
+    #[allow(clippy::too_many_arguments)]
+    pub fn inkling2_attn_prep(
+        &self,
+        q: Inkling2PrepQ<'_>,
+        k: Inkling2PrepKv<'_>,
+        v: Inkling2PrepKv<'_>,
+        dyn_taps: bool,
+        runs: (&CudaSlice<u32>, &CudaSlice<u32>, usize),
+        (slots, pos): (&CudaSlice<u32>, &CudaSlice<u32>),
+        layout: Inkling2KvLayout<'_>,
+        dtype: u32,
+        kv_heads: usize,
+        k_clip: f32,
+    ) -> Result<(), GpuError> {
+        let f = self
+            .kernels
+            .inkling2_attn_prep
+            .ok_or(GpuError::MissingOp("inkling2_attn_prep"))?;
+        let (rof, rsl, n) = runs;
+        let c = kv_heads * 128;
+        let ss = k.ss;
+        let need = c + if dyn_taps { 4 * kv_heads } else { 0 };
+        span(
+            q.qrs.len(),
+            0,
+            n,
+            q.qs,
+            q.heads * (128 + q.d_rel),
+            "inkling2_attn_prep q",
+        )?;
+        span(k.src.len(), 0, n, ss, need, "inkling2_attn_prep k")?;
+        span(v.src.len(), 0, n, ss, need, "inkling2_attn_prep v")?;
+        let class = match dtype {
+            0 | 3 => 2,
+            1 => 1,
+            _ => 4,
+        };
+        if rof.len() < n + 1
+            || rsl.len() < n
+            || slots.len() < n
+            || pos.len() < n
+            || [k.w, v.w].iter().any(|w| w.len() < 8 * c)
+            || q.q_scale.len() < 2 * q.heads * 128
+            || q.rel_scale.len() < 2 * q.heads * q.d_rel
+            || [&*k.state, &*v.state].iter().any(|s| s.len() < 3 * c)
+            || [&*k.store, &*v.store].iter().any(|s| s.len() < c * class)
+        {
+            return Err(GpuError::Unsupported("inkling2_attn_prep: tables".into()));
+        }
+        let (qp, _g1) = q.qrs.device_ptr_mut(&self.stream);
+        let (qsp, _g2) = q.q_scale.device_ptr(&self.stream);
+        let (rsp, _g3) = q.rel_scale.device_ptr(&self.stream);
+        let (ksp, _g4) = k.src.device_ptr(&self.stream);
+        let (vsp, _g5) = v.src.device_ptr(&self.stream);
+        let (kwp, _g6) = k.w.device_ptr(&self.stream);
+        let (vwp, _g7) = v.w.device_ptr(&self.stream);
+        let (kst, _g8) = k.state.device_ptr_mut(&self.stream);
+        let (vst, _g9) = v.state.device_ptr_mut(&self.stream);
+        let (kdp, _g10) = k.store.device_ptr_mut(&self.stream);
+        let (vdp, _g11) = v.store.device_ptr_mut(&self.stream);
+        let (rp, _g12) = rof.device_ptr(&self.stream);
+        let (lp, _g13) = rsl.device_ptr(&self.stream);
+        let (sp, _g14) = slots.device_ptr(&self.stream);
+        let (pp, _g15) = pos.device_ptr(&self.stream);
+        let (bt, bps, ring) = match layout {
+            Inkling2KvLayout::Paged(b, bps) => (Some(b.device_ptr(&self.stream)), bps, 0),
+            Inkling2KvLayout::Ring(r) => (None, 0, r),
+        };
+        let btp = bt.as_ref().map_or(0, |g| g.0);
+        let (alpha, floor) = q.log;
+        // SAFETY: ABI contract (slot 1094); the planes checked above, every
+        // run one row (the caller's decode pass), every (slot, pos) backed
+        check(unsafe {
+            f(
+                qp as *mut _,
+                q.qs as u32,
+                q.heads as u32,
+                q.d_rel as u32,
+                qsp as *const _,
+                rsp as *const _,
+                q.clip.0,
+                q.clip.1,
+                q.with_log as u32,
+                alpha,
+                floor,
+                ksp as *const _,
+                vsp as *const _,
+                ss as u32,
+                kwp as *const _,
+                vwp as *const _,
+                kst as *mut _,
+                vst as *mut _,
+                kdp as *mut _,
+                vdp as *mut _,
+                dyn_taps as u32,
+                rp as *const _,
+                lp as *const _,
+                sp as *const _,
+                pp as *const _,
+                btp as *const _,
+                bps as u32,
+                ring as u32,
+                dtype,
+                kv_heads as u32,
+                k_clip,
+                inkling2_eps(),
+                n as u32,
                 self.stream_ptr(),
             )
         })

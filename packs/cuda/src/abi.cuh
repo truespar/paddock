@@ -4867,6 +4867,141 @@ struct KernelTableV1 {
     // one row admitted (w, bias, x, y, in_dim, out_dim, batch, stream); -2 declines
     int (*bf16_gemm_mma_inv)(const void*, const void*, const void*, void*, uint32_t, uint32_t,
                              uint32_t, void*);
+    // 1092-1093 q8_0_moe_up_relu2 / _sorted's arguments landing the raw dot
+    // (a split gate|up whose activation runs on both planes)
+    int (*q8_0_moe_up_raw)(const void*, const void*, const void*, const void*,
+                           const void*, void*, uint32_t, uint32_t, uint32_t,
+                           uint32_t, void*);
+    int (*q8_0_moe_up_raw_sorted)(const void*, const void*, const void*,
+                                  const void*, const void*, const void*, void*,
+                                  uint32_t, uint32_t, uint32_t, void*);
+    // 1094 a decode pass's attention prep in one launch (980 + 981 + 989)
+    int (*inkling2_attn_prep)(void*, uint32_t, uint32_t, uint32_t, const void*, const void*,
+                              float, float, uint32_t, float, float, const void*, const void*,
+                              uint32_t, const void*, const void*, void*, void*, void*, void*,
+                              uint32_t, const void*, const void*, const void*, const void*,
+                              const void*, uint32_t, uint32_t, uint32_t, uint32_t, float, float,
+                              uint32_t, void*);
+    // 1095 weight ranges into L2 (host arrays of up to 8 pointers / sizes)
+    int (*l2_prefetch)(const void* const*, const uint64_t*, uint32_t, void*);
+    // 1096 an NVFP4 table's rows gathered + decoded (codes, scales, global,
+    // ids, out, embd, n, mul, stream)
+    int (*nvf4_embed_gather)(const void*, const void*, float, const void*, void*, uint32_t,
+                             uint32_t, float, void*);
+    // 1097 muse-glimmer tower q/k/v -> halves: bias + 2D NORM rope (q, k),
+    // q pre-scaled (q, k, v, bq, bk, bv, pos_x, pos_y, q16, k16, v16,
+    // n_tokens, n_heads, head_dim, theta_scale, q_mul, stream)
+    int (*rope2d_qkv_h)(const void*, const void*, const void*, const void*, const void*,
+                        const void*, const void*, const void*, void*, void*, void*, uint32_t,
+                        uint32_t, uint32_t, float, float, void*);
+    // 1098 slot 1034 with chroma replicated over its 2 x 2 block (the
+    // reference frames a video model was fed: PyAV / FFmpeg unscaled)
+    int (*video_nv12_rgb_ref)(const void*, const void*, uint32_t, uint32_t, uint32_t,
+                              const struct PdVideoColor*, void*, uint32_t, uint32_t, void*);
+    // 1099 muse-glimmer tower q|k|v GEMM landed as three half planes with the
+    // biases, the 2D NORM rope and q's scale (w, x, q, k, v, bias, pos_x,
+    // pos_y, in_dim, d, hd, batch, theta_scale, q_scale, stream)
+    int (*f16_gemm_qkv_rope2d)(const void*, const void*, void*, void*, void*, const void*,
+                               const void*, const void*, uint32_t, uint32_t, uint32_t, uint32_t,
+                               float, float, void*);
+    // 1100 a ModelOpt NVFP4 plane decoded to bf16 for a prefill-width GEMM
+    // (data, scale, scale2, y, in_dim, out_dim, stream)
+    int (*nvf4_dequant_bf16)(const void*, const void*, float, void*, uint32_t, uint32_t, void*);
+    // 1101 slot 756 with the sums scaled once before landing (no bias)
+    // (w, x16, y, scale, in_dim, out_dim, batch, stream)
+    int (*bf16_gemm_pf_sc)(const void*, const void*, void*, float, uint32_t, uint32_t, uint32_t,
+                           void*);
+    // 1102 swiglu + the static-scale nvf4 quantize (971) as one pass
+    // (gate, up, q, scale, n, gs, stream)
+    int (*swiglu_quantize_nvf4_gs)(const void*, const void*, void*, void*, uint32_t, float, void*);
+    // 1103 the 2D rope's sin / cos table [n_pos][hd / 4] float2 (tab, n_pos,
+    // hd, theta_scale, stream)
+    int (*rope2d_table)(void*, uint32_t, uint32_t, float, void*);
+    // 1104 slot 1099 reading the rotation from 1103's table (w, x, q, k, v,
+    // bias, pos_x, pos_y, tab, n_pos, in_dim, d, hd, batch, q_scale, stream)
+    int (*f16_gemm_qkv_rope2d_t)(const void*, const void*, void*, void*, void*, const void*,
+                                 const void*, const void*, const void*, uint32_t, uint32_t,
+                                 uint32_t, uint32_t, uint32_t, float, void*);
+    // 1105 f4t2's SWQ tile over separate gate / up planes, the down's static
+    // input scale (gdata, gscale, udata, uscale, xq, xs, q, qs, scale2, gs,
+    // in_dim, ff, batch, stream)
+    int (*nvf4_gemm_f4t_swq2_gs)(const void*, const void*, const void*, const void*,
+                                 const void*, const void*, void*, void*, float, float, uint32_t,
+                                 uint32_t, uint32_t, void*);
+    // 1106 slot 1100 over a fragment-ordered plane, landed row-major
+    // (data, scale, scale2, y, in_dim, out_dim, stream)
+    int (*nvf4_dequant_bf16_tf)(const void*, const void*, float, void*, uint32_t, uint32_t, void*);
+    // slot 1107: the fragment-plane W4A16 tile over bf16 activations
+    // (pd_nvf4_gemm_tc_tf16) - nvf4_gemm_tc_tf's signature, x is bf16
+    int (*nvf4_gemm_tc_tf16)(const void*, const void*, const void*,
+                             const void*, void*, float, uint32_t, uint32_t,
+                             uint32_t, void*);
+    // 1108 slot 777 over two eps, every output optional, the next norm's
+    // NVFP4 codes against a static scale too (x, proj, wpost, wpre, xn, x16,
+    // q4, qs4, n, eps_post, eps_pre, s, gs, rows, stream)
+    int (*rmsnorm_add_scale_norm2)(void*, const void*, const void*, const void*, void*, void*,
+                                   void*, void*, uint32_t, float, float, float, float, uint32_t,
+                                   void*);
+    // 1109 mul_sigmoid's product landed as bf16 rows, the f32 product
+    // written back only when wx (x, gate, x16, n, wx, stream)
+    int (*mul_sigmoid_bf16)(void*, const void*, void*, uint32_t, uint32_t, void*);
+    // 1110 the logit epilogue in one pass: x = cap * tanh(x * s / cap), cap 0
+    // = scale only (x, n, s, cap, stream)
+    int (*scale_softcap)(void*, uint32_t, float, float, void*);
+    // 1111 mark a W4A4 NVFP4 plane uploaded BLOCKED for the f4 TMA tiles
+    // (data, scale, out_dim, in_dim) - -2 off out % 128 / in % 256
+    int (*nvf4_blocked_mark)(const void*, const void*, uint32_t, uint32_t);
+    // 1112 tcw over 2..4 fragment planes reading the same bf16 activations
+    // in one launch (x16, data[], scale[], y[], s2[], M[], np, K, N, stream)
+    int (*nvf4_tcw_group)(const void*, const void* const*, const void* const*, void* const*,
+                          const float*, const uint32_t*, uint32_t, uint32_t, uint32_t, void*);
+    // 1113 the spec verify chunk's attention partial, four rows of a slot a
+    // CTA (the per-row partial's args + k1 before scale) - -2 off its shapes
+    int (*attn_verify_rows_paged)(const void*, const void*, const void*, void*, void*,
+                                  const void*, const void*, const void*, uint32_t, uint32_t,
+                                  uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                                  uint32_t, float, uint32_t, void*);
+    // 1114 the sandwich norms over a bf16 residual: (x, proj, proj16, wpost,
+    // wpre, xn, x16, q4, qs4, n, eps_post, eps_pre, s, gs, rows, stream)
+    int (*rmsnorm_bres)(void*, const void*, uint32_t, const void*, const void*, void*, void*,
+                        void*, void*, uint32_t, float, float, float, float, uint32_t, void*);
+    // 1115 tcw landed as bf16 (data, scale, x16, y16, scale2, K, M, N, stream)
+    int (*nvf4_gemm_tc16_o16)(const void*, const void*, const void*, void*, float, uint32_t,
+                              uint32_t, uint32_t, void*);
+    // 1116 the W4A4 f4 landing as bf16 (data, scale, xq, xs, y16, scale2, in,
+    // out, batch, stream) - f4w's rows only
+    int (*nvf4_gemm_f4_o16)(const void*, const void*, const void*, const void*, void*, float,
+                            uint32_t, uint32_t, uint32_t, void*);
+    // 1117 the logit epilogue fused into sample_rows (logits, params, out,
+    // rows, n, scale, cap, stream)
+    int (*sample_rows_ep)(void*, const void*, void*, uint32_t, uint32_t, float, float, void*);
+    // 1118 the paged prefill attention with the output gate in the store
+    // (slot 925's args with x16 for out, then gate before stream)
+    int (*attn_prefill_paged_gate16)(const void*, const void*, const void*, const void*, void*,
+                                     const void*, const void*, const void*, const void*,
+                                     uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                                     uint32_t, float, uint32_t, const void*, void*);
+    // 1119 slot 1117 with the top-k rows in it (logits, params, trunc, out,
+    // rows, n, scale, cap, stream)
+    int (*sample_rows_ept)(void*, const void*, const void*, void*, uint32_t, uint32_t, float,
+                           float, void*);
+    // 1120 slot 1112 with a per-plane bf16 mask (x16, data[], scale[], y[],
+    // s2[], M[], np, K, N, o16m, stream)
+    int (*nvf4_tcw_group_o16)(const void*, const void* const*, const void* const*, void* const*,
+                              const float*, const uint32_t*, uint32_t, uint32_t, uint32_t,
+                              uint32_t, void*);
+    // 1121 slot 1118 over q as f16 already scaled (slot 1118's args)
+    int (*attn_prefill_paged_gate16q)(const void*, const void*, const void*, const void*, void*,
+                                      const void*, const void*, const void*, const void*,
+                                      uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                                      uint32_t, float, uint32_t, const void*, void*);
+    // 1122 slot 929 over bf16 q / k / v with rope factors (q, k, v, qw, kw,
+    // q16, kn, vn, positions, factors, n_head, n_kv, head_dim, eps, theta,
+    // freq, corr_low, corr_high, ext, mscale, rows, qscale, stream)
+    int (*qkv_norm_rope_batch_q16i)(const void*, const void*, const void*, const void*,
+                                    const void*, void*, void*, void*, const void*, const void*,
+                                    uint32_t, uint32_t, uint32_t, float, float, float, float,
+                                    float, float, float, uint32_t, float, void*);
 };
 
 } // extern "C"

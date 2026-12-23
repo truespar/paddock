@@ -41,6 +41,9 @@ pub(crate) struct KqStage<'a> {
     pub xq: &'a mut CudaSlice<i8>,
     pub xs: &'a mut CudaSlice<f32>,
     pub ssums: &'a mut CudaSlice<f32>,
+    /// a W4A4 NVFP4 plane's activation codes / scales
+    pub nvq: &'a mut CudaSlice<i8>,
+    pub nvs: &'a mut CudaSlice<u8>,
 }
 
 /// The staging the r-row rungs read: the strided int8 pair + per-16 sums
@@ -53,6 +56,19 @@ pub(crate) struct KqRows<'a> {
     pub yq: &'a mut CudaSlice<u8>,
     pub xsums: &'a mut CudaSlice<f32>,
     pub part: &'a mut CudaSlice<f32>,
+    /// a W4A4 NVFP4 plane's activation codes / scales, r rows
+    pub nvq: &'a mut CudaSlice<i8>,
+    pub nvs: &'a mut CudaSlice<u8>,
+    /// the W4A16 prefill route's staging, armed by [`kq_rows16!`] only
+    pub pf16: Option<Pf16<'a>>,
+}
+
+/// What the W4A16 prefill route reads (see [`pf16_stage`]): THIS call's
+/// input rows already narrowed to bf16, and the scratch a plane decodes
+/// into.
+pub(crate) struct Pf16<'a> {
+    pub x16: &'a CudaSlice<half::bf16>,
+    pub w16: &'a mut CudaSlice<half::bf16>,
 }
 
 /// The decode-row staging off a `Scratch` - disjoint fields, so it sits next
@@ -63,6 +79,8 @@ macro_rules! kq_stage {
             xq: &mut $sc.kq_xq,
             xs: &mut $sc.kq_xs,
             ssums: &mut $sc.kq_ssums,
+            nvq: &mut $sc.nv_xq,
+            nvs: &mut $sc.nv_xs,
         }
     };
 }
@@ -78,10 +96,37 @@ macro_rules! kq_rows {
             yq: &mut $sc.pf_yq,
             xsums: &mut $sc.pf_xsums,
             part: &mut $sc.pf_skfix,
+            nvq: &mut $sc.nv_xq,
+            nvs: &mut $sc.nv_xs,
+            pf16: None,
         }
     };
 }
 pub(crate) use kq_rows;
+
+/// [`kq_rows!`] with the W4A16 prefill route armed when `$on` - the
+/// [`pf16_stage`] verdict for the input this call reads, which the caller
+/// staged into `pf_x16`. Never arm it over any other input: the route
+/// multiplies whatever `pf_x16` holds.
+macro_rules! kq_rows16 {
+    ($sc:expr, $on:expr) => {
+        &mut $crate::gpu_model::gemma4::planes::KqRows {
+            xq: &mut $sc.pf_xq,
+            xs: &mut $sc.pf_xs,
+            ssums: &mut $sc.pf_ssums,
+            yq: &mut $sc.pf_yq,
+            xsums: &mut $sc.pf_xsums,
+            part: &mut $sc.pf_skfix,
+            nvq: &mut $sc.nv_xq,
+            nvs: &mut $sc.nv_xs,
+            pf16: $on.then_some($crate::gpu_model::gemma4::planes::Pf16 {
+                x16: &$sc.pf_x16,
+                w16: &mut $sc.pf_w16,
+            }),
+        }
+    };
+}
+pub(crate) use kq_rows16;
 
 impl Plane {
     pub(crate) fn dims(&self) -> &[usize] {
@@ -89,6 +134,7 @@ impl Plane {
             Plane::Q8(w) => &w.dims,
             Plane::Bf16(w) => &w.dims,
             Plane::Kq(w) => &w.dims,
+            Plane::Nvf4(w) => &w.dims,
         }
     }
 
@@ -97,7 +143,7 @@ impl Plane {
     pub(crate) fn q8(&self) -> Option<&RepackedQ8> {
         match self {
             Plane::Q8(w) => Some(w),
-            Plane::Bf16(_) | Plane::Kq(_) => None,
+            Plane::Bf16(_) | Plane::Kq(_) | Plane::Nvf4(_) => None,
         }
     }
 
@@ -105,8 +151,22 @@ impl Plane {
     pub(crate) fn kq(&self) -> Option<&RepackedKQ> {
         match self {
             Plane::Kq(w) => Some(w),
-            Plane::Q8(_) | Plane::Bf16(_) => None,
+            Plane::Q8(_) | Plane::Bf16(_) | Plane::Nvf4(_) => None,
         }
+    }
+
+    /// The ModelOpt NVFP4 plane, or None.
+    pub(crate) fn nvf4(&self) -> Option<&super::Nvf4Dense> {
+        match self {
+            Plane::Nvf4(w) => Some(w),
+            Plane::Q8(_) | Plane::Bf16(_) | Plane::Kq(_) => None,
+        }
+    }
+
+    /// A ModelOpt NVFP4 plane - served as shipped, never the source of a
+    /// twin (its bytes are e2m1 codes, not bf16 or Q8).
+    pub(crate) fn is_nvf4(&self) -> bool {
+        matches!(self, Plane::Nvf4(_))
     }
 
     /// Has the Q8 plane been stubbed by the reclaim pass (bytes freed, dims
@@ -123,7 +183,7 @@ impl Plane {
     pub(crate) fn q8_len(&self) -> usize {
         match self {
             Plane::Q8(w) => w.data.len(),
-            Plane::Bf16(_) | Plane::Kq(_) => usize::MAX,
+            Plane::Bf16(_) | Plane::Kq(_) | Plane::Nvf4(_) => usize::MAX,
         }
     }
 
@@ -133,6 +193,7 @@ impl Plane {
             Plane::Q8(w) => (w.data.len() + w.scale.len()) as u64,
             Plane::Bf16(w) => w.bytes.len() as u64,
             Plane::Kq(w) => (w.data.len() + w.scales.len()) as u64,
+            Plane::Nvf4(w) => (w.w.data.len() + w.w.scale.len()) as u64,
         }
     }
 
@@ -152,6 +213,7 @@ impl Plane {
                 kq_stage_x(exec, st, x, w.dims[0])?;
                 kq_gemv(exec, w, st, y)
             }
+            Plane::Nvf4(w) => nvf4_mm_q(exec, w, (st.nvq, st.nvs), x, y, 1),
         }
     }
 
@@ -172,6 +234,7 @@ impl Plane {
                 kq_stage_x(exec, st, x, w.dims[0])?;
                 kq_gemv_at(exec, w, st, y, off)
             }
+            Plane::Nvf4(w) => nvf4_gemv_at(exec, w, x, y, off),
         }
     }
 
@@ -191,6 +254,7 @@ impl Plane {
             Plane::Q8(w) => exec.q8_0_gemv_repacked_at(w, x, y, off),
             Plane::Bf16(w) => exec.bf16_gemv_at(w, x, y, off),
             Plane::Kq(w) => kq_gemv_at(exec, w, st, y, off),
+            Plane::Nvf4(w) => nvf4_gemv_at(exec, w, x, y, off),
         }
     }
 
@@ -210,6 +274,9 @@ impl Plane {
             Plane::Kq(_) => Err(GpuError::Unsupported(
                 "k-quant plane on a lane without W4A8 staging".into(),
             )),
+            Plane::Nvf4(_) => Err(GpuError::Unsupported(
+                "NVFP4 plane on a lane without its staging".into(),
+            )),
         }
     }
 
@@ -226,6 +293,9 @@ impl Plane {
             Plane::Bf16(w) => exec.bf16_gemm(w, None, x, y, r),
             Plane::Kq(_) => Err(GpuError::Unsupported(
                 "k-quant plane on a lane without W4A8 staging".into(),
+            )),
+            Plane::Nvf4(_) => Err(GpuError::Unsupported(
+                "NVFP4 plane on a lane without its staging".into(),
             )),
         }
     }
@@ -245,8 +315,393 @@ impl Plane {
             Plane::Q8(w) => exec.q8_0_gemm_repacked(w, None, x, y, r),
             Plane::Bf16(w) => exec.bf16_gemm(w, None, x, y, r),
             Plane::Kq(w) => kq_mm_rows(exec, w, rows, x, y, r),
+            Plane::Nvf4(w) => nvf4_mm(exec, w, rows, x, y, r),
         }
     }
+}
+
+/// Rows from which a W4A16 plane takes the prefill route: its bf16 decode
+/// is a fixed cost per call (one plane read, a 4x wider plane written) that
+/// the bf16 tile's rate pays back only on wide walks. Below it a fragment
+/// plane rides its own tile over staged bf16 activations (slot 1107, the
+/// decode in its k loop) - GB10, Muse's planes, cold, route -> tile: q 4096
+/// x 6656 at 1024 / 2048 rows 998 -> 774 / 1720 -> 1429 us, o 1083 -> 774 /
+/// 1682 -> 1508; even at 3072 (q 2027 vs 2072, o 2253 vs 2168); the route
+/// from 4096 (q 2729 vs 2859) and at 8192 (5156 vs 5607). A narrow plane (k
+/// / v, 256 wide) fills too few of the route's tiles to win before 4096.
+/// On GB10 (cc 12.1) slot 1107's weights-as-B tile now beats the route at
+/// every width (q 4096 rows 2329 us; served, one binary: 8K TTFT 2.86 ->
+/// 2.72 s, 32K 12.30 -> 11.82, 100K 46.55 -> 45.59), so the route is off
+/// there; 3072 elsewhere, the last width measured. PADDOCK_G4_PF16_ROWS
+/// moves it for A/B.
+pub(crate) fn pf16_rows(exec: &GpuExecutor) -> usize {
+    static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let pin = *V.get_or_init(|| {
+        paddock_models::dev_var!("PADDOCK_G4_PF16_ROWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+    });
+    pin.unwrap_or(if exec.compute_capability() == (12, 1) {
+        usize::MAX
+    } else {
+        3072
+    })
+}
+
+/// Does `w` take the W4A16 prefill route at `r` rows?
+fn pf16_takes(exec: &GpuExecutor, w: &super::Nvf4Dense, r: usize) -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    w.act.is_none()
+        && r >= if w.dims[1] >= 1024 {
+            pf16_rows(exec)
+        } else {
+            pf16_rows(exec).max(4096)
+        }
+        && exec.has_nvf4_dequant_bf16(w.w.layout)
+        && exec.has_nvf4_pf16()
+        && !*OFF.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_NO_NVF4_PF16").is_some())
+}
+
+/// Rows from which a fragment plane reads its activations as a staged bf16
+/// copy (slot 1107) instead of converting f32 out of L2 in every K-stage of
+/// the tile: the copy is one small pass per input, shared by every plane
+/// that reads it; the tile's activation bytes per stage halve and leave its
+/// k loop. PADDOCK_G4_TC16_ROWS moves it for A/B (0 = off).
+pub(crate) fn tc16_rows() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        paddock_models::dev_var!("PADDOCK_G4_TC16_ROWS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map_or(17, |n: usize| if n == 0 { usize::MAX } else { n })
+    })
+}
+
+/// Does `w` read a staged bf16 copy of its input at `r` rows (slot 1107)?
+/// Fragment W4A16 planes below the prefill route's widths.
+pub(crate) fn tc16_takes(exec: &GpuExecutor, w: &super::Nvf4Dense, r: usize) -> bool {
+    w.act.is_none()
+        && w.w.layout == crate::gpu::Nvf4Layout::Frag
+        && r >= tc16_rows()
+        && exec.has_nvf4_gemm_tc16()
+}
+
+/// Does `w` read a staged bf16 copy of its input at `r` rows - the W4A16
+/// prefill route or the bf16-activation tile ([`pf16_stage`]'s verdict
+/// without the conversion)?
+pub(crate) fn x16_stages(exec: &GpuExecutor, w: &Plane, r: usize) -> bool {
+    w.nvf4()
+        .is_some_and(|p| pf16_takes(exec, p, r) || tc16_takes(exec, p, r))
+}
+
+/// Stage `x` (`r` rows of `w`'s input) as bf16 into `x16` when `w` takes
+/// the W4A16 prefill route or the bf16-activation tile ([`tc16_takes`]),
+/// and say whether it did: the verdict arms [`kq_rows16!`] for every plane
+/// that reads this same `x` (q, k, v and the output gate share one staging;
+/// o stages its own).
+pub(crate) fn pf16_stage(
+    exec: &GpuExecutor,
+    w: &Plane,
+    x: &CudaSlice<f32>,
+    x16: &mut CudaSlice<half::bf16>,
+    r: usize,
+) -> Result<bool, GpuError> {
+    let n = r * w.dims()[0];
+    let on = x16_stages(exec, w, r) && x16.len() >= n;
+    if on {
+        exec.convert_f32_bf16(x, x16, n)?;
+    }
+    Ok(on)
+}
+
+/// The attention output projection under the bf16 residual: where the plane
+/// takes the bf16-activation tile, it lands as bf16 in `pf_p16` (slot 1115 -
+/// the f32 landing rounded to nearest, which the residual's norm rounds to
+/// anyway) and `sc.p16` says so; elsewhere the plane's own f32 landing in
+/// `pf_proj`. `staged`: the output gate landed the input in `pf_x16` already.
+pub(crate) fn wo_bres(
+    exec: &GpuExecutor,
+    lw: &super::LayerWeights,
+    sc: &mut Scratch,
+    r: usize,
+    staged: bool,
+) -> Result<(), GpuError> {
+    let pf16 = staged || pf16_stage(exec, &lw.wo, &sc.pf_attn, &mut sc.pf_x16, r)?;
+    sc.p16 = false;
+    if let (true, Plane::Nvf4(w)) = (pf16, &lw.wo)
+        && !pf16_takes(exec, w, r)
+        && tc16_takes(exec, w, r)
+        && sc.pf_p16.len() >= r * w.dims[1]
+    {
+        sc.p16 = exec.nvf4_gemm_tc16_o16(&w.w, &sc.pf_x16, &mut sc.pf_p16, r)?;
+        if sc.p16 {
+            return Ok(());
+        }
+    }
+    lw.wo
+        .gemm(exec, kq_rows16!(sc, pf16), &sc.pf_attn, &mut sc.pf_proj, r)
+}
+
+/// A [`Plane::Nvf4`] over `r` rows in its declared class. W4A16: the
+/// f32-activation GEMVs (one row, or the row-batched twin to 8 rows - bit-
+/// exact per row against the one-row kernel), the tensor-core GEMM past
+/// that (bf16 activations: the reference's own class for these planes) -
+/// and at prefill widths, when the caller staged the input ([`pf16_stage`]),
+/// the plane decoded exactly to bf16 (slot 1100) under the bf16 prefill tile
+/// with the global scale on its landing (slot 1101): the same class, the
+/// same exact weights, only the sums' order moves.
+/// W4A4: the rows quantized to NVFP4 against the static input scale
+/// (`quantize_nvf4_gs` at `1 / s`) and the f4 x f4 GEMM carrying `s` back -
+/// the ModelOpt recipe the MLP was trained (QAD) and calibrated in.
+fn nvf4_mm(
+    exec: &GpuExecutor,
+    w: &super::Nvf4Dense,
+    rows: &mut KqRows<'_>,
+    x: &CudaSlice<f32>,
+    y: &mut CudaSlice<f32>,
+    r: usize,
+) -> Result<(), GpuError> {
+    match rows.pf16.as_mut() {
+        Some(p) if pf16_takes(exec, w, r) && p.w16.len() >= w.dims[0] * w.dims[1] => {
+            exec.nvf4_dequant_bf16(&w.w, p.w16)?;
+            exec.bf16_gemm_pf_sc(p.w16, (w.dims[0], w.dims[1]), w.w.scale2, p.x16, y, r)
+        }
+        Some(p) if tc16_takes(exec, w, r) => exec.nvf4_gemm_tc16(&w.w, p.x16, y, r),
+        _ => nvf4_mm_q(exec, w, (rows.nvq, rows.nvs), x, y, r),
+    }
+}
+
+/// `pf_gate = G pf_normed`, `pf_up = U pf_normed` over `r` rows. Two W4A4
+/// NVFP4 planes calibrated with the same input scale (every Muse Glimmer 1.5
+/// layer) read ONE quantize of the shared input - the second was the first's
+/// bytes again. Otherwise each plane on its own class.
+///
+/// When the down plane takes the glu fused into its quantize ([`glu_fuses`])
+/// and the two planes share their global scale too, slot 1105 goes further:
+/// one GEMM over both planes lands the down's codes in `nv_xq` / `nv_xs`
+/// (the codes the two GEMMs + slot 1102 make) and `sc.swq` tells
+/// [`glu_down`] they are there - `pf_gate` / `pf_up` are never written.
+/// `sc.ffn_in`: the input's codes already sit where [`ffn_in_codes`] says
+/// (the post-attention sandwich landed them) and `pf_normed` may not hold
+/// the rows.
+pub(crate) fn gate_up(
+    exec: &GpuExecutor,
+    lw: &super::LayerWeights,
+    sc: &mut Scratch,
+    (r, act): (usize, GluAct),
+) -> Result<(), GpuError> {
+    let (g, u) = (&lw.ffn_gate, &lw.ffn_up);
+    sc.swq = false;
+    let landed = std::mem::take(&mut sc.ffn_in);
+    if let (Plane::Nvf4(gw), Plane::Nvf4(uw)) = (g, u)
+        && let Some((swq, s)) = ffn_in_codes(exec, lw, sc, (r, act))
+    {
+        let n = r * gw.dims[0];
+        let (q, qs) = if swq {
+            (&mut sc.nv_gq, &mut sc.nv_gs)
+        } else {
+            (&mut sc.nv_xq, &mut sc.nv_xs)
+        };
+        if !landed {
+            exec.quantize_nvf4_gs(&sc.pf_normed, q, qs, n, 1.0 / s)?;
+        }
+        if let (true, Plane::Nvf4(d)) = (swq, &lw.ffn_down) {
+            let sd = d.act.expect("ffn_in_codes checked the down's static scale");
+            let codes = (&mut sc.nv_xq, &mut sc.nv_xs);
+            let gu = (&gw.w, &uw.w);
+            sc.swq =
+                exec.nvf4_gemm_f4t_swq2_gs(gu, s, (&sc.nv_gq, &sc.nv_gs), codes, 1.0 / sd, r)?;
+            if sc.swq {
+                return Ok(());
+            }
+        }
+        let (q, qs) = if swq {
+            (&sc.nv_gq, &sc.nv_gs)
+        } else {
+            (&sc.nv_xq, &sc.nv_xs)
+        };
+        exec.nvf4_gemm_f4_scaled(&gw.w, s, q, qs, &mut sc.pf_gate, None, r, None)?;
+        return exec.nvf4_gemm_f4_scaled(&uw.w, s, q, qs, &mut sc.pf_up, None, r, None);
+    }
+    debug_assert!(!landed, "FFN codes landed for a pair that reads f32 rows");
+    g.gemm(exec, kq_rows!(sc), &sc.pf_normed, &mut sc.pf_gate, r)?;
+    u.gemm(exec, kq_rows!(sc), &sc.pf_normed, &mut sc.pf_up, r)
+}
+
+/// Where [`gate_up`] quantizes the FFN input at `r` rows: `Some((true, s))`
+/// = slot 1105's input plane (`nv_gq` / `nv_gs`), `Some((false, s))` = the
+/// two planes' shared one (`nv_xq` / `nv_xs`), `s` the planes' static input
+/// scale (the codes are against `1.0 / s`) - so the post-attention sandwich
+/// can land them in its pass. None = the pair reads f32 rows.
+pub(crate) fn ffn_in_codes(
+    exec: &GpuExecutor,
+    lw: &super::LayerWeights,
+    sc: &Scratch,
+    (r, act): (usize, GluAct),
+) -> Option<(bool, f32)> {
+    let (Plane::Nvf4(gw), Plane::Nvf4(uw)) = (&lw.ffn_gate, &lw.ffn_up) else {
+        return None;
+    };
+    // an e4m3 twin of the pair would outrank gate_up in the prefill walk
+    if lw.f8_gu.is_some() || lw.f8_gate.is_some() || lw.f8r_gate.is_some() || lw.f8t_gu.is_some() {
+        return None;
+    }
+    let (Some(s), Some(su)) = (gw.act, uw.act) else {
+        return None;
+    };
+    if s.to_bits() != su.to_bits() || gw.dims[0] != uw.dims[0] {
+        return None;
+    }
+    let swq = matches!(&lw.ffn_down, Plane::Nvf4(d) if d.act.is_some())
+        && swq_takes(exec, (gw, uw), r)
+        && glu_fuses(exec, &lw.ffn_down, act)
+        && sc.nv_gq.len() >= r * gw.dims[0] / 2
+        && sc.nv_xq.len() >= r * gw.dims[1] / 2;
+    Some((swq, s))
+}
+
+/// Does slot 1105 take the gate / up pair at `r` rows? From 33 rows - past
+/// the 32-column decode tile: at verify widths the pair's one launch with the
+/// weight-box prefetch beats two planes plus slot 1102 (GB10, Muse, cold: 64
+/// rows 775 vs ~811 us, 96 rows 797 vs ~1020 on f4c) - row layout, one
+/// global scale, the tile's shape gates.
+fn swq_takes(exec: &GpuExecutor, (g, u): (&super::Nvf4Dense, &super::Nvf4Dense), r: usize) -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    r > 32
+        && exec.has_nvf4_gemm_f4t_swq2_gs()
+        && matches!(
+            g.w.layout,
+            crate::gpu::Nvf4Layout::Row | crate::gpu::Nvf4Layout::Blocked
+        )
+        && g.w.layout == u.w.layout
+        && g.dims == u.dims
+        && g.w.scale2.to_bits() == u.w.scale2.to_bits()
+        && g.dims[0].is_multiple_of(256)
+        && g.dims[1].is_multiple_of(64)
+        && !*OFF.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_NO_NVF4_SWQ2").is_some())
+}
+
+/// Does the FFN down plane `w` take its activations straight from the gate
+/// and up planes (slot 1102)? A W4A4 NVFP4 plane on SiLU: the codes its own
+/// quantize would make of the swiglu plane, without that f32 plane written.
+pub(crate) fn glu_fuses(exec: &GpuExecutor, w: &Plane, act: GluAct) -> bool {
+    matches!((w, act), (Plane::Nvf4(d), GluAct::Silu) if d.act.is_some())
+        && exec.has_swiglu_quantize_nvf4_gs()
+        && !*NO_GLU_Q.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_NO_GLU_NVF4").is_some())
+}
+
+/// `pf_proj = W glu(pf_gate, pf_up)` over `r` rows - the FFN's last step:
+/// fused where [`glu_fuses`] (bit-identical to the two passes), else the glu
+/// in place into `pf_gate`, then the plane's own class.
+pub(crate) fn glu_down(
+    exec: &GpuExecutor,
+    w: &Plane,
+    sc: &mut Scratch,
+    (n_ff, r): (usize, usize),
+    act: GluAct,
+) -> Result<(), GpuError> {
+    if let (true, Plane::Nvf4(d)) = (glu_fuses(exec, w, act), w) {
+        let s = d.act.expect("glu_fuses checked the static scale");
+        // slot 1105 already landed these codes ([`gate_up`])
+        if !std::mem::take(&mut sc.swq) {
+            exec.swiglu_quantize_nvf4_gs(
+                &sc.pf_gate,
+                &sc.pf_up,
+                &mut sc.nv_xq,
+                &mut sc.nv_xs,
+                r * n_ff,
+                1.0 / s,
+            )?;
+        }
+        // the bf16 residual's tail reads the landing as bf16 (slot 1116)
+        if sc.bres && sc.pf_p16.len() >= r * d.dims[1] {
+            sc.p16 = exec.nvf4_gemm_f4_o16(&d.w, s, (&sc.nv_xq, &sc.nv_xs), &mut sc.pf_p16, r)?;
+            if sc.p16 {
+                return Ok(());
+            }
+        }
+        return exec.nvf4_gemm_f4_scaled(
+            &d.w,
+            s,
+            &sc.nv_xq,
+            &sc.nv_xs,
+            &mut sc.pf_proj,
+            None,
+            r,
+            None,
+        );
+    }
+    exec.glu(&mut sc.pf_gate, &sc.pf_up, r * n_ff, act)?;
+    w.gemm(exec, kq_rows!(sc), &sc.pf_gate, &mut sc.pf_proj, r)
+}
+
+static NO_GLU_Q: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+/// [`nvf4_mm`]'s declared-class lanes without the prefill route - the one-row
+/// callers hold a `KqStage`, not `KqRows`.
+fn nvf4_mm_q(
+    exec: &GpuExecutor,
+    w: &super::Nvf4Dense,
+    (nvq, nvs): (&mut CudaSlice<i8>, &mut CudaSlice<u8>),
+    x: &CudaSlice<f32>,
+    y: &mut CudaSlice<f32>,
+    r: usize,
+) -> Result<(), GpuError> {
+    match w.act {
+        None => nvf4_a16(exec, w, x, y, r),
+        Some(s) => {
+            exec.quantize_nvf4_gs(x, nvq, nvs, r * w.dims[0], 1.0 / s)?;
+            exec.nvf4_gemm_f4_scaled(&w.w, s, nvq, nvs, y, None, r, None)
+        }
+    }
+}
+
+/// A W4A16 [`Plane::Nvf4`] over `r` f32 rows - no activation staging, so the
+/// sites that hold none (the attention output gate) call it directly. A W4A4
+/// plane is refused: its declared class needs the static-scale quantize.
+pub(crate) fn nvf4_a16(
+    exec: &GpuExecutor,
+    w: &super::Nvf4Dense,
+    x: &CudaSlice<f32>,
+    y: &mut CudaSlice<f32>,
+    r: usize,
+) -> Result<(), GpuError> {
+    if w.act.is_some() {
+        return Err(GpuError::Unsupported(
+            "W4A4 NVFP4 plane on a W4A16 site".into(),
+        ));
+    }
+    if w.w.layout == crate::gpu::Nvf4Layout::Frag {
+        // a fragment plane's tile beats every GEMV from one row on (GB10:
+        // the head 3.73 -> 3.29 ms, o 85 -> 77 us) and reads the activations
+        // in bf16, the checkpoint's own class for these planes - so a decode
+        // row and a verify row walk the same class
+        exec.nvf4_gemm_tc(&w.w, x, y, None, r)
+    } else if r == 1 {
+        exec.nvf4_gemv(&w.w, x, y, None)
+    } else if r <= 8 || !exec.has_nvf4_gemm_tc() {
+        exec.nvf4_gemv_batch(&w.w, x, y, None, r)
+    } else {
+        exec.nvf4_gemm_tc(&w.w, x, y, None, r)
+    }
+}
+
+/// [`Plane::Nvf4`] at an output offset (one row): the W4A16 GEMV moved; a
+/// W4A4 plane has no offset writer (the fused rows that ask are attention's,
+/// all W4A16).
+fn nvf4_gemv_at(
+    exec: &GpuExecutor,
+    w: &super::Nvf4Dense,
+    x: &CudaSlice<f32>,
+    y: &mut CudaSlice<f32>,
+    off: usize,
+) -> Result<(), GpuError> {
+    if w.act.is_some() {
+        return Err(GpuError::Unsupported(
+            "W4A4 NVFP4 plane at an output offset".into(),
+        ));
+    }
+    exec.nvf4_gemv_at(&w.w, x, y, off)
 }
 
 /// Quantize one f32 row of `n` into the stage (int8 + per-32 scales + per-16
@@ -376,17 +831,28 @@ pub(crate) enum EmbdTable<'a> {
     Raw(&'a QuantTensor),
     Q8r(&'a RepackedQ8),
     Kq(&'a RepackedKQ),
+    /// a ModelOpt NVFP4 table (Muse Glimmer 1.5's W4A16 embedding), rows
+    /// decoded exactly (slot 1096)
+    Nvf4(&'a crate::gpu::Nvf4Plane),
 }
 
 impl<'a> EmbdTable<'a> {
     /// Off the model's fields (not a method on the model: the callers hold
     /// `&mut self.scratch` at the same time).
-    pub(crate) fn of(raw: &'a Option<QuantTensor>, head: &'a Plane) -> Self {
+    pub(crate) fn of(
+        raw: &'a Option<QuantTensor>,
+        nvf4: &'a Option<crate::gpu::Nvf4Plane>,
+        head: &'a Plane,
+    ) -> Self {
+        if let Some(w) = nvf4 {
+            return EmbdTable::Nvf4(w);
+        }
         match (raw, head) {
             (Some(t), _) => EmbdTable::Raw(t),
             (None, Plane::Q8(w)) => EmbdTable::Q8r(w),
             (None, Plane::Bf16(t)) => EmbdTable::Raw(t),
             (None, Plane::Kq(w)) => EmbdTable::Kq(w),
+            (None, Plane::Nvf4(w)) => EmbdTable::Nvf4(&w.w),
         }
     }
 
@@ -410,6 +876,7 @@ impl<'a> EmbdTable<'a> {
                 }
                 Ok(())
             }
+            EmbdTable::Nvf4(w) => exec.nvf4_embed_gather(w, ids, out, n, scale),
         }
     }
 
@@ -436,6 +903,12 @@ impl<'a> EmbdTable<'a> {
                     .memcpy_htod(&[id], id_dev)
                     .map_err(|e| GpuError::Driver(e.to_string()))?;
                 exec.kquant_gather(w, id_dev, out, embd, 1)
+            }
+            EmbdTable::Nvf4(w) => {
+                exec.stream
+                    .memcpy_htod(&[id], id_dev)
+                    .map_err(|e| GpuError::Driver(e.to_string()))?;
+                exec.nvf4_embed_gather(w, id_dev, out, 1, 1.0)
             }
         }
     }

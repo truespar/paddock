@@ -235,6 +235,31 @@ int pd_inkling2_quant(const void* x, uint32_t xs, const void* gamma, uint32_t bf
     return pd_launch_status();
 }
 
+// An 8- / 16-byte weight load under an L2 policy (0: the default load):
+// one-row decode streams its experts evict_first, so the dense planes a
+// prefetch stream staged for the next visit stay in L2 under them.
+__device__ __forceinline__ uint2 pd_ik2_ld8(const uint8_t* p, uint64_t pol) {
+    if (!pol) return *(const uint2*)p;
+    uint2 v;
+    asm volatile("ld.global.nc.L2::cache_hint.v2.u32 {%0, %1}, [%2], %3;"
+                 : "=r"(v.x), "=r"(v.y) : "l"(p), "l"(pol));
+    return v;
+}
+__device__ __forceinline__ uint64_t pd_ik2_ef_policy(uint32_t ef) {
+    uint64_t pol = 0;
+    if (ef) asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(pol));
+    return pol;
+}
+
+// The experts' L2 policy at decode: one row streams them evict_first (read
+// once a visit; the next visit's dense planes ride L2 under them); wider
+// ticks keep the default - a row's down planes serve the next row's repeats
+// from L2. PADDOCK_INKLING2_NO_EF keeps the default everywhere.
+static inline uint32_t pd_ik2_ef(uint32_t rows) {
+    static const bool off = pd_env_on("PADDOCK_INKLING2_NO_EF");
+    return rows == 1u && !off ? 1u : 0u;
+}
+
 // slot 984: gate|up for every (row, slot) pair at decode widths, with the
 // softcapped SwiGLU in the epilogue. Pair p = r * topk + j takes expert
 // idx[p] and the row's quantized activation; one warp an output column i
@@ -246,13 +271,14 @@ __global__ void __launch_bounds__(256) pd_inkling2_moe_gu_kernel(
         const uint8_t* __restrict__ w, const uint8_t* __restrict__ wsc,
         const float* __restrict__ wfac, const uint8_t* xq, const uint8_t* xsc, const float* xo,
         const uint32_t* idx, uint32_t topk, float* __restrict__ act, uint32_t K, uint32_t ff,
-        uint32_t fmt, float gcap, float ucap) {
+        uint32_t fmt, float gcap, float ucap, uint32_t ef) {
     PD_PDL_ARM();
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t i = blockIdx.x * 8u + (threadIdx.x >> 5);
     const uint32_t p = blockIdx.y, r = p / topk;
     if (i >= ff) return;
     const uint32_t e = pd_pdl_after(idx)[p];
+    const uint64_t pol = pd_ik2_ef_policy(ef);
     const uint8_t* xqr = pd_pdl_after(xq);
     const uint8_t* xsr = pd_pdl_after(xsc);
     float g = 0.0f, u = 0.0f;
@@ -265,8 +291,8 @@ __global__ void __launch_bounds__(256) pd_inkling2_moe_gu_kernel(
         for (uint32_t b = lane; b < nb; b += 32u) {
             const uint2 xa = *(const uint2*)(xr + b * 8u);
             const float xsb = pd_ik2_e4m3_val(sr[b]);
-            g = fmaf(pd_ik2_dot16(xa, *(const uint2*)(wg + b * 8u)), xsb * pd_ik2_e4m3_val(sg[b]), g);
-            u = fmaf(pd_ik2_dot16(xa, *(const uint2*)(wg + rb + b * 8u)), xsb * pd_ik2_e4m3_val(sg[nb + b]), u);
+            g = fmaf(pd_ik2_dot16(xa, pd_ik2_ld8(wg + b * 8u, pol)), xsb * pd_ik2_e4m3_val(sg[b]), g);
+            u = fmaf(pd_ik2_dot16(xa, pd_ik2_ld8(wg + rb + b * 8u, pol)), xsb * pd_ik2_e4m3_val(sg[nb + b]), u);
         }
     } else {
         const uint32_t nb = K / 32u;
@@ -297,6 +323,141 @@ __global__ void __launch_bounds__(256) pd_inkling2_moe_gu_kernel(
     act[(size_t)p * ff + i] = ((gcap * tanhf(g / gcap)) * sig) * (ucap * tanhf(u / ucap));
 }
 
+// ---- decode widths, 2..8 rows: an expert's planes read once a tick ---------
+// The GEMVs above stream an expert's rows for every pair routed to it; with
+// a few rows decoding, pairs share experts (4 rows x 8 of 128: ~3.6 repeats
+// a tick at random routing) and every repeat is another full read of a
+// gate|up plane (3 MB NVFP4 - a row's eight overflow L2 before the next row
+// comes back to them; GB10 c4: 377 -> 323 us a visit). Here
+// grid row g is pair g, which leads the GROUP of pairs on its expert when no
+// earlier pair routes there (the others exit): one read of each weight
+// block, then every member's dot off it - each member's the GEMV's dot
+// exactly (the same blocks a lane, the same FMA chain, the same shuffle
+// tree, the same epilogue), so a pair lands bit for bit where the per-pair
+// kernels land it.
+#define PD_IK2_GRP_MAX 8u
+#define PD_IK2_GRP_PAIRS 64u
+
+// The CTA's group: the member pairs (pair g first, ascending) in mem[0,
+// cnt), cnt 0 when g is not its expert's first pair; e its expert. Two warps
+// ballot the (<= 64) pairs that route where pair g does - no serial scan (a
+// thread-0 walk of the table cost ~1 us a CTA, the down's whole budget).
+template <uint32_t M>
+__device__ __forceinline__ uint32_t pd_ik2_group(const uint32_t* idx, uint32_t pairs, uint32_t g,
+                                                 uint32_t* s_ball, uint32_t& e, uint32_t (&mem)[M]) {
+    const uint32_t* ix = pd_pdl_after(idx);
+    const uint32_t t = threadIdx.x;
+    e = ix[g];
+    if (t < 64u) {
+        const uint32_t b = __ballot_sync(0xffffffffu, t < pairs && ix[t] == e);
+        if ((t & 31u) == 0) s_ball[t >> 5] = b;
+    }
+    __syncthreads();
+    const uint64_t hit = (uint64_t)s_ball[0] | ((uint64_t)s_ball[1] << 32);
+    if (hit & ((1ull << g) - 1ull)) return 0u;
+    uint64_t rest = hit;  // bits below g are clear: g leads
+    uint32_t cnt = 0;
+    #pragma unroll
+    for (uint32_t k = 0; k < M; ++k) {
+        mem[k] = 0u;
+        if (rest) {
+            mem[k] = (uint32_t)__ffsll((long long)rest) - 1u;
+            rest &= rest - 1ull;
+            cnt = k + 1u;
+        }
+    }
+    return cnt;
+}
+
+// slot 984's grouped twin (same launcher, 2..8 rows; M members at most)
+template <uint32_t M>
+__global__ void __launch_bounds__(256) pd_inkling2_moe_gu_g_kernel(
+        const uint8_t* __restrict__ w, const uint8_t* __restrict__ wsc,
+        const float* __restrict__ wfac, const uint8_t* xq, const uint8_t* xsc, const float* xo,
+        const uint32_t* idx, uint32_t topk, uint32_t pairs, float* __restrict__ act, uint32_t K,
+        uint32_t ff, uint32_t fmt, float gcap, float ucap) {
+    PD_PDL_ARM();
+    __shared__ uint32_t s_ball[2];
+    uint32_t e, mem[M];
+    const uint32_t cnt = pd_ik2_group<M>(idx, pairs, blockIdx.y, s_ball, e, mem);
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t i = blockIdx.x * 8u + (threadIdx.x >> 5);
+    if (cnt == 0 || i >= ff) return;
+    const uint8_t* xqr = pd_pdl_after(xq);
+    const uint8_t* xsr = pd_pdl_after(xsc);
+    uint32_t rm[M];
+    float g[M], u[M];
+    #pragma unroll
+    for (uint32_t m = 0; m < M; ++m) {
+        rm[m] = mem[m] / topk;
+        g[m] = u[m] = 0.0f;
+    }
+    if (fmt == 0) {
+        const uint32_t nb = K / 16u, rb = K / 2u;
+        const uint8_t* wg = w + ((size_t)e * 2u * ff + 2u * i) * rb;
+        const uint8_t* sg = wsc + ((size_t)e * 2u * ff + 2u * i) * nb;
+        for (uint32_t b = lane; b < nb; b += 32u) {
+            const uint2 wa = *(const uint2*)(wg + b * 8u), wb = *(const uint2*)(wg + rb + b * 8u);
+            const float sa = pd_ik2_e4m3_val(sg[b]), sb = pd_ik2_e4m3_val(sg[nb + b]);
+            #pragma unroll
+            for (uint32_t m = 0; m < M; ++m) {
+                if (m >= cnt) break;
+                const uint2 xa = *(const uint2*)(xqr + (size_t)rm[m] * rb + b * 8u);
+                const float xsb = pd_ik2_e4m3_val(xsr[(size_t)rm[m] * nb + b]);
+                g[m] = fmaf(pd_ik2_dot16(xa, wa), xsb * sa, g[m]);
+                u[m] = fmaf(pd_ik2_dot16(xa, wb), xsb * sb, u[m]);
+            }
+        }
+    } else {
+        const uint32_t nb = K / 32u;
+        const uint8_t* wg = w + ((size_t)e * 2u * ff + 2u * i) * K;
+        const uint8_t* sg = wsc + ((size_t)e * 2u * ff + 2u * i) * nb;
+        for (uint32_t b = lane; b < nb; b += 32u) {
+            const float sa = pd_ik2_ue8m0_val(sg[b]), sb = pd_ik2_ue8m0_val(sg[nb + b]);
+            #pragma unroll
+            for (uint32_t m = 0; m < M; ++m) {
+                if (m >= cnt) break;
+                const uint4* xa = (const uint4*)(xqr + (size_t)rm[m] * K + b * 32u);
+                const float xsb = pd_ik2_ue8m0_val(xsr[(size_t)rm[m] * nb + b]);
+                g[m] = fmaf(pd_ik2_dot32_e4m3(xa, (const uint4*)(wg + b * 32u)), xsb * sa, g[m]);
+                u[m] = fmaf(pd_ik2_dot32_e4m3(xa, (const uint4*)(wg + K + b * 32u)), xsb * sb, u[m]);
+            }
+        }
+    }
+    #pragma unroll
+    for (uint32_t m = 0; m < M; ++m) {
+        if (m >= cnt) break;
+        for (uint32_t sh = 16; sh > 0; sh >>= 1) {
+            g[m] += __shfl_xor_sync(0xffffffffu, g[m], sh);
+            u[m] += __shfl_xor_sync(0xffffffffu, u[m], sh);
+        }
+    }
+    if (lane != 0) return;
+    #pragma unroll
+    for (uint32_t m = 0; m < M; ++m) {
+        if (m >= cnt) break;
+        float gg = g[m], uu = u[m];
+        if (fmt == 0) {
+            const float f = pd_pdl_after(xo)[rm[m]] * wfac[e];
+            gg *= f;
+            uu *= f;
+        }
+        gg = __bfloat162float(__float2bfloat16_rn(gg));
+        uu = __bfloat162float(__float2bfloat16_rn(uu));
+        const float sig = 1.0f / (1.0f + expf(-gg));
+        act[(size_t)mem[m] * ff + i] = ((gcap * tanhf(gg / gcap)) * sig) * (ucap * tanhf(uu / ucap));
+    }
+}
+
+// PADDOCK_INKLING2_NO_GROUP: 2..8-row decode keeps the per-pair gate|up.
+// (The down stays per pair: a row's eight down planes, 12 MB, are still in
+// L2 when the next row's CTAs reach a shared expert - a grouped down measured
+// 213 against 164 us a visit at c4.)
+static inline bool pd_ik2_no_group() {
+    static const bool on = pd_env_on("PADDOCK_INKLING2_NO_GROUP");
+    return on;
+}
+
 PD_EXPORT
 int pd_inkling2_moe_gu(const void* w, const void* wsc, const void* wfac, const void* xq,
                        const void* xsc, const void* xo, const void* idx, uint32_t topk, void* act,
@@ -305,10 +466,24 @@ int pd_inkling2_moe_gu(const void* w, const void* wsc, const void* wfac, const v
     if (rows == 0) return 0;
     if (K % (fmt ? 32u : 16u) || (fmt == 0 && (wfac == nullptr || xo == nullptr)))
         return cudaErrorInvalidValue;
-    pd_pdl_go(pd_inkling2_moe_gu_kernel, dim3((ff + 7u) / 8u, rows * topk), 256, 0u,
-              (cudaStream_t)stream, (const uint8_t*)w, (const uint8_t*)wsc, (const float*)wfac,
-              (const uint8_t*)xq, (const uint8_t*)xsc, (const float*)xo, (const uint32_t*)idx, topk,
-              (float*)act, K, ff, fmt, gcap, ucap);
+    if (rows >= 2u && rows <= PD_IK2_GRP_MAX && rows * topk <= PD_IK2_GRP_PAIRS && !pd_ik2_no_group()) {
+        // a group holds at most `rows` pairs: the 4-row instance carries half
+        // the member registers (8: 222 a thread, one CTA an SM)
+        #define PD_IK2_GU_G(MM)                                                                    \
+            pd_pdl_go(pd_inkling2_moe_gu_g_kernel<MM>, dim3((ff + 7u) / 8u, rows * topk), 256, 0u, \
+                      (cudaStream_t)stream, (const uint8_t*)w, (const uint8_t*)wsc,                \
+                      (const float*)wfac, (const uint8_t*)xq, (const uint8_t*)xsc,                 \
+                      (const float*)xo, (const uint32_t*)idx, topk, rows * topk, (float*)act, K,   \
+                      ff, fmt, gcap, ucap)
+        if (rows <= 4u) PD_IK2_GU_G(4u);
+        else PD_IK2_GU_G(PD_IK2_GRP_MAX);
+        #undef PD_IK2_GU_G
+    } else {
+        pd_pdl_go(pd_inkling2_moe_gu_kernel, dim3((ff + 7u) / 8u, rows * topk), 256, 0u,
+                  (cudaStream_t)stream, (const uint8_t*)w, (const uint8_t*)wsc, (const float*)wfac,
+                  (const uint8_t*)xq, (const uint8_t*)xsc, (const float*)xo, (const uint32_t*)idx,
+                  topk, (float*)act, K, ff, fmt, gcap, ucap, pd_ik2_ef(rows));
+    }
     return pd_launch_status();
 }
 
@@ -356,6 +531,61 @@ __global__ void __launch_bounds__(256) pd_inkling2_moe_dn_kernel(
     if (lane == 0) out[(size_t)r * hidden + o] = sum;
 }
 
+// PADDOCK_INKLING2_DN_SERIAL: the decode down keeps the warp-a-column walk.
+static inline bool pd_ik2_dn_serial() {
+    static const bool on = pd_env_on("PADDOCK_INKLING2_DN_SERIAL");
+    return on;
+}
+
+// The same down at decode widths with the row's topk pairs side by side: a
+// CTA is one output column, warp j its pair j (topk <= 8), the pairs'
+// dots landing in smem and summed in slot order by one thread - the same
+// dots and the same sum as the kernel above, bit-identical. The kernel
+// above walks a column's 8 experts one after another in one warp (a load,
+// its reduction, the next expert's load: GB10 ~172 GB/s, 69 us a visit);
+// here every pair's row streams at once.
+__global__ void __launch_bounds__(256) pd_inkling2_moe_dn_pairs_kernel(
+        const uint8_t* __restrict__ w, const uint8_t* __restrict__ wsc,
+        const float* __restrict__ wfac, const uint8_t* aq, const uint8_t* asc, const float* ao,
+        const uint32_t* idx, uint32_t topk, float* __restrict__ out, uint32_t ff, uint32_t hidden,
+        uint32_t fmt, uint32_t ef) {
+    PD_PDL_ARM();
+    const uint64_t pol = pd_ik2_ef_policy(ef);
+    __shared__ float part[8];
+    const uint32_t lane = threadIdx.x & 31u, j = threadIdx.x >> 5;
+    const uint32_t o = blockIdx.x, r = blockIdx.y;
+    const uint32_t p = r * topk + j, e = pd_pdl_after(idx)[p];
+    const uint8_t* aqr = pd_pdl_after(aq);
+    const uint8_t* asr = pd_pdl_after(asc);
+    float a = 0.0f;
+    if (fmt == 0) {
+        const uint32_t nb = ff / 16u, rb = ff / 2u;
+        const uint8_t* wr = w + ((size_t)e * hidden + o) * rb;
+        const uint8_t* sr = wsc + ((size_t)e * hidden + o) * nb;
+        // a row is 2..3 steps a lane at the model's ff: issue them together
+        #pragma unroll 4
+        for (uint32_t b = lane; b < nb; b += 32u)
+            a = fmaf(pd_ik2_dot16(*(const uint2*)(aqr + (size_t)p * rb + b * 8u), pd_ik2_ld8(wr + b * 8u, pol)),
+                     pd_ik2_e4m3_val(asr[(size_t)p * nb + b]) * pd_ik2_e4m3_val(sr[b]), a);
+    } else {
+        const uint32_t nb = ff / 32u;
+        const uint8_t* wr = w + ((size_t)e * hidden + o) * ff;
+        const uint8_t* sr = wsc + ((size_t)e * hidden + o) * nb;
+        #pragma unroll 2
+        for (uint32_t b = lane; b < nb; b += 32u)
+            a = fmaf(pd_ik2_dot32_e4m3((const uint4*)(aqr + (size_t)p * ff + b * 32u), (const uint4*)(wr + b * 32u)),
+                     pd_ik2_ue8m0_val(asr[(size_t)p * nb + b]) * pd_ik2_ue8m0_val(sr[b]), a);
+    }
+    for (uint32_t sh = 16; sh > 0; sh >>= 1) a += __shfl_xor_sync(0xffffffffu, a, sh);
+    if (fmt == 0) a *= pd_pdl_after(ao)[p] * wfac[e];
+    if (lane == 0) part[j] = a;
+    __syncthreads();
+    if (threadIdx.x != 0) return;
+    float sum = 0.0f;
+    for (uint32_t k = 0; k < topk; ++k) sum += part[k];
+    out[(size_t)r * hidden + o] = sum;
+}
+
 PD_EXPORT
 int pd_inkling2_moe_dn(const void* w, const void* wsc, const void* wfac, const void* aq,
                        const void* asc, const void* ao, const void* idx, uint32_t topk, void* out,
@@ -363,10 +593,16 @@ int pd_inkling2_moe_dn(const void* w, const void* wsc, const void* wfac, const v
     if (rows == 0) return 0;
     if (ff % (fmt ? 32u : 16u) || (fmt == 0 && (wfac == nullptr || ao == nullptr)))
         return cudaErrorInvalidValue;
-    pd_pdl_go(pd_inkling2_moe_dn_kernel, dim3((hidden + 7u) / 8u, rows), 256, 0u,
-              (cudaStream_t)stream, (const uint8_t*)w, (const uint8_t*)wsc, (const float*)wfac,
-              (const uint8_t*)aq, (const uint8_t*)asc, (const float*)ao, (const uint32_t*)idx, topk,
-              (float*)out, ff, hidden, fmt);
+    if (topk <= 8u && !pd_ik2_dn_serial())
+        pd_pdl_go(pd_inkling2_moe_dn_pairs_kernel, dim3(hidden, rows), 32u * topk, 0u,
+                  (cudaStream_t)stream, (const uint8_t*)w, (const uint8_t*)wsc, (const float*)wfac,
+                  (const uint8_t*)aq, (const uint8_t*)asc, (const float*)ao, (const uint32_t*)idx,
+                  topk, (float*)out, ff, hidden, fmt, pd_ik2_ef(rows));
+    else
+        pd_pdl_go(pd_inkling2_moe_dn_kernel, dim3((hidden + 7u) / 8u, rows), 256, 0u,
+                  (cudaStream_t)stream, (const uint8_t*)w, (const uint8_t*)wsc, (const float*)wfac,
+                  (const uint8_t*)aq, (const uint8_t*)asc, (const float*)ao, (const uint32_t*)idx,
+                  topk, (float*)out, ff, hidden, fmt);
     return pd_launch_status();
 }
 

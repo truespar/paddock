@@ -1609,6 +1609,11 @@ impl GpuExecutor {
     /// arm (Some) or disarm (None) the batched-runs pf5 prefill
     /// attention for one coalesced pass. `offs` holds the [n_runs+1] u32
     /// prefix of run row offsets; `max_n` = widest run.
+    /// True when the pack can arm a batched-runs prefill launch.
+    pub fn has_pf_runs_register(&self) -> bool {
+        self.kernels.pf_runs_register.is_some()
+    }
+
     pub fn pf_runs_register(
         &self,
         armed: Option<(&CudaSlice<u32>, u32, u32)>,
@@ -2777,9 +2782,78 @@ impl GpuExecutor {
 
     /// Paged twin of [`Self::attn_prefill_f16_rows`] (gpt-oss G2). Same
     /// row-offset math; block table un-offset (slot-indexed). Reuses the
-    /// bitwise-gated `attn_prefill_f16_paged` kernel.
+    /// bitwise-gated `attn_prefill_f16_paged` kernel. Under an armed output
+    /// gate (attn_gate16.rs) the rows land gated in its bf16 plane instead.
     #[allow(clippy::too_many_arguments)]
     pub fn attn_prefill_f16_rows_paged(
+        &self,
+        q: &CudaSlice<f32>,
+        pool_k: &CudaSlice<u8>,
+        pool_v: &CudaSlice<u8>,
+        sinks: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        positions: &CudaSlice<u32>,
+        win_pos: Option<&CudaSlice<u32>>,
+        slots: &CudaSlice<u32>,
+        block_tables: &CudaSlice<u32>,
+        blocks_per_slot: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        head_dim: usize,
+        kv_dim: usize,
+        swa_window: usize,
+        row_off: usize,
+        rows: usize,
+        scale: f32,
+        kv_dtype: KvDtype,
+    ) -> Result<(), GpuError> {
+        let q_dim = n_heads * head_dim;
+        let armed = self.attn_gate16_rows(row_off, q_dim);
+        if let Some(a) = armed.as_ref()
+            && self.attn_gate16_try(
+                a,
+                (q, pool_k, pool_v, sinks),
+                (positions, win_pos, slots, block_tables),
+                (
+                    blocks_per_slot,
+                    (n_heads, n_kv_heads, head_dim),
+                    kv_dim,
+                    swa_window,
+                ),
+                (row_off, rows, scale, kv_dtype),
+            )?
+        {
+            return Ok(());
+        }
+        self.attn_prefill_f16_rows_paged_plain(
+            q,
+            pool_k,
+            pool_v,
+            sinks,
+            out,
+            positions,
+            win_pos,
+            slots,
+            block_tables,
+            blocks_per_slot,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+            kv_dim,
+            swa_window,
+            row_off,
+            rows,
+            scale,
+            kv_dtype,
+        )?;
+        match armed {
+            Some(a) => self.attn_gate16_pass(out, &a, (row_off, rows, q_dim)),
+            None => Ok(()),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attn_prefill_f16_rows_paged_plain(
         &self,
         q: &CudaSlice<f32>,
         pool_k: &CudaSlice<u8>,
@@ -3595,6 +3669,11 @@ impl GpuExecutor {
         scale: f32,
         kv_dtype: KvDtype,
     ) -> Result<(), GpuError> {
+        if self.attn_gate16_rows(0, 0).is_some() {
+            return Err(GpuError::Unsupported(
+                "attention gate armed over the f16-activation prefill (out is f16)".into(),
+            ));
+        }
         let q_bytes = (row_off * n_heads * head_dim * 2) as u64;
         let u_bytes = (row_off * 4) as u64;
         let (qp, _g1) = q.device_ptr(&self.stream);

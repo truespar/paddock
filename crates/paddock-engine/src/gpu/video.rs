@@ -2,7 +2,9 @@
 //! libnvcuvid: its parser splits an H.264 / H.265 Annex-B elementary stream
 //! into pictures, the decoder writes NV12 surfaces, and slot 1034 turns each
 //! displayed one into interleaved RGB in device memory - a camera frame that
-//! never visits the host.
+//! never visits the host. A video a model reads takes the reference path
+//! instead ([`ColorPath::Reference`], slot 1098): the frames its processor's
+//! own loader would have produced.
 //!
 //! libnvcuvid ships with the display driver (not the CUDA toolkit), so it is
 //! opened at run time; the structures below are the Video Codec SDK's
@@ -275,6 +277,23 @@ pub enum Matrix {
     Bt601,
     Bt709,
     Bt2020,
+    /// FCC (`matrix_coefficients` 4)
+    Fcc,
+    /// SMPTE 240M (7)
+    Smpte240m,
+}
+
+/// Which frames a decoder produces.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorPath {
+    /// What a viewer should see: chroma interpolated at the codec's default
+    /// siting (slot 1034), an untagged HD stream read as BT.709 - cameras.
+    Camera,
+    /// What a video model's processor fed it: transformers loads clips with
+    /// PyAV, whose rgb24 frames are FFmpeg's unscaled conversion - chroma
+    /// replicated over its 2 x 2 block (slot 1098), the tagged matrix, and
+    /// FFmpeg's default (BT.601) when the stream names none.
+    Reference,
 }
 
 impl Matrix {
@@ -289,6 +308,19 @@ impl Matrix {
             _ => Matrix::Bt601,
         }
     }
+
+    /// `sws_getCoefficients(code)`: the matrix FFmpeg converts with when the
+    /// caller hands it the frame's colorspace - every code its table does not
+    /// name (unspecified, reserved, RGB, YCgCo, ...) is its BT.601 default.
+    pub fn from_vui_reference(code: u8) -> Self {
+        match code {
+            1 => Matrix::Bt709,
+            4 => Matrix::Fcc,
+            7 => Matrix::Smpte240m,
+            9 | 10 => Matrix::Bt2020,
+            _ => Matrix::Bt601,
+        }
+    }
 }
 
 /// Slot 1034's coefficients for `matrix` at full or limited (studio) range.
@@ -297,6 +329,8 @@ pub fn color(matrix: Matrix, full_range: bool) -> PdVideoColor {
         Matrix::Bt601 => (0.299f64, 0.114f64),
         Matrix::Bt709 => (0.2126, 0.0722),
         Matrix::Bt2020 => (0.2627, 0.0593),
+        Matrix::Fcc => (0.30, 0.11),
+        Matrix::Smpte240m => (0.212, 0.087),
     };
     let kg = 1.0 - kr - kb;
     let (y_off, y_scale, c_scale) = if full_range {
@@ -355,6 +389,10 @@ struct State {
     surface_h: usize,
     out: Vec<VideoFrame>,
     error: Option<GpuError>,
+    path: ColorPath,
+    /// which displayed pictures to convert, by timestamp (None = all): the
+    /// rest are decoded - later pictures may predict from them - and dropped
+    keep: Option<Box<dyn FnMut(i64) -> bool + Send>>,
 }
 
 impl State {
@@ -396,7 +434,10 @@ impl State {
         let fps = (f.frame_rate[0] > 0 && f.frame_rate[1] > 0)
             .then(|| f.frame_rate[0] as f64 / f.frame_rate[1] as f64);
         let full_range = f.video_signal[0] & 0x8 != 0;
-        let matrix = Matrix::from_vui(f.video_signal[3], h);
+        let matrix = match self.path {
+            ColorPath::Camera => Matrix::from_vui(f.video_signal[3], h),
+            ColorPath::Reference => Matrix::from_vui_reference(f.video_signal[3]),
+        };
         let info = StreamInfo {
             codec,
             width: w,
@@ -462,11 +503,23 @@ impl State {
         let info = self
             .info
             .ok_or_else(|| GpuError::Driver("NVDEC: a picture before any sequence".into()))?;
-        let f = self
-            .exec
-            .kernels
-            .video_nv12_rgb
-            .ok_or(GpuError::MissingOp("video_nv12_rgb"))?;
+        if let Some(keep) = self.keep.as_mut()
+            && !keep(d.timestamp)
+        {
+            return Ok(());
+        }
+        let f = match self.path {
+            ColorPath::Camera => self
+                .exec
+                .kernels
+                .video_nv12_rgb
+                .ok_or(GpuError::MissingOp("video_nv12_rgb"))?,
+            ColorPath::Reference => self
+                .exec
+                .kernels
+                .video_nv12_rgb_ref
+                .ok_or(GpuError::MissingOp("video_nv12_rgb_ref"))?,
+        };
         let mut pp: ProcParams = unsafe { std::mem::zeroed() };
         pp.progressive_frame = d.progressive_frame;
         pp.second_field = d.repeat_first_field + 1;
@@ -596,9 +649,23 @@ unsafe impl Send for VideoDecoder {}
 
 impl VideoDecoder {
     pub fn new(exec: Arc<GpuExecutor>, codec: Codec) -> Result<Self, GpuError> {
+        Self::with_path(exec, codec, ColorPath::Camera)
+    }
+
+    pub fn with_path(
+        exec: Arc<GpuExecutor>,
+        codec: Codec,
+        path: ColorPath,
+    ) -> Result<Self, GpuError> {
         let lib = nvcuvid()?;
-        if exec.kernels.video_nv12_rgb.is_none() {
-            return Err(GpuError::MissingOp("video_nv12_rgb"));
+        match path {
+            ColorPath::Camera if exec.kernels.video_nv12_rgb.is_none() => {
+                return Err(GpuError::MissingOp("video_nv12_rgb"));
+            }
+            ColorPath::Reference if exec.kernels.video_nv12_rgb_ref.is_none() => {
+                return Err(GpuError::MissingOp("video_nv12_rgb_ref"));
+            }
+            _ => {}
         }
         let ctx = exec.stream.context().clone();
         ctx.bind_to_thread().map_err(drv)?;
@@ -619,6 +686,8 @@ impl VideoDecoder {
             surface_h: 0,
             out: Vec::new(),
             error: None,
+            path,
+            keep: None,
         });
         let mut pp: ParserParams = unsafe { std::mem::zeroed() };
         pp.codec = codec.cuvid();
@@ -638,6 +707,14 @@ impl VideoDecoder {
             (lib.create_parser)(&mut parser, &mut pp)
         })?;
         Ok(Self { parser, state })
+    }
+
+    /// Convert only the displayed pictures `keep` says yes to (by the
+    /// timestamp their access unit was fed with); the others are decoded
+    /// and dropped. A file read for a handful of sampled frames converts and
+    /// holds those alone.
+    pub fn set_keep(&mut self, keep: impl FnMut(i64) -> bool + Send + 'static) {
+        self.state.keep = Some(Box::new(keep));
     }
 
     /// The stream's format, once its sequence header has been seen.

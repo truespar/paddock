@@ -218,6 +218,77 @@ int pd_rope2d(void* x, const void* pos_x, const void* pos_y, uint32_t n_tokens,
                           neox != 0u, stream);
 }
 
+// Slot 1097: muse-glimmer's tower q/k/v landing for the half attention (620)
+// in one pass, straight off the three f32 GEMM planes - the NORM-pair sibling
+// of 833:
+//   q16 = f16(rope2d(q + bq) * q_mul)    (q_mul = 1/sqrt(hd): 620 takes q pre-scaled)
+//   k16 = f16(rope2d(k + bk))
+//   v16 = f16(v + bv)
+// The rotation is pd_rope2d_kernel<false>'s expression for expression (the
+// x block on pos_x over dims [0, hd/2), the y block on pos_y over the rest,
+// adjacent pairs, the same serial theta and sinf/cosf), shared by q and k;
+// the bias add is the one bias_add did, and the scale an explicit __fmul_rn
+// so nothing folds it into the rotation's fma. One thread per (token, head,
+// pair), as the rope kernels.
+__global__ void pd_rope2d_qkv_h_kernel(
+    const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v,
+    const float* __restrict__ bq, const float* __restrict__ bk, const float* __restrict__ bv,
+    const unsigned int* __restrict__ pos_x, const unsigned int* __restrict__ pos_y,
+    __half* __restrict__ q16, __half* __restrict__ k16, __half* __restrict__ v16,
+    uint32_t n_tokens, uint32_t n_heads, uint32_t head_dim, float theta_scale, float q_mul) {
+    uint32_t quarter = head_dim / 4;
+    uint32_t pairs = 2u * quarter;
+    uint32_t gid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (gid >= n_tokens * n_heads * pairs) return;
+    uint32_t j = gid % pairs;
+    uint32_t idx = gid / pairs;                   // (t, h) flat index
+    uint32_t t = idx / n_heads;
+    const size_t o = (size_t)idx * head_dim;
+    const size_t bo = (size_t)(idx % n_heads) * head_dim;
+    uint32_t i = (j < quarter) ? j : (j - quarter);
+    uint32_t base = (j < quarter) ? 0u : (head_dim / 2);
+    float theta = (j < quarter) ? (float)pos_x[t] : (float)pos_y[t];
+    for (uint32_t s = 0; s < i; ++s) theta *= theta_scale;  // ts^i, serial order
+    float sn = sinf(theta), cs = cosf(theta);
+    const uint32_t e0 = base + 2u * i, e1 = e0 + 1u;
+    // the rotation spelled with explicit fmas (one rounding for the leading
+    // product, none left to the compiler's contraction), the form slot
+    // 1099's fused landing repeats - the two are bit-for-bit
+    {
+        float a = q[o + e0] + bq[bo + e0];
+        float b = q[o + e1] + bq[bo + e1];
+        float r0 = fmaf(a, cs, -__fmul_rn(b, sn));
+        float r1 = fmaf(a, sn, __fmul_rn(b, cs));
+        q16[o + e0] = __float2half_rn(__fmul_rn(r0, q_mul));
+        q16[o + e1] = __float2half_rn(__fmul_rn(r1, q_mul));
+    }
+    {
+        float a = k[o + e0] + bk[bo + e0];
+        float b = k[o + e1] + bk[bo + e1];
+        k16[o + e0] = __float2half_rn(fmaf(a, cs, -__fmul_rn(b, sn)));
+        k16[o + e1] = __float2half_rn(fmaf(a, sn, __fmul_rn(b, cs)));
+    }
+    v16[o + e0] = __float2half_rn(v[o + e0] + bv[bo + e0]);
+    v16[o + e1] = __float2half_rn(v[o + e1] + bv[bo + e1]);
+}
+
+PD_EXPORT
+int pd_rope2d_qkv_h(const void* q, const void* k, const void* v, const void* bq, const void* bk,
+                    const void* bv, const void* pos_x, const void* pos_y, void* q16, void* k16,
+                    void* v16, uint32_t n_tokens, uint32_t n_heads, uint32_t head_dim,
+                    float theta_scale, float q_mul, void* stream) {
+    if (head_dim % 4u != 0u) return cudaErrorInvalidValue;
+    uint32_t total = n_tokens * n_heads * 2u * (head_dim / 4);   // one thread per pair
+    if (total == 0) return 0;
+    uint32_t threads = 256;
+    uint32_t blocks = (total + threads - 1) / threads;
+    pd_rope2d_qkv_h_kernel<<<blocks, threads, 0, (cudaStream_t)stream>>>(
+        (const float*)q, (const float*)k, (const float*)v, (const float*)bq, (const float*)bk,
+        (const float*)bv, (const unsigned int*)pos_x, (const unsigned int*)pos_y, (__half*)q16,
+        (__half*)k16, (__half*)v16, n_tokens, n_heads, head_dim, theta_scale, q_mul);
+    return pd_launch_status();
+}
+
 // Qwen3-VL vision M-RoPE (ggml GGML_ROPE_TYPE_VISION with indep_sects):
 // full-head rotation, pair (p, p + head_dim/2); sections are head_dim/4 each
 // and only the first two are reachable - pair p < s: theta = pos_y * ts^p,

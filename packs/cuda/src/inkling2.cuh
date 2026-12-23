@@ -8,18 +8,27 @@
 
 // Block-reduce `n` (<= 32) per-thread partials over a 256-thread CTA; every
 // thread gets the sums back in `v`.
+// Unrolled over N so the sums' shuffle trees and smem reads interleave
+// (each sum's own order unchanged: a run of 30 one after another was most of
+// a decode row's attention residual).
 template <uint32_t N>
 __device__ __forceinline__ void pd_ik2_block_sum(float (&v)[N], uint32_t n, float* red) {
     const uint32_t lane = threadIdx.x & 31u, warp = threadIdx.x >> 5;
-    for (uint32_t i = 0; i < n; ++i) {
+    #pragma unroll
+    for (uint32_t i = 0; i < N; ++i) {
+        if (i >= n) break;
         float a = v[i];
         for (uint32_t sh = 16; sh > 0; sh >>= 1) a += __shfl_xor_sync(0xffffffffu, a, sh);
         if (lane == 0) red[warp * N + i] = a;
     }
     __syncthreads();
-    for (uint32_t i = 0; i < n; ++i) {
+    const uint32_t nw = blockDim.x >> 5;
+    #pragma unroll
+    for (uint32_t i = 0; i < N; ++i) {
+        if (i >= n) break;
         float a = 0.0f;
-        for (uint32_t w = 0; w < (blockDim.x >> 5); ++w) a += red[w * N + i];
+        #pragma unroll 8
+        for (uint32_t w = 0; w < nw; ++w) a += red[w * N + i];
         v[i] = a;
     }
     __syncthreads();
@@ -43,9 +52,18 @@ __global__ void __launch_bounds__(256) pd_inkling2_attn_res_kernel(
         PdIk2States st, const float* partial, const float* __restrict__ query,
         float* __restrict__ out, uint32_t width, uint32_t qstride, float eps) {
     constexpr uint32_t V = 9u, N = S + S * Q;
-    PD_PDL_ARM();
+    // the queries are the layer's weights: loaded ahead of the wait
+    if (threadIdx.x == 0) PD_PDL_RELEASE();
     __shared__ float red[8 * N];
     const uint32_t r = blockIdx.x, tid = threadIdx.x;
+    float qw[V][Q];
+    #pragma unroll
+    for (uint32_t k = 0; k < V; ++k) {
+        const uint32_t d = tid + k * 256u;
+        #pragma unroll
+        for (uint32_t q = 0; q < Q; ++q) qw[k][q] = d < width ? query[q * width + d] : 0.0f;
+    }
+    PD_PDL_ARM_WAIT();
     float x[S][V];
     #pragma unroll
     for (uint32_t i = 0; i < S; ++i) {
@@ -64,14 +82,11 @@ __global__ void __launch_bounds__(256) pd_inkling2_attn_res_kernel(
     for (uint32_t k = 0; k < V; ++k) {
         const uint32_t d = tid + k * 256u;
         if (d >= width) continue;
-        float qv[Q];
-        #pragma unroll
-        for (uint32_t q = 0; q < Q; ++q) qv[q] = query[q * width + d];
         #pragma unroll
         for (uint32_t i = 0; i < S; ++i) {
             acc[i] = fmaf(x[i][k], x[i][k], acc[i]);
             #pragma unroll
-            for (uint32_t q = 0; q < Q; ++q) acc[S + q * S + i] = fmaf(qv[q], x[i][k], acc[S + q * S + i]);
+            for (uint32_t q = 0; q < Q; ++q) acc[S + q * S + i] = fmaf(qw[k][q], x[i][k], acc[S + q * S + i]);
         }
     }
     pd_ik2_block_sum<N>(acc, N, red);
@@ -185,34 +200,62 @@ int pd_inkling2_msg_cat(const void* h, const void* m, void* out, uint32_t rows, 
 // bf16 output, [rows, rank]); f = F z, g = G z in f32 over the bf16 F / G
 // planes ([width, rank] each, the reference's fp32 modules hold exactly those
 // values); out = (1 - tanh f) * h + tanh g * m. rank <= 128, a multiple of 8.
-// A CTA: 256 columns (64 at decode widths) x up to MIX_ROWS rows - each thread reads its two
+// A CTA: 256 columns (64 at decode widths) x R rows (R <= MIX_ROWS, the
+// pass's rows rounded up to a power of two) - each thread reads its two
 // weight rows once (16-byte loads, k ascending) for all of the tile's rows,
 // so a prompt chunk no longer re-reads the planes a row; every (row,
-// column)'s FMA chain is the same k-ascending one as a row at a time.
+// column)'s FMA chain is the same k-ascending one as a row at a time. A
+// decode row takes R = 1: the 16-row tile spent 15 dead rows of FMAs a
+// column there (GB10: 15 us a call, 97 calls a token).
 #define PD_IK2_MIX_ROWS 16u
+template <uint32_t R>
 __global__ void __launch_bounds__(256) pd_inkling2_msg_mix_kernel(
         const float* z, const __nv_bfloat16* __restrict__ fw, const __nv_bfloat16* __restrict__ gw,
         const float* h, const float* m, float* __restrict__ out, uint32_t rows, uint32_t width,
         uint32_t rank) {
-    constexpr uint32_t R = PD_IK2_MIX_ROWS;
-    PD_PDL_ARM();
+    // the planes' first PRE 16-byte chunks a column (all of them at rank
+    // 64) load ahead of the wait - weights, nothing the predecessor writes -
+    // so their DRAM trip overlaps its tail instead of following it
+    constexpr uint32_t PRE = 8u;
+    if (threadIdx.x == 0) PD_PDL_RELEASE();  // PD_PDL_ARM's top trigger
     __shared__ float zs[R][128];
     const uint32_t r0 = blockIdx.y * R, j = blockIdx.x * blockDim.x + threadIdx.x;
-    const uint32_t nr = min(R, rows - r0);
+    const uint32_t nr = min(R, rows - r0), nk8 = rank / 8u;
+    const uint4* fr = (const uint4*)(fw + (size_t)min(j, width - 1u) * rank);
+    const uint4* gr = (const uint4*)(gw + (size_t)min(j, width - 1u) * rank);
+    uint4 fp[PRE], gp[PRE];
+    #pragma unroll
+    for (uint32_t k8 = 0; k8 < PRE; ++k8) {
+        if (k8 < nk8) {
+            fp[k8] = fr[k8];
+            gp[k8] = gr[k8];
+        }
+    }
+    PD_PDL_ARM_WAIT();
     const float* zr = pd_pdl_after(z);
-    for (uint32_t i = threadIdx.x; i < R * rank; i += blockDim.x) {
+    #pragma unroll
+    for (uint32_t it = 0; it < (R * 128u + 63u) / 64u; ++it) {
+        const uint32_t i = threadIdx.x + it * blockDim.x;
+        if (i >= R * rank) break;
         const uint32_t rr = i / rank, k = i - rr * rank;
         zs[rr][k] = rr < nr ? __bfloat162float(__float2bfloat16_rn(zr[(size_t)(r0 + rr) * rank + k])) : 0.0f;
     }
     __syncthreads();
     if (j >= width) return;
-    const uint4* fr = (const uint4*)(fw + (size_t)j * rank);
-    const uint4* gr = (const uint4*)(gw + (size_t)j * rank);
+    // the mix's other inputs, in flight under the dots
+    const float* hr = pd_pdl_after(h);
+    const float* mr = pd_pdl_after(m);
+    float hv[R], mv[R];
+    #pragma unroll
+    for (uint32_t rr = 0; rr < R; ++rr) {
+        const size_t o = (size_t)(r0 + rr) * width + j;
+        hv[rr] = rr < nr ? hr[o] : 0.0f;
+        mv[rr] = rr < nr ? mr[o] : 0.0f;
+    }
     float f[R], g[R];
     #pragma unroll
     for (uint32_t rr = 0; rr < R; ++rr) f[rr] = g[rr] = 0.0f;
-    for (uint32_t k8 = 0; k8 < rank / 8u; ++k8) {
-        const uint4 fv = fr[k8], gv = gr[k8];
+    auto chunk = [&](uint32_t k8, const uint4& fv, const uint4& gv) {
         const __nv_bfloat16* fb = (const __nv_bfloat16*)&fv;
         const __nv_bfloat16* gb = (const __nv_bfloat16*)&gv;
         #pragma unroll
@@ -225,14 +268,17 @@ __global__ void __launch_bounds__(256) pd_inkling2_msg_mix_kernel(
                 g[rr] = fmaf(wg, zk, g[rr]);
             }
         }
+    };
+    #pragma unroll
+    for (uint32_t k8 = 0; k8 < PRE; ++k8) {
+        if (k8 >= nk8) break;
+        chunk(k8, fp[k8], gp[k8]);
     }
-    const float* hr = pd_pdl_after(h);
-    const float* mr = pd_pdl_after(m);
+    for (uint32_t k8 = PRE; k8 < nk8; ++k8) chunk(k8, fr[k8], gr[k8]);
     #pragma unroll
     for (uint32_t rr = 0; rr < R; ++rr) {
         if (rr >= nr) break;
-        const size_t o = (size_t)(r0 + rr) * width + j;
-        out[o] = (1.0f - tanhf(f[rr])) * hr[o] + tanhf(g[rr]) * mr[o];
+        out[(size_t)(r0 + rr) * width + j] = (1.0f - tanhf(f[rr])) * hv[rr] + tanhf(g[rr]) * mv[rr];
     }
 }
 
@@ -244,11 +290,17 @@ int pd_inkling2_msg_mix(const void* z, const void* fw, const void* gw, const voi
     if (rank > 128u || rank % 8u) return cudaErrorInvalidValue;
     // decode rows: narrower CTAs, so one row's 2304 columns spread over the die
     const uint32_t nt = rows <= 4u ? 64u : 256u;
-    pd_pdl_go(pd_inkling2_msg_mix_kernel,
-              dim3((width + nt - 1u) / nt, (rows + PD_IK2_MIX_ROWS - 1u) / PD_IK2_MIX_ROWS), nt, 0u,
-              (cudaStream_t)stream, (const float*)z, (const __nv_bfloat16*)fw,
-              (const __nv_bfloat16*)gw, (const float*)h, (const float*)m, (float*)out, rows, width,
-              rank);
+    #define PD_IK2_MIX(RR)                                                                        \
+        pd_pdl_go(pd_inkling2_msg_mix_kernel<RR>, dim3((width + nt - 1u) / nt, (rows + RR - 1u) / RR), \
+                  nt, 0u, (cudaStream_t)stream, (const float*)z, (const __nv_bfloat16*)fw,         \
+                  (const __nv_bfloat16*)gw, (const float*)h, (const float*)m, (float*)out, rows,  \
+                  width, rank)
+    if (rows == 1u) PD_IK2_MIX(1u);
+    else if (rows == 2u) PD_IK2_MIX(2u);
+    else if (rows <= 4u) PD_IK2_MIX(4u);
+    else if (rows <= 8u) PD_IK2_MIX(8u);
+    else PD_IK2_MIX(PD_IK2_MIX_ROWS);
+    #undef PD_IK2_MIX
     return pd_launch_status();
 }
 
@@ -369,18 +421,13 @@ int pd_inkling2_msg_down(const void* h, const void* m, const void* dw, void* z, 
 // scale 1 + alpha * ln(max((pos + 1) / floor, 1)). One warp a (row, head).
 // Queries: scale + clip (+ log); relative states: the same at their width;
 // keys: clip alone; values: unit RMS.
-__global__ void __launch_bounds__(256) pd_inkling2_head_prep_kernel(
-        float* x, uint32_t rows, uint32_t heads, uint32_t d, uint32_t stride,
-        const __nv_bfloat16* __restrict__ scale, float clip, uint32_t rms, float eps,
-        const uint32_t* pos, float alpha, float floor_) {
-    PD_PDL_ARM();
-    const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t w = blockIdx.x * 8u + (threadIdx.x >> 5);
-    if (w >= rows * heads) return;
-    const uint32_t r = w / heads, h = w - r * heads;
-    // x is read and written here, a plain (non-restrict) plane: its loads
-    // are ordinary LDG, which the wait does order
-    float* xr = x + (size_t)r * stride + (size_t)h * d;
+// One (row, head) of slot 980 on one warp, x_rh that head's d values:
+// pos_r the row's position when the log scale applies (has_pos). The fused
+// decode prep (slot 1094) runs this same body.
+__device__ __forceinline__ void pd_ik2_head_prep_warp(
+        float* xr, uint32_t lane, uint32_t h, uint32_t d, const __nv_bfloat16* __restrict__ scale,
+        float clip, uint32_t rms, float eps, bool has_pos, uint32_t pos_r, float alpha,
+        float floor_) {
     float v[4];
     float ss = 0.0f;
     #pragma unroll
@@ -403,8 +450,8 @@ __global__ void __launch_bounds__(256) pd_inkling2_head_prep_kernel(
     } else {
         f = 1.0f;
     }
-    if (pos) {
-        const float p = ((float)pd_pdl_after(pos)[r] + 1.0f) / floor_;
+    if (has_pos) {
+        const float p = ((float)pos_r + 1.0f) / floor_;
         f *= 1.0f + alpha * logf(fmaxf(p, 1.0f));
     }
     #pragma unroll
@@ -412,6 +459,22 @@ __global__ void __launch_bounds__(256) pd_inkling2_head_prep_kernel(
         const uint32_t i = lane + k * 32u;
         if (i < d) xr[i] = v[k] * f;
     }
+}
+
+__global__ void __launch_bounds__(256) pd_inkling2_head_prep_kernel(
+        float* x, uint32_t rows, uint32_t heads, uint32_t d, uint32_t stride,
+        const __nv_bfloat16* __restrict__ scale, float clip, uint32_t rms, float eps,
+        const uint32_t* pos, float alpha, float floor_) {
+    PD_PDL_ARM();
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t w = blockIdx.x * 8u + (threadIdx.x >> 5);
+    if (w >= rows * heads) return;
+    const uint32_t r = w / heads, h = w - r * heads;
+    // x is read and written here, a plain (non-restrict) plane: its loads
+    // are ordinary LDG, which the wait does order
+    float* xr = x + (size_t)r * stride + (size_t)h * d;
+    const uint32_t pr = pos ? pd_pdl_after(pos)[r] : 0u;
+    pd_ik2_head_prep_warp(xr, lane, h, d, scale, clip, rms, eps, pos != nullptr, pr, alpha, floor_);
 }
 
 PD_EXPORT

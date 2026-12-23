@@ -184,7 +184,31 @@ export interface GraphPart {
   size?: number
 }
 
-export type ContentPart = TextPart | ImagePart | FilePart | AudioPart | GraphPart
+/** A video attachment, for a model whose tower watches video (Muse Glimmer
+ *  1.5 - the runner advertises `video` in its caps). Bytes live in the
+ *  attachments table by id and are fetched at send time, like a PDF or a
+ *  clip: a 50 MB movie never sits in the conversation doc. The server picks
+ *  the frames (the checkpoint processor's rate and cap), so the client decodes
+ *  nothing beyond a poster frame for the bubble. */
+export interface VideoPart {
+  type: 'video'
+  /** id of the stored bytes in the attachments table ('' = none). */
+  attachmentId: string
+  mime: string
+  name: string
+  /** byte size of the original file. */
+  size?: number
+  /** length in seconds and frame size, read client-side for the chip; absent
+   *  when the browser cannot read the container (an H.265 file in a browser
+   *  without that decoder still attaches - the server decodes it). */
+  durationS?: number
+  width?: number
+  height?: number
+  /** a small poster (data URL) shown before the player loads */
+  thumbUrl?: string
+}
+
+export type ContentPart = TextPart | ImagePart | FilePart | AudioPart | GraphPart | VideoPart
 
 /** One word of a transcript with how sure the model was of it - `exp` of the
  *  mean logprob of its tokens. The raw logprob is deliberately not persisted:

@@ -221,7 +221,11 @@ fn messages_from_input(instructions: Option<&str>, input: &Value) -> Result<Vec<
                         // a clip flattened to text would vanish with a 200
                         let content = match raw {
                             Value::Array(parts)
-                                if parts.iter().any(|p| is_image_part(p) || is_audio_part(p)) =>
+                                if parts.iter().any(|p| {
+                                    is_image_part(p)
+                                        || is_audio_part(p)
+                                        || crate::video_input::is_video_part(p)
+                                }) =>
                             {
                                 raw.clone()
                             }
@@ -432,6 +436,11 @@ fn prepare(
         return Err(crate::chat::PICTURES_AND_AUDIO.into());
     }
     let audio = crate::chat::decode_audio_parts(audio_refs, model.audio_frontend)?;
+    // video parts (frame pairs - Muse Glimmer 1.5), as on chat completions
+    let videos = crate::video_input::expand_all(model, messages)?;
+    if videos.is_some() && !audio.is_empty() {
+        return Err(crate::chat::PICTURES_AND_AUDIO.into());
+    }
     if !image_refs.is_empty() && !model.supports_vision {
         return Err(crate::chat::no_vision(model));
     }
@@ -628,18 +637,20 @@ fn prepare(
             .ok_or("model has no <|audio_pad|> token")?;
         let mm = build_mm_chunks(&prompt_ids, pad, audio, None)?;
         (Some(mm.chunks), mm.text_ids)
-    } else if images.is_empty() {
+    } else if images.is_empty() && videos.is_none() {
         (None, prompt_ids.clone())
     } else {
-        let pad = model
-            .image_pad_id
-            .ok_or("model has no <|image_pad|> token")?;
-        let media = images
-            .into_iter()
-            .map(crate::chat::RequestImage::into_chunk)
-            .collect();
+        let mut slots = Vec::new();
+        if !images.is_empty() {
+            let pad = model
+                .image_pad_id
+                .ok_or("model has no <|image_pad|> token")?;
+            let media = images.into_iter().map(|i| vec![i.into_chunk()]).collect();
+            slots.push((pad, media));
+        }
+        slots.extend(videos);
         let task = crate::chat::fired_task_tag(&prompt, &model.task_tags);
-        let mm = build_mm_chunks(&prompt_ids, pad, media, task)?;
+        let mm = crate::chat::build_mm_groups(&prompt_ids, slots, task)?;
         (Some(mm.chunks), mm.text_ids)
     };
     // resolved crop override -> directive chunk the OCR engine consumes

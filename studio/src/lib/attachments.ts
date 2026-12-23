@@ -4,7 +4,7 @@
 // the model), and a tiny THUMB (inline, renders the chat bubble). The heavy
 // original never lives in the conversation doc.
 
-import type { AudioPart, FilePart, GraphPart, ImagePart } from '@/types/chat'
+import type { AudioPart, FilePart, GraphPart, ImagePart, VideoPart } from '@/types/chat'
 import { uuid } from '@/lib/uuid'
 import { attachmentsApi } from './api'
 import { pdfPageCount } from './pdf'
@@ -267,4 +267,73 @@ export async function readAudioPart(
     durationS: await audioDuration(file),
     language: language || undefined,
   }
+}
+
+/** A movie a video-watching model can take: MP4 or QuickTime (H.264 / H.265,
+ *  what the runner demuxes). By type first - an `audio/mp4` podcast stays
+ *  audio - and by name only when the browser could not type the file (no
+ *  type, or the generic octet-stream). `video/webm` is not here: that is what
+ *  a microphone recording is saved as, and it stays a clip. */
+export function isVideoFile(f: { type: string; name: string }): boolean {
+  if (f.type && f.type !== 'application/octet-stream') {
+    return ['video/mp4', 'video/quicktime', 'video/x-m4v'].includes(f.type)
+  }
+  return /\.(mp4|mov|m4v)$/i.test(f.name)
+}
+
+/** Resolve on `ok`, reject on `bad` or after `ms` - a <video> that cannot read
+ *  a container fires neither event on some browsers. */
+function mediaEvent(v: HTMLVideoElement, ok: 'loadedmetadata' | 'seeked', ms: number): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const t = window.setTimeout(() => reject(new Error('timeout')), ms)
+    v.addEventListener(ok, () => (window.clearTimeout(t), resolve()), { once: true })
+    v.addEventListener('error', () => (window.clearTimeout(t), reject(new Error('media'))), { once: true })
+  })
+}
+
+/** Length, frame size and a poster frame, best effort: a file the browser
+ *  cannot decode (H.265 without a decoder) still attaches - the server reads
+ *  it - and only the chip goes without these. */
+async function videoFacts(f: Blob): Promise<Pick<VideoPart, 'durationS' | 'width' | 'height' | 'thumbUrl'>> {
+  const url = URL.createObjectURL(f)
+  const v = document.createElement('video')
+  v.muted = true
+  v.preload = 'metadata'
+  v.src = url
+  try {
+    await mediaEvent(v, 'loadedmetadata', 4000)
+    const facts = {
+      durationS: Number.isFinite(v.duration) ? v.duration : undefined,
+      width: v.videoWidth || undefined,
+      height: v.videoHeight || undefined,
+    }
+    try {
+      v.currentTime = Math.min(0.5, (facts.durationS ?? 1) / 2)
+      await mediaEvent(v, 'seeked', 4000)
+      const [w, h] = scaled(v.videoWidth, v.videoHeight, 256)
+      const c = document.createElement('canvas')
+      c.width = w
+      c.height = h
+      c.getContext('2d')?.drawImage(v, 0, 0, w, h)
+      return { ...facts, thumbUrl: c.toDataURL('image/jpeg', 0.7) }
+    } catch {
+      return facts
+    }
+  } catch {
+    return {}
+  } finally {
+    v.removeAttribute('src')
+    URL.revokeObjectURL(url)
+  }
+}
+
+/** Store a movie and return the part that records it on the message. Same
+ *  decision as a clip or a PDF: bytes to the attachments table, a reference
+ *  in the conversation doc, fetched again at send. */
+export async function readVideoPart(file: File, conversationId?: string): Promise<VideoPart> {
+  const id = uuid()
+  const name = file.name || 'video'
+  const mime = file.type || 'video/mp4'
+  await attachmentsApi.put(id, file, mime, { name, conv: conversationId })
+  return { type: 'video', attachmentId: id, mime, name, size: file.size, ...(await videoFacts(file)) }
 }

@@ -1133,9 +1133,12 @@ template <bool B> struct PdPfIn { static constexpr bool value = B; };
 // unmasked interior ends at the lowest row's BASE (the tree's root, every
 // row's ancestor) - not at its slot: a CTA tile of deep nodes has slots
 // well past the root, and the tree keys between are its siblings'.
+// GT: muse-glimmer's output gate in the store (slot 1118) - O16's bf16 rows
+// as bf16(o * sigmoid(g)), `gate` the projection's f32 rows in out's layout:
+// slot 1109's operations on the same f32 o, so its bits without the pass.
 template <uint32_t G, bool VL = false, uint32_t HD = 256u, uint32_t TK = 64u,
           uint32_t SUB = 1u, bool K16 = false, bool O16 = false, bool Q16 = false,
-          bool TM = false>
+          bool TM = false, bool GT = false>
 __global__ void __launch_bounds__(128) pd_attn_prefill_pf7rp_kernel(
     const float* __restrict__ q, const unsigned char* __restrict__ pool_k,
     const unsigned char* __restrict__ pool_v, const float* __restrict__ sinks,
@@ -1144,7 +1147,8 @@ __global__ void __launch_bounds__(128) pd_attn_prefill_pf7rp_kernel(
     const unsigned int* __restrict__ slots, uint32_t n_heads, uint32_t kv_dim,
     uint32_t swa_window, uint32_t n_rows, float scale,
     const uint32_t* __restrict__ vl_items, const uint32_t* __restrict__ run_offs,
-    const unsigned int* __restrict__ win_pos, const uint32_t* __restrict__ tmask = nullptr) {
+    const unsigned int* __restrict__ win_pos, const uint32_t* __restrict__ tmask = nullptr,
+    const float* __restrict__ gate = nullptr) {
 #if PD_FA_OK
     constexpr uint32_t MR = 64u * SUB, NKC = TK / 16u;
     constexpr uint32_t QROW = HD + 8u;   // pane (and SUB=1 sh_q) halves per row (+8 pad)
@@ -1153,7 +1157,8 @@ __global__ void __launch_bounds__(128) pd_attn_prefill_pf7rp_kernel(
     static_assert(SUB == 1u || SUB == 2u, "one or two m-tiles a warp");
     static_assert(!(VL && SUB > 1u), "the varlen items tile 64 rows");
     static_assert(!K16 || SUB > 1u, "the f16 panes are the wide rung's");
-    static_assert(!Q16 || (K16 && O16), "q16 rides the bf16-output wide rung");
+    static_assert(!Q16 || O16, "q16 rides the bf16-output wide rung");
+    static_assert(!GT || O16, "the gated store lands bf16");
     // SUB=2 runs the softmax in the log2 domain (FlashInfer's form): log2(e)
     // rides the Q scale, so every score's exp is one ex2 - __expf is ex2 of
     // x * log2(e), a multiply an element. Running max/sum stay consistent
@@ -1741,7 +1746,22 @@ __global__ void __launch_bounds__(128) pd_attn_prefill_pf7rp_kernel(
         #pragma unroll
         for (uint32_t dc = 0; dc < HD / 16u; ++dc) {
             const uint32_t i0 = half ? 2u : 0u;
-            if constexpr (O16) {
+            if constexpr (GT) {
+                // slot 1109's x *= 1 / (1 + expf(-g)), then the bf16 store
+                const float* gp = gate + ob + dc * 16u + c2;
+                const float2 ga = *reinterpret_cast<const float2*>(gp);
+                const float2 gb = *reinterpret_cast<const float2*>(gp + 8u);
+                float a0 = o_acc[sb][dc][i0] * nrm, a1 = o_acc[sb][dc][i0 + 1u] * nrm;
+                float b0 = o_acc[sb][dc][i0 + 4u] * nrm, b1 = o_acc[sb][dc][i0 + 5u] * nrm;
+                a0 *= 1.0f / (1.0f + expf(-ga.x));
+                a1 *= 1.0f / (1.0f + expf(-ga.y));
+                b0 *= 1.0f / (1.0f + expf(-gb.x));
+                b1 *= 1.0f / (1.0f + expf(-gb.y));
+                *reinterpret_cast<__nv_bfloat162*>(op16 + dc * 16u + c2) =
+                    __floats2bfloat162_rn(a0, a1);
+                *reinterpret_cast<__nv_bfloat162*>(op16 + dc * 16u + 8u + c2) =
+                    __floats2bfloat162_rn(b0, b1);
+            } else if constexpr (O16) {
                 *reinterpret_cast<__nv_bfloat162*>(op16 + dc * 16u + c2) = __floats2bfloat162_rn(
                     o_acc[sb][dc][i0] * nrm, o_acc[sb][dc][i0 + 1u] * nrm);
                 *reinterpret_cast<__nv_bfloat162*>(op16 + dc * 16u + 8u + c2) =
@@ -1759,7 +1779,7 @@ __global__ void __launch_bounds__(128) pd_attn_prefill_pf7rp_kernel(
     (void)q; (void)pool_k; (void)pool_v; (void)sinks; (void)out;
     (void)positions; (void)block_tables; (void)blocks_per_slot; (void)slots;
     (void)n_heads; (void)kv_dim; (void)swa_window; (void)n_rows; (void)scale;
-    (void)vl_items; (void)run_offs;
+    (void)vl_items; (void)run_offs; (void)gate;
 #endif
 }
 
@@ -1806,10 +1826,13 @@ static inline bool pd_pf7rp128_go(int* rc, bool f8v4n, uint32_t g_, const void* 
                                   uint32_t n_heads, uint32_t n_kv_heads, uint32_t kv_dim,
                                   uint32_t swa_window, uint32_t batch, float scale,
                                   const unsigned int* wp, void* stream, bool o16 = false,
-                                  bool q16 = false) {
+                                  bool q16 = false, const float* gate = nullptr) {
     // o16 (slot 925) is the f16 wide rung's alone: nothing else lands bf16;
-    // q16 (slot 930: q as f16 pre-scaled, see slot 929) only with it
-    if ((o16 && f8v4n) || (q16 && !o16)) return false;
+    // q16 (slot 930: q as f16 pre-scaled, see slot 929) only with it. The
+    // gated store (slot 1118) is the wide rung's on either pool, G 16 only
+    // (one instantiation each; muse-glimmer's 32q / 2kv)
+    if (gate && g_ != 16u) return false;
+    if ((o16 && f8v4n && !gate) || (q16 && !o16)) return false;
     // hd128 REPACK-PANE arm (pf7rp) - sits above the pf7
     // convert-in-register arm below because it wins the long spans that
     // arm loses. Measured against FlashInfer's own prefill kernel, pf7
@@ -1883,7 +1906,22 @@ pd_attn_prefill_pf7rp_kernel<GV, false, WHD, WTK, 2u, true, OV, QV>        \
         else if (g_ == 10u) PD_PF7RP16_LAUNCH(10u, OV, QV);                    \
         else if (g_ == 12u) PD_PF7RP16_LAUNCH(12u, OV, QV);                    \
         else PD_PF7RP16_LAUNCH(16u, OV, QV);
-        if (q16) { PD_PF7RP16_G(true, true) }
+        if (gate) {
+            auto kq = pd_attn_prefill_pf7rp_kernel<16u, false, WHD, WTK, 2u, true, true, true,
+                                                   false, true>;
+            auto kf = pd_attn_prefill_pf7rp_kernel<16u, false, WHD, WTK, 2u, true, true, false,
+                                                   false, true>;
+            static const bool q_fits = pd_smem_fits((const void*)kq, WSM);
+            static const bool f_fits = pd_smem_fits((const void*)kf, WSM);
+            if (!(q16 ? q_fits : f_fits)) return false;
+            auto kg = q16 ? kq : kf;
+            kg<<<gr, 128, WSM, (cudaStream_t)stream>>>(
+                    (const float*)q, (const unsigned char*)pool_k, (const unsigned char*)pool_v,
+                    (const float*)sinks, (float*)out, (const unsigned int*)positions,
+                    (const uint32_t*)block_tables, blocks_per_slot, (const unsigned int*)slots,
+                    n_heads, kv_dim, swa_window, batch, scale, nullptr, ro, wp, nullptr, gate);
+        }
+        else if (q16) { PD_PF7RP16_G(true, true) }
         else if (o16) { PD_PF7RP16_G(true, false) }
         else { PD_PF7RP16_G(false, false) }
 #undef PD_PF7RP16_G
@@ -1891,7 +1929,7 @@ pd_attn_prefill_pf7rp_kernel<GV, false, WHD, WTK, 2u, true, OV, QV>        \
         *rc = pd_launch_status();
         return true;
     }
-    if (o16) return false;
+    if (o16 && !gate) return false;
     if (f8v4n && !no_rp128 && rp128w && g_ok) {
         constexpr uint32_t WMR = 128u, WTK = 32u, WHD = 128u;
         // Q MR*HD h (swizzled, unpadded) | pane TK*(HD+8) h | raw K,V
@@ -1913,6 +1951,23 @@ pd_smem_fits((const void*)pd_attn_prefill_pf7rp_kernel<GV, false, WHD,     \
                        pd_pf_runs_n)
                 : dim3(n_kv_heads, (batch * g_ + WMR - 1u) / WMR);
             const uint32_t* ro = multi ? (const uint32_t*)pd_pf_runs_offs : nullptr;
+            if (gate) {   // the gated bf16 store (slots 1118 / 1121), G 16
+                auto kq = pd_attn_prefill_pf7rp_kernel<16u, false, WHD, WTK, 2u, false, true, true,
+                                                       false, true>;
+                auto kf = pd_attn_prefill_pf7rp_kernel<16u, false, WHD, WTK, 2u, false, true, false,
+                                                       false, true>;
+                static const bool q_fits = pd_smem_fits((const void*)kq, WSM);
+                static const bool f_fits = pd_smem_fits((const void*)kf, WSM);
+                if (!(q16 ? q_fits : f_fits)) return false;
+                auto kg = q16 ? kq : kf;
+                kg<<<gr, 128, WSM, (cudaStream_t)stream>>>(
+                    (const float*)q, (const unsigned char*)pool_k, (const unsigned char*)pool_v,
+                    (const float*)sinks, (float*)out, (const unsigned int*)positions,
+                    (const uint32_t*)block_tables, blocks_per_slot, (const unsigned int*)slots,
+                    n_heads, kv_dim, swa_window, batch, scale, nullptr, ro, wp, nullptr, gate);
+                *rc = pd_launch_status();
+                return true;
+            }
 #define PD_PF7RPW_LAUNCH(GV)                                                   \
 pd_attn_prefill_pf7rp_kernel<GV, false, WHD, WTK, 2u>                      \
     <<<gr, 128, WSM, (cudaStream_t)stream>>>(                              \
@@ -1934,6 +1989,7 @@ pd_attn_prefill_pf7rp_kernel<GV, false, WHD, WTK, 2u>                      \
             return true;
         }
     }
+    if (gate) return false;   // the gated store is the wide rung's
     if (f8v4n && !no_rp128 && (g_ == 4u || g_ == 6u || g_ == 8u
                                || g_ == 9u || g_ == 10u || g_ == 12u || g_ == 16u)) {
         constexpr uint32_t RPMR = 64u, RPTK = 48u, RPHD = 128u;

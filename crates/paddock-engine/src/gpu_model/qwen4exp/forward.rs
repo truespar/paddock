@@ -1050,69 +1050,10 @@ impl Qwen4ExpGpu {
             }
         }
         // the widest activation any dense plane reads is the 4-stream state
-        let stage = DenseStage {
-            row_exact: false,
-            // Qwen4's bf16-plane lanes under the exact verify (not Flash-Next)
-            exact_band: cfg.qwen4 && !kq_lanes && spec::verify_exact_on(),
-            wide_decode: super::wide_decode_lane(cfg.qwen4),
-            prefill: false,
-            inv: false,
-            // every class takes a row-exact verify row by row (bf16 / MXFP8
-            // planes too, `DensePlane::matmul`), so every lane stages one row
-            xrow: Some(exec.alloc(cfg.hc_width())?),
-            yrow: Some(exec.alloc(cfg.vocab.max(cfg.hc_width()))?),
-            q: exec.alloc_i8(walk_rows * cfg.hc_width())?,
-            bi_q_ready: false,
-            xq8: exec.alloc_i8(walk_rows * cfg.hc_width())?,
-            xs8: exec.alloc_u8(walk_rows * cfg.hc_width() / 32)?,
-            rs: exec.alloc(walk_rows)?,
-            xs: exec.alloc(if kq_lanes {
-                walk_rows * cfg.hc_width() / 32
-            } else {
-                1
-            })?,
-            ssums: exec.alloc(if kq_lanes {
-                walk_rows * cfg.hc_width() / 16
-            } else {
-                1
-            })?,
-            // the > 64-row tile's mmq tiles for one KQ_TILE_ROWS-row chunk:
-            // 144 B per (128-wide k chunk, row), and 4 per-32 sums per pair
-            // (two KQ_TILE_ROWS of the widest input: a 992-row walk then
-            // launches every other plane once - `q8_launch_rows`)
-            yq: exec.alloc_u8(if kq_lanes {
-                cfg.hc_width().div_ceil(128) * 2 * super::KQ_TILE_ROWS * 144
-            } else {
-                1
-            })?,
-            xsums: exec.alloc(if kq_lanes {
-                cfg.hc_width().div_ceil(128) * super::KQ_TILE_ROWS * 4
-            } else {
-                1
-            })?,
-            // K-split partials (slot 588) for the narrow-out Q8 planes, sized
-            // by the rung's own caps: batch <= SK_MAX_BATCH rows of
-            // out <= SK_MAX_OUT, SK_MAX_SPLIT chunks each. 4 MB at the caps,
-            // and the counters are the same plane one word per (row, out).
-            sk_part: exec.alloc(if kq_lanes {
-                super::SK_MAX_BATCH * super::SK_MAX_OUT * super::SK_MAX_SPLIT
-            } else {
-                1
-            })?,
-            sk_cnt: exec.alloc_u32(if kq_lanes {
-                super::SK_MAX_BATCH * super::SK_MAX_OUT
-            } else {
-                1
-            })?,
-            // the widest activation any dense plane reads is the 4-stream state
-            x16: exec.alloc_f16(walk_rows * cfg.hc_width())?,
-            xb16: exec.stream_alloc_bf16(walk_rows * cfg.hc_width())?,
-            // the low-M arm runs at batch <= 8 only, so this is sized by the
-            // widest plane (q at 12288) and not by the prefill width
-            f16_ok: false,
-            lowm_ok: false,
-            f16_max: usize::MAX,
-        };
+        let mut stage = DenseStage::alloc(exec, walk_rows, cfg.hc_width(), cfg.vocab, kq_lanes)?;
+        // Qwen4's bf16-plane lanes under the exact verify (not Flash-Next)
+        stage.exact_band = cfg.qwen4 && !kq_lanes && spec::verify_exact_on();
+        stage.wide_decode = super::wide_decode_lane(cfg.qwen4);
         // The KV pool, planned last against what is left: weights, per-slot
         // state and the walk scratch are in the ledger by now, so the grant
         // is exactly what the pool may take (pages.rs) - its pages hold the

@@ -50,7 +50,7 @@ __global__ void __launch_bounds__(384, (ST <= 2u && YR <= 32u) ? 2 : 1) pd_nvf4_
     const __grid_constant__ PdTmap wdm, const __grid_constant__ PdTmap wsm,
     const __grid_constant__ PdTmap ydm, const __grid_constant__ PdTmap ysm,
     float* __restrict__ y, float scale2, const float* __restrict__ bias,
-    uint32_t in_dim, uint32_t out_dim, uint32_t batch) {
+    uint32_t in_dim, uint32_t out_dim, uint32_t batch, uint32_t blk) {
 #if PD_BS_OK
     extern __shared__ __align__(1024) unsigned char pd_f4tn_sh[];
     unsigned char* wdat = pd_f4tn_sh;                                  // ST x 16384
@@ -91,14 +91,8 @@ __global__ void __launch_bounds__(384, (ST <= 2u && YR <= 32u) ? 2 : 1) pd_nvf4_
                 const uint32_t yd = (uint32_t)__cvta_generic_to_shared(ydat + b * YB);
                 const uint32_t ys = (uint32_t)__cvta_generic_to_shared(ysc + b * YSB);
                 const int ck = (int)(kt * 128u), sk16 = (int)(kt * 16u);
-                asm volatile(
-                    "cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes"
-                    " [%0], [%1, {%2, %3}], [%4];" ::"r"(wd), "l"(&wdm), "r"(ck),
-                    "r"((int)row_base), "r"(m) : "memory");
-                asm volatile(
-                    "cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes"
-                    " [%0], [%1, {%2, %3}], [%4];" ::"r"(ws), "l"(&wsm), "r"(sk16),
-                    "r"((int)row_base), "r"(m) : "memory");
+                pd_f4b_load<128u>(wd, &wdm, ck, (int)row_base, m, blk);
+                pd_f4b_load<16u>(ws, &wsm, sk16, (int)row_base, m, blk);
                 asm volatile(
                     "cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes"
                     " [%0], [%1, {%2, %3}], [%4];" ::"r"(yd), "l"(&ydm), "r"(ck),
@@ -109,10 +103,8 @@ __global__ void __launch_bounds__(384, (ST <= 2u && YR <= 32u) ? 2 : 1) pd_nvf4_
                     "r"(0), "r"(m) : "memory");
                 if (PF > 0u && kt + PF < nk) {
                     const int pck = (int)((kt + PF) * 128u), psk = (int)((kt + PF) * 16u);
-                    asm volatile("cp.async.bulk.prefetch.tensor.2d.L2.global.tile [%0, {%1, %2}];"
-                                 ::"l"(&wdm), "r"(pck), "r"((int)row_base) : "memory");
-                    asm volatile("cp.async.bulk.prefetch.tensor.2d.L2.global.tile [%0, {%1, %2}];"
-                                 ::"l"(&wsm), "r"(psk), "r"((int)row_base) : "memory");
+                    pd_f4b_prefetch<128u>(&wdm, pck, (int)row_base, blk);
+                    pd_f4b_prefetch<16u>(&wsm, psk, (int)row_base, blk);
                 }
             } else {
                 asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(m));
@@ -271,7 +263,7 @@ static inline int pd_f4tn_launch(const void* data, const void* scale, const void
     }
     pd_nvf4_gemm_f4tn_kernel<ST, PF, YR><<<ntiles, 384, PD_F4TN_SMEM_YR(ST, YR), stream>>>(
         *wdm, *wsm, *ydm, *ysm, (float*)y, scale2, (const float*)bias, in_dim, out_dim,
-        batch);
+        batch, pd_nvf4_blocked(data, scale) ? 1u : 0u);
     return pd_launch_status();
 }
 // (yr, st, pf) probe twin for the bench: a 32/64-column tile x 2/3-deep ring x

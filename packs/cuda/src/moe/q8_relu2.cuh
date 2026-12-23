@@ -3,10 +3,84 @@
 // MoE) carry a single up plane and relu(up)^2 - no gate matrix. Two classes
 // over the same moe_align layout and fq/fs handshake: the dp4a sorted up
 // (+ quantize_q8 by the caller) and its int8-MMA twin, which quantizes in
-// its own epilogue and is bitwise to the dp4a pair. The token-batched and
-// dec2 relu2 kernels stay beside their swiglu siblings in q8.cuh. Included
-// right after q8.cuh: it uses that file's PD_QMOE_* tile constants and the
-// mma gate_up launcher template.
+// its own epilogue and is bitwise to the dp4a pair. The token-batched
+// single-plane up lives here too (with its raw-dot twin, slots 1092-1093
+// below serve a split gate|up); the dec2 relu2 kernel stays beside its
+// swiglu sibling in q8.cuh. Included right after q8.cuh: it uses that file's
+// PD_QMOE_* tile constants and the mma gate_up launcher template.
+
+// Token-batched expert up + squared-relu (nemotron_h_moe class: experts carry
+// no gate matrix; activation is relu(up(x))^2 - llama.cpp's LLM_FFN_RELU_SQR,
+// vLLM's relu2). Single-plane twin of pd_q8_0_moe_gate_up_dp4a_kernel: same
+// grid (ff, n_active, batch), same dp4a class, half the weight streams.
+// Serves the shared expert too: n_active=1 with idx pointing at a constant 0
+// over the 1-expert shared plane (the nvf4 lane's own convention). RELU2 off
+// lands the raw dot (slot 1092): a family whose activation needs both halves
+// of a split gate|up (Inkling 2's capped SwiGLU) runs it on the two planes.
+template <bool RELU2 = true>
+__global__ void __launch_bounds__(256) pd_q8_0_moe_up_relu2_dp4a_kernel(
+    const int8_t* __restrict__ up_data, const __half* __restrict__ up_scale,
+    const unsigned int* __restrict__ idx, const int8_t* __restrict__ xq,
+    const float* __restrict__ xs, float* __restrict__ out, uint32_t in_dim,
+    uint32_t ff, uint32_t n_active) {
+    const uint32_t o = blockIdx.x, slot = blockIdx.y, b = blockIdx.z;
+    const uint32_t tid = threadIdx.x, nth = blockDim.x;
+    const uint32_t n_blocks = in_dim >> 5;
+    const uint32_t e = idx[(size_t)b * n_active + slot];
+    const int8_t* urow = up_data + ((size_t)e * ff + o) * in_dim;
+    const __half* usc = up_scale + ((size_t)e * ff + o) * n_blocks;
+    const int8_t* xrow = xq + (size_t)b * in_dim;
+    const float* xsc = xs + (size_t)b * n_blocks;
+
+    float accu = 0.0f;
+    for (uint32_t base = tid * 16u; base < in_dim; base += nth * 16u) {
+        const int4 xv = *reinterpret_cast<const int4*>(xrow + base);
+        const int4 wv = __ldcs(reinterpret_cast<const int4*>(urow + base));
+        int s = __dp4a(wv.x, xv.x, 0);
+        s = __dp4a(wv.y, xv.y, s);
+        s = __dp4a(wv.z, xv.z, s);
+        s = __dp4a(wv.w, xv.w, s);
+        accu += __half2float(__ldcs(usc + (base >> 5))) * xsc[base >> 5] * (float)s;
+    }
+    __shared__ float wsum[8];
+    const uint32_t lane = tid & 31u, warp = tid >> 5, nwarps = (nth + 31u) >> 5;
+    for (uint32_t s2 = 16; s2 > 0; s2 >>= 1) accu += __shfl_down_sync(0xffffffffu, accu, s2);
+    if (lane == 0) wsum[warp] = accu;
+    __syncthreads();
+    if (tid == 0) {
+        float u = 0.0f;
+        for (uint32_t w = 0; w < nwarps; ++w) u += wsum[w];
+        const float v = fmaxf(u, 0.0f);
+        out[((size_t)b * n_active + slot) * ff + o] = RELU2 ? v * v : u;
+    }
+}
+
+PD_EXPORT
+int pd_q8_0_moe_up_relu2_dp4a(const void* up_data, const void* up_scale, const void* idx,
+                              const void* xq, const void* xs, void* out, uint32_t in_dim,
+                              uint32_t ff, uint32_t n_active, uint32_t batch, void* stream) {
+    if (ff == 0 || n_active == 0 || batch == 0) return 0;
+    if ((in_dim & 31u) != 0) return cudaErrorInvalidValue;
+    dim3 grid(ff, n_active, batch);
+    pd_q8_0_moe_up_relu2_dp4a_kernel<true><<<grid, 256, 0, (cudaStream_t)stream>>>(
+        (const int8_t*)up_data, (const __half*)up_scale, (const unsigned int*)idx,
+        (const int8_t*)xq, (const float*)xs, (float*)out, in_dim, ff, n_active);
+    return pd_launch_status();
+}
+
+// Slot 1092: the same walk landing the raw dot - same contract and grid.
+PD_EXPORT
+int pd_q8_0_moe_up_raw_dp4a(const void* up_data, const void* up_scale, const void* idx,
+                            const void* xq, const void* xs, void* out, uint32_t in_dim,
+                            uint32_t ff, uint32_t n_active, uint32_t batch, void* stream) {
+    if (ff == 0 || n_active == 0 || batch == 0) return 0;
+    if ((in_dim & 31u) != 0) return cudaErrorInvalidValue;
+    dim3 grid(ff, n_active, batch);
+    pd_q8_0_moe_up_relu2_dp4a_kernel<false><<<grid, 256, 0, (cudaStream_t)stream>>>(
+        (const int8_t*)up_data, (const __half*)up_scale, (const unsigned int*)idx,
+        (const int8_t*)xq, (const float*)xs, (float*)out, in_dim, ff, n_active);
+    return pd_launch_status();
+}
 
 // Sorted single-plane up + squared-relu (nemotron_h_moe: no gate matrix).
 // Same tile shape/staging as q8.cuh's sorted gate_up kernel with one weight
@@ -15,6 +89,8 @@
 // chunk stages partially - out-of-range words and scales stage as zero
 // (dp4a over zeros adds nothing, and the zero scale keeps 0*x finite),
 // which leaves fully-aligned shapes bit-identical to the unguarded walk.
+// RELU2 off lands the raw dot (slot 1093, see the token-batched twin).
+template <bool RELU2 = true>
 __global__ void __launch_bounds__(256) pd_q8_0_moe_up_relu2_sorted_kernel(
     const int8_t* __restrict__ up_data, const __half* __restrict__ up_scale,
     const unsigned int* __restrict__ sorted_row, const unsigned int* __restrict__ block_expert,
@@ -93,7 +169,7 @@ __global__ void __launch_bounds__(256) pd_q8_0_moe_up_relu2_sorted_kernel(
         if (o < ff) {
             const float v = fmaxf(accu[h], 0.0f);
             fused[((size_t)blk * PD_QMOE_BM + row) * ff + o] =
-                (srow != PD_MOE_PAD) ? v * v : 0.0f;
+                (srow != PD_MOE_PAD) ? (RELU2 ? v * v : accu[h]) : 0.0f;
         }
     }
 }
@@ -107,7 +183,24 @@ int pd_q8_0_moe_up_relu2_sorted(const void* up_data, const void* up_scale,
     if (ff == 0 || max_blocks == 0) return 0;
     if ((in_dim & 31u) != 0) return cudaErrorInvalidValue; // q8 block granularity
     dim3 grid((ff + PD_QMOE_BN - 1u) / PD_QMOE_BN, max_blocks);
-    pd_q8_0_moe_up_relu2_sorted_kernel<<<grid, 256, 0, (cudaStream_t)stream>>>(
+    pd_q8_0_moe_up_relu2_sorted_kernel<true><<<grid, 256, 0, (cudaStream_t)stream>>>(
+        (const int8_t*)up_data, (const __half*)up_scale, (const unsigned int*)sorted_row,
+        (const unsigned int*)block_expert, (const int8_t*)xq, (const float*)xs,
+        (float*)fused, in_dim, ff);
+    return pd_launch_status();
+}
+
+// Slot 1093: the sorted walk landing the raw dot (PAD rows exact zeros).
+PD_EXPORT
+int pd_q8_0_moe_up_raw_sorted(const void* up_data, const void* up_scale,
+                              const void* sorted_row, const void* block_expert,
+                              const void* xq, const void* xs, void* fused,
+                              uint32_t in_dim, uint32_t ff, uint32_t max_blocks,
+                              void* stream) {
+    if (ff == 0 || max_blocks == 0) return 0;
+    if ((in_dim & 31u) != 0) return cudaErrorInvalidValue;
+    dim3 grid((ff + PD_QMOE_BN - 1u) / PD_QMOE_BN, max_blocks);
+    pd_q8_0_moe_up_relu2_sorted_kernel<false><<<grid, 256, 0, (cudaStream_t)stream>>>(
         (const int8_t*)up_data, (const __half*)up_scale, (const unsigned int*)sorted_row,
         (const unsigned int*)block_expert, (const int8_t*)xq, (const float*)xs,
         (float*)fused, in_dim, ff);

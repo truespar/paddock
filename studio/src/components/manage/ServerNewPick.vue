@@ -51,6 +51,9 @@ const VENDOR_ORDER = ['Alibaba', 'OpenAI', 'Google']
 const CAP_META = [
   { key: 'chat', icon: 'message-square', label: 'Text' },
   { key: 'vision', icon: 'image', label: 'Vision' },
+  // Watches video clips (Muse Glimmer 1.5's frame-pair tower) - its own chip
+  // because most vision models read stills only.
+  { key: 'video', icon: 'video', label: 'Video' },
   // Reads images, but only some of them: granite-vision is built for charts,
   // tables and documents and IBM says so out loud. Its own chip rather than
   // the general one, or the picker promises image chat it will do badly.
@@ -125,7 +128,8 @@ const groups = computed<VendorGroup[]>(() => {
  *  promises, so two different tooltips: a `vision` model will chat about any
  *  picture, a `documents` one is for charts, tables and paperwork. */
 function imageCap(m: CatalogModel): { icon: string; title: string } | null {
-  if (m.capability.includes('vision')) return { icon: 'image', title: 'Reads images' }
+  if (m.capability.includes('vision'))
+    return { icon: 'image', title: m.capability.includes('video') ? 'Reads images and video' : 'Reads images' }
   if (m.capability.includes('documents'))
     return { icon: 'file-text', title: 'Reads charts, tables and documents' }
   return null

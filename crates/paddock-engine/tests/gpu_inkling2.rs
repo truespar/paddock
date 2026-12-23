@@ -2,6 +2,8 @@
 //!
 //! - `inkling2_sconv_sum_matches_chain`: slot 1004 against the combine ->
 //!   conv -> copy -> add chain it replaces, bit for bit. Light.
+//! - `inkling2_attn_prep_matches_chain`: slot 1094 against the eight prep
+//!   launches it replaces, bit for bit. Light.
 //! - `inkling2_rmsnorm_bf16_is_the_narrowed_norm`: slot 1007 against
 //!   rmsnorm_batch + convert_f32_bf16, bit for bit. Light.
 //! - `inkling2_msg_down_matches_cat_gemm`: slot 1008 against slot 978 +
@@ -16,6 +18,9 @@
 //!   written out on the host. Light.
 //! - `inkling2_moe_gemvs`: slots 984-985 against the decoded codes, and
 //!   the prompt-width arm (987-988 over moe_align's blocks) on the same wave. Light.
+//! - `inkling2_moe_grouped_is_per_pair`: the 2..8-row grouped decode
+//!   gate|up (slot 984's twin) against the per-pair kernel on each row
+//!   alone, bit for bit. Light.
 //! - `inkling2_moe_tc_matches_cc`: slots 991-992 (both classes on the
 //!   block-scale tensor cores) against 987-988 on a wide wave. Light.
 //! - `inkling2_moe_ms_matches_tc`: slots 1002-1003 (the NVFP4 class on
@@ -491,6 +496,208 @@ fn inkling2_sconv_sum_matches_chain() {
     }
 }
 
+/// Slot 1094 (a decode pass's attention prep in one launch) against the
+/// eight launches it replaces - slot 980 on the query and relative heads,
+/// slot 981's K / V convs, slot 980's key clip / value unit RMS, slot 989's
+/// stores - bit for bit: the prepped queries, both carried conv states and
+/// both stores, full (dyn taps, paged, the log scale) and sliding (ring)
+/// layers, every K / V class.
+#[test]
+fn inkling2_attn_prep_matches_chain() {
+    use paddock_engine::gpu::{Inkling2KvLayout, Inkling2PrepKv, Inkling2PrepQ};
+    let Some(exec) = common::gpu() else { return };
+    if !exec.has_inkling2_attn_prep() {
+        common::missing("pack has no slot 1094");
+        return;
+    }
+    let (heads, kvh, hd, dr) = (24usize, 8usize, 128usize, 16usize);
+    let kv = kvh * hd;
+    let qs = heads * hd + heads * dr + heads;
+    let (qclip, rclip, lp) = (22.627_417f32, 8.0f32, (0.1f32, 64.0f32));
+    // three decode rows: cache slots, positions (one past the 1024 ring),
+    // their conv state slots
+    let (slots, pos, cslot) = ([2u32, 0, 1], [5u32, 1029, 77], [1u32, 2, 0]);
+    let rows = slots.len();
+    let (ring, bps) = (1024usize, 128usize);
+    let n_blocks = 3 * bps;
+    let perm: Vec<u32> = (0..n_blocks as u32)
+        .map(|b| (b * 97) % n_blocks as u32)
+        .collect();
+    let d_bt = exec.to_device_u32(&perm).expect("bt");
+    let d_slots = exec.to_device_u32(&slots).expect("slots");
+    let d_pos = exec.to_device_u32(&pos).expect("pos");
+    let d_off = exec.to_device_u32(&[0, 1, 2, 3]).expect("off");
+    let d_cslot = exec.to_device_u32(&cslot).expect("cslot");
+    let qrs: Vec<f32> = det(rows * qs, 90).iter().map(|v| v * 5.0).collect();
+    let q_scale: Vec<f32> = det(heads * hd, 91)
+        .iter()
+        .map(|v| bf16(1.0 + 0.5 * v))
+        .collect();
+    let r_scale: Vec<f32> = det(heads * dr, 92)
+        .iter()
+        .map(|v| bf16(1.0 + 0.5 * v))
+        .collect();
+    let d_qsc = exec.to_device_u8(&bf16_bytes(&q_scale)).expect("q scale");
+    let d_rsc = exec.to_device_u8(&bf16_bytes(&r_scale)).expect("rel scale");
+    for (dynt, paged) in [(true, true), (false, false), (false, true)] {
+        let ss = kv + if dynt { kvh * 4 } else { 0 };
+        // keys large enough that some heads clip
+        let ksrc: Vec<f32> = det(rows * ss, 93).iter().map(|v| v * 4.0).collect();
+        let vsrc = det(rows * ss, 94);
+        let d_ksrc = exec.to_device(&ksrc).expect("k src");
+        let d_vsrc = exec.to_device(&vsrc).expect("v src");
+        let taps = |seed| {
+            let w: Vec<f32> = det(4 * kv, seed).iter().map(|v| bf16(v * 0.5)).collect();
+            exec.to_device_u8(&bf16_bytes(&w)).expect("taps")
+        };
+        let (d_kw, d_vw) = (taps(95), taps(96));
+        let st_k0 = det(3 * 3 * kv, 97);
+        let st_v0 = det(3 * 3 * kv, 98);
+        let store_rows = if paged { n_blocks * 16 } else { 3 * ring };
+        let layout = || {
+            if paged {
+                Inkling2KvLayout::Paged(&d_bt, bps)
+            } else {
+                Inkling2KvLayout::Ring(ring)
+            }
+        };
+        for dtype in [1u32, 0, 2] {
+            let eb = [2usize, 1, 4][dtype as usize];
+            let fresh = || {
+                exec.alloc_u8_filled(store_rows * kv * eb, 0)
+                    .expect("store")
+            };
+            // the chain
+            let mut q_a = exec.to_device(&qrs).expect("q a");
+            let log = dynt.then_some(&d_pos);
+            exec.inkling2_head_prep(
+                &mut q_a,
+                0,
+                rows,
+                heads,
+                hd,
+                qs,
+                Some(&d_qsc),
+                qclip,
+                false,
+                log,
+                lp,
+            )
+            .expect("q prep");
+            exec.inkling2_head_prep(
+                &mut q_a,
+                heads * hd,
+                rows,
+                heads,
+                dr,
+                qs,
+                Some(&d_rsc),
+                rclip,
+                false,
+                log,
+                lp,
+            )
+            .expect("rel prep");
+            let mut sk_a = exec.to_device(&st_k0).expect("k state a");
+            let mut sv_a = exec.to_device(&st_v0).expect("v state a");
+            let (mut k_a, mut v_a) = (fresh(), fresh());
+            for (src, w, st, store, key) in [
+                (&d_ksrc, &d_kw, &mut sk_a, &mut k_a, true),
+                (&d_vsrc, &d_vw, &mut sv_a, &mut v_a, false),
+            ] {
+                let mut prep = exec.alloc(rows * kv).expect("prep");
+                exec.inkling2_sconv(
+                    (src, 0, ss),
+                    (&mut prep, 0, kv),
+                    kv,
+                    w,
+                    dynt.then_some((src, kv, ss, kvh)),
+                    st,
+                    (&d_off, &d_cslot, rows),
+                    rows,
+                    1,
+                )
+                .expect("sconv");
+                let (clip, rms) = if key { (qclip, false) } else { (0.0, true) };
+                exec.inkling2_head_prep(&mut prep, 0, rows, kvh, hd, kv, None, clip, rms, None, lp)
+                    .expect("kv prep");
+                exec.inkling2_kv_store(
+                    (&prep, 0, kv),
+                    (&d_slots, &d_pos),
+                    store,
+                    layout(),
+                    dtype,
+                    kv,
+                    rows,
+                )
+                .expect("store");
+            }
+            // one launch
+            let mut q_b = exec.to_device(&qrs).expect("q b");
+            let mut sk_b = exec.to_device(&st_k0).expect("k state b");
+            let mut sv_b = exec.to_device(&st_v0).expect("v state b");
+            let (mut k_b, mut v_b) = (fresh(), fresh());
+            exec.inkling2_attn_prep(
+                Inkling2PrepQ {
+                    qrs: &mut q_b,
+                    qs,
+                    heads,
+                    d_rel: dr,
+                    q_scale: &d_qsc,
+                    rel_scale: &d_rsc,
+                    clip: (qclip, rclip),
+                    with_log: dynt,
+                    log: lp,
+                },
+                Inkling2PrepKv {
+                    src: &d_ksrc,
+                    ss,
+                    w: &d_kw,
+                    state: &mut sk_b,
+                    store: &mut k_b,
+                },
+                Inkling2PrepKv {
+                    src: &d_vsrc,
+                    ss,
+                    w: &d_vw,
+                    state: &mut sv_b,
+                    store: &mut v_b,
+                },
+                dynt,
+                (&d_off, &d_cslot, rows),
+                (&d_slots, &d_pos),
+                layout(),
+                dtype,
+                kvh,
+                qclip,
+            )
+            .expect("attn prep");
+            let same = |a: &[f32], b: &[f32]| {
+                a.iter()
+                    .zip(b)
+                    .filter(|(x, y)| x.to_bits() != y.to_bits())
+                    .count()
+            };
+            let case = format!("dyn {dynt} paged {paged} class {dtype}");
+            let (qa, qb) = (
+                exec.to_host(&q_a).expect("qa"),
+                exec.to_host(&q_b).expect("qb"),
+            );
+            assert_eq!(same(&qa, &qb), 0, "{case}: the prepped queries part");
+            for (a, b, what) in [(&sk_a, &sk_b, "k state"), (&sv_a, &sv_b, "v state")] {
+                let (ha, hb) = (exec.to_host(a).expect("a"), exec.to_host(b).expect("b"));
+                assert_eq!(same(&ha, &hb), 0, "{case}: the {what} parts");
+            }
+            for (a, b, what) in [(&k_a, &k_b, "k store"), (&v_a, &v_b, "v store")] {
+                let ha = exec.to_host_u8_len(a, a.len()).expect("a");
+                let hb = exec.to_host_u8_len(b, b.len()).expect("b");
+                assert!(ha == hb, "{case}: the {what} parts");
+            }
+            println!("attn_prep {case}: bit-identical to the chain");
+        }
+    }
+}
+
 /// Slot 1008 is rmsnorm_batch narrowed to bf16, bit for bit, at prompt and
 /// decode widths (the two width elections).
 #[test]
@@ -885,6 +1092,7 @@ fn inkling2_moe_gemvs() {
             n_expert: ne,
             hidden,
             ff,
+            q8: None,
         };
         let mut xa = Inkling2Act::alloc(&exec, rows, hidden).expect("xa");
         exec.inkling2_quant(&d_x, hidden, None, true, fmt, &mut xa, rows, hidden)
@@ -1018,6 +1226,108 @@ fn inkling2_moe_gemvs() {
 /// the down partials agree to f32 order; the gate|up output rounds through
 /// bf16 like the reference, where an order-level difference can flip one
 /// ulp.
+/// The 2..8-row decode gate|up reads each routed expert once for every pair
+/// on it (slot 984's grouped twin): each pair's activation bit for bit what
+/// the per-pair kernel makes of that row alone, at 4 rows sharing experts.
+#[test]
+fn inkling2_moe_grouped_is_per_pair() {
+    let Some(exec) = common::gpu() else { return };
+    if !exec.has_inkling2() {
+        common::missing("pack has no Inkling 2 ops (slots 977-990)");
+        return;
+    }
+    let (ne, hidden, ff, topk, rows) = (16usize, 256usize, 64usize, 8usize, 4usize);
+    // rows 0 / 1 share five experts, row 2 shares two with row 0, row 3 none
+    let idx: Vec<u32> = vec![
+        3, 7, 1, 9, 12, 0, 5, 14, // row 0
+        7, 3, 9, 12, 1, 2, 4, 6, // row 1
+        0, 5, 8, 10, 11, 13, 15, 2, // row 2
+        4, 6, 8, 10, 11, 13, 15, 9, // row 3
+    ];
+    let lcg = |seed: u64, n: usize| -> Vec<u8> {
+        let mut s = seed;
+        (0..n)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (s >> 56) as u8
+            })
+            .collect()
+    };
+    let x: Vec<f32> = det(rows * hidden, 61);
+    for fmt in [0u32, 1] {
+        let fin = |v: Vec<u8>| -> Vec<u8> {
+            if fmt == 0 {
+                v
+            } else {
+                v.into_iter()
+                    .map(|b| if b & 0x7F == 0x7F { b ^ 1 } else { b })
+                    .collect()
+            }
+        };
+        let (blk, sc) = if fmt == 0 { (16, 0x28u8) } else { (32, 118u8) };
+        let codes = |seed, n: usize| fin(lcg(seed, if fmt == 0 { n / 2 } else { n }));
+        let scales =
+            |seed, n: usize| -> Vec<u8> { lcg(seed, n / blk).iter().map(|b| sc + b % 8).collect() };
+        let fac: Vec<f32> = (0..ne).map(|e| 0.5 + 0.05 * e as f32).collect();
+        let experts = Inkling2Experts {
+            fmt,
+            w13: exec
+                .to_device_u8(&codes(1, ne * 2 * ff * hidden))
+                .expect("w13"),
+            s13: exec
+                .to_device_u8(&scales(2, ne * 2 * ff * hidden))
+                .expect("s13"),
+            f13: (fmt == 0).then(|| exec.to_device(&fac).expect("f13")),
+            w2: exec.to_device_u8(&codes(3, ne * hidden * ff)).expect("w2"),
+            s2: exec.to_device_u8(&scales(4, ne * hidden * ff)).expect("s2"),
+            f2: (fmt == 0).then(|| exec.to_device(&fac).expect("f2")),
+            n_expert: ne,
+            hidden,
+            ff,
+            q8: None,
+        };
+        // grouped: all four rows at once
+        let d_x = exec.to_device(&x).expect("x");
+        let d_idx = exec.to_device_u32(&idx).expect("idx");
+        let mut xa = Inkling2Act::alloc(&exec, rows, hidden).expect("xa");
+        exec.inkling2_quant(&d_x, hidden, None, true, fmt, &mut xa, rows, hidden)
+            .expect("quant x");
+        let mut act = exec.alloc(rows * topk * ff).expect("act");
+        exec.inkling2_moe_gu(&experts, &xa, &d_idx, topk, &mut act, rows, (4.0, 25.0))
+            .expect("gu");
+        let act_g = exec.to_host(&act).expect("act back");
+        // per pair: each row alone
+        for r in 0..rows {
+            let d_xr = exec
+                .to_device(&x[r * hidden..(r + 1) * hidden])
+                .expect("xr");
+            let d_ir = exec
+                .to_device_u32(&idx[r * topk..(r + 1) * topk])
+                .expect("ir");
+            let mut xr = Inkling2Act::alloc(&exec, 1, hidden).expect("xa r");
+            exec.inkling2_quant(&d_xr, hidden, None, true, fmt, &mut xr, 1, hidden)
+                .expect("quant x r");
+            let mut act_r = exec.alloc(topk * ff).expect("act r");
+            exec.inkling2_moe_gu(&experts, &xr, &d_ir, topk, &mut act_r, 1, (4.0, 25.0))
+                .expect("gu r");
+            let ar = exec.to_host(&act_r).expect("act r back");
+            let off = r * topk * ff;
+            let diff = ar
+                .iter()
+                .zip(&act_g[off..off + topk * ff])
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            assert_eq!(
+                diff, 0,
+                "fmt {fmt} row {r}: {diff} grouped activations part"
+            );
+        }
+        println!("moe grouped fmt {fmt}: 4 rows bit-identical to the per-pair kernel");
+    }
+}
+
 #[test]
 fn inkling2_moe_tc_matches_cc() {
     let Some(exec) = common::gpu() else { return };
@@ -1092,6 +1402,7 @@ fn inkling2_moe_tc_matches_cc() {
             n_expert: ne,
             hidden,
             ff,
+            q8: None,
         };
         let mut xa = Inkling2Act::alloc(&exec, rows, hidden).expect("xa");
         exec.inkling2_quant(&d_x, hidden, None, true, fmt, &mut xa, rows, hidden)
@@ -1204,6 +1515,7 @@ fn inkling2_moe_ms_matches_tc() {
         n_expert: ne,
         hidden,
         ff,
+        q8: None,
     };
     for rows in [8usize, 16, 32, 64, 96, 256, 512, 1024, 2048] {
         let idx: Vec<u32> = (0..rows)
@@ -2212,6 +2524,38 @@ fn top1(l: &[f32]) -> (usize, f32) {
     (best.0, best.1 - second)
 }
 
+/// The lane under test: the release (`dir`), or a GGUF export of it through
+/// its lane (`INKLING2_GGUF`, its picture tower from `INKLING2_MMPROJ`, the
+/// release's drafter from `INKLING2_DRAFT` - its directory).
+fn load_lane(
+    exec: std::sync::Arc<paddock_engine::gpu::GpuExecutor>,
+    dir: &std::path::Path,
+    max_ctx: usize,
+    chunk: usize,
+    kv: u32,
+) -> Result<
+    paddock_engine::gpu_model::inkling2::GpuInkling2,
+    paddock_engine::gpu_model::gpt_oss::GpuModelError,
+> {
+    use paddock_engine::gpu_model::inkling2::GpuInkling2;
+    match std::env::var_os("INKLING2_GGUF") {
+        Some(g) => {
+            let mm = std::env::var_os("INKLING2_MMPROJ").map(std::path::PathBuf::from);
+            let dr = std::env::var_os("INKLING2_DRAFT").map(std::path::PathBuf::from);
+            GpuInkling2::load_gguf(
+                exec,
+                std::path::Path::new(&g),
+                mm.as_deref(),
+                dr.as_deref(),
+                max_ctx,
+                chunk,
+                kv,
+            )
+        }
+        None => GpuInkling2::load(exec, dir, max_ctx, chunk, kv),
+    }
+}
+
 /// The K / V class the heavy gates run (`INKLING2_KV`: f32 - the default,
 /// the reference class - f16 or fp8).
 fn kv_class() -> u32 {
@@ -2259,14 +2603,7 @@ fn inkling2_serial_vs_reference() {
     let g = paddock_models::safetensors::SafetensorsFile::open(std::path::Path::new(&gold))
         .expect("goldens");
     let t0 = std::time::Instant::now();
-    let mut m = paddock_engine::gpu_model::inkling2::GpuInkling2::load(
-        exec.clone(),
-        &dir,
-        8192,
-        2048,
-        kv_class(),
-    )
-    .expect("load");
+    let mut m = load_lane(exec.clone(), &dir, 8192, 2048, kv_class()).expect("load");
     println!("loaded in {:.1} s", t0.elapsed().as_secs_f64());
     let mut dump = String::new();
     let (mut all_agree, mut all_n) = (0usize, 0usize);
@@ -2413,14 +2750,7 @@ fn inkling2_decode_vs_prefill() {
     }
     let (_, ib) = g.bytes(&format!("s{s}.ids")).expect("ids");
     let prompt: Vec<u32> = i32s(ib).into_iter().map(|t| t as u32).collect();
-    let mut m = paddock_engine::gpu_model::inkling2::GpuInkling2::load(
-        exec.clone(),
-        &dir,
-        4096,
-        512,
-        kv_class(),
-    )
-    .expect("load");
+    let mut m = load_lane(exec.clone(), &dir, 4096, 512, kv_class()).expect("load");
     let n_gen = 64;
     let mut logits = m.forward_last(&prompt).expect("prefill");
     let mut reply = Vec::new();
@@ -2522,14 +2852,7 @@ fn inkling2_batch_vs_single() {
         (2, seq(0, 700)),
         (3, seq(1, 1300)),
     ];
-    let mut m = paddock_engine::gpu_model::inkling2::GpuInkling2::load(
-        exec.clone(),
-        &dir,
-        4096,
-        512,
-        kv_class(),
-    )
-    .expect("load");
+    let mut m = load_lane(exec.clone(), &dir, 4096, 512, kv_class()).expect("load");
     let n_gen = 32;
     // each prompt alone: its greedy reply and the top-1 / margin a step
     let mut single = Vec::new();
@@ -2690,14 +3013,7 @@ fn inkling2_draft_acceptance() {
     }
     let (_, ib) = g.bytes(&format!("s{last}.ids")).expect("ids");
     let prompt: Vec<u32> = i32s(ib).into_iter().map(|t| t as u32).collect();
-    let mut m = paddock_engine::gpu_model::inkling2::GpuInkling2::load(
-        exec.clone(),
-        &dir,
-        4096,
-        512,
-        kv_class(),
-    )
-    .expect("load");
+    let mut m = load_lane(exec.clone(), &dir, 4096, 512, kv_class()).expect("load");
     assert!(m.has_draft(), "the release ships mtp.safetensors");
     let n_gen = 96;
     let mut logits = m.forward_last(&prompt).expect("prefill");
@@ -2788,14 +3104,7 @@ fn inkling2_spec_greedy() {
     }
     let (_, ib) = g.bytes(&format!("s{last}.ids")).expect("ids");
     let prompt: Vec<u32> = i32s(ib).into_iter().map(|t| t as u32).collect();
-    let mut m = paddock_engine::gpu_model::inkling2::GpuInkling2::load(
-        exec.clone(),
-        &dir,
-        4096,
-        512,
-        kv_class(),
-    )
-    .expect("load");
+    let mut m = load_lane(exec.clone(), &dir, 4096, 512, kv_class()).expect("load");
     let n_gen = 160;
     // drafts a round (INKLING2_SPEC_K, default the block's 7)
     let spec_k: usize = std::env::var("INKLING2_SPEC_K")
@@ -2922,14 +3231,7 @@ fn inkling2_spec_rollback() {
     let (_, ib) = g.bytes("s0.ids").expect("ids");
     let text: Vec<u32> = i32s(ib).into_iter().map(|t| t as u32).collect();
     let (prompt, cont) = (&text[..300], &text[300..320]);
-    let mut m = paddock_engine::gpu_model::inkling2::GpuInkling2::load(
-        exec.clone(),
-        &dir,
-        4096,
-        512,
-        kv_class(),
-    )
-    .expect("load");
+    let mut m = load_lane(exec.clone(), &dir, 4096, 512, kv_class()).expect("load");
     let v = paddock_models::inkling2::VOCAB_REAL;
     let pos = prompt.len();
     for k in [1usize, 3, 6] {
@@ -3002,14 +3304,7 @@ fn inkling2_verify_bench() {
         .unwrap_or(22_000);
     let prompt: Vec<u32> = text.iter().copied().cycle().take(ctx).collect();
     let cont: Vec<u32> = text[1000..1016].to_vec();
-    let mut m = paddock_engine::gpu_model::inkling2::GpuInkling2::load(
-        exec.clone(),
-        &dir,
-        32768,
-        4096,
-        kv_class(),
-    )
-    .expect("load");
+    let mut m = load_lane(exec.clone(), &dir, 32768, 4096, kv_class()).expect("load");
     assert!(m.enable_batch_impl(1).expect("enable") >= 1);
     let t = std::time::Instant::now();
     let l = Generator::forward_prefill(&mut m, 0, &prompt).expect("prefill");
@@ -3091,14 +3386,7 @@ fn inkling2_draft_batch_vs_single() {
         let ids: Vec<u32> = i32s(ib).into_iter().map(|t| t as u32).collect();
         ids[..n.min(ids.len())].to_vec()
     };
-    let mut m = paddock_engine::gpu_model::inkling2::GpuInkling2::load(
-        exec.clone(),
-        &dir,
-        4096,
-        512,
-        kv_class(),
-    )
-    .expect("load");
+    let mut m = load_lane(exec.clone(), &dir, 4096, 512, kv_class()).expect("load");
     assert!(m.enable_batch_impl(4).expect("enable") >= 4);
     m.trace_draft_margins();
     let prompts = [(0usize, seq(0, 300)), (2, seq(1, 450)), (3, seq(2, 200))];
@@ -3191,14 +3479,7 @@ fn inkling2_spec_batch() {
         let ids: Vec<u32> = i32s(ib).into_iter().map(|t| t as u32).collect();
         ids[..n.min(ids.len())].to_vec()
     };
-    let mut m = paddock_engine::gpu_model::inkling2::GpuInkling2::load(
-        exec.clone(),
-        &dir,
-        4096,
-        512,
-        kv_class(),
-    )
-    .expect("load");
+    let mut m = load_lane(exec.clone(), &dir, 4096, 512, kv_class()).expect("load");
     assert!(m.enable_batch_impl(4).expect("enable") >= 4);
     let prompts = [(0usize, seq(0, 300)), (2, seq(1, 450)), (3, seq(2, 200))];
     let rounds = 24;
@@ -3367,14 +3648,7 @@ fn inkling2_verify_rows_independent() {
     let (_, ib) = g.bytes("s1.ids").expect("ids");
     let text: Vec<u32> = i32s(ib).into_iter().map(|t| t as u32).collect();
     let prompt = &text[..450];
-    let mut m = paddock_engine::gpu_model::inkling2::GpuInkling2::load(
-        exec.clone(),
-        &dir,
-        4096,
-        512,
-        kv_class(),
-    )
-    .expect("load");
+    let mut m = load_lane(exec.clone(), &dir, 4096, 512, kv_class()).expect("load");
     assert!(m.enable_batch_impl(4).expect("enable") >= 4);
     let v = paddock_models::inkling2::VOCAB_REAL;
     let l0 = Generator::forward_prefill(&mut m, 0, prompt).expect("prefill");

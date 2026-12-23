@@ -23,6 +23,8 @@
 // bytes come out of the same pass that wrote x, and xn's f32 plane is
 // optional. The grid then spans the 128-padded batch: blocks past `rows`
 // zero their pad rows (the quantize wrote zeros there) and touch nothing else.
+#include "quant/e2m1.cuh"  // pd_e2m1_rn / pd_nvf4_scale_gs (section D)
+
 template <int ACC>
 __global__ void pd_rmsnorm_add_scale_norm_kernel(float* __restrict__ x,
                                                  const float* __restrict__ proj,
@@ -33,7 +35,11 @@ __global__ void pd_rmsnorm_add_scale_norm_kernel(float* __restrict__ x,
                                                  uint32_t n4, float eps, float s,
                                                  uint8_t* __restrict__ yq = nullptr,
                                                  uint32_t rows = 0u,
-                                                 uint32_t batch_pad = 0u) {
+                                                 uint32_t batch_pad = 0u,
+                                                 float eps_b = -1.0f,
+                                                 uint8_t* __restrict__ q4 = nullptr,
+                                                 uint8_t* __restrict__ qs4 = nullptr,
+                                                 float gs = 1.0f) {
     using A = typename pd_acc_of<ACC>::type;
     const uint32_t b = blockIdx.x;
     if (yq && b >= rows) {   // a pad row of the mmq layout: zeros, nothing else
@@ -118,7 +124,7 @@ __global__ void pd_rmsnorm_add_scale_norm_kernel(float* __restrict__ x,
             for (uint32_t wi = 0; wi < nwarps; ++wi) sum += wsum2[wi];
             total = (double)sum;
         }
-        s_inv2 = 1.0f / sqrtf((float)(total / (double)(n4 * 4u)) + eps);
+        s_inv2 = 1.0f / sqrtf((float)(total / (double)(n4 * 4u)) + (eps_b < 0.0f ? eps : eps_b));
     }
     __syncthreads();
     const float inv = s_inv2;
@@ -136,6 +142,21 @@ __global__ void pd_rmsnorm_add_scale_norm_kernel(float* __restrict__ x,
             __nv_bfloat16 t[4] = {__float2bfloat16(r.x), __float2bfloat16(r.y),
                                   __float2bfloat16(r.z), __float2bfloat16(r.w)};
             *reinterpret_cast<uint2*>(h + 4u * i) = *reinterpret_cast<const uint2*>(t);
+        }
+        if (q4) {
+            // ---- section D: pd_quantize_nvf4_gs's codes of this row - the
+            // 16-value block is lanes (lane & ~3) .. +3 (n4 % 32 == 0: whole
+            // trips), its amax order-free, the same pd_nvf4_scale_gs and RN
+            float a = fmaxf(fmaxf(fabsf(r.x), fabsf(r.y)), fmaxf(fabsf(r.z), fabsf(r.w)));
+            a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 1));
+            a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, 2));
+            float qi;
+            const unsigned sb = pd_nvf4_scale_gs(a, gs, &qi);
+            const uint32_t p = pd_e2m1_rn(r.x * qi) | (pd_e2m1_rn(r.y * qi) << 4)
+                             | (pd_e2m1_rn(r.z * qi) << 8) | (pd_e2m1_rn(r.w * qi) << 12);
+            const size_t e0 = (size_t)b * n4 * 4u + 4u * i;
+            *reinterpret_cast<uint16_t*>(q4 + (e0 >> 1)) = (uint16_t)p;
+            if ((lane & 3u) == 0u) qs4[e0 >> 4] = (uint8_t)sb;
         }
         if (yq) {
             // ---- section C: the 32-value block is lanes (lane & ~7) .. +7 (n4 % 32
@@ -210,5 +231,41 @@ int pd_rmsnorm_add_scale_norm_q8(void* x, const void* proj, const void* wpost, c
     else if (accm == PD_ACC_F64) PD_RASNQ_GO(PD_ACC_F64);
     else PD_RASNQ_GO(PD_ACC_F32);
 #undef PD_RASNQ_GO
+    return pd_launch_status();
+}
+
+// Slot 1108: slot 777 over two eps - section A's post-norm at `eps_post`,
+// section B's next norm at `eps_pre` (Muse Glimmer's reference keeps its post
+// norms at 1e-8 and its pre norms at the header's 1e-5, so 777's one eps
+// never served it) - with each output optional: xn (f32), x16 (bf16), and
+// the NVFP4 codes q4 / qs4 of xn against a static global scale `gs`
+// (section D, pd_quantize_nvf4_gs's layout and arithmetic - the W4A4 FFN's
+// input landed by the pass that wrote x, its f32 plane never written).
+// Bit-identical to rmsnorm_add_scale + rmsnorm_batch (+ convert_f32_bf16, +
+// quantize_nvf4_gs) at the rows it accepts: >= 256, n % 4 (n % 128 with
+// q4), 16 B aligned planes; -2 elsewhere, and the caller keeps the chain.
+PD_EXPORT
+int pd_rmsnorm_add_scale_norm2(void* x, const void* proj, const void* wpost, const void* wpre,
+                               void* xn, void* x16, void* q4, void* qs4, uint32_t n,
+                               float eps_post, float eps_pre, float s, float gs, uint32_t rows,
+                               void* stream) {
+    if (n == 0 || rows == 0) return 0;
+    if (rows < 256u || (n & 3u) != 0 || (q4 && ((n & 127u) != 0 || !qs4 || !(gs > 0.0f))) ||
+        (((uintptr_t)x | (uintptr_t)proj | (uintptr_t)wpost | (uintptr_t)wpre |
+          (uintptr_t)xn) & 15u) != 0 || (((uintptr_t)x16) & 7u) != 0 ||
+        (((uintptr_t)q4) & 1u) != 0 || !(eps_pre >= 0.0f))
+        return -2;
+    const uint32_t nth = pd_norm_wide_nth_ws(rows);
+    const int accm = pd_norm_acc_mode();
+    cudaStream_t st = (cudaStream_t)stream;
+#define PD_RASN2_GO(ACC)                                                             \
+    pd_rmsnorm_add_scale_norm_kernel<ACC><<<rows, nth, 0, st>>>(                     \
+        (float*)x, (const float*)proj, (const float*)wpost, (const float*)wpre,      \
+        (float*)xn, (__nv_bfloat16*)x16, n >> 2, eps_post, s, nullptr, rows, 0u,    \
+        eps_pre, (uint8_t*)q4, (uint8_t*)qs4, gs)
+    if (accm == PD_ACC_DF) PD_RASN2_GO(PD_ACC_DF);
+    else if (accm == PD_ACC_F64) PD_RASN2_GO(PD_ACC_F64);
+    else PD_RASN2_GO(PD_ACC_F32);
+#undef PD_RASN2_GO
     return pd_launch_status();
 }

@@ -45,6 +45,8 @@ axum = { workspace = true, features = ["ws", "multipart"] }
 tokio = { workspace = true }
 # free-space read for the [kv_offload] disk budget check (honest will-it-fit)
 fs4 = "1.1"
+# a video file's identity: a repeat of a clip skips its decode
+blake3 = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 # the Laya language router reads text the way Python does (systemone/laya/lang.rs)

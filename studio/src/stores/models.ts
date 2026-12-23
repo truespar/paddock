@@ -213,6 +213,14 @@ export interface ForensicsCaps {
   vision: boolean
 }
 
+/** What a video part may be on an endpoint (the runner's `video` block). */
+export interface VideoCaps {
+  /** frames the server samples a second of video */
+  fps: number
+  /** the most frames one video is sampled to (longer clips are thinned) */
+  maxFrames: number
+}
+
 export interface ModelCaps {
   webSearch: boolean
   /** The endpoint serves the builtin current_time tool (any chat runner from
@@ -248,6 +256,11 @@ export interface ModelCaps {
    *  dialect-shaped truth from the runner (qwen/laguna/gemma think-blocks
    *  yes; gpt-oss/muse channel reasoning refuses the knob honestly). */
   thinkingBudget?: boolean
+  /** This endpoint's tower watches video (Muse Glimmer 1.5): MP4 / QuickTime
+   *  clips, sampled server-side at `fps` up to `maxFrames` frames a video.
+   *  Absent on every other model, and on a runner too old to say - the
+   *  composer offers video only off this, never off a model name. */
+  video?: VideoCaps
   /** What an image costs on this endpoint, from the tower it loaded. Absent on
    *  a model without vision (and on a runner too old to advertise it, which
    *  reads the same way: no per-image size control). */
@@ -377,6 +390,7 @@ interface ServerBody {
     source?: string
   }
   vision_budget?: VisionBudget | null
+  video?: { fps?: number; max_frames?: number } | null
   task_tags?: TaskTag[] | null
   ocr?: unknown
   document_parser?: boolean | null
@@ -437,6 +451,9 @@ function parseCaps(body: ServerBody): ModelCaps {
       : undefined,
     vision: body.vision ?? undefined,
     visionBudget: body.vision_budget ?? undefined,
+    video: body.video
+      ? { fps: body.video.fps ?? 2, maxFrames: body.video.max_frames ?? 0 }
+      : undefined,
     taskTags: body.task_tags ?? [],
     ocr: ocrCapsFrom(body.ocr),
     docParser: body.document_parser ?? undefined,
@@ -980,6 +997,13 @@ export const useModelsStore = defineStore('models', () => {
     return caps.value[id]?.ocr
   }
 
+  /** Whether this lane watches video: the endpoint's own caps, nothing else.
+   *  No fallback while caps are in flight - a guessed yes would stage a movie
+   *  for a model that then refuses it. */
+  function videoFor(id: string): boolean {
+    return !!caps.value[id]?.video
+  }
+
   /** One lane-aware answer to "can this model turn speech into text": the
    *  endpoint's fetched caps win, and a transcriber falls back to true while
    *  its caps are still in flight (it is what the runner is - there is
@@ -1430,6 +1454,7 @@ export const useModelsStore = defineStore('models', () => {
     canLiveTranscribe,
     canEnrichLive,
     visionFor,
+    videoFor,
     ocrFor,
     canTranscribe,
     canChat,

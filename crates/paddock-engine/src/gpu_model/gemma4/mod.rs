@@ -28,16 +28,20 @@
 //! the trait's token-by-token default. Batched prefill / decode / serving
 //! lanes come after parity locks.
 
+mod attn_arms;
+mod attn_gate;
 mod batch;
 mod chunked;
 pub mod dflash;
 pub mod diffusion;
 mod forward;
 pub(crate) mod load;
+mod moe_tail;
 ///  uniq-routing diagnostic arm - shared with the other MoE families
 /// (deepseek_ocr was the first borrower); the accumulator layout and dumper
 /// are family-agnostic.
 pub(crate) use load::g4_moe_uniq_arm;
+mod mm_steps;
 mod multimodal;
 pub mod muse_vision;
 mod pf_q8;
@@ -52,7 +56,7 @@ pub mod vision;
 use cudarc::driver::CudaSlice;
 use std::sync::Arc;
 
-pub(crate) use planes::{EmbdTable, kq_rows, kq_stage};
+pub(crate) use planes::{EmbdTable, kq_rows, kq_rows16, kq_stage};
 
 /// A captured decode tick. The model is single-threaded on the engine's
 /// thread (same argument as qwen35's SendGraph).
@@ -128,6 +132,19 @@ pub(crate) enum Plane {
     /// A k-quant (Q4_K / Q5_K / Q6_K / IQ4_XS) or flat 32-weight (Q5_0 /
     /// Q5_1 / Q8_0-as-flat) plane on the repacked W4A8 streams.
     Kq(RepackedKQ),
+    /// A ModelOpt NVFP4 plane (Muse Glimmer 1.5's release, through
+    /// `paddock_models::muse_view`) in its declared activation class: W4A16
+    /// (BF16-class activations, `act` None) or W4A4 against the checkpoint's
+    /// static input scale (`act` Some - the MLP's).
+    Nvf4(Box<Nvf4Dense>),
+}
+
+/// A [`Plane::Nvf4`]: the uploaded triple, its logical `[in, out]` and the
+/// static activation scale of a W4A4 plane.
+pub(crate) struct Nvf4Dense {
+    pub w: crate::gpu::Nvf4Plane,
+    pub dims: [usize; 2],
+    pub act: Option<f32>,
 }
 
 /// Per-layer weights. `wv == None` on the V-less global layers.
@@ -453,6 +470,10 @@ impl Arch {
 /// Geometry + rope constants derived from the GGUF header at load.
 pub(crate) struct Hparams {
     pub arch: Arch,
+    /// q / k rows in HF rotate-half order (Muse Glimmer 1.5's safetensors
+    /// release, `paddock_models::muse_view`): rope pairs half-split whatever
+    /// the arch's GGUF layout.
+    pub half_split_rope: bool,
     pub n_layer: usize,
     pub n_embd: usize,
     pub n_head: usize,
@@ -550,11 +571,26 @@ impl Hparams {
     /// model still reads fluent for a few tokens (content-driven layers are
     /// unaffected) and then degrades, because only the roped layers see
     /// scrambled positions. It never errors.
+    /// Picture rows attend through their whole span (bidirectionally) - the
+    /// reference's `mtmd_decode_use_non_causal`. gemma4v's do; muse-glimmer's
+    /// are plain causal rows in both references (llama.cpp's default arm,
+    /// transformers' causal mask), and bounding them at the span's end let
+    /// every soft token read the picture's later rows.
+    /// EXHAUSTIVE on PURPOSE - no `_` arm (see Arch).
+    pub(crate) fn picture_bidirectional(&self) -> bool {
+        match self.arch {
+            Arch::Gemma4 | Arch::DiffusionGemma => true,
+            Arch::MuseGlimmer => false,
+        }
+    }
+
     pub(crate) fn rope_neox(&self) -> bool {
         // EXHAUSTIVE on PURPOSE - no `_` arm (see Arch).
         match self.arch {
             Arch::Gemma4 | Arch::DiffusionGemma => true,
-            Arch::MuseGlimmer => false,
+            // the GGUF converter permutes q / k to interleaved pairs; the
+            // safetensors release keeps HF's rotate-half rows
+            Arch::MuseGlimmer => self.half_split_rope,
         }
     }
 
@@ -678,12 +714,64 @@ pub(super) fn logit_epilogue_dev(
     logit_scale: f32,
     final_softcap: f32,
 ) -> Result<(), crate::gpu::GpuError> {
-    // Order matters and does not commute - see `logit_epilogue` above.
+    // Order matters and does not commute - see `logit_epilogue` above. Both
+    // halves in one pass where the pack has it (slot 1110, the same bits)
+    if logit_scale != 1.0
+        && final_softcap != 0.0
+        && exec.scale_softcap(logits, len, logit_scale, final_softcap)?
+    {
+        return Ok(());
+    }
     if logit_scale != 1.0 {
         exec.scale(logits, logit_scale, len)?;
     }
     if final_softcap != 0.0 {
         exec.softcap(logits, len, final_softcap)?;
+    }
+    Ok(())
+}
+
+/// The sampled tick's tail over `rows` x `vocab` logits: the logit epilogue,
+/// sample_rows (greedy / categorical), and - with `trunc`, sample_rows_t's
+/// plane - the truncation samplers (top-k rows: mode 5; top-p / min-p alone:
+/// mode 6). Unconditional inside a captured tick (graphs are static: each
+/// launch rides and early-outs per row mode; this body is the pipe's replay
+/// and the spec verify's tick). Fused where the pack has it: slot 1119 reads
+/// the raw plane once for every greedy, categorical and top-k row with the
+/// epilogue inline, slot 1117 the same without the top-k rows - every other
+/// row gets the plane written back epilogued for its readers after the tick.
+pub(super) fn epilogue_sample(
+    exec: &GpuExecutor,
+    logits: &mut CudaSlice<f32>,
+    (par, trunc, out): (
+        &CudaSlice<u32>,
+        Option<&CudaSlice<u32>>,
+        &mut CudaSlice<u32>,
+    ),
+    (rows, vocab): (usize, usize),
+    (logit_scale, final_softcap): (f32, f32),
+) -> Result<(), crate::gpu::GpuError> {
+    let trunc = trunc.filter(|_| exec.has_sample_rows_t() && exec.has_sample_rows_p());
+    let ep = (logit_scale, final_softcap);
+    let mut t5 = false;
+    let fused = (logit_scale != 1.0 || final_softcap != 0.0)
+        && !switches::sample_ep_off()
+        && match trunc {
+            Some(t) if exec.sample_rows_ept(logits, par, t, out, rows, vocab, ep)? => {
+                t5 = true;
+                true
+            }
+            _ => exec.sample_rows_ep(logits, par, out, rows, vocab, logit_scale, final_softcap)?,
+        };
+    if !fused {
+        logit_epilogue_dev(exec, logits, rows * vocab, logit_scale, final_softcap)?;
+        exec.sample_rows(logits, par, out, rows, vocab)?;
+    }
+    if let Some(t) = trunc {
+        if !t5 {
+            exec.sample_rows_t(logits, par, t, out, rows, vocab)?;
+        }
+        exec.sample_rows_p(logits, par, t, out, rows, vocab)?;
     }
     Ok(())
 }
@@ -839,6 +927,36 @@ pub(crate) struct Scratch {
     pub kq_xq: CudaSlice<i8>,
     pub kq_xs: CudaSlice<f32>,
     pub kq_ssums: CudaSlice<f32>,
+    /// NVFP4 activation staging for a W4A4 plane (`Plane::Nvf4` with a
+    /// static scale): e2m1 codes two to a byte + e4m3 scales a 16-block,
+    /// rows x the widest input (1-elem stubs without NVFP4 planes)
+    pub nv_xq: CudaSlice<i8>,
+    pub nv_xs: CudaSlice<u8>,
+    /// slot 1105's input codes (the FFN input, n_embd wide): its output, the
+    /// down's codes, lands in nv_xq / nv_xs
+    pub nv_gq: CudaSlice<i8>,
+    pub nv_gs: CudaSlice<u8>,
+    /// the down's codes are in nv_xq / nv_xs already (gate_up -> glu_down)
+    pub swq: bool,
+    /// the FFN input's codes are where gate_up quantizes them already (the
+    /// post-attention sandwich landed them; planes.rs `ffn_in_codes`)
+    pub ffn_in: bool,
+    /// the output gate's projection is in pf_agate already (q, k, v and the
+    /// gate in one launch - attn_gate.rs `qkvg_grouped`)
+    pub agate_landed: bool,
+    /// the walks keep the residual in `pf_xb` (bf16, slot 1114); `pf_x`
+    /// carries it in f32 only at a walk's two ends (the embeddings in, the
+    /// heads and taps out)
+    pub bres: bool,
+    pub pf_xb: CudaSlice<half::bf16>,
+    /// a projection that landed as bf16 for the bf16 residual's next norm
+    /// (slot 1115, planes.rs `wo_bres`); `p16` says this layer's is there
+    pub pf_p16: CudaSlice<half::bf16>,
+    pub p16: bool,
+    /// the W4A16 prefill route (planes.rs `pf16_stage`): the staged input
+    /// rows as bf16, and the widest attention plane decoded to bf16
+    pub pf_x16: CudaSlice<half::bf16>,
+    pub pf_w16: CudaSlice<half::bf16>,
     /// per-16 sums beside `pf_xq` (the 2..=64-row rungs' mu operand)
     pub pf_ssums: CudaSlice<f32>,
     /// per-32 sums off the mmq tile (`mmq_sums`; the tile GEMM's mu operand)
@@ -945,6 +1063,9 @@ pub struct GpuGemma4 {
     /// holds it. None on a k-quant embedding: the repacked head below is the
     /// table then (`planes::EmbdTable` is the one seam every gather uses).
     pub(crate) token_embd: Option<QuantTensor>,
+    /// A ModelOpt NVFP4 embedding (Muse Glimmer 1.5's release), its rows
+    /// decoded by the gathers; None otherwise (`planes::EmbdTable`).
+    pub(crate) embd_nvf4: Option<crate::gpu::Nvf4Plane>,
     /// The LM head plane. gemma4 TIES its head to the embedding (the file has
     /// no `output.weight`, so this is the repacked token_embd - the raw plane
     /// above stays for row gathers); muse-glimmer ships its own
@@ -1042,6 +1163,8 @@ pub struct GpuGemma4 {
     /// preprocess + tower, and a prefill borrows a picture instead of copying
     /// it. Pictures are encoded as the pass that splices them comes up.
     pub(crate) pictures: crate::gpu_model::picture_store::PictureStore<multimodal::EncodedImage>,
+    /// picture prompts the stepped lane holds between ticks (`mm_steps`)
+    pub(crate) mm_steps: mm_steps::MmSteps,
     pub(crate) img_beg_id: Option<u32>,
     pub(crate) img_end_id: Option<u32>,
     /// the `<|audio>` / `<audio|>` clip markers (the unified mmproj's audio)
@@ -1664,7 +1787,27 @@ impl Generator for GpuGemma4 {
     }
 
     fn prefill_abort(&mut self, slot: usize) -> bool {
-        self.prefill_abort_impl(slot)
+        // a queued chunked prompt, or a picture prompt the stepped lane holds
+        self.prefill_abort_impl(slot) || self.mm_steps_abort(slot)
+    }
+
+    fn supports_chunked_multimodal(&self) -> bool {
+        self.mm_steps_supported()
+    }
+
+    fn prefill_begin_multimodal(
+        &mut self,
+        items: Vec<(usize, Vec<crate::service::MmChunk>)>,
+    ) -> Vec<(usize, crate::generator::MmAdmit)> {
+        self.mm_steps_begin(items)
+    }
+
+    fn encode_step(&mut self) -> Vec<(usize, crate::generator::MmAdmit)> {
+        self.mm_steps_run()
+    }
+
+    fn encoding_pending(&self) -> bool {
+        self.mm_steps_pending()
     }
 
     fn prefill_prepare(&mut self, budget: usize) -> Result<(), GenError> {
@@ -1673,8 +1816,8 @@ impl Generator for GpuGemma4 {
 
     // a prompt longer than the budget spans this many rows a tick
     // (chunked.rs); whole prompts under it are the shallow-or-short ticks
-    fn prefill_tick_cap(&self, _decode_rows: usize) -> usize {
-        batch::mixed_tick_rows()
+    fn prefill_tick_cap(&self, decode_rows: usize) -> usize {
+        self.prompt_tick_rows(decode_rows)
     }
 
     fn prefill_begin(&mut self, slot: usize, tokens: Vec<u32>) -> Result<(), GenError> {
@@ -1739,6 +1882,50 @@ impl Generator for GpuGemma4 {
     /// keep the ladder.
     fn spec_depth_cap(&self) -> Option<usize> {
         (self.hp.n_expert > 0 && self.dflash.is_none()).then_some(3)
+    }
+
+    // A candidate-selector DFlash drafter (Muse Glimmer 1.5's assistant)
+    // drafts its whole trained block every round and the service verifies a
+    // fixed depth of it: the chain ramp's per-slot k (2, 4, 7, ...) resized
+    // the block every round, and a block shorter than the trained one changes
+    // every position's prediction. The width budget keeps a round inside 8
+    // blocks of verify rows: the full depth to c8, 7 at c16. It was 4 blocks
+    // (7 at c8) while 128-row rounds fell off three cliffs - one attention
+    // split (the scalar per-row walk), the W4A16 tile converting f32
+    // activations out of L2 every stage, the FFN at 65..127 rows on f4c;
+    // with those fixed (GB10, salted 128x128 c8, three rounds): 8 blocks
+    // 338-354, 6 345-351, 4 317-326 tok/s.
+    fn spec_block_width(&self) -> Option<usize> {
+        self.dflash_fixed_block()
+    }
+
+    fn spec_fixed_draft_depth(&self) -> Option<usize> {
+        self.dflash_fixed_block().map(|b| b - 1)
+    }
+
+    fn spec_batch_draft_budget(&self, live: usize) -> Option<usize> {
+        // PADDOCK_SPEC_MAX_K (the attach's default is the block) still caps
+        // the depth, for A/Bs
+        let cap = std::env::var("PADDOCK_SPEC_MAX_K")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(usize::MAX);
+        // PADDOCK_G4_SPEC_ROUND_BLOCKS: the round's verify rows in blocks
+        // (the A/B surface)
+        static BLOCKS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        let blocks = *BLOCKS.get_or_init(|| {
+            paddock_models::dev_var!("PADDOCK_G4_SPEC_ROUND_BLOCKS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|&n: &usize| (1..=8).contains(&n))
+                .unwrap_or(8)
+        });
+        self.dflash_fixed_block().map(|b| {
+            (blocks * b / live.max(1))
+                .saturating_sub(1)
+                .min(b - 1)
+                .min(cap)
+        })
     }
 
     fn spec_capable(&self) -> bool {
@@ -1882,6 +2069,10 @@ impl Generator for GpuGemma4 {
 
     fn vision_budget(&self) -> Option<crate::generator::VisionBudget> {
         self.vision.as_ref().map(|v| v.budget())
+    }
+
+    fn video_budget(&self) -> Option<crate::generator::VideoBudget> {
+        self.vision.as_ref().and_then(|v| v.video_budget())
     }
 
     fn forward_prefill_multimodal(

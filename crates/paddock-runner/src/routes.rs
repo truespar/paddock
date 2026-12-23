@@ -1316,6 +1316,9 @@ async fn server_info(State(state): State<Arc<AppState>>) -> Response {
         // Same reasoning as the PDF page cap above: a cap the caller cannot see
         // is a cap the caller finds out about by being surprised.
         "vision_budget": state.serving.as_ref().and_then(vision_budget_json),
+        // ...and what a video part may be, the same reasoning: null on every
+        // model whose tower takes no video
+        "video": state.serving.as_ref().and_then(video_caps_json),
         // Task tags the loaded model's template expands (granite-vision).
         // Advertised because they are unreachable otherwise: the only way in is
         // to type the exact literal, and nothing tells you the literals exist.
@@ -1371,6 +1374,24 @@ async fn server_info(State(state): State<Arc<AppState>>) -> Response {
         "residency": state.residency(),
     }))
     .into_response()
+}
+
+/// What a video part may be here and how it is read: an MP4 / QuickTime file
+/// (H.264, H.265) or decoded frames, sampled at the checkpoint processor's
+/// `fps` up to `max_frames` a video. None on a tower that takes no video
+/// (every one but Muse Glimmer 1.5's frame-pair tower today).
+pub(crate) fn video_caps_json(s: &crate::serving::ServingModel) -> Option<serde_json::Value> {
+    if !s.supports_vision {
+        return None;
+    }
+    let v = s.engine.video_budget()?;
+    Some(serde_json::json!({
+        "fps": v.fps,
+        "max_frames": v.max_frames,
+        "containers": ["mp4", "mov"],
+        "codecs": ["h264", "h265"],
+        "frames": true,
+    }))
 }
 
 /// The served tower's image budget as JSON, or None on a model without one.
@@ -1529,6 +1550,13 @@ async fn list_models(State(state): State<Arc<AppState>>) -> Response {
         if s.supports_audio {
             input_modalities.push("audio");
         }
+        // Video rides the picture tower (Muse Glimmer 1.5's frame pairs) -
+        // the loaded engine says whether it takes any and how it samples, so
+        // a client gates its video attach on this rather than on the name.
+        let video = video_caps_json(s);
+        if video.is_some() {
+            input_modalities.push("video");
+        }
         let architecture = serde_json::json!({
             "input_modalities": input_modalities,
             "output_modalities": ["text"],
@@ -1568,6 +1596,9 @@ async fn list_models(State(state): State<Arc<AppState>>) -> Response {
         // otherwise, and a null capability is noise on a chat model.
         if let Some(l) = crate::language::caps_json(None, Some(s)) {
             capabilities["language_detection"] = l;
+        }
+        if let Some(v) = video {
+            capabilities["video"] = v;
         }
         // The request fields this model actually honors - `reasoning_effort`
         // is listed iff its own template implements a reasoning control at

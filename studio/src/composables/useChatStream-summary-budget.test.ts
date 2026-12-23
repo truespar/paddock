@@ -57,6 +57,7 @@ vi.mock('@/stores/models', () => ({
     responsesUrl: () => ENDPOINT,
     specFor: () => undefined,
     visionFor: () => false,
+    videoFor: () => false,
     webSearchFor: () => false,
     thinkingBudgetFor: () => false,
     reasoningLadderFor: () => ({ levels: [], off: false, preserve: false }),

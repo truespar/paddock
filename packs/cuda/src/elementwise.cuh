@@ -1471,6 +1471,22 @@ __global__ void pd_qkv_norm_rope_batch_v3q16_kernel(
         q16, qscale);
 }
 
+// slot 1122's kernel: bf16 q / k / v in (a bf16-landing GEMM's planes), the
+// closed-form NEOX instance with q into q16, rope factors kept
+__global__ void pd_qkv_norm_rope_batch_v3q16i_kernel(
+    const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k,
+    const __nv_bfloat16* __restrict__ v, const float* __restrict__ qw,
+    const float* __restrict__ kw, float* __restrict__ kn, float* __restrict__ vn,
+    const unsigned int* __restrict__ positions, const float* __restrict__ factors,
+    uint32_t n_head, uint32_t n_kv, uint32_t head_dim, float eps, float theta_scale,
+    float freq_scale, float corr_low, float corr_high, float ext_factor, float mscale,
+    uint32_t rows, __half* __restrict__ q16, float qscale) {
+    pd_qkv_norm_rope_v3_body<true, __nv_bfloat16, float, true, true>(
+        q, k, v, qw, kw, nullptr, kn, vn, positions, factors, n_head, n_kv, head_dim, eps,
+        theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, rows, false,
+        q16, qscale);
+}
+
 static int pd_qkv_norm_rope_batch_impl(
     const void* q, const void* k, const void* v, const void* qw,
     const void* kw, void* qn, void* kn, void* vn, const void* positions,
@@ -1693,6 +1709,32 @@ int pd_qkv_norm_rope_batch_q16(const void* q, const void* k, const void* v, cons
     pd_qkv_norm_rope_batch_v3q16_kernel<<<(total + 7u) / 8u, 256, 0, (cudaStream_t)stream>>>(
         (const float*)q, (const float*)k, (const float*)v, (const float*)qw, (const float*)kw,
         (float*)kn, (float*)vout, (const unsigned int*)positions, n_head, n_kv, head_dim, eps,
+        theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, rows, (__half*)q16,
+        qscale);
+    return (int)cudaGetLastError();
+}
+
+// Slot 1122: slot 929 over bf16 q / k / v (the i16 launcher's inputs), rope
+// factors kept - q as f16(value * qscale), the halves the wide rung's Q stage
+// forms from the f32 plane the i16 launcher writes, so its bits.
+PD_EXPORT
+int pd_qkv_norm_rope_batch_q16i(const void* q, const void* k, const void* v, const void* qw,
+                                const void* kw, void* q16, void* kn, void* vn,
+                                const void* positions, const void* factors, uint32_t n_head,
+                                uint32_t n_kv, uint32_t head_dim, float eps, float theta_scale,
+                                float freq_scale, float corr_low, float corr_high,
+                                float ext_factor, float mscale, uint32_t rows, float qscale,
+                                void* stream) {
+    // the i16 launcher's election must be the v3 closed-form arm (see 929)
+    static const bool off = pd_env("PADDOCK_NO_NRV3") || pd_env("PADDOCK_NO_RTBL");
+    if (off || head_dim == 0 || head_dim > 256u || (head_dim & 63u)) return -2;
+    if (rows == 0) return 0;
+    const uint32_t total = rows * (n_head + 2u * n_kv);
+    void* vout = v == vn ? nullptr : vn;
+    pd_qkv_norm_rope_batch_v3q16i_kernel<<<(total + 7u) / 8u, 256, 0, (cudaStream_t)stream>>>(
+        (const __nv_bfloat16*)q, (const __nv_bfloat16*)k, (const __nv_bfloat16*)v,
+        (const float*)qw, (const float*)kw, (float*)kn, (float*)vout,
+        (const unsigned int*)positions, (const float*)factors, n_head, n_kv, head_dim, eps,
         theta_scale, freq_scale, corr_low, corr_high, ext_factor, mscale, rows, (__half*)q16,
         qscale);
     return (int)cudaGetLastError();

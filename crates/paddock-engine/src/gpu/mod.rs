@@ -18,8 +18,10 @@ mod arch;
 /// kernel, so both halves have to name the same constants.
 pub mod asr;
 mod attention;
+mod attn_gate16;
 mod attn_paged;
 mod attn_rows;
+mod attn_verify;
 mod basic_ops;
 mod batch_ops;
 mod bf16;
@@ -60,10 +62,11 @@ pub use canvas::CanvasStatus;
 pub use hadamard::HadamardGdnHeads;
 pub use inkling2::{
     INKLING2_KV_F32, Inkling2Act, Inkling2AttnOut, Inkling2Experts, Inkling2KvLayout,
-    Inkling2Sorted,
+    Inkling2PrepKv, Inkling2PrepQ, Inkling2Q8Experts, Inkling2Sorted,
 };
 mod host_plane;
 pub use host_plane::{HostMappedKq, HostMirror};
+pub use muse_tower::Rope2dTable;
 mod moe_cache;
 pub use moe_cache::{
     ExpertCache, MOE_CACHE_NONE, MoeOffloadCfg, moe_cache_slots_pin, moe_offload, set_moe_offload,
@@ -118,6 +121,8 @@ pub use sam3_video::{Sam3Resize, pil_ksize};
 mod sampling;
 mod stop_mask;
 pub use stop_mask::StopMaskLane;
+mod muse_tower;
+mod nvf4_dense;
 mod nvf4_gs;
 mod nvpf;
 mod nvpf_r2;
@@ -136,8 +141,8 @@ pub use nvpf::{NVPF_MOE_BLOCK, PfNorm, PfQkvOut};
 pub use w16r::W16R_BLOCK;
 
 pub use error::GpuError;
-use error::drv;
 pub(crate) use error::from_driver;
+use error::{check, drv};
 pub(crate) use fp8_tiled::w8_swz_on;
 pub use graph::{CapturedGraph, end_capture_no_flags};
 pub use moe_f8g::F8gPlane;
@@ -178,11 +183,20 @@ pub struct GpuExecutor {
     /// greatest priority as `stream` - the short branch it carries must
     /// dispatch promptly, not queue behind a full routed wave.
     side_stream: Arc<CudaStream>,
+    /// Least-priority stream for L2 prefetches (slot 1095): a few warps
+    /// staging the next GEMVs' weights while the compute stream runs
+    /// latency-bound glue. Forked by `l2_prefetch`, joined by `pf_join`.
+    pf_stream: Arc<CudaStream>,
+    /// The prefetch stream's latest completion event, for `pf_join`.
+    pf_pending: std::sync::Mutex<Option<cudarc::driver::CudaEvent>>,
     /// When set, `stream_ptr()` hands out `side_stream` - flipped by the
     /// side_fork/side_end guard around the forked branch's launches.
     /// Atomic (not Cell) because the executor is shared across threads;
     /// in practice only the model walk's thread touches it.
     side_armed: std::sync::atomic::AtomicBool,
+    /// muse-glimmer's output gate armed into the paged prefill attention
+    /// (attn_gate16.rs): the gate's f32 rows and wo's bf16 input rows
+    attn_gate16: std::sync::Mutex<Option<(u64, u64, Option<u64>)>>,
     /// A dense i-quant plane was loaded here. INTERIM seam for the missing
     /// i-quant mma tile lane: prefill over 64 rows then needs the row-major
     /// int8 activations as well as the mmq tiles (qwen35/ops.rs
@@ -200,10 +214,12 @@ pub struct GpuExecutor {
     /// tensor directory of a rotated-basis file looks ordinary, so a family
     /// that never heard of the contract would load it and compute noise.
     rotated_basis_ok: std::sync::atomic::AtomicBool,
-    /// The forked branch's completion event, recorded by `side_end` and
-    /// stream-waited by `side_join` before the joint consumer launches.
-    /// Parked here so the event outlives graph capture.
-    side_pending: std::sync::Mutex<Option<cudarc::driver::CudaEvent>>,
+    /// The forked branch's parked events, oldest first: `side_mark` /
+    /// `side_end` record them, `side_join` stream-waits the latest (the side
+    /// stream runs in order, so everything) and `side_join_first` the oldest
+    /// before their consumers launch. Parked here so an event outlives graph
+    /// capture until its wait is recorded.
+    side_pending: std::sync::Mutex<Vec<cudarc::driver::CudaEvent>>,
     // Keeps the library loaded (the table points into it) when the pack was
     // dlopen'd, and names the source in preflight's refusal either way.
     pack: std::sync::Arc<KernelPack>,
@@ -420,6 +436,7 @@ impl GpuExecutor {
             Ok((_least, greatest)) => ctx.new_stream_with_priority(greatest).map_err(drv)?,
             Err(_) => ctx.new_stream().map_err(drv)?,
         };
+        let pf_stream = ctx.new_stream().map_err(drv)?;
         // SAFETY: single compute stream - there is no concurrent cross-stream buffer use
         // for the event bookkeeping to guard, so dropping it is correctness-preserving.
         unsafe { ctx.disable_event_tracking() };
@@ -481,11 +498,14 @@ impl GpuExecutor {
             stream,
             copy_stream,
             side_stream,
+            pf_stream,
+            pf_pending: std::sync::Mutex::new(None),
             side_armed: std::sync::atomic::AtomicBool::new(false),
+            attn_gate16: std::sync::Mutex::new(None),
             dense_iq_seen: std::sync::atomic::AtomicBool::new(false),
             dense_iq_flat_seen: std::sync::atomic::AtomicBool::new(false),
             rotated_basis_ok: std::sync::atomic::AtomicBool::new(false),
-            side_pending: std::sync::Mutex::new(None),
+            side_pending: std::sync::Mutex::new(Vec::new()),
             pack,
             kernels,
             sm_count,
@@ -500,6 +520,48 @@ impl GpuExecutor {
         };
         exec.preflight()?;
         Ok(exec)
+    }
+
+    /// A second executor on this one's device, context and kernel pack, with
+    /// streams of its own - its compute stream at the LEAST priority, so its
+    /// CTAs fill whatever the main stream leaves idle. A tower that encodes
+    /// while decode ticks keep running uses one: everything it allocates is
+    /// allocated and freed in its own stream's order. Nothing is shared but
+    /// the device; crossing between the two takes events.
+    pub fn sibling(&self) -> Result<Self, GpuError> {
+        let ctx = self.ctx.clone();
+        ctx.bind_to_thread().map_err(drv)?;
+        let stream = match cudarc::driver::result::stream::get_priority_range() {
+            Ok((least, _greatest)) => ctx.new_stream_with_priority(least).map_err(drv)?,
+            Err(_) => ctx.new_stream().map_err(drv)?,
+        };
+        Ok(Self {
+            stream,
+            copy_stream: ctx.new_stream().map_err(drv)?,
+            side_stream: ctx.new_stream().map_err(drv)?,
+            pf_stream: ctx.new_stream().map_err(drv)?,
+            ctx,
+            pf_pending: std::sync::Mutex::new(None),
+            side_armed: std::sync::atomic::AtomicBool::new(false),
+            attn_gate16: std::sync::Mutex::new(None),
+            dense_iq_seen: std::sync::atomic::AtomicBool::new(false),
+            dense_iq_flat_seen: std::sync::atomic::AtomicBool::new(false),
+            rotated_basis_ok: std::sync::atomic::AtomicBool::new(false),
+            side_pending: std::sync::Mutex::new(Vec::new()),
+            pack: self.pack.clone(),
+            kernels: self.kernels,
+            sm_count: self.sm_count,
+            cc: self.cc,
+            integrated: self.integrated,
+            vram_budget: std::sync::atomic::AtomicU64::new(
+                self.vram_budget.load(std::sync::atomic::Ordering::Relaxed),
+            ),
+            staging: std::sync::Mutex::new(None),
+            conv_scratch: std::sync::Mutex::new(None),
+            retained: Default::default(),
+            upload_ring: std::sync::Mutex::new(Vec::new()),
+            small_ring: std::sync::Mutex::new(None),
+        })
     }
 
     /// Reject unsupported GPU/pack combinations at load with a complete
@@ -1062,24 +1124,108 @@ impl GpuExecutor {
     pub fn side_end(&self) -> Result<(), GpuError> {
         self.side_armed
             .store(false, std::sync::atomic::Ordering::Relaxed);
+        self.side_mark()
+    }
+
+    /// Mid-branch: park an event at the side branch's progress so far (the
+    /// branch stays armed) - `side_join_first` lets a consumer of just that
+    /// part wait for it while the rest of the branch runs on.
+    pub fn side_mark(&self) -> Result<(), GpuError> {
         let ev = self.side_stream.record_event(None).map_err(drv)?;
-        *self
-            .side_pending
+        self.side_pending
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(ev);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(ev);
         Ok(())
     }
 
-    /// Join: the compute stream waits device-side on the parked side event.
+    /// Join: the compute stream waits device-side on everything the side
+    /// stream has parked (its latest event - the stream runs in order).
     /// No-op when nothing is pending - call unconditionally before any
     /// consumer of both branches.
     pub fn side_join(&self) -> Result<(), GpuError> {
-        if let Some(ev) = self
+        let mut p = self
             .side_pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(ev) = p.pop() {
+            p.clear();
+            self.stream.wait(&ev).map_err(drv)?;
+        }
+        Ok(())
+    }
+
+    /// Slot 1095 is here.
+    pub fn has_l2_prefetch(&self) -> bool {
+        self.kernels.l2_prefetch.is_some()
+    }
+
+    /// Slot 1095: stage up to 8 device ranges (`(address, bytes)`, each an
+    /// allocation's start) into L2 from the prefetch stream, behind
+    /// everything enqueued on the current stream so far - a DAG edge under
+    /// graph capture, like `side_fork`. `pf_join` must bring the branch
+    /// back before the capture (or the tick) ends. Ok(false): not taken.
+    pub fn l2_prefetch(&self, ranges: &[(u64, usize)]) -> Result<bool, GpuError> {
+        let Some(f) = self.kernels.l2_prefetch else {
+            return Ok(false);
+        };
+        if ranges.is_empty() || ranges.len() > 8 || ranges.iter().any(|r| r.0 % 16 != 0) {
+            return Ok(false);
+        }
+        let cur = if self.side_armed.load(std::sync::atomic::Ordering::Relaxed) {
+            &self.side_stream
+        } else {
+            &self.stream
+        };
+        let ev = cur.record_event(None).map_err(drv)?;
+        self.pf_stream.wait(&ev).map_err(drv)?;
+        let ptrs: Vec<*const core::ffi::c_void> = ranges
+            .iter()
+            .map(|r| r.0 as *const core::ffi::c_void)
+            .collect();
+        let bytes: Vec<u64> = ranges.iter().map(|r| r.1 as u64).collect();
+        // SAFETY: ABI contract (slot 1095); the host arrays are read at the
+        // launch (the ranges travel by value), every range is device memory
+        // the caller owns
+        check(unsafe {
+            f(
+                ptrs.as_ptr(),
+                bytes.as_ptr(),
+                ranges.len() as u32,
+                self.pf_stream.cu_stream() as *mut _,
+            )
+        })?;
+        let done = self.pf_stream.record_event(None).map_err(drv)?;
+        *self
+            .pf_pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(done);
+        Ok(true)
+    }
+
+    /// Join the prefetch stream back into the compute stream (no-op when
+    /// nothing is pending).
+    pub fn pf_join(&self) -> Result<(), GpuError> {
+        if let Some(ev) = self
+            .pf_pending
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
         {
+            self.stream.wait(&ev).map_err(drv)?;
+        }
+        Ok(())
+    }
+
+    /// Join the OLDEST parked side event only (a `side_mark` before more
+    /// side work): the compute stream waits for that part of the branch.
+    pub fn side_join_first(&self) -> Result<(), GpuError> {
+        let mut p = self
+            .side_pending
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !p.is_empty() {
+            let ev = p.remove(0);
             self.stream.wait(&ev).map_err(drv)?;
         }
         Ok(())
@@ -1104,16 +1250,20 @@ impl GpuExecutor {
         };
         let copy_stream = self.ctx.new_stream().map_err(drv)?;
         let side_stream = self.ctx.new_stream().map_err(drv)?;
+        let pf_stream = self.ctx.new_stream().map_err(drv)?;
         Ok(Self {
             ctx: self.ctx.clone(),
             stream,
             copy_stream,
             side_stream,
+            pf_stream,
+            pf_pending: std::sync::Mutex::new(None),
             side_armed: std::sync::atomic::AtomicBool::new(false),
+            attn_gate16: std::sync::Mutex::new(None),
             dense_iq_seen: std::sync::atomic::AtomicBool::new(false),
             dense_iq_flat_seen: std::sync::atomic::AtomicBool::new(false),
             rotated_basis_ok: std::sync::atomic::AtomicBool::new(false),
-            side_pending: std::sync::Mutex::new(None),
+            side_pending: std::sync::Mutex::new(Vec::new()),
             pack: self.pack.clone(),
             kernels: self.kernels,
             sm_count: self.sm_count,

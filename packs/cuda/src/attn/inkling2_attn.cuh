@@ -212,26 +212,200 @@ int pd_inkling2_kv_store(const void* src, uint32_t ss, const void* slots, const 
     return pd_launch_status();
 }
 
+// slot 1094: a decode pass's attention prep in one launch - per row, the
+// work of slot 980 on the query and relative heads, slot 981's K / V convs
+// (a run of one row), slot 980's key clip / value unit RMS and slot 989's
+// store. Warps [0, H) take the query heads, [H, 2H) the relative states,
+// then the KH key heads and the KH value heads; a K / V warp walks its
+// head's 128 channels as slot 980's lanes do (lane + 32 k), so the conv,
+// the head's reduction and the store run on values in registers - the same
+// operations in the same order as the eight launches it replaces (GB10, c1
+// decode: ~380 launches a token, each a few us of a serial chain),
+// bit-identical. Runs of one row only; DYN: the full layers' per-token taps
+// (the projection's columns from KV on, as slot 981 reads them).
+struct PdIk2PrepQ {
+    float* qrs;  // [rows][qs]: query heads at 0, relative states at heads * 128
+    uint32_t qs, heads, d_rel, log;
+    const __nv_bfloat16* q_scale;
+    const __nv_bfloat16* rel_scale;
+    float q_clip, rel_clip, alpha, floor_;
+};
+struct PdIk2PrepKv {
+    const float* src;  // the projections [rows][ss], the dyn taps from column KV
+    uint32_t ss;
+    const __nv_bfloat16* w;  // conv taps: [KV][4] static, [4][KV] dyn
+    float* state;            // [slot][3][KV], oldest first
+    void* store;
+};
+
+template <bool DYN>
+__global__ void __launch_bounds__(256) pd_inkling2_attn_prep_kernel(
+        PdIk2PrepQ q, PdIk2PrepKv kk, PdIk2PrepKv vv, const uint32_t* run_off,
+        const uint32_t* run_slot, const uint32_t* slots, const uint32_t* pos, const uint32_t* bt,
+        uint32_t bps, uint32_t ring, uint32_t dtype, uint32_t kv_heads, float k_clip, float eps) {
+    constexpr uint32_t HD = 128u;
+    PD_PDL_ARM();
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t w = blockIdx.x * 8u + (threadIdx.x >> 5);
+    const uint32_t run = blockIdx.y, H = q.heads;
+    if (w >= 2u * (H + kv_heads)) return;
+    const uint32_t r = pd_pdl_after(run_off)[run];
+    const uint32_t pr = pd_pdl_after(pos)[r];
+    if (w < 2u * H) {
+        const bool rel = w >= H;
+        const uint32_t h = rel ? w - H : w, d = rel ? q.d_rel : HD;
+        float* xr = q.qrs + (size_t)r * q.qs + (rel ? H * HD : 0u) + (size_t)h * d;
+        pd_ik2_head_prep_warp(xr, lane, h, d, rel ? q.rel_scale : q.q_scale,
+                              rel ? q.rel_clip : q.q_clip, 0u, eps, q.log != 0u, pr, q.alpha,
+                              q.floor_);
+        return;
+    }
+    const bool key = w < 2u * H + kv_heads;
+    const uint32_t h = w - 2u * H - (key ? 0u : kv_heads);
+    const PdIk2PrepKv& p = key ? kk : vv;
+    const uint32_t C = kv_heads * HD;
+    const float* x = pd_pdl_after(p.src) + (size_t)r * p.ss;
+    float* st = p.state + (size_t)pd_pdl_after(run_slot)[run] * 3u * C;
+    const float* dt = DYN ? x + C + h * 4u : nullptr;
+    float o[4];
+    float ss = 0.0f;
+    #pragma unroll
+    for (uint32_t k = 0; k < 4; ++k) {
+        const uint32_t c = h * HD + lane + k * 32u;
+        const float cur = x[c], p0 = st[c], p1 = st[C + c], p2 = st[2u * C + c];
+        float y, a;
+        if (DYN) {
+            float wt[4];
+            #pragma unroll
+            for (uint32_t j = 0; j < 4; ++j) wt[j] = __bfloat162float(p.w[(size_t)j * C + c]);
+            y = (wt[0] + dt[0]) * cur;
+            y = fmaf(wt[1] + dt[1], p2, y);
+            y = fmaf(wt[2] + dt[2], p1, y);
+            y = fmaf(wt[3] + dt[3], p0, y);
+            a = (y + cur) * (1.0f / 3.0f);
+        } else {
+            float wt[4];
+            #pragma unroll
+            for (uint32_t j = 0; j < 4; ++j) wt[j] = __bfloat162float(p.w[(size_t)c * 4u + j]);
+            y = wt[0] * p0;
+            y = fmaf(wt[1], p1, y);
+            y = fmaf(wt[2], p2, y);
+            y = fmaf(wt[3], cur, y);
+            a = (y + cur) * 0.44721359549995793f;  // 1 / sqrt(5)
+        }
+        st[c] = p1;
+        st[C + c] = p2;
+        st[2u * C + c] = cur;
+        o[k] = a;
+        ss = fmaf(a, a, ss);
+    }
+    for (uint32_t sh = 16; sh > 0; sh >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, sh);
+    // keys: slot 980's clip; values: its unit RMS
+    float f;
+    if (!key) f = rsqrtf(ss / (float)HD + eps);
+    else if (k_clip > 0.0f) f = fminf(k_clip / (sqrtf(ss) + 1e-6f), 1.0f);
+    else f = 1.0f;
+    const PdIk2Kv kv{p.store, bt, bps, ring, dtype};
+    const size_t row = pd_ik2_kv_row(kv, pd_pdl_after(slots)[r], pr);
+    #pragma unroll
+    for (uint32_t k = 0; k < 4; ++k) {
+        const float v = o[k] * f;
+        const size_t e = row * C + h * HD + lane + k * 32u;
+        if (dtype == 2u) ((float*)p.store)[e] = v;
+        else if (dtype == 0u) ((__half*)p.store)[e] = __float2half_rn(v);
+        else if (dtype == 3u) ((__nv_bfloat16*)p.store)[e] = __float2bfloat16_rn(v);
+        else ((uint8_t*)p.store)[e] = __nv_fp8_e4m3(v).__x;
+    }
+}
+
+PD_EXPORT
+int pd_inkling2_attn_prep(void* qrs, uint32_t qs, uint32_t heads, uint32_t d_rel,
+                          const void* q_scale, const void* rel_scale, float q_clip, float rel_clip,
+                          uint32_t log, float alpha, float floor_, const void* ksrc,
+                          const void* vsrc, uint32_t ss, const void* kw, const void* vw,
+                          void* kstate, void* vstate, void* kstore, void* vstore, uint32_t dyn,
+                          const void* run_off, const void* run_slot, const void* slots,
+                          const void* pos, const void* bt, uint32_t bps, uint32_t ring,
+                          uint32_t dtype, uint32_t kv_heads, float k_clip, float eps,
+                          uint32_t runs, void* stream) {
+    if (runs == 0) return 0;
+    if (d_rel > 128u || dtype > 3u || kv_heads == 0 || qs < heads * (128u + d_rel) ||
+        ss < kv_heads * 128u + (dyn ? kv_heads * 4u : 0u) ||
+        (bt == nullptr && (ring == 0 || (ring & (ring - 1u)))))
+        return cudaErrorInvalidValue;
+    const PdIk2PrepQ q{(float*)qrs, qs, heads, d_rel, log, (const __nv_bfloat16*)q_scale,
+                       (const __nv_bfloat16*)rel_scale, q_clip, rel_clip, alpha, floor_};
+    const PdIk2PrepKv kk{(const float*)ksrc, ss, (const __nv_bfloat16*)kw, (float*)kstate, kstore};
+    const PdIk2PrepKv vv{(const float*)vsrc, ss, (const __nv_bfloat16*)vw, (float*)vstate, vstore};
+    const dim3 grid((2u * (heads + kv_heads) + 7u) / 8u, runs);
+    #define PD_IK2_PREP(DD)                                                                       \
+        pd_pdl_go(pd_inkling2_attn_prep_kernel<DD>, grid, 256, 0u, (cudaStream_t)stream, q, kk, vv, \
+                  (const uint32_t*)run_off, (const uint32_t*)run_slot, (const uint32_t*)slots,     \
+                  (const uint32_t*)pos, (const uint32_t*)bt, bps, ring, dtype, kv_heads, k_clip, eps)
+    if (dyn) PD_IK2_PREP(true);
+    else PD_IK2_PREP(false);
+    #undef PD_IK2_PREP
+    return pd_launch_status();
+}
+
+// A staged K / V row's 4 consecutive elements from `p` (and one), the class
+// fixed at compile time.
+template <uint32_t DT>
+__device__ __forceinline__ float4 pd_ik2_ld4s(const uint8_t* p) {
+    if constexpr (DT == 2u) return *(const float4*)p;
+    if constexpr (DT == 0u) {
+        const uint2 h = *(const uint2*)p;
+        const float2 a = __half22float2(*(const __half2*)&h.x), b = __half22float2(*(const __half2*)&h.y);
+        return make_float4(a.x, a.y, b.x, b.y);
+    }
+    const uint32_t w = *(const uint32_t*)p;
+    return make_float4(pd_ik2_e4m3_val(w & 0xFFu), pd_ik2_e4m3_val((w >> 8) & 0xFFu),
+                       pd_ik2_e4m3_val((w >> 16) & 0xFFu), pd_ik2_e4m3_val(w >> 24));
+}
+
+template <uint32_t DT>
+__device__ __forceinline__ float pd_ik2_ld1s(const uint8_t* p) {
+    if constexpr (DT == 2u) return *(const float*)p;
+    if constexpr (DT == 0u) return __half2float(*(const __half*)p);
+    return pd_ik2_e4m3_val(*p);
+}
+
 // slot 990: the relative-bias attention of `rows` rows, each at its own
 // (slot, pos), over a visit's K / V stores - the serving lane's twin of slot
 // 986. The keys a row sees are split `splits` ways: split s of row r writes
 // its (acc, m, l) without the sink to part_o / part_ml, and the fold kernel
 // below adds the sink; with one split the CTA folds the sink itself and
 // writes `out`. q / rel / sink as slot 986's.
-template <uint32_t G>
+//
+// A split walks its keys T at a time through shared memory: tile j + 1's K
+// and V rows land by cp.async (and its bias bank columns by plain loads)
+// while tile j is scored, so a CTA's tiles overlap instead of each paying
+// a block-table load, then a K / V trip, then its math (GB10, c1 decode at
+// ~7.3K keys: 53 us a visit, a full layer's split walking 5 tiles in
+// series; the K / V held in registers had also capped the kernel at 3 CTAs
+// an SM). Each tile's arithmetic is the register kernel's, in the same
+// order: the scores' 4-term dots and shuffle trees, the bias chain, the
+// running max / sum by one thread a head, the value FMAs key by key. T = 32
+// keys (fp8 / f16 stores; the f32 reference class 16, to fit two buffers).
+template <uint32_t G, uint32_t DT, uint32_t T>
 __global__ void __launch_bounds__(128) pd_inkling2_attn_kv_kernel(
         const float* q, uint32_t qs, const float* rel, uint32_t rs, const float* sink, uint32_t ss,
         PdIk2Kv kk, PdIk2Kv vv, const uint32_t* slots, const uint32_t* pos,
         const __nv_bfloat16* __restrict__ proj, float* __restrict__ out, float* __restrict__ part_o,
         float* __restrict__ part_ml, uint32_t heads, uint32_t kv_heads, uint32_t window,
         uint32_t extent, float scale) {
-    constexpr uint32_t HD = 128u, DR = 16u, T = 32u;
+    constexpr uint32_t HD = 128u, DR = 16u, KW = T / 4u;
+    constexpr uint32_t EB = DT == 2u ? 4u : (DT == 0u ? 2u : 1u);
+    constexpr uint32_t RB = HD * EB, CPK = RB / 16u;  // a key's row bytes, 16-byte chunks
+    constexpr uint32_t PJ = (DR * T + 127u) / 128u;   // bias bank values a thread stages
     PD_PDL_ARM();
+    __shared__ __align__(16) uint8_t skv[2][2][T * RB];
     __shared__ float sq[G][HD];
     __shared__ float srel[G][DR];
     __shared__ float sp[G][T];
+    __shared__ float sb[G][T];
+    __shared__ __nv_bfloat16 spj[2][DR][T];
     __shared__ float sm[G], sl[G], sfix[G];
-    __shared__ uint32_t srow[T];
     const uint32_t r = blockIdx.x, kh = blockIdx.y, split = blockIdx.z, splits = gridDim.z;
     const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
     const uint32_t h0 = kh * G;
@@ -255,51 +429,107 @@ __global__ void __launch_bounds__(128) pd_inkling2_attn_kv_kernel(
             sl[tid] = 0.0f;
         }
     }
-    __syncthreads();
+    const uint32_t ntiles = (k1 - k0 + T - 1u) / T;
+    // tile j's K / V rows of this head into buffer b (rows past k1 zero)
+    auto stage = [&](uint32_t j, uint32_t b) {
+        const uint32_t t0 = k0 + j * T;
+        for (uint32_t u = tid; u < 2u * T * CPK; u += 128u) {
+            const uint32_t isv = u >= T * CPK ? 1u : 0u;
+            const uint32_t c = u - isv * T * CPK, key = c / CPK, part = c - key * CPK;
+            const bool ok = t0 + key < k1;
+            const size_t row = ok ? pd_ik2_kv_row(kk, slot, t0 + key) : 0u;
+            const uint8_t* src =
+                (const uint8_t*)(isv ? vv.base : kk.base) + (row * kv_dim + kh * HD) * EB + part * 16u;
+            pd_cp_async16(&skv[b][isv][key * RB + part * 16u], src, ok);
+        }
+        asm volatile("cp.async.commit_group;");
+    };
+    // tile j's bias bank columns (key kx at distance p - t0 - kx), raw
+    __nv_bfloat16 pj[PJ];
+    auto load_pj = [&](uint32_t j) {
+        const uint32_t t0 = k0 + j * T;
+        #pragma unroll
+        for (uint32_t u = 0; u < PJ; ++u) {
+            const uint32_t i = tid + u * 128u, jj = i / T, kx = i - jj * T, dist = p - (t0 + kx);
+            pj[u] = i < DR * T && t0 + kx < k1 && dist < extent ? proj[jj * extent + dist]
+                                                              : __float2bfloat16_rn(0.0f);
+        }
+    };
+    auto put_pj = [&](uint32_t b) {
+        #pragma unroll
+        for (uint32_t u = 0; u < PJ; ++u) {
+            const uint32_t i = tid + u * 128u;
+            if (i < DR * T) spj[b][i / T][i % T] = pj[u];
+        }
+    };
     float acc[G];
     #pragma unroll
     for (uint32_t g = 0; g < G; ++g) acc[g] = 0.0f;
-    for (uint32_t t0 = k0; t0 < k1; t0 += T) {
-        if (tid < T) srow[tid] = t0 + tid < k1 ? (uint32_t)pd_ik2_kv_row(kk, slot, t0 + tid) : 0u;
+    if (ntiles) {
+        stage(0u, 0u);
+        load_pj(0u);
+        put_pj(0u);
+    }
+    for (uint32_t j = 0; j < ntiles; ++j) {
+        const uint32_t b = j & 1u, t0 = k0 + j * T, cnt = min(T, k1 - t0);
+        const bool more = j + 1u < ntiles;
+        if (more) {
+            stage(j + 1u, b ^ 1u);
+            load_pj(j + 1u);
+            asm volatile("cp.async.wait_group 1;");
+        } else {
+            asm volatile("cp.async.wait_group 0;");
+        }
         __syncthreads();
-        for (uint32_t kx = warp; kx < T; kx += 4u) {
-            const uint32_t j = t0 + kx;
+        // the bias of this warp's keys: lane l the bank column of key warp + 4 l
+        if (lane < KW) {
+            const uint32_t kx = warp + 4u * lane, dist = p - (t0 + kx);
+            if (kx < cnt && dist < extent) {
+                #pragma unroll
+                for (uint32_t g = 0; g < G; ++g) {
+                    float bs = 0.0f;
+                    #pragma unroll
+                    for (uint32_t jj = 0; jj < DR; ++jj)
+                        bs = fmaf(srel[g][jj], __bfloat162float(spj[b][jj][kx]), bs);
+                    sb[g][kx] = bs;
+                }
+            }
+        }
+        __syncwarp();
+        #pragma unroll
+        for (uint32_t i = 0; i < KW; ++i) {
+            const uint32_t kx = warp + 4u * i;
             float d[G];
             #pragma unroll
             for (uint32_t g = 0; g < G; ++g) d[g] = 0.0f;
-            if (j < k1) {
-                const float4 k4 = pd_ik2_kv_ld4(kk, (size_t)srow[kx] * kv_dim + kh * HD + lane * 4u);
+            if (kx < cnt) {
+                const float4 k = pd_ik2_ld4s<DT>(&skv[b][0][kx * RB + lane * 4u * EB]);
                 #pragma unroll
                 for (uint32_t g = 0; g < G; ++g)
-                    d[g] = sq[g][lane * 4u] * k4.x + sq[g][lane * 4u + 1] * k4.y +
-                           sq[g][lane * 4u + 2] * k4.z + sq[g][lane * 4u + 3] * k4.w;
+                    d[g] = sq[g][lane * 4u] * k.x + sq[g][lane * 4u + 1] * k.y +
+                           sq[g][lane * 4u + 2] * k.z + sq[g][lane * 4u + 3] * k.w;
             }
             #pragma unroll
             for (uint32_t g = 0; g < G; ++g)
                 for (uint32_t sh = 16; sh > 0; sh >>= 1) d[g] += __shfl_xor_sync(0xffffffffu, d[g], sh);
             if (lane < G) {
-                float s = -INFINITY;
-                if (j < k1) {
-                    s = d[lane] * scale;
-                    const uint32_t dist = p - j;
-                    if (dist < extent) {
-                        float b = 0.0f;
-                        #pragma unroll
-                        for (uint32_t i = 0; i < DR; ++i)
-                            b = fmaf(srel[lane][i], __bfloat162float(proj[i * extent + dist]), b);
-                        s += b;
-                    }
+                float sc = -INFINITY;
+                if (kx < cnt) {
+                    sc = d[lane] * scale;
+                    if (p - (t0 + kx) < extent) sc += sb[lane][kx];
                 }
-                sp[lane][kx] = s;
+                sp[lane][kx] = sc;
             }
         }
         __syncthreads();
         if (tid < G) {
             float m = sm[tid];
+            #pragma unroll
             for (uint32_t kx = 0; kx < T; ++kx) m = fmaxf(m, sp[tid][kx]);
             // a split with no finite score yet keeps m at -inf: nothing to fix
             const float fix = m == -INFINITY ? 1.0f : expf(sm[tid] - m);
             float l = sl[tid] * fix;
+            #pragma unroll
             for (uint32_t kx = 0; kx < T; ++kx) {
                 const float e = m == -INFINITY ? 0.0f : expf(sp[tid][kx] - m);
                 sp[tid][kx] = e;
@@ -312,12 +542,14 @@ __global__ void __launch_bounds__(128) pd_inkling2_attn_kv_kernel(
         __syncthreads();
         #pragma unroll
         for (uint32_t g = 0; g < G; ++g) acc[g] *= sfix[g];
-        const uint32_t cnt = min(T, k1 - t0);
-        for (uint32_t kx = 0; kx < cnt; ++kx) {
-            const float vv4 = pd_ik2_kv_ld1(vv, (size_t)srow[kx] * kv_dim + kh * HD + tid);
+        #pragma unroll
+        for (uint32_t kx = 0; kx < T; ++kx) {
+            if (kx >= cnt) break;
+            const float v = pd_ik2_ld1s<DT>(&skv[b][1][kx * RB + tid * EB]);
             #pragma unroll
-            for (uint32_t g = 0; g < G; ++g) acc[g] = fmaf(sp[g][kx], vv4, acc[g]);
+            for (uint32_t g = 0; g < G; ++g) acc[g] = fmaf(sp[g][kx], v, acc[g]);
         }
+        if (more) put_pj(b ^ 1u);
         __syncthreads();
     }
     if (splits == 1u) {
@@ -377,12 +609,19 @@ int pd_inkling2_attn_kv(const void* q, uint32_t qs, const void* rel, uint32_t rs
     const PdIk2Kv kk{kbase, (const uint32_t*)bt, bps, ring, dtype};
     const PdIk2Kv vv{vbase, (const uint32_t*)bt, bps, ring, dtype};
     const dim3 grid(rows, kv_heads, splits);
-    #define PD_IK2_ATTN_KV(GG)                                                                    \
-        pd_pdl_go(pd_inkling2_attn_kv_kernel<GG>, grid, 128, 0u, (cudaStream_t)stream,            \
+    #define PD_IK2_ATTN_KV_T(GG, DD)                                                              \
+        pd_pdl_go(pd_inkling2_attn_kv_kernel<GG, DD, (DD == 2u ? 16u : 32u)>, grid, 128, 0u,      \
+                  (cudaStream_t)stream,                                                           \
                   (const float*)q, qs, (const float*)rel, rs, (const float*)sink, ss, kk, vv,     \
                   (const uint32_t*)slots, (const uint32_t*)pos, (const __nv_bfloat16*)proj,      \
                   (float*)out, (float*)part_o, (float*)part_ml, heads, kv_heads, window, extent,  \
                   scale)
+    #define PD_IK2_ATTN_KV(GG)                                     \
+        switch (dtype) {                                           \
+        case 0: PD_IK2_ATTN_KV_T(GG, 0u); break;                   \
+        case 1: PD_IK2_ATTN_KV_T(GG, 1u); break;                   \
+        default: PD_IK2_ATTN_KV_T(GG, 2u); break;                  \
+        }
     switch (G) {
     case 1: PD_IK2_ATTN_KV(1u); break;
     case 2: PD_IK2_ATTN_KV(2u); break;
@@ -391,6 +630,7 @@ int pd_inkling2_attn_kv(const void* q, uint32_t qs, const void* rel, uint32_t rs
     default: return cudaErrorInvalidValue;
     }
     #undef PD_IK2_ATTN_KV
+    #undef PD_IK2_ATTN_KV_T
     if (splits > 1u)
         pd_pdl_go(pd_inkling2_attn_combine_kernel, dim3(rows, heads), 128, 0u, (cudaStream_t)stream,
                   (const float*)part_o, (const float*)part_ml, (const float*)sink, ss, (float*)out,

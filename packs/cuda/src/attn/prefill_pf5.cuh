@@ -3595,6 +3595,59 @@ int pd_attn_prefill_f16_paged_o16(const void* q, const void* pool_k, const void*
     return cudaErrorNotSupported;
 }
 
+// slot 1118: muse-glimmer's attention output gate in the store - the wide
+// rung over fp8 or f16 pools (hd128, G 16) landing wo's bf16 input as
+// bf16(o * sigmoid(gate)), `gate` the gate projection's f32 rows in q's
+// layout: slot 1109's operations on the same f32 o, so its bits, without
+// the f32 output plane and the gate pass. -2 off that rung (the caller runs
+// the plain entry and slot 1109).
+PD_EXPORT
+int pd_attn_prefill_paged_gate16(const void* q, const void* pool_k, const void* pool_v,
+                                 const void* sinks, void* x16, const void* positions,
+                                 const void* win_pos, const void* slots,
+                                 const void* block_tables, uint32_t blocks_per_slot,
+                                 uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
+                                 uint32_t kv_dim, uint32_t swa_window, uint32_t batch,
+                                 float scale, uint32_t kv_dtype, const void* gate,
+                                 void* stream) {
+    if (n_heads == 0 || batch == 0) return 0;
+    if (head_dim != 128u || n_kv_heads == 0 || n_heads != 16u * n_kv_heads || !gate || !x16
+        || (kv_dtype != PD_KV_FP16 && kv_dtype != PD_KV_FP8_E4M3))
+        return -2;
+    int rc = 0;
+    if (pd_pf7rp128_go(&rc, kv_dtype == PD_KV_FP8_E4M3, 16u, q, pool_k, pool_v, sinks, x16,
+                       positions, block_tables, blocks_per_slot, slots, n_heads, n_kv_heads,
+                       kv_dim, swa_window, batch, scale, (const unsigned int*)win_pos, stream,
+                       true, false, (const float*)gate))
+        return rc;
+    return -2;
+}
+
+// slot 1121: slot 1118 with q as f16 already scaled (the rows slot 1122 or
+// 929 wrote, the halves the Q stage would form - so 1118's bits). -2 off the
+// rung: the caller has no f32 q to fall back on and must not have armed it.
+PD_EXPORT
+int pd_attn_prefill_paged_gate16q(const void* q16, const void* pool_k, const void* pool_v,
+                                  const void* sinks, void* x16, const void* positions,
+                                  const void* win_pos, const void* slots,
+                                  const void* block_tables, uint32_t blocks_per_slot,
+                                  uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
+                                  uint32_t kv_dim, uint32_t swa_window, uint32_t batch,
+                                  float scale, uint32_t kv_dtype, const void* gate,
+                                  void* stream) {
+    if (n_heads == 0 || batch == 0) return 0;
+    if (head_dim != 128u || n_kv_heads == 0 || n_heads != 16u * n_kv_heads || !gate || !x16
+        || (kv_dtype != PD_KV_FP16 && kv_dtype != PD_KV_FP8_E4M3))
+        return -2;
+    int rc = 0;
+    if (pd_pf7rp128_go(&rc, kv_dtype == PD_KV_FP8_E4M3, 16u, q16, pool_k, pool_v, sinks, x16,
+                       positions, block_tables, blocks_per_slot, slots, n_heads, n_kv_heads,
+                       kv_dim, swa_window, batch, scale, (const unsigned int*)win_pos, stream,
+                       true, true, (const float*)gate))
+        return rc;
+    return -2;
+}
+
 // slot 930: slot 925 with q as f16 already scaled - the rows slot 929 wrote
 // (f16(q * scale * log2 e), the halves the wide rung's Q stage would form
 // from the f32 plane), so the same bits as 925 on the same q. batch 0 is the

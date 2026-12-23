@@ -428,6 +428,25 @@ impl GpuExecutor {
         self.kernels.f8_gemv.is_some() && self.kernels.f8_gemv_batch.is_some()
     }
 
+    /// Slot 1110: `x = cap * tanh((x * s) / cap)` (cap 0: `x * s`) in one
+    /// pass - [`Self::scale`] then [`Self::softcap`]'s bits. `Ok(false)`
+    /// (nothing launched) without the slot.
+    pub fn scale_softcap(
+        &self,
+        x: &mut CudaSlice<f32>,
+        n: usize,
+        s: f32,
+        cap: f32,
+    ) -> Result<bool, GpuError> {
+        let Some(f) = self.kernels.scale_softcap else {
+            return Ok(false);
+        };
+        let (xp, _g) = x.device_ptr_mut(&self.stream);
+        // SAFETY: ABI contract (slot 1110); x holds n
+        check(unsafe { f(xp as *mut _, n as u32, s, cap, self.stream_ptr()) })?;
+        Ok(true)
+    }
+
     pub fn softcap(&self, x: &mut CudaSlice<f32>, n: usize, cap: f32) -> Result<(), GpuError> {
         let f = self.kernels.softcap.ok_or(GpuError::MissingOp("softcap"))?;
         let (xp, _g) = x.device_ptr_mut(&self.stream);

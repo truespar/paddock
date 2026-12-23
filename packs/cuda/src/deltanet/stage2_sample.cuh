@@ -1995,9 +1995,21 @@ static PdSrScr pd_sr_scr(cudaStream_t st) {
     return g;
 }
 
+// The logit epilogue (slot 1110's x = cap * tanh((x * s) / cap), cap 0: x * s)
+// applied to one value in registers - the same operations in the same order,
+// so the same bits as the pass that writes them back (slot 1117 reads raw
+// logits and applies this inline).
+__device__ __forceinline__ float pd_sr_ep(float x, float s, float cap) {
+    float v = __fmul_rn(x, s);
+    if (cap != 0.0f) v = __fmul_rn(cap, tanhf(v / cap));
+    return v;
+}
+
+// EP: the rows read raw logits and apply pd_sr_ep inline (slot 1117)
+template <bool EP>
 __global__ void pd_sample_rows_a_kernel(const float* __restrict__ logits,
                                         const PdSampleRow* __restrict__ ps, uint32_t n,
-                                        PdSrScr sc) {
+                                        PdSrScr sc, float es, float ecap) {
     const uint32_t row = blockIdx.x, c = blockIdx.y, tid = threadIdx.x;
     const uint32_t mode = ps[row].mode;
     if (mode != 1u && mode != 2u) return;
@@ -2007,7 +2019,7 @@ __global__ void pd_sample_rows_a_kernel(const float* __restrict__ logits,
     float bv = -3.402823466e+38f;
     uint32_t bi = lo;
     for (uint32_t i = lo + tid; i < hi; i += PD_SAMPLE_TPB) {
-        float v = x[i];
+        float v = EP ? pd_sr_ep(x[i], es, ecap) : x[i];
         if (v > bv) { bv = v; bi = i; }
     }
 #pragma unroll
@@ -2029,10 +2041,11 @@ __global__ void pd_sample_rows_a_kernel(const float* __restrict__ logits,
     }
 }
 
+template <bool EP>
 __global__ void pd_sample_rows_b_kernel(const float* __restrict__ logits,
                                         const PdSampleRow* __restrict__ ps,
                                         unsigned int* __restrict__ out, uint32_t n,
-                                        PdSrScr sc) {
+                                        PdSrScr sc, float es, float ecap) {
     const uint32_t row = blockIdx.x, c = blockIdx.y, tid = threadIdx.x;
     const uint32_t mode = ps[row].mode;
     if (mode != 1u && mode != 2u) return;
@@ -2062,7 +2075,7 @@ __global__ void pd_sample_rows_b_kernel(const float* __restrict__ logits,
     float acc = 0.0f;
     if (isfinite(m))
         for (uint32_t i = lo + tid; i < hi; i += PD_SAMPLE_TPB)
-            acc += expf(x[i] * inv_t - m);
+            acc += expf((EP ? pd_sr_ep(x[i], es, ecap) : x[i]) * inv_t - m);
 #pragma unroll
     for (uint32_t off = 16; off > 0; off >>= 1)
         acc += __shfl_down_sync(0xffffffffu, acc, off);
@@ -2077,10 +2090,11 @@ __global__ void pd_sample_rows_b_kernel(const float* __restrict__ logits,
     }
 }
 
+template <bool EP>
 __global__ void pd_sample_rows_c_kernel(const float* __restrict__ logits,
                                         const PdSampleRow* __restrict__ ps,
                                         unsigned int* __restrict__ out, uint32_t n,
-                                        PdSrScr sc) {
+                                        PdSrScr sc, float es, float ecap) {
     const uint32_t row = blockIdx.x, tid = threadIdx.x;
     if (ps[row].mode != 2u) return;
     const float inv_t = ps[row].inv_t;
@@ -2134,7 +2148,8 @@ __global__ void pd_sample_rows_c_kernel(const float* __restrict__ logits,
     __syncthreads();
     for (uint32_t base = lo; base < hi; base += PD_SAMPLE_TPB) {
         const uint32_t i = base + tid;
-        const float p = (i < hi) ? expf(x[i] * inv_t - m) : 0.0f;
+        const float p =
+            (i < hi) ? expf((EP ? pd_sr_ep(x[i], es, ecap) : x[i]) * inv_t - m) : 0.0f;
         float cum = p;
 #pragma unroll
         for (uint32_t off = 1; off < 32; off <<= 1) {
@@ -2193,12 +2208,14 @@ int pd_sample_rows(const void* logits, const void* params, void* out,
     if (rows <= PD_SR_MAXROWS && n >= 32768u) {
         const PdSrScr sc = pd_sr_scr(st);
         dim3 gab(rows, PD_SR_C);
-        pd_sample_rows_a_kernel<<<gab, PD_SAMPLE_TPB, 0, st>>>(
-            (const float*)logits, (const PdSampleRow*)params, n, sc);
-        pd_sample_rows_b_kernel<<<gab, PD_SAMPLE_TPB, 0, st>>>(
-            (const float*)logits, (const PdSampleRow*)params, (unsigned int*)out, n, sc);
-        pd_sample_rows_c_kernel<<<rows, PD_SAMPLE_TPB, 0, st>>>(
-            (const float*)logits, (const PdSampleRow*)params, (unsigned int*)out, n, sc);
+        pd_sample_rows_a_kernel<false><<<gab, PD_SAMPLE_TPB, 0, st>>>(
+            (const float*)logits, (const PdSampleRow*)params, n, sc, 1.0f, 0.0f);
+        pd_sample_rows_b_kernel<false><<<gab, PD_SAMPLE_TPB, 0, st>>>(
+            (const float*)logits, (const PdSampleRow*)params, (unsigned int*)out, n, sc, 1.0f,
+            0.0f);
+        pd_sample_rows_c_kernel<false><<<rows, PD_SAMPLE_TPB, 0, st>>>(
+            (const float*)logits, (const PdSampleRow*)params, (unsigned int*)out, n, sc, 1.0f,
+            0.0f);
         return pd_launch_status();
     }
     pd_sample_rows_kernel<<<rows, PD_SAMPLE_TPB, 0, st>>>(
@@ -2527,570 +2544,20 @@ pd_sample_rows_t_kernel(const float* __restrict__ logits,
     out[row] = pick;
 }
 
-// ── mode-5 chunked build (the c8 fix) ────────────────────────────────────
-// The one-block-per-row head build above is DRAM-latency-bound: at c8 it is
-// 8 blocks on a 188-SM die, each streaming its full 604 KB logits row at
-// single-block bandwidth - 226 us/launch in the c8 profile, 0.9% of the
-// step, and it dominated the qwen3.8-27b c8 cell. Same
-// disease the categorical chain already cured with its a/b/c split. Cure is
-// the same shape: fan the row scan out over PD_T2_C chunk blocks, each
-// finding its chunk-local top-64 exactly (the global top-K of K <= 64 is a
-// subset of the union of chunk-local top-64s), then one small finisher
-// block per row merges 2048 candidates and runs the verbatim trunc tail.
-// Static device scratch keeps the export ABI unchanged (single stream, no
-// cross-call races - the pd_sr_* precedent above). Candidates travel as
-// (okey << 32 | ~id) composites: u64 desc order == (value desc, index asc),
-// the host tie rule, so the merge needs no tie logic at all. Per-chunk
-// boundary buckets keep the ECAP ties-class of the one-block kernel
-// (degenerate distributions only, documented there).
-#define PD_T2_C 32u
-#define PD_T2_ECAP 256u
-__device__ unsigned long long pd_t2_cand[PD_SR_MAXROWS * PD_T2_C * PD_TOPK_HEAD];
-static_assert(PD_T2_C == 32u && PD_TOPK_HEAD == 64u, "pd_sr_scr sizes the per-stream t2 plane for 32 x 64");
-// the per-stream t2 plane, or the legacy global for a capturing stream
-static unsigned long long* pd_t2_plane(cudaStream_t st) {
-    unsigned long long* p = pd_sr_scr(st).t2;
-    if (p == nullptr) cudaGetSymbolAddress((void**)&p, pd_t2_cand);
-    return p;
-}
-
-__device__ __forceinline__ void pd_t2_bitonic(unsigned long long* v,
-                                              uint32_t len, uint32_t tid,
-                                              uint32_t nthreads) {
-    // descending bitonic sort, len a power of two, one CE per thread per step
-    for (uint32_t k = 2; k <= len; k <<= 1) {
-        for (uint32_t j = k >> 1; j > 0; j >>= 1) {
-            for (uint32_t i = tid; i < len; i += nthreads) {
-                const uint32_t p = i ^ j;
-                if (p > i) {
-                    const bool up = (i & k) == 0u; // descending region
-                    unsigned long long a = v[i], b = v[p];
-                    if ((a < b) == up) { v[i] = b; v[p] = a; }
-                }
-            }
-            __syncthreads();
-        }
-    }
-}
-
-__global__ void __launch_bounds__(256) pd_sample_rows_t2a_kernel(
-    const float* __restrict__ logits, const PdSampleRow* __restrict__ ps,
-    uint32_t n, unsigned long long* __restrict__ t2) {
-    const uint32_t row = blockIdx.x, c = blockIdx.y, tid = threadIdx.x;
-    if (ps[row].mode != 5u) return;
-    const float* x = logits + (size_t)row * n;
-    const uint32_t clen = (n + PD_T2_C - 1u) / PD_T2_C;
-    const uint32_t lo = c * clen, hi = min(lo + clen, n);
-    unsigned long long* cand = t2 + ((size_t)row * PD_T2_C + c) * PD_TOPK_HEAD;
-    if (lo >= hi) { // short-tail empty chunk: all-sentinel, whole block exits
-        for (uint32_t j = tid; j < PD_TOPK_HEAD; j += blockDim.x) cand[j] = 0ull;
-        return;
-    }
-    // chunk-local head, same two-level 11-bit histogram as the one-block
-    // kernel, K' = 64 regardless of the row's k (superset for any K <= 64)
-    __shared__ uint32_t s_hist[2048];
-    __shared__ uint32_t s_b1, s_b2, s_cg;
-    for (uint32_t i = tid; i < 2048u; i += blockDim.x) s_hist[i] = 0;
-    __syncthreads();
-    for (uint32_t i = lo + tid; i < hi; i += blockDim.x)
-        atomicAdd(&s_hist[pd_okey(x[i]) >> 21], 1u);
-    __syncthreads();
-    if (tid == 0) {
-        uint32_t above = 0, b = 2047;
-        for (;; --b) {
-            if (above + s_hist[b] >= PD_TOPK_HEAD || b == 0) break;
-            above += s_hist[b];
-        }
-        s_b1 = b;
-        s_cg = above;
-    }
-    __syncthreads();
-    const uint32_t b1 = s_b1;
-    const uint32_t cg1 = s_cg;
-    for (uint32_t i = tid; i < 2048u; i += blockDim.x) s_hist[i] = 0;
-    __syncthreads();
-    for (uint32_t i = lo + tid; i < hi; i += blockDim.x) {
-        const uint32_t key = pd_okey(x[i]);
-        if ((key >> 21) == b1) atomicAdd(&s_hist[(key >> 10) & 0x7FFu], 1u);
-    }
-    __syncthreads();
-    if (tid == 0) {
-        uint32_t above = cg1, b = 2047;
-        for (;; --b) {
-            if (above + s_hist[b] >= PD_TOPK_HEAD || b == 0) break;
-            above += s_hist[b];
-        }
-        s_b2 = b;
-    }
-    __syncthreads();
-    const uint32_t bfloor = (b1 << 11) | s_b2;
-    // gather strict G (< 64 by construction) + boundary bucket E (ECAP) as
-    // composites, zero-padded, sort desc, emit the chunk-local top-64
-    __shared__ unsigned long long s_comp[PD_TOPK_HEAD + PD_T2_ECAP + 192u]; // 512
-    __shared__ uint32_t s_gn, s_en;
-    for (uint32_t i = tid; i < 512u; i += blockDim.x) s_comp[i] = 0ull;
-    if (tid == 0) { s_gn = 0; s_en = 0; }
-    __syncthreads();
-    for (uint32_t i = lo + tid; i < hi; i += blockDim.x) {
-        const uint32_t key = pd_okey(x[i]);
-        const uint32_t top22 = key >> 10;
-        if (top22 > bfloor) {
-            const uint32_t p = atomicAdd(&s_gn, 1u);
-            if (p < PD_TOPK_HEAD)
-                s_comp[p] = ((unsigned long long)key << 32) | (uint32_t)~i;
-        } else if (top22 == bfloor) {
-            const uint32_t p = atomicAdd(&s_en, 1u);
-            if (p < PD_T2_ECAP)
-                s_comp[PD_TOPK_HEAD + p] =
-                    ((unsigned long long)key << 32) | (uint32_t)~i;
-        }
-    }
-    __syncthreads();
-    pd_t2_bitonic(s_comp, 512u, tid, blockDim.x);
-    for (uint32_t j = tid; j < PD_TOPK_HEAD; j += blockDim.x) cand[j] = s_comp[j];
-}
-
-__global__ void __launch_bounds__(1024) pd_sample_rows_t2f_kernel(
-    const float* __restrict__ logits, const PdSampleRow* __restrict__ ps,
-    const PdSampleTrunc* __restrict__ pt, unsigned int* __restrict__ out,
-    uint32_t n, const unsigned long long* __restrict__ t2) {
-    const uint32_t row = blockIdx.x, tid = threadIdx.x;
-    if (ps[row].mode != 5u) return;
-    const float* x = logits + (size_t)row * n;
-    const uint32_t k = min(max(pt[row].k, 1u), PD_TOPK_HEAD);
-    const uint32_t K = min(k, n);
-    __shared__ unsigned long long s_comp[PD_T2_C * PD_TOPK_HEAD]; // 2048
-    const unsigned long long* cand = t2 + (size_t)row * PD_T2_C * PD_TOPK_HEAD;
-    for (uint32_t i = tid; i < PD_T2_C * PD_TOPK_HEAD; i += blockDim.x)
-        s_comp[i] = cand[i];
-    __syncthreads();
-    pd_t2_bitonic(s_comp, PD_T2_C * PD_TOPK_HEAD, tid, blockDim.x);
-    if (tid != 0) return;
-    // top-K head is the first K non-sentinel composites; tail below is the
-    // one-block kernel's verbatim (host sample_trunc_head port)
-    uint32_t cid[PD_TOPK_HEAD];
-    float cval[PD_TOPK_HEAD];
-    uint32_t cn = 0;
-    for (; cn < K; ++cn) {
-        const unsigned long long comp = s_comp[cn];
-        if (comp == 0ull) break;
-        cid[cn] = (uint32_t)~(uint32_t)(comp & 0xFFFFFFFFull);
-        cval[cn] = x[cid[cn]];
-    }
-    if (cn == 0) { out[row] = 0; return; }
-    const float inv_t = ps[row].inv_t;
-    const float m = cval[0] * inv_t;
-    if (!isfinite(m)) { out[row] = cid[0]; return; }
-    float p[PD_TOPK_HEAD];
-    float head_sum = 0.0f;
-    for (uint32_t a = 0; a < cn; ++a) {
-        p[a] = expf(cval[a] * inv_t - m);
-        head_sum += p[a];
-    }
-    if (!(head_sum > 0.0f)) { out[row] = cid[0]; return; }
-    for (uint32_t a = 0; a < cn; ++a) p[a] /= head_sum;
-    uint32_t keep = cn;
-    const float min_p = pt[row].min_p;
-    if (min_p > 0.0f) {
-        const float thresh = min_p * p[0];
-        uint32_t s = 0;
-        while (s < cn && p[s] >= thresh) ++s;
-        keep = s;
-    }
-    const float top_p = pt[row].top_p;
-    if (top_p < 1.0f) {
-        float cum = 0.0f;
-        uint32_t kp = keep;
-        for (uint32_t a = 0; a < keep; ++a) {
-            cum += p[a];
-            if (cum >= top_p) { kp = a + 1u; break; }
-        }
-        keep = kp;
-    }
-    if (keep == 0u) keep = 1u;
-    float total = 0.0f;
-    for (uint32_t a = 0; a < keep; ++a) total += p[a];
-    float r = ps[row].u * total;
-    uint32_t pick = cid[keep - 1u];
-    for (uint32_t a = 0; a < keep; ++a) {
-        r -= p[a];
-        if (r <= 0.0f) { pick = cid[a]; break; }
-    }
-    out[row] = pick;
-}
+#include "sample_t2.cuh"  // the mode-5 chunked head build (t2a / t2f)
 
 
-// ── P71b: multi-block head build (modes 4/5), v2 two-level ───────────────
-// The one-block-per-row head build is a per-CTA DRAM-latency wall: 162 us
-// at rows=1 rising only to 219 at rows=32 (three full 993KB scans from
-// 8-32 CTAs on a 148-SM die). Split each row's scans across SEG blocks:
-// K1 merges per-segment level-1 (top-11-bit) histograms; K1b merges the
-// level-2 histogram within the boundary bin b1; K2 re-derives (b1, b2)
-// per block (parallel suffix scans, ~2us each) and gathers the strict-
-// above set G plus the 22-BIT boundary bucket E into global lists; K3
-// bitonic-sorts both into canonical (okey desc, id asc) order and emits
-// the head (mode 4) or runs the draw tail (mode 5, verbatim port of the
-// one-block tail). No G/E merge is needed: every G key's top-22 bits
-// exceed bfloor and every E key's equal it.
-//
-// v2 lesson (c32 regression): the v1 single-level gather
-// bounded E at 11-bit granularity - Real decode rows include flat
-// (high-entropy) distributions whose boundary bucket holds thousands, so
-// v1's in-block full-row fallback (~170us serial while 31 blocks idle)
-// fired per ROW and c32 paid ~2 rows/tick (+0.33 ms itl, +99 ms ttft
-// bisect). At 22-bit granularity a flat row's bucket is ~n/4M-dense
-// (~121 avg at the serve vocab) and E-overflow collapses to the legacy
-// ties class - handled by TRUNCATION exactly like the one-block kernel's
-// ECAP (ours 512 vs legacy 256, strictly roomier), so the fallback and
-// its cliff are DELETED, at every width.
-//
-// Head is top-K by VALUE exactly while |E22| <= 512. Scratch is
-// self-cleaning (K3 zeroes its row's histograms + counters), so graph
-// replays never need a memset; it is allocated at f8-plane repack (load
-// time) or lazily by the wrapper when the stream is not capturing
-// (cudaMalloc invalidates capture). Falls back to the one-block kernels
-// when scratch is unavailable. Kill: PADDOCK_NO_TOPK_MB.
-#define PD_TOPK_MB_SEG 32u
-#define PD_TOPK_MB_ECAP 512u
-#define PD_TOPK_MB_MAXR 64u
-// per-row u32 scratch layout:
-//   [0..2047] hist1 | [2048..4095] hist2 | [4096] gcnt | [4097] ecnt |
-//   [4098..4161] gids | [4162..4225] gkeys | [4226..4737] eids |
-//   [4738..5249] ekeys
-#define PD_TOPK_MB_H2 2048u
-#define PD_TOPK_MB_GC 4096u
-#define PD_TOPK_MB_EC 4097u
-#define PD_TOPK_MB_GI 4098u
-#define PD_TOPK_MB_GK 4162u
-#define PD_TOPK_MB_EI 4226u
-#define PD_TOPK_MB_EK 4738u
-#define PD_TOPK_MB_STRIDE 5312u
-
-// per stream (the rule is at pd_sr_scr): two lanes sampling at once must not
-// share one multi-block scratch
-static uint32_t* pd_smp_scr(cudaStream_t st, bool make = false) {
-    struct Ent { cudaStream_t st; uint32_t* p; };
-    static Ent live[8] = {};
-    static int used = 0;
-    for (int i = 0; i < used; ++i)
-        if (live[i].st == st) return live[i].p;
-    if (!make || used >= 8) return nullptr;
-    const size_t bytes = (size_t)PD_TOPK_MB_MAXR * PD_TOPK_MB_STRIDE * 4u;
-    uint32_t* scr = nullptr;
-    if (cudaMalloc(&scr, bytes) != cudaSuccess) { cudaGetLastError(); return nullptr; }
-    cudaMemset(scr, 0, bytes);
-    live[used++] = Ent{st, scr};
-    return scr;
-}
-
-template <int MODE>
-__global__ void __launch_bounds__(1024) pd_topk_mb_hist_kernel(
-    const float* __restrict__ logits, const PdSampleRow* __restrict__ ps,
-    uint32_t* __restrict__ scr, uint32_t n) {
-    const uint32_t row = blockIdx.x, seg = blockIdx.y, tid = threadIdx.x;
-    if (ps[row].mode != (uint32_t)MODE) return;
-    const float* x = logits + (size_t)row * n;
-    const uint32_t seglen = (n + gridDim.y - 1u) / gridDim.y;
-    const uint32_t i0 = seg * seglen, i1 = min(n, i0 + seglen);
-    __shared__ uint32_t s_hist[2048];
-    for (uint32_t i = tid; i < 2048u; i += blockDim.x) s_hist[i] = 0;
-    __syncthreads();
-    for (uint32_t i = i0 + tid; i < i1; i += blockDim.x)
-        atomicAdd(&s_hist[pd_okey(x[i]) >> 21], 1u);
-    __syncthreads();
-    uint32_t* h = scr + (size_t)row * PD_TOPK_MB_STRIDE;
-    for (uint32_t i = tid; i < 2048u; i += blockDim.x)
-        if (s_hist[i]) atomicAdd(&h[i], s_hist[i]);
-}
-
-// parallel boundary-bin from a merged 2048-bin histogram: T[b] = suffix-
-// inclusive counts (Hillis-Steele scan into s_t); returns max{b : T[b] >=
-// thresh} - exactly the serial top-down walk's stop (0 when never met,
-// the b==0 stop). s_t holds T[] on return (caller may read, then must
-// barrier before any reuse).
-__device__ __forceinline__ uint32_t pd_topk_mb_bsel(const uint32_t* h,
-                                                    uint32_t* s_t,
-                                                    uint32_t* s_b,
-                                                    uint32_t thresh,
-                                                    uint32_t tid) {
-    for (uint32_t i = tid; i < 2048u; i += 1024u) s_t[i] = h[i];
-    if (tid == 0) *s_b = 0u;
-    __syncthreads();
-    for (uint32_t off = 1u; off < 2048u; off <<= 1) {
-        const uint32_t a0 = tid, a1 = tid + 1024u;
-        uint32_t v0 = 0, v1 = 0;
-        if (a0 + off < 2048u) v0 = s_t[a0 + off];
-        if (a1 + off < 2048u) v1 = s_t[a1 + off];
-        __syncthreads();
-        s_t[a0] += v0;
-        s_t[a1] += v1;
-        __syncthreads();
-    }
-    for (uint32_t i = tid; i < 2048u; i += 1024u)
-        if (s_t[i] >= thresh) atomicMax(s_b, i);
-    __syncthreads();
-    return *s_b;
-}
-
-// K1b: level-2 histogram of the boundary bin b1 (next 11 okey bits).
-template <int MODE>
-__global__ void __launch_bounds__(1024) pd_topk_mb_hist2_kernel(
-    const float* __restrict__ logits, const PdSampleRow* __restrict__ ps,
-    const PdSampleTrunc* __restrict__ pt, uint32_t* __restrict__ scr,
-    uint32_t n, uint32_t k) {
-    const uint32_t row = blockIdx.x, seg = blockIdx.y, tid = threadIdx.x;
-    if (ps[row].mode != (uint32_t)MODE) return;
-    uint32_t kk = k;
-    if (MODE == 5) kk = min(max(pt[row].k, 1u), (uint32_t)PD_TOPK_HEAD);
-    const uint32_t K = min(kk, n);
-    uint32_t* h = scr + (size_t)row * PD_TOPK_MB_STRIDE;
-    __shared__ uint32_t s_t[2048];
-    __shared__ uint32_t s_b1;
-    const uint32_t b1 = pd_topk_mb_bsel(h, s_t, &s_b1, K, tid);
-    __syncthreads(); // T[] reads done; s_t reused as the local histogram
-    for (uint32_t i = tid; i < 2048u; i += blockDim.x) s_t[i] = 0;
-    __syncthreads();
-    const uint32_t seglen = (n + gridDim.y - 1u) / gridDim.y;
-    const uint32_t i0 = seg * seglen, i1 = min(n, i0 + seglen);
-    const float* x = logits + (size_t)row * n;
-    for (uint32_t i = i0 + tid; i < i1; i += blockDim.x) {
-        const uint32_t key = pd_okey(x[i]);
-        if ((key >> 21) == b1) atomicAdd(&s_t[(key >> 10) & 0x7FFu], 1u);
-    }
-    __syncthreads();
-    for (uint32_t i = tid; i < 2048u; i += blockDim.x)
-        if (s_t[i]) atomicAdd(&h[PD_TOPK_MB_H2 + i], s_t[i]);
-}
-
-template <int MODE>
-__global__ void __launch_bounds__(1024) pd_topk_mb_gather_kernel(
-    const float* __restrict__ logits, const PdSampleRow* __restrict__ ps,
-    const PdSampleTrunc* __restrict__ pt, uint32_t* __restrict__ scr,
-    uint32_t n, uint32_t k) {
-    const uint32_t row = blockIdx.x, seg = blockIdx.y, tid = threadIdx.x;
-    if (ps[row].mode != (uint32_t)MODE) return;
-    uint32_t kk = k;
-    if (MODE == 5) kk = min(max(pt[row].k, 1u), (uint32_t)PD_TOPK_HEAD);
-    const uint32_t K = min(kk, n);
-    uint32_t* h = scr + (size_t)row * PD_TOPK_MB_STRIDE;
-    __shared__ uint32_t s_t[2048];
-    __shared__ uint32_t s_b;
-    const uint32_t b1 = pd_topk_mb_bsel(h, s_t, &s_b, K, tid);
-    // cg1 = strict-above count at 11 bits (T[b1+1]); every thread reads
-    // the same value, then the helper's next scan may reuse s_t
-    const uint32_t cg1 = b1 < 2047u ? s_t[b1 + 1u] : 0u;
-    __syncthreads();
-    // b2: the serial walk continues with above = cg1, so the threshold on
-    // hist2's suffix counts is K - cg1 (cg1 < K by b1's maximality)
-    const uint32_t b2 =
-        pd_topk_mb_bsel(h + PD_TOPK_MB_H2, s_t, &s_b, K - cg1, tid);
-    const uint32_t bfloor = (b1 << 11) | b2;
-    // gather this segment at 22-bit granularity: G is bounded by
-    // construction (strict-above count < K <= 64); E counts past its cap
-    // so K3 can apply the ties-class truncation knowingly
-    const uint32_t seglen = (n + gridDim.y - 1u) / gridDim.y;
-    const uint32_t i0 = seg * seglen, i1 = min(n, i0 + seglen);
-    const float* x = logits + (size_t)row * n;
-    for (uint32_t i = i0 + tid; i < i1; i += blockDim.x) {
-        const uint32_t key = pd_okey(x[i]);
-        const uint32_t top22 = key >> 10;
-        if (top22 > bfloor) {
-            const uint32_t p = atomicAdd(&h[PD_TOPK_MB_GC], 1u);
-            if (p < PD_TOPK_HEAD) {
-                h[PD_TOPK_MB_GI + p] = i;
-                h[PD_TOPK_MB_GK + p] = key;
-            }
-        } else if (top22 == bfloor) {
-            const uint32_t p = atomicAdd(&h[PD_TOPK_MB_EC], 1u);
-            if (p < PD_TOPK_MB_ECAP) {
-                h[PD_TOPK_MB_EI + p] = i;
-                h[PD_TOPK_MB_EK + p] = key;
-            }
-        }
-    }
-}
-
-// canonical (okey desc, id asc) bitonic over u64 composites (key<<32 | ~id);
-// pad 0ull sorts last (a real entry's low word is ~id with id < n). len must
-// be a power of two.
-__device__ __forceinline__ void pd_topk_mb_sortd(unsigned long long* a,
-                                                 uint32_t len, uint32_t tid) {
-    for (uint32_t ksz = 2; ksz <= len; ksz <<= 1)
-        for (uint32_t j = ksz >> 1; j > 0; j >>= 1) {
-            for (uint32_t i = tid; i < len; i += 1024u) {
-                const uint32_t ixj = i ^ j;
-                if (ixj > i) {
-                    const bool up = (i & ksz) == 0u; // DESC overall
-                    const unsigned long long x0 = a[i], x1 = a[ixj];
-                    if (up ? (x0 < x1) : (x0 > x1)) { a[i] = x1; a[ixj] = x0; }
-                }
-            }
-            __syncthreads();
-        }
-}
-
-template <int MODE>
-__global__ void __launch_bounds__(1024) pd_topk_mb_fin_kernel(
-    const float* __restrict__ logits, const PdSampleRow* __restrict__ ps,
-    const PdSampleTrunc* __restrict__ pt, unsigned int* __restrict__ out,
-    uint32_t* __restrict__ scr, uint32_t n, uint32_t k) {
-    const uint32_t row = blockIdx.x, tid = threadIdx.x;
-    if (ps[row].mode != (uint32_t)MODE) return;
-    uint32_t kk = k;
-    if (MODE == 5) kk = min(max(pt[row].k, 1u), (uint32_t)PD_TOPK_HEAD);
-    const uint32_t K = min(kk, n);
-    uint32_t* h = scr + (size_t)row * PD_TOPK_MB_STRIDE;
-    const float* x = logits + (size_t)row * n;
-    const uint32_t gn = min(h[PD_TOPK_MB_GC], (uint32_t)PD_TOPK_HEAD);
-    // >ECAP members sharing 22 top bits is the legacy ties class: the
-    // gathered 512 are an arbitrary subset exactly like the one-block
-    // kernel's first-256 (ours roomier) - truncate and proceed
-    const uint32_t en = min(h[PD_TOPK_MB_EC], (uint32_t)PD_TOPK_MB_ECAP);
-    __shared__ unsigned long long s_g[PD_TOPK_HEAD];
-    __shared__ unsigned long long s_e[PD_TOPK_MB_ECAP];
-    __shared__ uint32_t s_hid[PD_TOPK_HEAD];
-    __shared__ float s_hval[PD_TOPK_HEAD];
-    __shared__ uint32_t s_hn;
-    for (uint32_t i = tid; i < PD_TOPK_HEAD; i += blockDim.x)
-        s_g[i] = i < gn
-            ? (((unsigned long long)h[PD_TOPK_MB_GK + i] << 32)
-               | (uint32_t)(h[PD_TOPK_MB_GI + i] ^ 0xFFFFFFFFu))
-            : 0ull;
-    for (uint32_t i = tid; i < PD_TOPK_MB_ECAP; i += blockDim.x)
-        s_e[i] = i < en
-            ? (((unsigned long long)h[PD_TOPK_MB_EK + i] << 32)
-               | (uint32_t)(h[PD_TOPK_MB_EI + i] ^ 0xFFFFFFFFu))
-            : 0ull;
-    __syncthreads();
-    // every G key exceeds every E key (strictly-above vs boundary bucket),
-    // so the head is sorted-G ++ sorted-E - no merge
-    pd_topk_mb_sortd(s_g, PD_TOPK_HEAD, tid);
-    pd_topk_mb_sortd(s_e, PD_TOPK_MB_ECAP, tid);
-    if (tid == 0) s_hn = min(K, gn + en);
-    __syncthreads();
-    const uint32_t hn = s_hn;
-    for (uint32_t i = tid; i < hn; i += blockDim.x) {
-        const unsigned long long c = i < gn ? s_g[i] : s_e[i - gn];
-        const uint32_t id = (uint32_t)(c & 0xFFFFFFFFull) ^ 0xFFFFFFFFu;
-        s_hid[i] = id;
-        s_hval[i] = x[id]; // parallel value fetch (the tails are serial)
-    }
-    __syncthreads();
-    if (MODE == 4) {
-        for (uint32_t i = tid; i < k; i += blockDim.x) {
-            if (i < hn && i < K) {
-                out[((size_t)row * k + i) * 2u] = s_hid[i];
-                out[((size_t)row * k + i) * 2u + 1u] =
-                    __float_as_uint(s_hval[i]);
-            } else {
-                out[((size_t)row * k + i) * 2u] = 0xFFFFFFFFu;
-                out[((size_t)row * k + i) * 2u + 1u] =
-                    __float_as_uint(-INFINITY);
-            }
-        }
-    } else if (tid == 0) {
-        // mode 5 draw tail - verbatim pd_sample_rows_t_kernel semantics
-        const uint32_t cn = min(hn, K);
-        if (cn == 0) {
-            out[row] = 0;
-        } else {
-            const float inv_t = ps[row].inv_t;
-            const float m = s_hval[0] * inv_t;
-            if (!isfinite(m)) {
-                out[row] = s_hid[0];
-            } else {
-                float p[PD_TOPK_HEAD];
-                float head_sum = 0.0f;
-                for (uint32_t a = 0; a < cn; ++a) {
-                    p[a] = expf(s_hval[a] * inv_t - m);
-                    head_sum += p[a];
-                }
-                if (!(head_sum > 0.0f)) {
-                    out[row] = s_hid[0];
-                } else {
-                    for (uint32_t a = 0; a < cn; ++a) p[a] /= head_sum;
-                    uint32_t keep = cn;
-                    const float min_p = pt[row].min_p;
-                    if (min_p > 0.0f) {
-                        const float thresh = min_p * p[0];
-                        uint32_t s = 0;
-                        while (s < cn && p[s] >= thresh) ++s;
-                        keep = s;
-                    }
-                    const float top_p = pt[row].top_p;
-                    if (top_p < 1.0f) {
-                        float cum = 0.0f;
-                        uint32_t kp = keep;
-                        for (uint32_t a = 0; a < keep; ++a) {
-                            cum += p[a];
-                            if (cum >= top_p) { kp = a + 1u; break; }
-                        }
-                        keep = kp;
-                    }
-                    if (keep == 0u) keep = 1u;
-                    float total = 0.0f;
-                    for (uint32_t a = 0; a < keep; ++a) total += p[a];
-                    float r = ps[row].u * total;
-                    uint32_t pick = s_hid[keep - 1u];
-                    for (uint32_t a = 0; a < keep; ++a) {
-                        r -= p[a];
-                        if (r <= 0.0f) { pick = s_hid[a]; break; }
-                    }
-                    out[row] = pick;
-                }
-            }
-        }
-    }
-    __syncthreads();
-    // self-clean: next launch's K1/K1b atomics need zero histograms
-    for (uint32_t i = tid; i < 4096u; i += blockDim.x) h[i] = 0;
-    if (tid == 0) { h[PD_TOPK_MB_GC] = 0; h[PD_TOPK_MB_EC] = 0; }
-}
-
-// mb dispatch: rows 1..MAXR with real vocab widths; scratch comes from the
-// load-time repack hook or a lazy alloc when the stream is not capturing
-// (cudaMalloc invalidates capture). Falls back to the one-block kernels.
-// FLOOR HISTORY: the floor was rows < 3 - an
-// UNMEASURED boundary, not a verdict (the sm_100 reconciliation note below
-// says mb "never dispatched" at rows 1-2). A rows-small one-CTA fused arm
-// (t2s: global two-level hist + inline tail, one launch) was built first
-// and FALSIFIED by a serve capture at rows=1: 232us/launch vs the t2
-// pair's 122 - the one-CTA full-row scan is the same per-CTA DRAM-latency
-// wall the mb comment already records at 162us; consolidation cannot beat
-// fan-out here. Dead: rows-small single-launch head build (any shape whose
-// row scan is one CTA). The floor drop below is the surviving experiment
-// and it PAYS, measured on the same serve protocol (A3B fp8 c1, sm_120a):
-// mb at rows=1 is 31.7us of kernel time (hist 5.3 + hist2 6.9 + gather 9.0
-// + fin 10.5) vs the t2 pair's 122.5 (98.9 + 23.6), and e2e the elected-
-// sampling gap vs the top_k=0/top_p=1 control halves, +3.05% -> +1.54%
-// (ctl invariant at 179.1-179.3 across all three serves = clean control).
-// The residual ~1.5% is four launch slots + PDL waits on the serial pipe's
-// critical path - recorded, not chased.
-static uint32_t* pd_topk_mb_scr(uint32_t rows, uint32_t n, void* stream) {
-    static int no_mb = -1;
-    if (no_mb < 0) no_mb = pd_env("PADDOCK_NO_TOPK_MB") ? 1 : 0;
-    if (no_mb || rows == 0u || rows > PD_TOPK_MB_MAXR || n < 4096u)
-        return nullptr;
-    uint32_t* scr = pd_smp_scr((cudaStream_t)stream);
-    if (!scr) {
-        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
-        cudaStreamIsCapturing((cudaStream_t)stream, &cs);
-        if (cs == cudaStreamCaptureStatusNone) scr = pd_smp_scr((cudaStream_t)stream, true);
-    }
-    static bool said = false;
-    if (scr && !said) {
-        said = true;
-        puts("[topk-mb] engaged (multi-block head build, two-level)");
-        fflush(stdout); // serve logs are block-buffered; don't lose the witness
-    }
-    return scr;
-}
+#include "topk_heads.cuh"  // the multi-block and segmented head builds (pd_topk_rows dispatches)
 
 PD_EXPORT
 int pd_topk_rows(const void* logits, const void* params, void* out,
                  uint32_t rows, uint32_t n, uint32_t k, void* stream) {
     if (rows == 0 || n == 0) return 0;
     if (k == 0 || k > PD_TOPK_HEAD) return -2;
+    // past the multi-block build's rows: the segmented build (one read of
+    // each row, topk_heads.cuh)
+    if (pd_topk_sg_go(logits, params, out, rows, n, k, (cudaStream_t)stream))
+        return pd_launch_status();
     uint32_t* scr = pd_topk_mb_scr(rows, n, stream);
     if (scr) {
         const dim3 g(rows, PD_TOPK_MB_SEG);
@@ -3147,9 +2614,8 @@ int pd_sample_rows_t(const void* logits, const void* params,
         cudaStream_t st = (cudaStream_t)stream;
         dim3 grid(rows, PD_T2_C);
         unsigned long long* t2 = pd_t2_plane(st);
-        pd_sample_rows_t2a_kernel<<<grid, 256u, 0, st>>>(
-            (const float*)logits, (const PdSampleRow*)params, n, t2);
-        pd_sample_rows_t2f_kernel<<<rows, 1024u, 0, st>>>(
+        pd_t2_heads_go(grid, st, (const float*)logits, (const PdSampleRow*)params, n, t2);
+        pd_sample_rows_t2f_kernel<false><<<rows, 1024u, 0, st>>>(
             (const float*)logits, (const PdSampleRow*)params,
             (const PdSampleTrunc*)trunc_params, (unsigned int*)out, n, t2);
         return pd_launch_status();

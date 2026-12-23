@@ -186,7 +186,7 @@ impl Draft {
     pub fn load(
         exec: &GpuExecutor,
         dir: &Path,
-        unembed: &QuantTensor,
+        unembed: &super::Proj,
     ) -> Result<Option<Self>, GpuModelError> {
         let path = dir.join("mtp.safetensors");
         if !path.exists() || !exec.has_inkling2_draft() {
@@ -375,7 +375,7 @@ impl Draft {
 fn fold(
     exec: &GpuExecutor,
     st: &SafetensorsFile,
-    unembed: &QuantTensor,
+    unembed: &super::Proj,
 ) -> Result<(QuantTensor, CudaSlice<u8>), GpuModelError> {
     let (w, v) = (ik::WIDTH, ik::VOCAB_REAL);
     let proj = bf16_raw(st, "markov_head.hidden_out.weight", &[w, RANK])?;
@@ -405,7 +405,23 @@ fn fold(
         let k = CHUNK.min(v - v0);
         let rows: Vec<u32> = (v0..v0 + k).map(|r| r as u32).collect();
         exec.upload_u32(&rows, &mut ids)?;
-        exec.embed_gather_bf16(unembed, &ids, &mut x, w, k, 1.0)?;
+        // the head's rows: the release's bf16, or a GGUF export's Q8_0 values
+        match unembed {
+            super::Proj::Bf16(t) => exec.embed_gather_bf16(t, &ids, &mut x, w, k, 1.0)?,
+            super::Proj::Q8 {
+                main:
+                    crate::gpu_model::qwen4exp::DensePlane::Kq {
+                        w: crate::gpu::QuantW::Q8(q),
+                        ..
+                    },
+                ..
+            } => exec.embed_gather_q8r(q, &ids, &mut x, w, k, 1.0)?,
+            super::Proj::Q8 { .. } => {
+                return Err(err(
+                    "inkling2 draft: the head is neither bf16 nor Q8_0".into()
+                ));
+            }
+        }
         exec.bf16_gemm_rows(&pt, 0, RANK, &x, &mut yw, k)?;
         exec.bf16_gemm_rows(&pb, 0, 1, &x, &mut yb, k)?;
         exec.inkling2_copy2d_bf16((&yw, 0, RANK), (&mut fold_w, v0 * RANK, RANK), RANK, k)?;
@@ -620,7 +636,8 @@ impl GpuInkling2 {
         e.upload_u32(&dslot, &mut dsc.dslot)?;
         e.upload_u32(&anchors, &mut dsc.anchors)?;
         // the block: masks, then each anchor's normed embedding
-        e.embed_gather_bf16(&self.embed, &dsc.anchors, &mut dsc.emb, w, n, 1.0)?;
+        // the release's bf16 table, or a GGUF export's Q8_0 one
+        e.embed_gather_plane(&self.embed, &dsc.anchors, &mut dsc.emb, w, n, 1.0)?;
         e.rmsnorm_batch(&dsc.emb, &self.embed_norm, &mut dsc.h, w, ik::EPS, n)?;
         e.inkling2_copy2d((&d.mask, 0, 0), (&mut dsc.x, 0, w), w, r8)?;
         e.inkling2_copy2d((&dsc.h, 0, w), (&mut dsc.x, 0, BLOCK * w), w, n)?;
@@ -711,7 +728,13 @@ impl GpuInkling2 {
                 depth,
             )?;
         }
-        e.bf16_gemm_rows(&self.unembed, 0, v, &dsc.hid, &mut dsc.base, r7)?;
+        match (&self.unembed, self.stage.as_mut()) {
+            // the GGUF lane's head holds the real rows only (`load_gguf`)
+            (super::Proj::Q8 { main, .. }, Some(st)) => {
+                main.matmul(e, &dsc.hid, &mut dsc.base, r7, st)?
+            }
+            (p, _) => e.bf16_gemm_rows(p.bf16()?, 0, v, &dsc.hid, &mut dsc.base, r7)?,
+        }
         // the head's context: each block's last committed row's features
         let ring = kv.feat_ring.as_ref().expect("feature ring with the draft");
         let fs = NFEAT * w;

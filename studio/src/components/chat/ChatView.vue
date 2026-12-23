@@ -10,7 +10,7 @@ import { takesTurns, useModelsStore } from '@/stores/models'
 import { useChatStream } from '@/composables/useChatStream'
 import type { ContentPart } from '@/types/chat'
 import { initMarkstream } from '@/lib/markstream'
-import { isGraphFile, isImageFile, pagesParam, readAudioPart, readFilePart, readGraphPart, readImagePart } from '@/lib/attachments'
+import { isGraphFile, isImageFile, pagesParam, readAudioPart, readFilePart, readGraphPart, readImagePart, readVideoPart } from '@/lib/attachments'
 import { isAudioFile } from '@/lib/transcribe'
 import { askedLanguage } from '@/lib/languages'
 import ConversationSidebar from './ConversationSidebar.vue'
@@ -608,6 +608,7 @@ async function onSubmit(text: string): Promise<void> {
   // so by the first await the watcher has already run.
   const chosen = new Map(staged.map((f) => [f, composerRef.value?.detailFor(f) ?? 'auto']))
   const docOpts = new Map(staged.map((f) => [f, composerRef.value?.docOptsFor(f) ?? {}]))
+  const asVideo = new Set(staged.filter((f) => composerRef.value?.stagedAsVideo(f)))
   files.value = []
   const parts: ContentPart[] = []
   if (text) parts.push({ type: 'text', text })
@@ -615,7 +616,11 @@ async function onSubmit(text: string): Promise<void> {
     const o = docOpts.get(f) ?? {}
     const range = pagesParam(o)
     try {
-      if (isAudioFile(f)) {
+      if (asVideo.has(f)) {
+        // a movie for a model that watches video: stored, fetched at send,
+        // sampled by the server
+        parts.push(await readVideoPart(f, chat.active?.id))
+      } else if (isAudioFile(f)) {
         // A clip makes this turn a TRANSCRIPTION: the send path
         // routes it to /v1/audio/transcriptions, one lane per armed model.
         // The chat's language choice is stamped onto the part, so the turn

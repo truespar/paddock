@@ -35,7 +35,9 @@ use std::sync::Arc;
 
 use cudarc::driver::CudaSlice;
 use half::f16;
+use paddock_models::ggml_type::GgmlType;
 use paddock_models::inkling2::vision as iv;
+use paddock_models::mapped::MappedGguf;
 use paddock_models::safetensors::{ShardedSafetensors, StDtype};
 
 use crate::gpu::{GpuExecutor, HalfTensor};
@@ -43,6 +45,51 @@ use crate::gpu_model::gpt_oss::GpuModelError;
 use crate::gpu_model::st_load::f32_tensor;
 
 const PRE: &str = "model.visual";
+
+/// A release tower name (`model.visual.` + this) -> its `inkling2v` mmproj
+/// name.
+fn mmproj_name(name: &str) -> Result<String, GpuModelError> {
+    let r = name.strip_prefix("model.visual.").unwrap_or(name);
+    let fixed = match r {
+        "backbone.embeddings.patch_embedding.weight" => Some("v.patch_embd.weight"),
+        "backbone.embeddings.position_embedding" => Some("v.position_embd.weight"),
+        "backbone.embeddings.class_embedding" => Some("v.class_embd"),
+        "backbone.embeddings.cls_position_embedding" => Some("v.class_position_embd.weight"),
+        "backbone.ln_pre.weight" => Some("v.pre_ln.weight"),
+        "backbone.ln_pre.bias" => Some("v.pre_ln.bias"),
+        "proj_in.weight" => Some("mm.1.weight"),
+        "proj_out.weight" => Some("mm.2.weight"),
+        _ => None,
+    };
+    if let Some(f) = fixed {
+        return Ok(f.to_owned());
+    }
+    let unknown = || GpuModelError::Unsupported(format!("inkling2 mmproj: no name for {name}"));
+    let rest = r.strip_prefix("backbone.layers.").ok_or_else(unknown)?;
+    let (i, part) = rest.split_once('.').ok_or_else(unknown)?;
+    let p = match part {
+        "ln_1.weight" => "ln1.weight",
+        "ln_1.bias" => "ln1.bias",
+        "ln_2.weight" => "ln2.weight",
+        "ln_2.bias" => "ln2.bias",
+        "self_attn.q_proj.weight" => "attn_q.weight",
+        "self_attn.q_proj.bias" => "attn_q.bias",
+        "self_attn.k_proj.weight" => "attn_k.weight",
+        "self_attn.k_proj.bias" => "attn_k.bias",
+        "self_attn.v_proj.weight" => "attn_v.weight",
+        "self_attn.v_proj.bias" => "attn_v.bias",
+        "self_attn.out_proj.weight" => "attn_out.weight",
+        "self_attn.out_proj.bias" => "attn_out.bias",
+        "ls_1.gamma" => "ls1.weight",
+        "ls_2.gamma" => "ls2.weight",
+        "mlp.c_fc.weight" => "ffn_up.weight",
+        "mlp.c_fc.bias" => "ffn_up.bias",
+        "mlp.c_proj.weight" => "ffn_down.weight",
+        "mlp.c_proj.bias" => "ffn_down.bias",
+        _ => return Err(unknown()),
+    };
+    Ok(format!("v.blk.{i}.{p}"))
+}
 
 /// The rows one tower pass holds: the largest picture this lane takes (its
 /// patches + class row). Smaller pictures share a pass up to this.
@@ -163,11 +210,125 @@ impl Tower {
                     .into(),
             ));
         }
+        // the planes the tower holds at f16 must be the release's bf16 (the
+        // small f32 vectors ride free)
+        for name in [
+            m("backbone.embeddings.patch_embedding.weight"),
+            m("proj_in.weight"),
+        ] {
+            if st
+                .bytes(&name)
+                .is_some_and(|(t, _)| t.dtype != StDtype::Bf16)
+            {
+                return Err(GpuModelError::Unsupported(format!(
+                    "Inkling 2 tower: {name} is not bf16"
+                )));
+            }
+        }
+        let get = |name: &str, n: usize| f32_tensor(st, name, n);
+        Self::build(exec, &get, &m).map(Some)
+    }
+
+    /// A GGUF export's tower (an `inkling2v` mmproj): the same planes under
+    /// llama.cpp's names, F32 / BF16 read as the values they hold, so the
+    /// tower is the release's to the bit when the export kept them (gate:
+    /// `plane_digests`). The header's geometry must be the tower's.
+    pub fn load_mmproj(exec: Arc<GpuExecutor>, map: &MappedGguf) -> Result<Self, GpuModelError> {
+        let g = map.gguf();
+        let num = |k: &str| {
+            g.metadata
+                .get(&format!("clip.vision.{k}"))
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+        };
+        let ty = g
+            .metadata
+            .get("clip.vision.projector_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let want = [
+            ("patch_size", iv::PATCH),
+            ("embedding_length", iv::WIDTH),
+            ("feed_forward_length", iv::FF),
+            ("block_count", iv::LAYERS),
+            ("projection_dim", paddock_models::inkling2::WIDTH),
+            ("spatial_merge_size", 2),
+        ];
+        if ty != "inkling2v" || want.iter().any(|(k, v)| num(k) != Some(*v)) {
+            return Err(GpuModelError::Unsupported(format!(
+                "inkling2 mmproj: projector {ty:?} with {:?} - not Inkling 2's tower",
+                want.iter().map(|(k, _)| (*k, num(k))).collect::<Vec<_>>()
+            )));
+        }
+        if !exec.has_inkling2_vision() || !exec.has_dense_pred_h() || !exec.has_f16_gemm_h_gelu() {
+            return Err(GpuModelError::Unsupported(
+                "Inkling 2's tower needs pack slots 618-624 and 1011-1013".into(),
+            ));
+        }
+        let get = |name: &str, n: usize| -> Result<Vec<f32>, GpuModelError> {
+            let gname = mmproj_name(name)?;
+            let (info, bytes) = map
+                .tensor_bytes(&gname)
+                .map_err(|e| GpuModelError::Unsupported(format!("{gname}: {e}")))?;
+            let v: Vec<f32> = match info.ggml_type {
+                GgmlType::F32 => bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c))
+                    .collect(),
+                GgmlType::Bf16 => bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|c| half::bf16::from_le_bytes(*c).to_f32())
+                    .collect(),
+                t => {
+                    return Err(GpuModelError::Unsupported(format!(
+                        "{gname}: {t:?} - the tower reads F32 / BF16"
+                    )));
+                }
+            };
+            if v.len() != n {
+                return Err(GpuModelError::Unsupported(format!(
+                    "{gname}: {} values, want {n}",
+                    v.len()
+                )));
+            }
+            // the release's patch embedding is a linear over a patch's
+            // pixels (y, x, channel); the export wrote it as a conv kernel
+            // (channel, y, x)
+            if gname == "v.patch_embd.weight" {
+                let p = iv::PATCH;
+                let mut out = vec![0f32; v.len()];
+                for (dst, src) in out.chunks_mut(3 * p * p).zip(v.chunks(3 * p * p)) {
+                    for c in 0..3 {
+                        for y in 0..p {
+                            for x in 0..p {
+                                dst[(y * p + x) * 3 + c] = src[(c * p + y) * p + x];
+                            }
+                        }
+                    }
+                }
+                return Ok(out);
+            }
+            Ok(v)
+        };
+        Self::build(exec, &get, &|s: &str| s.to_owned())
+    }
+
+    /// The tower's planes from `get` (values by release name, `m` mapping a
+    /// relative name to it).
+    fn build(
+        exec: Arc<GpuExecutor>,
+        get: &dyn Fn(&str, usize) -> Result<Vec<f32>, GpuModelError>,
+        m: &dyn Fn(&str) -> String,
+    ) -> Result<Self, GpuModelError> {
         let (d, ff, p) = (iv::WIDTH, iv::FF, iv::PATCH);
         let e = &*exec;
         let weight_bytes = std::cell::Cell::new(0u64);
         let plane = |name: &str, n_out: usize, k_in: usize| -> Result<HalfTensor, GpuModelError> {
-            let w = f32_tensor(st, name, n_out * k_in)?;
+            let w = get(name, n_out * k_in)?;
             weight_bytes.set(weight_bytes.get() + (w.len() * 2) as u64);
             Ok(HalfTensor {
                 buf: e.to_device_f16(&w, name)?,
@@ -175,7 +336,7 @@ impl Tower {
             })
         };
         let dev = |name: &str, n: usize| -> Result<CudaSlice<f32>, GpuModelError> {
-            Ok(e.to_device(&f32_tensor(st, name, n)?)?)
+            Ok(e.to_device(&get(name, n)?)?)
         };
         let norm = |prefix: &str| -> Result<Norm, GpuModelError> {
             Ok(Norm {
@@ -194,8 +355,8 @@ impl Tower {
         )?;
         // the class row's embedding: class + its position embedding, in f32
         let cls = {
-            let c = f32_tensor(st, &m("backbone.embeddings.class_embedding"), d)?;
-            let pc = f32_tensor(st, &m("backbone.embeddings.cls_position_embedding"), d)?;
+            let c = get(&m("backbone.embeddings.class_embedding"), d)?;
+            let pc = get(&m("backbone.embeddings.cls_position_embedding"), d)?;
             let sum: Vec<f32> = c.iter().zip(&pc).map(|(a, b)| a + b).collect();
             e.to_device(&sum)?
         };
@@ -205,9 +366,9 @@ impl Tower {
             let l = |s: &str| m(&format!("backbone.layers.{i}.{s}"));
             // q | k | v stacked into one landing, rows in that order
             let wqkv = {
-                let mut w = f32_tensor(st, &l("self_attn.q_proj.weight"), d * d)?;
-                w.extend(f32_tensor(st, &l("self_attn.k_proj.weight"), d * d)?);
-                w.extend(f32_tensor(st, &l("self_attn.v_proj.weight"), d * d)?);
+                let mut w = get(&l("self_attn.q_proj.weight"), d * d)?;
+                w.extend(get(&l("self_attn.k_proj.weight"), d * d)?);
+                w.extend(get(&l("self_attn.v_proj.weight"), d * d)?);
                 weight_bytes.set(weight_bytes.get() + (w.len() * 2) as u64);
                 HalfTensor {
                     buf: e.to_device_f16(&w, "Inkling 2 tower qkv")?,
@@ -238,20 +399,6 @@ impl Tower {
             iv::PROJ,
         )?;
         let weight_bytes = weight_bytes.get();
-        // every bf16 plane is checked above; the small f32 vectors ride free
-        for name in [
-            m("backbone.embeddings.patch_embedding.weight"),
-            m("proj_in.weight"),
-        ] {
-            if st
-                .bytes(&name)
-                .is_some_and(|(t, _)| t.dtype != StDtype::Bf16)
-            {
-                return Err(GpuModelError::Unsupported(format!(
-                    "Inkling 2 tower: {name} is not bf16"
-                )));
-            }
-        }
         let rows = PASS_ROWS;
         let toks = iv::MAX_TOKENS;
         let ws = Workspace {
@@ -275,7 +422,7 @@ impl Tower {
             + toks * 4 * d * 6
             + toks * iv::PROJ * 2) as u64;
         let zero_bias = e.alloc(iv::PROJ)?;
-        Ok(Some(Self {
+        Ok(Self {
             exec,
             patch_w,
             grid,
@@ -288,7 +435,54 @@ impl Tower {
             ws,
             weight_bytes,
             ws_bytes,
-        }))
+        })
+    }
+
+    /// Gates: every plane's values, hashed (f16 planes as held, the f32
+    /// vectors as held), by name - two loads of the same tower agree.
+    pub fn digests(&self) -> Result<Vec<(String, Vec<u8>)>, GpuModelError> {
+        let e = &*self.exec;
+        let h16 = |t: &HalfTensor| -> Result<Vec<u8>, GpuModelError> {
+            Ok(e.to_host_f16_len(&t.buf, t.buf.len())?
+                .iter()
+                .flat_map(|x| x.to_le_bytes())
+                .collect())
+        };
+        let h32 = |b: &CudaSlice<f32>| -> Result<Vec<u8>, GpuModelError> {
+            Ok(e.to_host(b)?.iter().flat_map(|x| x.to_le_bytes()).collect())
+        };
+        let mut out = vec![
+            ("tower.patch_w".to_owned(), h16(&self.patch_w)?),
+            ("tower.grid".to_owned(), h32(&self.grid)?),
+            ("tower.cls".to_owned(), h32(&self.cls)?),
+            ("tower.ln_pre.w".to_owned(), h32(&self.ln_pre.w)?),
+            ("tower.ln_pre.b".to_owned(), h32(&self.ln_pre.b)?),
+            ("tower.proj_in".to_owned(), h16(&self.proj_in)?),
+            ("tower.proj_out".to_owned(), h16(&self.proj_out)?),
+        ];
+        for (i, b) in self.blocks.iter().enumerate() {
+            for (n, v) in [
+                ("ln1.w", h32(&b.ln1.w)?),
+                ("ln1.b", h32(&b.ln1.b)?),
+                ("wqkv", h16(&b.wqkv)?),
+                ("bq", h32(&b.bq)?),
+                ("bk", h32(&b.bk)?),
+                ("bv", h32(&b.bv)?),
+                ("wo", h16(&b.wo)?),
+                ("bo", h32(&b.bo)?),
+                ("ls1", h32(&b.ls1)?),
+                ("ln2.w", h32(&b.ln2.w)?),
+                ("ln2.b", h32(&b.ln2.b)?),
+                ("fc1", h16(&b.fc1)?),
+                ("fc1_b", h32(&b.fc1_b)?),
+                ("fc2", h16(&b.fc2)?),
+                ("fc2_b", h32(&b.fc2_b)?),
+                ("ls2", h32(&b.ls2)?),
+            ] {
+                out.push((format!("tower.{i}.{n}"), v));
+            }
+        }
+        Ok(out)
     }
 
     /// Encode `pics`, packed into passes of up to [`PASS_ROWS`] rows; each

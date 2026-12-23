@@ -728,6 +728,12 @@ extern "C" int pd_q4x_qsa_logits_gmax_paged(const void*, const void*, const void
 extern "C" int pd_q4x_qsa_topk_gmax(const void*, const void*, const void*, void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_matvec_f32_kwin(const void*, const void*, void*, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_bf16_gemm_mma_inv(const void*, const void*, const void*, void*, uint32_t, uint32_t, uint32_t, void*);
+extern "C" int pd_q8_0_moe_up_raw_dp4a(const void*, const void*, const void*, const void*, const void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+extern "C" int pd_q8_0_moe_up_raw_sorted(const void*, const void*, const void*, const void*, const void*, const void*, void*, uint32_t, uint32_t, uint32_t, void*);
+extern "C" int pd_inkling2_attn_prep(void*, uint32_t, uint32_t, uint32_t, const void*, const void*, float, float, uint32_t, float, float, const void*, const void*, uint32_t, const void*, const void*, void*, void*, void*, void*, uint32_t, const void*, const void*, const void*, const void*, const void*, uint32_t, uint32_t, uint32_t, uint32_t, float, float, uint32_t, void*);
+extern "C" int pd_l2_prefetch(const void* const*, const uint64_t*, uint32_t, void*);
+extern "C" int pd_nvf4_embed_gather(const void*, const void*, float, const void*, void*, uint32_t, uint32_t, float, void*);
+extern "C" int pd_rope2d_qkv_h(const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, void*, void*, void*, uint32_t, uint32_t, uint32_t, float, float, void*);
 extern "C" int pd_gated_delta_recurrent_runs_slots(const void*, const void*, const void*, const void*, const void*, void*, void*, const void*, const void*, const void*, const void*, const void*, float, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_gated_delta_recurrent_runs_slots_hold(const void*, const void*, const void*, const void*, const void*, void*, void*, const void*, const void*, const void*, const void*, const void*, float, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_bf16_hc_perm_pad(const void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
@@ -2247,6 +2253,37 @@ static const KernelTableV1 PD_KERNELS = {
     pd_q4x_qsa_topk_gmax,
     pd_matvec_f32_kwin,
     pd_bf16_gemm_mma_inv,
+    pd_q8_0_moe_up_raw_dp4a,
+    pd_q8_0_moe_up_raw_sorted,
+    pd_inkling2_attn_prep,
+    pd_l2_prefetch,
+    pd_nvf4_embed_gather,
+    pd_rope2d_qkv_h,
+    pd_video_nv12_rgb_ref,
+    pd_f16_gemm_qkv_rope2d,
+    pd_nvf4_dequant_bf16,
+    pd_bf16_gemm_pf_sc,
+    pd_swiglu_quantize_nvf4_gs,
+    pd_rope2d_table,
+    pd_f16_gemm_qkv_rope2d_t,
+    pd_nvf4_gemm_f4t_swq2_gs,
+    pd_nvf4_dequant_bf16_tf,
+    pd_nvf4_gemm_tc_tf16,
+    pd_rmsnorm_add_scale_norm2,
+    pd_mul_sigmoid_bf16,
+    pd_scale_softcap,
+    pd_nvf4_blocked_mark,
+    pd_nvf4_tcw_group,
+    pd_attn_verify_rows_paged,
+    pd_rmsnorm_bres,
+    pd_nvf4_gemm_tc16_o16,
+    pd_nvf4_gemm_f4_o16,
+    pd_sample_rows_ep,
+    pd_attn_prefill_paged_gate16,
+    pd_sample_rows_ept,
+    pd_nvf4_tcw_group_o16,
+    pd_attn_prefill_paged_gate16q,
+    pd_qkv_norm_rope_batch_q16i,
 };
 
 PD_EXPORT const PackInfo* paddock_pack_info(void) {
@@ -2386,6 +2423,7 @@ PD_EXPORT const KernelTableV1* paddock_pack_kernels_v1(void) {
             t.nvf4_gemv_batch_tf = NULL;
             t.nvf4_gemm_mr_tf = NULL;
             t.nvf4_gemm_tc_tf = NULL;
+            t.nvf4_gemm_tc_tf16 = NULL;
             // the sorted-tile MoE pair: cc12 runs the block-scale bodies,
             // every other die runs the weight-only bf16 tile arm, and both
             // need the 8.9 floor (nibble decode via e4m3, bf16 mma is 8.0)

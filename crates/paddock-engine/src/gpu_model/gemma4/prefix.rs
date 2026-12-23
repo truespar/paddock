@@ -101,8 +101,17 @@ pub(crate) struct Gemma4Prefix {
     pub tier: Option<Gemma4Tier>,
     /// SWA window checkpoint pool: [n_states, state_bytes] raw bytes
     d_ckpt: CudaSlice<f32>,
-    /// checkpoint bytes = swa_layers × K+V × win_blocks × 16 × kv_dim × 2
+    /// checkpoint bytes = swa_layers × K+V × win_blocks × 16 × kv_dim × 2,
+    /// plus the DFlash drafter's window after it when one is attached
     state_bytes: usize,
+    /// where a checkpoint's drafter part starts (= the SWA part's size)
+    swa_bytes: usize,
+    /// per checkpoint index: the (position, prompt digest) whose drafter
+    /// window its drafter part holds, `None` when it holds none. A resume
+    /// trusts the part only for the very prompt it was cut from, so an index
+    /// recycled under another prompt (or refilled from the RAM tier) never
+    /// hands the drafter someone else's features.
+    ckpt_dflash: Vec<Option<(usize, u64)>>,
     /// window in blocks (64 at window 1024)
     win_blocks: usize,
     /// tokens reused per slot since the last `take_prefill_reused`
@@ -110,8 +119,17 @@ pub(crate) struct Gemma4Prefix {
 }
 
 impl GpuGemma4 {
-    /// SWA checkpoint state size in bytes (0 = prefix cache not applicable).
+    /// Checkpoint size in bytes: the SWA window plus, with a DFlash drafter,
+    /// the drafter's window (0 = prefix cache not applicable).
     fn prefix_state_bytes(&self) -> usize {
+        match self.prefix_swa_bytes() {
+            0 => 0,
+            swa => swa + self.dflash_ckpt_bytes(),
+        }
+    }
+
+    /// The SWA window part of a checkpoint.
+    fn prefix_swa_bytes(&self) -> usize {
         let kv_dim_swa = self
             .layers
             .iter()
@@ -232,6 +250,8 @@ impl GpuGemma4 {
             tier,
             d_ckpt,
             state_bytes,
+            swa_bytes: self.prefix_swa_bytes(),
+            ckpt_dflash: vec![None; n_states],
             win_blocks,
             last_reused: vec![0; slots],
         });
@@ -308,7 +328,7 @@ impl GpuGemma4 {
         let count = (pos / BLOCK_TOKENS).min(pf.win_blocks);
         let first = pos / BLOCK_TOKENS - count;
         let mut descs: Vec<u64> = Vec::new();
-        let (cp, _g) = pf.d_ckpt.device_ptr(&self.exec.stream);
+        let (cp, ckpt_guard) = pf.d_ckpt.device_ptr(&self.exec.stream);
         let mut src = cp + (cidx as usize * pf.state_bytes) as u64;
         for (lw, kvl) in self.layers.iter().zip(self.kv.iter()) {
             if !lw.is_swa {
@@ -334,6 +354,24 @@ impl GpuGemma4 {
             .map_err(|e| GpuError::Driver(e.to_string()))?;
         self.exec.batched_copy(&d, descs.len() / 3)?;
         pf.last_reused[slot] = pos;
+        // the drafter's window rides the same checkpoint when it was cut
+        // warm from this very prompt - the slot drafts from its first round
+        // instead of a window of tokens later
+        let dsrc = (pf.ckpt_dflash.get(cidx as usize).copied().flatten()
+            == Some((pos, prompt_digest(&tokens[..pos]))))
+        .then(|| cp + (cidx as usize * pf.state_bytes + pf.swa_bytes) as u64);
+        drop(ckpt_guard);
+        if let Some(src) = dsrc
+            && let Some(dd) = self.dflash_ckpt_restore(slot, pos, src, tokens)
+            && !dd.is_empty()
+        {
+            let d = self
+                .exec
+                .stream
+                .clone_htod(&dd)
+                .map_err(|e| GpuError::Driver(e.to_string()))?;
+            self.exec.batched_copy(&d, dd.len() / 3)?;
+        }
         Ok(pos)
     }
 
@@ -356,6 +394,12 @@ impl GpuGemma4 {
         if paddock_models::dev_var_os!("PADDOCK_G4_PX_NORETAIN").is_some() {
             return Ok(());
         }
+        // the drafter's window at the cut (destinations relative to the
+        // checkpoint's drafter part, rebased once its index is known)
+        let dflash_part = ckpt_pos.and_then(|pos| {
+            self.dflash_ckpt_save(slot, pos, 0)
+                .map(|dd| (dd, prompt_digest(&tokens[..pos])))
+        });
         let (pf, gp) = (
             self.prefix.as_mut().expect("prefix checked above"),
             self.gpool.as_mut().expect("prefix requires the pool"),
@@ -434,6 +478,14 @@ impl GpuGemma4 {
                     // (the shape prefix_resume reads)
                     dst += pf.win_blocks as u64 * bt;
                 }
+            }
+            pf.ckpt_dflash[cidx as usize] = None;
+            if let Some((dd, digest)) = &dflash_part {
+                let base = cp + (cidx as usize * pf.state_bytes + pf.swa_bytes) as u64;
+                for &[src, dst, bytes] in dd.as_chunks::<3>().0 {
+                    descs.extend([src, base + dst, bytes]);
+                }
+                pf.ckpt_dflash[cidx as usize] = Some((pos, *digest));
             }
             let d = self
                 .exec
@@ -656,4 +708,14 @@ impl Gemma4Prefix {
         let (cp, _g) = self.d_ckpt.device_ptr(stream);
         (cp, self.state_bytes as u64)
     }
+}
+
+/// A prompt prefix's digest for checkpoint bookkeeping (not a cache key -
+/// the radix owns identity; this only proves a drafter part belongs to the
+/// prompt being resumed).
+fn prompt_digest(tokens: &[u32]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    tokens.hash(&mut h);
+    h.finish()
 }

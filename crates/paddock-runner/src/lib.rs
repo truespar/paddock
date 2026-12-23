@@ -85,6 +85,9 @@ pub(crate) mod transcribe_ctc;
 pub mod transcriptions;
 pub mod translations;
 pub mod unlimited_ocr2;
+pub(crate) mod video_input;
+pub(crate) mod video_mp4;
+pub(crate) mod video_stream;
 pub mod websearch;
 
 use std::sync::Arc;

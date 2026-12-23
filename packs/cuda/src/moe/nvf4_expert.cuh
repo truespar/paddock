@@ -1209,6 +1209,61 @@ __device__ __forceinline__ uint32_t pd_nv4tcv_dec2(uint32_t by, uint32_t s2) {
 }
 #endif
 
+// The die converts e2m1 and e4m3 to bf16 itself on the block-scale feature
+// targets (sm_120a / sm_121a: cvt.rn.bf16x2.e2m1x2 / .e4m3x2) - one
+// instruction a pair where the table decode above takes ~11. Both are exact
+// (every e2m1 and e4m3 value is a bf16), so the fragment bits do not move:
+// probed on GB10, every code byte x every non-NaN scale byte and every scale
+// byte, 0 mismatches. Elsewhere the table decode.
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200) && \
+    (defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL))
+#define PD_NV4_CVT 1
+#else
+#define PD_NV4_CVT 0
+#endif
+
+#if PD_BF16MMA_OK
+// an e4m3 scale byte as bf16x2 {s, s}
+__device__ __forceinline__ uint32_t pd_nv4_sc2(uint32_t se) {
+#if PD_NV4_CVT
+    uint32_t r;
+    asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"((uint16_t)(se * 0x0101u)));
+    return r;
+#else
+    const float s = (float)reinterpret_cast<const __nv_fp8_e4m3&>(se);
+    const __nv_bfloat162 b = __floats2bfloat162_rn(s, s);
+    return reinterpret_cast<const uint32_t&>(b);
+#endif
+}
+
+// a fragment word's four code bytes as four bf16x2, bytes 0 / 2 scaled by
+// s0, bytes 1 / 3 by s8 (a 16-row group's rows g and g + 8): o[i] = byte i
+__device__ __forceinline__ void pd_nv4tcv_dec8(uint32_t w, uint32_t s0, uint32_t s8,
+                                               uint32_t (&o)[4]) {
+#if PD_NV4_CVT
+    asm("{\n\t.reg .b8 b0, b1, b2, b3;\n\t"
+        "mov.b32 {b0, b1, b2, b3}, %4;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %0, b0;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %1, b1;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %2, b2;\n\t"
+        "cvt.rn.bf16x2.e2m1x2 %3, b3;\n\t}"
+        : "=r"(o[0]), "=r"(o[1]), "=r"(o[2]), "=r"(o[3]) : "r"(w));
+    #pragma unroll
+    for (uint32_t i = 0; i < 4u; ++i) {
+        const __nv_bfloat162 v =
+            __hmul2(reinterpret_cast<const __nv_bfloat162&>(o[i]),
+                    reinterpret_cast<const __nv_bfloat162&>((i & 1u) ? s8 : s0));
+        o[i] = reinterpret_cast<const uint32_t&>(v);
+    }
+#else
+    o[0] = pd_nv4tcv_dec2(w & 0xFFu, s0);
+    o[1] = pd_nv4tcv_dec2((w >> 8) & 0xFFu, s8);
+    o[2] = pd_nv4tcv_dec2((w >> 16) & 0xFFu, s0);
+    o[3] = pd_nv4tcv_dec2(w >> 24, s8);
+#endif
+}
+#endif
+
 // The fragment-order rung's probe kernel: tcp's persistent
 // raw-ring over the TILE-MAJOR layout, with two restructures the marlin
 // comparison pointed at. (1) A decodes via pd_nv4tcv_dec2 (bf16 tables +
@@ -1231,9 +1286,19 @@ __device__ __forceinline__ uint32_t pd_nv4tcv_dec2(uint32_t by, uint32_t s2) {
 // conflict-free LDS.32 per (sk, rg) replaces two LDS.64 + two dynamic
 // prmts, the A stage drops its padding (8 KB flat, sequential cp.async),
 // and ST=3 fits 2 CTAs/SM. Same bytes, same decode, same bits.
+//
+// X16=true (with BONCE) takes the activations ALREADY bf16 - `X` is then a
+// bf16 [N, K] plane, reinterpreted - and streams them into the stage ring
+// by cp.async beside A. BONCE's per-stage conversion reads 4 B an element
+// from L2 with plain loads inside the k loop: at 64 verify rows that is 32
+// KB a CTA-stage beside 9 KB of weights (Muse's head at 64 rows ran 32 TF/s),
+// and its latency sits in line with the math. The caller's one conversion
+// (the same __float2bfloat16) makes the bits identical; the ring holds ST
+// B slots where BONCE held 2, the same bytes at ST=2.
 template <uint32_t BM, uint32_t BN, uint32_t NWARP, uint32_t ST, uint32_t KT,
           uint32_t RG, uint32_t CG, bool BONCE = false, uint32_t MINB = 1u,
-          bool FRAG = false>
+          bool FRAG = false, bool SPLIT = false, uint32_t PF = 0u,
+          bool X16 = false>
 __global__ void __launch_bounds__(NWARP * 32, MINB) pd_nvf4_gemm_tcv_kernel(
         const uint8_t* __restrict__ data, const uint8_t* __restrict__ scale,
         const float* __restrict__ bias, const float* __restrict__ X,
@@ -1259,6 +1324,9 @@ __global__ void __launch_bounds__(NWARP * 32, MINB) pd_nvf4_gemm_tcv_kernel(
     static_assert(ST >= 2u && ST <= 4u, "ring depth");
     static_assert(BM <= NTH, "one scale record per thread");
     static_assert(!FRAG || RG == 1u, "frag u32 packs one 16-row group");
+    static_assert(!SPLIT || BONCE, "the split arm stages B once");
+    static_assert(!X16 || BONCE, "bf16 activations ride the BONCE tile");
+    const __nv_bfloat16* const X16p = reinterpret_cast<const __nv_bfloat16*>(X);
 
     extern __shared__ __align__(16) uint8_t pd_nv4tcv_dyn[];
     uint8_t* const sa = pd_nv4tcv_dyn;
@@ -1275,6 +1343,17 @@ __global__ void __launch_bounds__(NWARP * 32, MINB) pd_nvf4_gemm_tcv_kernel(
     const uint32_t wr = (warp % WR) * WM;
     const uint32_t wc = (warp / WR) * WN;
     const uint32_t nk = K / KT;
+    // SPLIT (starved grids at verify widths): grid.y slices the K-stage
+    // walk, each slice writes RAW partials (no scale2, no bias) at slice
+    // stride N * M, pd_nvf4_sk_reduce_kernel folds them in fixed order - the
+    // tcp split's class.
+    uint32_t k_lo = 0, nks = nk;
+    if constexpr (SPLIT) {
+        const uint32_t ck = (nk + gridDim.y - 1u) / gridDim.y;
+        k_lo = blockIdx.y * ck;
+        const uint32_t k_hi = (k_lo + ck) < nk ? (k_lo + ck) : nk;
+        nks = k_hi > k_lo ? k_hi - k_lo : 0u;
+    }
     const uint32_t mtiles = (M + BM - 1u) / BM;
     const uint32_t ntiles = (N + BN - 1u) / BN;
     const bool hb = bias != nullptr;
@@ -1309,6 +1388,21 @@ __global__ void __launch_bounds__(NWARP * 32, MINB) pd_nvf4_gemm_tcv_kernel(
             if (tid < BM)
                 pd_nv4_cpa8(ss + buf * SBYT + tid * SRS,
                             scale + (blk * BM + tid) * (KT >> 4), true);
+            if constexpr (X16) {
+                #pragma unroll
+                for (uint32_t it = 0; it < (BN * (KT / 8u) + NTH - 1u) / NTH;
+                     ++it) {
+                    const uint32_t i = tid + it * NTH;
+                    if (i < BN * (KT / 8u)) {
+                        const uint32_t col = i / (KT / 8u),
+                                       h8 = (i % (KT / 8u)) * 8u;
+                        const uint32_t gc = col_base + col;
+                        pd_bf16m_cpa16(&sbh[(size_t)buf * BN * BKP + col * BKP + h8],
+                                       X16p + (size_t)(gc < N ? gc : 0u) * K + k0 + h8,
+                                       gc < N);
+                    }
+                }
+            }
             if constexpr (!BONCE) {
                 #pragma unroll
                 for (uint32_t it = 0; it < (BCH + NTH - 1u) / NTH; ++it) {
@@ -1330,8 +1424,7 @@ __global__ void __launch_bounds__(NWARP * 32, MINB) pd_nvf4_gemm_tcv_kernel(
         // straight from global X (L2-hot at decode widths) into slot
         // (k0/KT)&1 - the same __float2bfloat16 per element as tc's
         // stage_store, so ldmatrix reads the identical fragment bits.
-        auto b_conv = [&](uint32_t k0) {
-            const uint32_t slot = (k0 / KT) & 1u;
+        auto b_conv = [&](uint32_t k0, uint32_t slot) {
             #pragma unroll
             for (uint32_t it = 0; it < (BN * (KT / 8u) + NTH - 1u) / NTH;
                  ++it) {
@@ -1366,7 +1459,7 @@ __global__ void __launch_bounds__(NWARP * 32, MINB) pd_nvf4_gemm_tcv_kernel(
             const uint8_t* const Sr = ss + buf * SBYT;
             const float* const Br = sb + (size_t)buf * BN * BRS;
             const __nv_bfloat16* const Bh =
-                sbh + (size_t)(ks & 1u) * BN * BKP;
+                sbh + (size_t)(X16 ? buf : (ks & 1u)) * BN * BKP;
             uint2 sv0[RG], sv8[RG];
             #pragma unroll
             for (uint32_t rg = 0; rg < RG; ++rg) {
@@ -1386,25 +1479,14 @@ __global__ void __launch_bounds__(NWARP * 32, MINB) pd_nvf4_gemm_tcv_kernel(
                         __byte_perm(sv0[rg].x, sv0[rg].y, sk) & 0xFFu;
                     const uint32_t se8 =
                         __byte_perm(sv8[rg].x, sv8[rg].y, sk) & 0xFFu;
-                    const float s0 = (float)reinterpret_cast<
-                        const __nv_fp8_e4m3&>(se0);
-                    const float s8 = (float)reinterpret_cast<
-                        const __nv_fp8_e4m3&>(se8);
-                    const __nv_bfloat162 s0b = __floats2bfloat162_rn(s0, s0);
-                    const __nv_bfloat162 s8b = __floats2bfloat162_rn(s8, s8);
-                    const uint32_t s0u =
-                        reinterpret_cast<const uint32_t&>(s0b);
-                    const uint32_t s8u =
-                        reinterpret_cast<const uint32_t&>(s8b);
+                    const uint32_t s0u = pd_nv4_sc2(se0);
+                    const uint32_t s8u = pd_nv4_sc2(se8);
                     if constexpr (FRAG) {
                         // one conflict-free LDS.32: word = const + lane
                         const uint32_t av = *reinterpret_cast<const uint32_t*>(
                             Ar + ((((warp % WR) * NSUBK + sk) * 8u + g) * 4u
                                   + t) * 4u);
-                        a[rg][0] = pd_nv4tcv_dec2(av & 0xFFu, s0u);
-                        a[rg][1] = pd_nv4tcv_dec2((av >> 8) & 0xFFu, s8u);
-                        a[rg][2] = pd_nv4tcv_dec2((av >> 16) & 0xFFu, s0u);
-                        a[rg][3] = pd_nv4tcv_dec2(av >> 24, s8u);
+                        pd_nv4tcv_dec8(av, s0u, s8u, a[rg]);
                     } else {
                         const uint2 av0 = *reinterpret_cast<const uint2*>(
                             Ar + r0 * ARS + 8u * sk);
@@ -1448,25 +1530,44 @@ __global__ void __launch_bounds__(NWARP * 32, MINB) pd_nvf4_gemm_tcv_kernel(
         };
 
         __syncthreads();
-        if constexpr (BONCE) b_conv(0);
+        if constexpr (BONCE && !X16)
+            if (nks > 0u) b_conv(k_lo * KT, 0u);
         #pragma unroll
         for (uint32_t s = 0; s + 1u < ST; ++s) {
-            if (s < nk) stage(s * KT, s);
+            if (s < nks) stage((k_lo + s) * KT, s);
             else pd_bf16m_cpa_commit();
         }
 
         uint32_t p = 0;
-        for (uint32_t ks = 0; ks < nk; ++ks) {
+        for (uint32_t ks = 0; ks < nks; ++ks) {
             pd_bf16m_cpa_waitN<(int)ST - 2>();
             __syncthreads();
             const uint32_t pre = ks + ST - 1u;
-            if (pre < nk) stage(pre * KT, (p + ST - 1u) % ST);
+            if (pre < nks) stage((k_lo + pre) * KT, (p + ST - 1u) % ST);
             else pd_bf16m_cpa_commit();
+            // PF: the tile's (tile, stage) block PF stages past the ring
+            // into L2 - fire-and-forget keeps the DRAM queue fed across ring
+            // turns (the f4tn lesson). A tiled / fragment block is one
+            // contiguous run of codes (BM * KT / 2 B) and one of scales.
+            if constexpr (PF > 0u) {
+                const uint32_t pk = pre + PF;
+                if (pk < nks) {
+                    const size_t pb = (size_t)(row_base / BM) * nk + k_lo + pk;
+                    constexpr uint32_t DL = BM * (KT >> 1) / 128u;
+                    constexpr uint32_t SL = BM * (KT >> 4) / 128u;
+                    if (tid < DL)
+                        asm volatile("prefetch.global.L2 [%0];" ::"l"(
+                            data + pb * (BM * (KT >> 1)) + tid * 128u));
+                    else if (tid < DL + SL)
+                        asm volatile("prefetch.global.L2 [%0];" ::"l"(
+                            scale + pb * (BM * (KT >> 4)) + (tid - DL) * 128u));
+                }
+            }
             // next step's B conversion rides under this step's mma work; the
             // slot it writes was last READ two steps ago, ordered by the
             // syncthreads above
-            if constexpr (BONCE)
-                if (ks + 1u < nk) b_conv((ks + 1u) * KT);
+            if constexpr (BONCE && !X16)
+                if (ks + 1u < nks) b_conv((k_lo + ks + 1u) * KT, (ks + 1u) & 1u);
             compute(p, ks);
             p = (p + 1u) % ST;
         }
@@ -1486,9 +1587,14 @@ __global__ void __launch_bounds__(NWARP * 32, MINB) pd_nvf4_gemm_tcv_kernel(
                     const uint32_t r = (e < 2u) ? r0 : r8;
                     const uint32_t c = (e & 1u) ? c1 : c0;
                     if (r < M && c < N) {
-                        float v = acc_[rg][cg][e] * scale2;
-                        if (hb) v += (e < 2u) ? b0 : b8;
-                        Y[(size_t)c * M + r] = v;
+                        if constexpr (SPLIT) {
+                            Y[(size_t)blockIdx.y * N * M + (size_t)c * M + r] =
+                                acc_[rg][cg][e];
+                        } else {
+                            float v = acc_[rg][cg][e] * scale2;
+                            if (hb) v += (e < 2u) ? b0 : b8;
+                            Y[(size_t)c * M + r] = v;
+                        }
                     }
                 }
             }
@@ -1507,7 +1613,7 @@ __global__ void __launch_bounds__(NWARP * 32, MINB) pd_nvf4_gemm_tcv_kernel(
 // (the repack pads to that). Same bytes, same decode, same bits.
 template <uint32_t BM, uint32_t BN, uint32_t NWARP, uint32_t ST, uint32_t KT,
           uint32_t RG, uint32_t CG, bool BREG = false, uint32_t MINB = 1u,
-          bool REPK = false, bool SPLIT = false>
+          bool REPK = false, bool SPLIT = false, uint32_t PF = 0u>
 __global__ void __launch_bounds__(NWARP * 32, MINB) pd_nvf4_gemm_tcp_kernel(
         const uint8_t* __restrict__ data, const uint8_t* __restrict__ scale,
         const float* __restrict__ bias, const float* __restrict__ X,
@@ -1791,6 +1897,20 @@ __global__ void __launch_bounds__(NWARP * 32, MINB) pd_nvf4_gemm_tcp_kernel(
                 stage((k_lo + pre) * KT, (p + ST - 1u) % ST);
                 if constexpr (BREG) b_load((k_lo + pre) * KT);
             } else pd_bf16m_cpa_commit();
+            // PF: pull this tile's weight rows and scale records PF stages
+            // past the ring into L2 - fire-and-forget, so the DRAM queue
+            // stays fed across ring turns (the f4tn lesson).
+            if constexpr (PF > 0u && !REPK) {
+                const uint32_t pk = pre + PF;
+                if (pk < nks && tid < BM && row_base + tid < M) {
+                    const size_t r = row_base + tid;
+                    const uint32_t k0 = (k_lo + pk) * KT;
+                    asm volatile("prefetch.global.L2 [%0];" ::"l"(
+                        data + r * (K >> 1) + (k0 >> 1)));
+                    asm volatile("prefetch.global.L2 [%0];" ::"l"(
+                        scale + r * (K >> 4) + (k0 >> 4)));
+                }
+            }
             compute(p, acc);
             // BREG: land the B regs after compute so the loads fly under the
             // mma work - tc's stage_store placement, B slice only
@@ -1840,7 +1960,7 @@ __global__ void __launch_bounds__(NWARP * 32, MINB) pd_nvf4_gemm_tcp_kernel(
 #ifdef PD_BS_HOST
 template <uint32_t BM, uint32_t BN, uint32_t NW, uint32_t ST, uint32_t KT,
           uint32_t RG, uint32_t CG, bool BREG = false, uint32_t MINB = 1u,
-          bool REPK = false>
+          bool REPK = false, uint32_t PF = 0u>
 static int pd_nvf4_tcp_cfg(const uint8_t* data, const uint8_t* scale,
                            const float* bias, const float* x, float* y,
                            float scale2, uint32_t in_dim, uint32_t out_dim,
@@ -1852,7 +1972,7 @@ static int pd_nvf4_tcp_cfg(const uint8_t* data, const uint8_t* scale,
     if (!set) {
         cudaFuncSetAttribute(
             pd_nvf4_gemm_tcp_kernel<BM, BN, NW, ST, KT, RG, CG, BREG, MINB,
-                                    REPK>,
+                                    REPK, false, PF>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
         set = true;
     }
@@ -1867,7 +1987,8 @@ static int pd_nvf4_tcp_cfg(const uint8_t* data, const uint8_t* scale,
         ((out_dim + BM - 1u) / BM) * ((batch + BN - 1u) / BN);
     const uint32_t cap = (uint32_t)nsm * MINB;
     const uint32_t grid = total < cap ? total : cap;
-    pd_nvf4_gemm_tcp_kernel<BM, BN, NW, ST, KT, RG, CG, BREG, MINB, REPK>
+    pd_nvf4_gemm_tcp_kernel<BM, BN, NW, ST, KT, RG, CG, BREG, MINB, REPK, false,
+                            PF>
         <<<grid, NW * 32u, smem, st>>>(data, scale, bias, x, y, scale2,
                                        in_dim, out_dim, batch);
     return pd_launch_status();
@@ -1905,7 +2026,13 @@ static float* pd_nvf4_sk_scratch(size_t nfloats, size_t reserve,
     if (cudaStreamIsCapturing(st, &cs) != cudaSuccess ||
         cs != cudaStreamCaptureStatusNone)
         return nullptr;
-    const size_t want = reserve > nfloats ? reserve : nfloats;
+    // the reserve covers every plane the split arm can elect (fewer than 64
+    // tiles: out_dim < 8192 rows at batch <= 32), whichever asks first - a
+    // first caller's narrow plane must not size the buffer the wider planes
+    // of the same tick then cannot use
+    const size_t floor = (size_t)8u * 64u * 8192u;
+    const size_t res = reserve > floor ? reserve : floor;
+    const size_t want = res > nfloats ? res : nfloats;
     float* p = nullptr;
     if (cudaMalloc(&p, want * sizeof(float)) != cudaSuccess) {
         cudaGetLastError();
@@ -1924,7 +2051,7 @@ static float* pd_nvf4_sk_scratch(size_t nfloats, size_t reserve,
 // idle while each CTA walks all K=17408.
 template <uint32_t BM, uint32_t BN, uint32_t NW, uint32_t ST, uint32_t KT,
           uint32_t RG, uint32_t CG, bool BREG = false, uint32_t MINB = 1u,
-          bool REPK = false>
+          bool REPK = false, uint32_t PF = 0u>
 static int pd_nvf4_tcp_sk_cfg(const uint8_t* data, const uint8_t* scale,
                               const float* bias, const float* x, float* part,
                               float* y, float scale2, uint32_t in_dim,
@@ -1937,7 +2064,7 @@ static int pd_nvf4_tcp_sk_cfg(const uint8_t* data, const uint8_t* scale,
     if (!set) {
         cudaFuncSetAttribute(
             pd_nvf4_gemm_tcp_kernel<BM, BN, NW, ST, KT, RG, CG, BREG, MINB,
-                                    REPK, true>,
+                                    REPK, true, PF>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
         set = true;
     }
@@ -1956,7 +2083,7 @@ static int pd_nvf4_tcp_sk_cfg(const uint8_t* data, const uint8_t* scale,
     const uint32_t cap = (uint32_t)nsm * MINB;
     const uint32_t gx = total < cap ? total : cap;
     dim3 grid(gx, sk);
-    pd_nvf4_gemm_tcp_kernel<BM, BN, NW, ST, KT, RG, CG, BREG, MINB, REPK, true>
+    pd_nvf4_gemm_tcp_kernel<BM, BN, NW, ST, KT, RG, CG, BREG, MINB, REPK, true, PF>
         <<<grid, NW * 32u, smem, st>>>(data, scale, bias, x, part, scale2,
                                        in_dim, out_dim, batch);
     const int rc = pd_launch_status();
@@ -1991,6 +2118,24 @@ int pd_nvf4_gemm_tc(const void* data, const void* scale, const void* bias,
     // the lm_head K = 2688 = 21*128). Kill: PADDOCK_NO_NVF4_TCP.
     static const bool tcp_off = pd_env("PADDOCK_NO_NVF4_TCP") != nullptr;
     if (!tcp_off && (in_dim & 127u) == 0u) {
+        // Wide batches (a speculative verify round at width: 8 slots x 16
+        // rows): the 32-column tile decodes every weight panel once per 32
+        // batch columns, so at 128 rows the walk is dequant-bound at ~10
+        // TFLOPS. The 64-column tile halves the decodes; same warp layout
+        // stacked on the weight rows and the same K walk per output, so the
+        // sums are the 32-column tile's bit for bit. ST=2 keeps the f32 B
+        // ring inside the shared-memory cap. Only where the wider tile still
+        // fills the die (GB10, 64 rows: the 202048-row lm_head 9.75 -> 4.88
+        // ms; a 4096- or 6656-row plane loses its CTAs instead - o 143 ->
+        // 160 us). From 33 rows: one 64-column pass where the 32-column
+        // tile makes two (a draft round's head over 3-4 blocks). Kill:
+        // PADDOCK_NO_NVF4_TCP64.
+        static const bool w64_off = pd_env("PADDOCK_NO_NVF4_TCP64") != nullptr;
+        if (!w64_off && batch > 32u && out_dim >= 16384u)
+            return pd_nvf4_tcp_cfg<128u, 64u, 8u, 2u, 128u, 1u, 8u>(
+                (const uint8_t*)data, (const uint8_t*)scale,
+                (const float*)bias, (const float*)x, (float*)y, scale2,
+                in_dim, out_dim, batch, (cudaStream_t)stream);
         // Split-K for the machine-starved grids. This kernel was
         // tuned at the lm_head shape (out 131072 => 1024 row-tiles, K 2688);
         // the qwen3.8 FFN `down` plane is its inverse - out 5120 => 40 tiles
@@ -2007,6 +2152,9 @@ int pd_nvf4_gemm_tc(const void* data, const void* scale, const void* bias,
         // therefore off the lm_head/nemotron lattice-gate path and on by
         // default only for the FFN decode grids.
         //
+        // (Muse Glimmer 1.5's DFlash lane elects it at attach: its verify
+        // rounds' attention planes are starved grids at 16-64 rows; the
+        // reserve below no longer depends on which plane asks first.)
         // OPT-IN (PADDOCK_NVF4_TCPSK=1), not default-on, and deliberately so:
         // the partial buffer has to be alive and at a STABLE address before
         // the decode graph captures (qwen35/batch.rs:563 bakes scratch
@@ -2025,11 +2173,27 @@ int pd_nvf4_gemm_tc(const void* data, const void* scale, const void* bias,
             part = pd_nvf4_sk_scratch((size_t)sk * batch * out_dim,
                                       (size_t)sk * 64u * out_dim,
                                       (cudaStream_t)stream);
+        // PF: verify widths (<= 32 rows) prefetch the weight stream two
+        // stages past the ring. Kill: PADDOCK_NO_NVF4_TCP_PF.
+        static const bool pf_off = pd_env("PADDOCK_NO_NVF4_TCP_PF") != nullptr;
+        const bool pf = !pf_off && batch <= 32u;
+        if (part && pf)
+            return pd_nvf4_tcp_sk_cfg<128u, 32u, 8u, 3u, 128u, 1u, 4u, false, 1u,
+                                      false, 2u>(
+                (const uint8_t*)data, (const uint8_t*)scale,
+                (const float*)bias, (const float*)x, part, (float*)y, scale2,
+                in_dim, out_dim, batch, sk, (cudaStream_t)stream);
         if (part)
             return pd_nvf4_tcp_sk_cfg<128u, 32u, 8u, 3u, 128u, 1u, 4u>(
                 (const uint8_t*)data, (const uint8_t*)scale,
                 (const float*)bias, (const float*)x, part, (float*)y, scale2,
                 in_dim, out_dim, batch, sk, (cudaStream_t)stream);
+        if (pf)
+            return pd_nvf4_tcp_cfg<128u, 32u, 8u, 3u, 128u, 1u, 4u, false, 1u,
+                                   false, 2u>(
+                (const uint8_t*)data, (const uint8_t*)scale,
+                (const float*)bias, (const float*)x, (float*)y, scale2,
+                in_dim, out_dim, batch, (cudaStream_t)stream);
         return pd_nvf4_tcp_cfg<128u, 32u, 8u, 3u, 128u, 1u, 4u>(
             (const uint8_t*)data, (const uint8_t*)scale, (const float*)bias,
             (const float*)x, (float*)y, scale2, in_dim, out_dim, batch,
@@ -2103,7 +2267,7 @@ int pd_nvf4_gemm_mr_tm(const void* data, const void* scale, const void* bias,
 #ifdef PD_BS_HOST
 template <uint32_t BM, uint32_t BN, uint32_t NW, uint32_t ST, uint32_t KT,
           uint32_t RG, uint32_t CG, bool BONCE, uint32_t MINB,
-          bool FRAG = false>
+          bool FRAG = false, uint32_t PF = 0u, bool X16 = false>
 static int pd_nvf4_tcv_cfg(const uint8_t* data, const uint8_t* scale,
                            const float* bias, const float* x, float* y,
                            float scale2, uint32_t in_dim, uint32_t out_dim,
@@ -2111,12 +2275,13 @@ static int pd_nvf4_tcv_cfg(const uint8_t* data, const uint8_t* scale,
     constexpr uint32_t smem =
         ST * ((FRAG ? BM * (KT / 2u) : BM * (KT / 2u + 16u))
               + BM * (KT / 16u))
-        + (BONCE ? 2u * BN * (KT + 8u) * 2u : ST * BN * (KT + 4u) * 4u);
+        + (BONCE ? (X16 ? ST : 2u) * BN * (KT + 8u) * 2u
+                 : ST * BN * (KT + 4u) * 4u);
     static bool set = false;
     if (!set) {
         cudaFuncSetAttribute(
             pd_nvf4_gemm_tcv_kernel<BM, BN, NW, ST, KT, RG, CG, BONCE, MINB,
-                                    FRAG>,
+                                    FRAG, false, PF, X16>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
         set = true;
     }
@@ -2131,10 +2296,145 @@ static int pd_nvf4_tcv_cfg(const uint8_t* data, const uint8_t* scale,
         ((out_dim + BM - 1u) / BM) * ((batch + BN - 1u) / BN);
     const uint32_t cap = (uint32_t)nsm * MINB;
     const uint32_t grid = total < cap ? total : cap;
-    pd_nvf4_gemm_tcv_kernel<BM, BN, NW, ST, KT, RG, CG, BONCE, MINB, FRAG>
+    pd_nvf4_gemm_tcv_kernel<BM, BN, NW, ST, KT, RG, CG, BONCE, MINB, FRAG,
+                            false, PF, X16>
         <<<grid, NW * 32u, smem, st>>>(data, scale, bias, x, y, scale2,
                                        in_dim, out_dim, batch);
     return pd_launch_status();
+}
+
+// The fragment-plane tcv arm split over K for the starved grids (a verify
+// round's narrow planes: Muse Glimmer 1.5's k / v are 2 tiles, q 32 on 48
+// SMs): `sk` slices on grid.y writing raw partials into `part`, then the
+// tcp split's reduce folds them in fixed order.
+template <uint32_t BN, uint32_t CG, uint32_t MINB, uint32_t PF, bool X16 = false>
+static int pd_nvf4_tcvf_sk_cfg(const uint8_t* data, const uint8_t* scale,
+                               const float* bias, const float* x, float* part,
+                               float* y, float scale2, uint32_t in_dim,
+                               uint32_t out_dim, uint32_t batch, uint32_t sk,
+                               cudaStream_t st) {
+    constexpr uint32_t BM = 128u, NW = 8u, ST = 2u, KT = 128u;
+    constexpr uint32_t smem =
+        ST * (BM * (KT / 2u) + BM * (KT / 16u)) + (X16 ? ST : 2u) * BN * (KT + 8u) * 2u;
+    static bool set = false;
+    if (!set) {
+        cudaFuncSetAttribute(
+            pd_nvf4_gemm_tcv_kernel<BM, BN, NW, ST, KT, 1u, CG, true, MINB,
+                                    true, true, PF, X16>,
+            cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
+        set = true;
+    }
+    static int nsm = 0;
+    if (nsm == 0) {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev);
+        if (nsm <= 0) nsm = 128;
+    }
+    const uint32_t total = ((out_dim + BM - 1u) / BM) * ((batch + BN - 1u) / BN);
+    const uint32_t cap = (uint32_t)nsm * MINB;
+    dim3 grid(total < cap ? total : cap, sk);
+    pd_nvf4_gemm_tcv_kernel<BM, BN, NW, ST, KT, 1u, CG, true, MINB, true, true,
+                            PF, X16>
+        <<<grid, NW * 32u, smem, st>>>(data, scale, bias, x, part, scale2,
+                                       in_dim, out_dim, batch);
+    const int rc = pd_launch_status();
+    if (rc != 0) return rc;
+    const uint32_t n = batch * out_dim;
+    pd_nvf4_sk_reduce_kernel<<<(n + 255u) / 256u, 256u, 0, st>>>(
+        part, bias, y, scale2, n, out_dim, sk);
+    return pd_launch_status();
+}
+
+// The fragment-plane W4A16 tile at every width: the tcv arm (v2 bf16-table
+// decode, B converted to bf16 once per stage) prefetching two stages past
+// the ring, split over K wherever the grid would leave SMs idle. The unsplit sums are the tc
+// family's bit for bit (one K walk per output); the split is the tcp
+// split's class. Kill for the split: PADDOCK_NO_NVF4_TCVF_SK. X16: `x` is
+// the caller's bf16 copy of the activations (slot 1107), every arm the same.
+// the weights-as-B tile over bf16 activations (moe/nvf4_tcw.cuh): -1 = not taken
+// (o16: land bf16 - slot 1115)
+static int pd_nvf4_tcw(const uint8_t*, const uint8_t*, const float*, const void*, float*, float,
+                       uint32_t, uint32_t, uint32_t, cudaStream_t, uint32_t o16 = 0u);
+
+template <bool X16>
+static int pd_nvf4_tcvf(const uint8_t* data, const uint8_t* scale,
+                        const float* bias, const float* x, float* y,
+                        float scale2, uint32_t in_dim, uint32_t out_dim,
+                        uint32_t batch, cudaStream_t st) {
+    if constexpr (X16) {
+        const int rc = pd_nvf4_tcw(data, scale, bias, x, y, scale2, in_dim, out_dim, batch, st);
+        if (rc >= 0) return rc;
+    }
+    static int nsm = 0;
+    if (nsm == 0) {
+        int dev = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev);
+        if (nsm <= 0) nsm = 128;
+    }
+    static const bool sk_off = pd_env("PADDOCK_NO_NVF4_TCVF_SK") != nullptr;
+    const uint32_t mt = (out_dim + 127u) / 128u, nkc = in_dim / 128u;
+    // slices that fill `slots` CTA seats, at least 2 stages a slice
+    auto split = [&](uint32_t tiles, uint32_t slots) -> uint32_t {
+        if (sk_off || tiles >= slots) return 0u;
+        uint32_t sk = slots / (tiles ? tiles : 1u);
+        sk = sk > 16u ? 16u : sk;
+        if (sk > nkc / 2u) sk = nkc / 2u;
+        return sk >= 2u ? sk : 0u;
+    };
+    auto part_for = [&](uint32_t sk) {
+        return pd_nvf4_sk_scratch((size_t)sk * batch * out_dim,
+                                  (size_t)8u * 64u * out_dim, st);
+    };
+    // Wider tiles (one decode per 64 / 128 batch columns, 1 CTA a SM) only
+    // where the plane has tiles to spare - the 202048-row head; a 4096- or
+    // 6656-row plane at one CTA a SM starves (GB10, q at 64 rows 113 ->
+    // 136 us). Everything else rides 32 columns at 2 CTAs a SM, split over
+    // K until both seats are full.
+    if (batch > 32u && mt >= 2u * (uint32_t)nsm) {
+        if (batch <= 64u)
+            return pd_nvf4_tcv_cfg<128u, 64u, 8u, 2u, 128u, 1u, 8u, true, 1u,
+                                   true, 2u, X16>(data, scale, bias, x, y, scale2,
+                                                  in_dim, out_dim, batch, st);
+        return pd_nvf4_tcv_cfg<128u, 128u, 8u, 2u, 128u, 1u, 16u, true, 1u, true,
+                               2u, X16>(data, scale, bias, x, y, scale2, in_dim,
+                                        out_dim, batch, st);
+    }
+    // bf16 activations past 32 rows: the 64 / 128-column arms on the
+    // narrower planes too, split over K to one CTA a SM - one weight decode
+    // per 64 / 128 columns (GB10, Muse's q 4096 x 6656, cold: 64 rows 101.6
+    // -> 80.6 us on 64 columns, 128 rows 149.9 -> 136.4 on 128; o neutral).
+    // Kill: PADDOCK_NO_NVF4_TCVF_WIDE.
+    if constexpr (X16) {
+        static const bool wide = pd_env("PADDOCK_NO_NVF4_TCVF_WIDE") == nullptr;
+        if (batch > 32u && wide) {
+            if (batch <= 64u) {
+                const uint32_t s6 = split(mt * ((batch + 63u) / 64u), (uint32_t)nsm);
+                if (s6)
+                    if (float* part = part_for(s6))
+                        return pd_nvf4_tcvf_sk_cfg<64u, 8u, 1u, 2u, X16>(
+                            data, scale, bias, x, part, y, scale2, in_dim, out_dim, batch, s6, st);
+                return pd_nvf4_tcv_cfg<128u, 64u, 8u, 2u, 128u, 1u, 8u, true, 1u, true, 2u, X16>(
+                    data, scale, bias, x, y, scale2, in_dim, out_dim, batch, st);
+            }
+            const uint32_t s12 = split(mt * ((batch + 127u) / 128u), (uint32_t)nsm);
+            if (s12)
+                if (float* part = part_for(s12))
+                    return pd_nvf4_tcvf_sk_cfg<128u, 16u, 1u, 2u, X16>(
+                        data, scale, bias, x, part, y, scale2, in_dim, out_dim, batch, s12, st);
+            return pd_nvf4_tcv_cfg<128u, 128u, 8u, 2u, 128u, 1u, 16u, true, 1u, true, 2u, X16>(
+                data, scale, bias, x, y, scale2, in_dim, out_dim, batch, st);
+        }
+    }
+    const uint32_t sk = split(mt * ((batch + 31u) / 32u), 2u * (uint32_t)nsm);
+    if (sk)
+        if (float* part = part_for(sk))
+            return pd_nvf4_tcvf_sk_cfg<32u, 4u, 2u, 2u, X16>(data, scale, bias, x,
+                                                            part, y, scale2, in_dim,
+                                                            out_dim, batch, sk, st);
+    return pd_nvf4_tcv_cfg<128u, 32u, 8u, 2u, 128u, 1u, 4u, true, 2u, true, 2u, X16>(
+        data, scale, bias, x, y, scale2, in_dim, out_dim, batch, st);
 }
 #endif
 
@@ -2214,10 +2514,42 @@ int pd_nvf4_gemm_tc_tf(const void* data, const void* scale, const void* bias,
 #else
     if (out_dim == 0 || batch == 0) return 0;
     if ((in_dim & 127u) != 0) return cudaErrorInvalidValue;
+    // pd_nvf4_tcvf: the widths and splits a verify round needs (2026-12-21,
+    // Muse Glimmer 1.5's fragment planes); PADDOCK_NO_NVF4_TCVF pins the
+    // single 32-column arm the Nemotron rung elected.
+    static const bool tcvf_off = pd_env("PADDOCK_NO_NVF4_TCVF") != nullptr;
+    if (!tcvf_off)
+        return pd_nvf4_tcvf<false>((const uint8_t*)data, (const uint8_t*)scale,
+                            (const float*)bias, (const float*)x, (float*)y,
+                            scale2, in_dim, out_dim, batch,
+                            (cudaStream_t)stream);
     return pd_nvf4_tcv_cfg<128u, 32u, 8u, 2u, 128u, 1u, 4u, true, 2u, true>(
         (const uint8_t*)data, (const uint8_t*)scale, (const float*)bias,
         (const float*)x, (float*)y, scale2, in_dim, out_dim, batch,
         (cudaStream_t)stream);
+#endif
+}
+
+// Slot 1107: pd_nvf4_gemm_tc_tf over activations the caller already holds
+// in bf16 ([batch, in_dim], the same __float2bfloat16 the f32 entry applies
+// in its stage) - the tile streams them by cp.async in its ring instead of
+// converting f32 out of L2 every K-stage. Bit-identical to slot pd_nvf4_
+// gemm_tc_tf on the f32 rows they came from; the lane stages the copy once
+// per input and every plane reading it shares it (q / k / v / gate).
+PD_EXPORT
+int pd_nvf4_gemm_tc_tf16(const void* data, const void* scale, const void* bias,
+                         const void* x16, void* y, float scale2, uint32_t in_dim,
+                         uint32_t out_dim, uint32_t batch, void* stream) {
+#ifndef PD_BS_HOST
+    (void)data; (void)scale; (void)bias; (void)x16; (void)y; (void)scale2;
+    (void)in_dim; (void)out_dim; (void)batch; (void)stream;
+    return cudaErrorNotSupported;
+#else
+    if (out_dim == 0 || batch == 0) return 0;
+    if ((in_dim & 127u) != 0) return cudaErrorInvalidValue;
+    return pd_nvf4_tcvf<true>((const uint8_t*)data, (const uint8_t*)scale,
+                              (const float*)bias, (const float*)x16, (float*)y,
+                              scale2, in_dim, out_dim, batch, (cudaStream_t)stream);
 #endif
 }
 

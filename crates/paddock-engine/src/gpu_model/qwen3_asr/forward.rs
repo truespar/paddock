@@ -891,6 +891,11 @@ impl Generator for GpuQwen3Asr {
                         "qwen3-asr serves audio, not images".into(),
                     ));
                 }
+                MmChunk::VideoPair { .. } => {
+                    return Err(GenError::Backend(
+                        "qwen3-asr serves audio, not video".into(),
+                    ));
+                }
                 MmChunk::OcrCrop(_) => {
                     return Err(GenError::Backend(
                         "OCR crop directive on qwen3-asr - routing bug".into(),

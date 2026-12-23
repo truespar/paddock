@@ -59,7 +59,7 @@ pub(crate) fn pf_rows(max_ctx: usize) -> usize {
 /// Below it a tick overruns the planes, which is an out-of-bounds write and
 /// not a slow path, so this is where `batch::set_pf_rows`'s ladder stops.
 pub(crate) fn pf_rows_floor() -> usize {
-    (super::batch::mixed_tick_rows() + 1024).next_multiple_of(128)
+    (super::chunked::mixed_tick_rows() + 1024).next_multiple_of(128)
 }
 
 /// Everything the scratch planes are sized from, resolved once at load.
@@ -96,6 +96,11 @@ pub(crate) struct ScratchDims {
     /// any dense plane (attention, shared FFN, head, the diffusion MLP) is
     /// k-quant: the W4A8 staging planes are real
     pub kq_dense: bool,
+    /// ModelOpt NVFP4 planes present (`Plane::Nvf4`): their W4A4 staging.
+    pub nvf4: bool,
+    /// the walks keep the residual stream in bf16 (`pf_xb`, slot 1114) - the
+    /// reference's class; see `bres_on`
+    pub bres: bool,
     /// the routed experts are k-quant seats: their sums + grouped CSR planes
     pub kq_moe: bool,
     /// the dense FFN's live Q8 gate/up planes land straight into the down
@@ -301,6 +306,60 @@ pub(crate) fn build(
             .map_err(|e| name("kq_xq", &e))?,
         kq_xs: alloc(if d.kq_dense { kq_in / 32 } else { 1 })?,
         kq_ssums: alloc(if d.kq_dense { kq_in / 16 } else { 1 })?,
+        nv_xq: exec
+            .alloc_i8(if d.nvf4 {
+                pf_rows.max(192) * n_ff.max(n_embd).max(max_q) / 2
+            } else {
+                1
+            })
+            .map_err(|e| name("nv_xq", &e))?,
+        nv_xs: exec
+            .alloc_u8(if d.nvf4 {
+                pf_rows.max(192) * n_ff.max(n_embd).max(max_q) / 16
+            } else {
+                1
+            })
+            .map_err(|e| name("nv_xs", &e))?,
+        nv_gq: exec
+            .alloc_i8(if d.nvf4 {
+                pf_rows.max(192) * n_embd / 2
+            } else {
+                1
+            })
+            .map_err(|e| name("nv_gq", &e))?,
+        nv_gs: exec
+            .alloc_u8(if d.nvf4 {
+                pf_rows.max(192) * n_embd / 16
+            } else {
+                1
+            })
+            .map_err(|e| name("nv_gs", &e))?,
+        swq: false,
+        ffn_in: false,
+        agate_landed: false,
+        bres: d.bres,
+        pf_xb: exec
+            .stream_alloc_bf16(if d.bres { pf_rows * n_embd } else { 1 })
+            .map_err(|e| name("pf_xb", &e))?,
+        pf_p16: exec
+            .stream_alloc_bf16(if d.bres { pf_rows * n_embd } else { 1 })
+            .map_err(|e| name("pf_p16", &e))?,
+        p16: false,
+        pf_x16: exec
+            .stream_alloc_bf16(if d.nvf4 {
+                pf_rows * n_embd.max(max_q)
+            } else {
+                1
+            })
+            .map_err(|e| name("pf_x16", &e))?,
+        // the W4A16 prefill route's decoded plane - none where the route is off
+        pf_w16: exec
+            .stream_alloc_bf16(if d.nvf4 && super::planes::pf16_rows(exec) != usize::MAX {
+                n_embd * max_q.max(max_kv)
+            } else {
+                1
+            })
+            .map_err(|e| name("pf_w16", &e))?,
         pf_ssums: alloc(if d.kq_dense { 192 * kq_in / 16 } else { 1 })?,
         pf_xsums: alloc(if d.kq_dense {
             kq_in.div_ceil(128) * pf_rows.next_multiple_of(128) * 4
@@ -435,4 +494,15 @@ pub(crate) fn build(
             .map_err(|e| name("moe_fs8", &e))?,
         moe_uniq_dev: d.moe_uniq_dev,
     })
+}
+
+/// The bf16 residual stream (kill PADDOCK_G4_NO_BRES): Muse Glimmer's
+/// reference runs bf16 end to end - its projections land bf16, its residual
+/// is a bf16 tensor - and the f32 stream this engine kept doubled the bytes of
+/// every sandwich pass, which at prefill widths are pure DRAM. Muse layers
+/// only (dense NVFP4, no experts) and a pack with slot 1114.
+pub(crate) fn bres_on(exec: &GpuExecutor, muse: bool, nvf4: bool, moe: bool) -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let off = *OFF.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_G4_NO_BRES").is_some());
+    muse && nvf4 && !moe && !off && exec.has_rmsnorm_bres()
 }

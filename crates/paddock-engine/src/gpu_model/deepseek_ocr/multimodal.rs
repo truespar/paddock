@@ -184,6 +184,12 @@ pub(super) fn mm_plan(chunks: &[MmChunk], max_tiles: usize) -> Result<MmPlan, Gp
                 )
                 .into());
             }
+            MmChunk::VideoPair { .. } => {
+                return Err(GpuError::Driver(
+                    "deepseek-ocr reads pages, not video - routing bug".into(),
+                )
+                .into());
+            }
         }
     }
     if sizes.is_empty() {
@@ -218,7 +224,8 @@ pub(super) fn mm_plan(chunks: &[MmChunk], max_tiles: usize) -> Result<MmPlan, Gp
             MmChunk::OcrCrop(_) => {} // consumed in the sizing pass
             MmChunk::Audio { .. }
             | MmChunk::VisionPixels { .. }
-            | MmChunk::CtcTimestamps { .. } => {
+            | MmChunk::CtcTimestamps { .. }
+            | MmChunk::VideoPair { .. } => {
                 unreachable!("rejected above")
             }
         }

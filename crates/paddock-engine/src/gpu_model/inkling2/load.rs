@@ -10,7 +10,7 @@ use cudarc::driver::CudaSlice;
 use paddock_models::inkling2 as ik;
 use paddock_models::safetensors::{ShardedSafetensors, StDtype};
 
-use super::{Controller, DYN, GpuInkling2, KV, Layer, Scratch, kv};
+use super::{Controller, DYN, GpuInkling2, KV, Layer, Proj, Scratch, kv};
 use crate::gpu::{GpuExecutor, Inkling2Experts, QuantTensor};
 use crate::gpu_model::gpt_oss::GpuModelError;
 use crate::gpu_model::st_load::{bf16_concat_plane, bf16_plane, f32_tensor};
@@ -92,6 +92,7 @@ fn experts(
             n_expert: e,
             hidden: h,
             ff,
+            q8: None,
         })
     } else {
         let w13 = raw(st, &format!("{p}.w13_weight"), &fp8, &[e, 2 * ff, h])?;
@@ -119,6 +120,7 @@ fn experts(
             n_expert: e,
             hidden: h,
             ff,
+            q8: None,
         })
     }
 }
@@ -271,11 +273,11 @@ fn layer(exec: &GpuExecutor, st: &ShardedSafetensors, i: usize) -> Result<Layer,
     };
     Ok(Layer {
         full,
-        qrs,
-        gate,
-        k,
-        v,
-        o,
+        qrs: Proj::Bf16(qrs),
+        gate: Proj::Bf16(gate),
+        k: Proj::Bf16(k),
+        v: Proj::Bf16(v),
+        o: Proj::Bf16(o),
         q_scale,
         rel_scale,
         rel_bank,
@@ -331,7 +333,13 @@ impl GpuInkling2 {
             ty: paddock_models::ggml_type::GgmlType::Bf16,
             dims: vec![w, ik::VOCAB],
         };
-        let unembed = bf16_plane(e, &st, "model.llm.unembed.weight", ik::VOCAB, w)?;
+        let unembed = Proj::Bf16(bf16_plane(
+            e,
+            &st,
+            "model.llm.unembed.weight",
+            ik::VOCAB,
+            w,
+        )?);
         let embed_norm = dev_f32(e, &f32_tensor(&st, "model.llm.embed_norm.weight", w)?)?;
         let norm = dev_f32(e, &f32_tensor(&st, "model.llm.norm.weight", w)?)?;
         let final_q = dev_f32(e, &f32_tensor(&st, "model.llm.attn_res.output_query", w)?)?;
@@ -407,7 +415,7 @@ impl GpuInkling2 {
             t
         };
         let kv = kv::Kv::alloc(e, 1, max_ctx, chunk, kv_dtype, max_ctx.div_ceil(16), on)?;
-        let scratch = Scratch::alloc(e, chunk, on)?;
+        let scratch = Scratch::alloc(e, chunk, on, false)?;
         Ok(Self {
             exec,
             embed,
@@ -417,6 +425,9 @@ impl GpuInkling2 {
             msg_q,
             unembed,
             layers,
+            stage: None,
+            stage2: None,
+            pf_ahead: None,
             kv,
             draft,
             last_verify: Vec::new(),

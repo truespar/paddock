@@ -76,3 +76,43 @@ PD_EXPORT int pd_video_nv12_rgb(const void* luma, const void* chroma, uint32_t p
         (unsigned char*)dst, dpitch, (int)dst_bgr);
     return (int)cudaGetLastError();
 }
+
+// The reference conversion (slot 1098): what transformers' PyAV frames and
+// FFmpeg's unscaled yuv420p -> rgb24 path compute - chroma REPLICATED over
+// its 2 x 2 luma block (no siting, no interpolation), the same explicitly
+// rounded f32 matrix as slot 1034. A video model trained on those frames
+// sees them again; a camera picture keeps slot 1034's interpolation.
+__global__ void pd_video_nv12_rgb_ref_kernel(const unsigned char* __restrict__ luma,
+                                             const unsigned char* __restrict__ chroma,
+                                             uint32_t pitch, int w, int h, PdVideoColor k,
+                                             unsigned char* __restrict__ dst, uint32_t dpitch,
+                                             int bgr) {
+    const int x = blockIdx.x * blockDim.x + threadIdx.x;
+    const int y = blockIdx.y * blockDim.y + threadIdx.y;
+    if (x >= w || y >= h) return;
+    const unsigned char* c = chroma + (size_t)(y >> 1) * pitch + 2 * (x >> 1);
+    const float yl = __fmul_rn(__fadd_rn((float)luma[(size_t)y * pitch + x], -k.y_off), k.y_scale);
+    const float cb = __fmul_rn(__fadd_rn((float)c[0], -128.0f), k.c_scale);
+    const float cr = __fmul_rn(__fadd_rn((float)c[1], -128.0f), k.c_scale);
+    const float r = __fadd_rn(yl, __fmul_rn(k.r_cr, cr));
+    const float g = __fadd_rn(__fadd_rn(yl, -__fmul_rn(k.g_cb, cb)), -__fmul_rn(k.g_cr, cr));
+    const float b = __fadd_rn(yl, __fmul_rn(k.b_cb, cb));
+    unsigned char* o = dst + (size_t)y * dpitch + 3 * x;
+    o[0] = pd_v_u8(bgr ? b : r);
+    o[1] = pd_v_u8(g);
+    o[2] = pd_v_u8(bgr ? r : b);
+}
+
+// Slot 1098: slot 1034's arguments, replicated chroma.
+PD_EXPORT int pd_video_nv12_rgb_ref(const void* luma, const void* chroma, uint32_t pitch,
+                                    uint32_t w, uint32_t h, const PdVideoColor* color, void* dst,
+                                    uint32_t dpitch, uint32_t dst_bgr, void* stream) {
+    if (!luma || !chroma || !color || !dst || w == 0 || h == 0 || pitch < w || dpitch < 3 * w)
+        return (int)cudaErrorInvalidValue;
+    const dim3 block(32, 8);
+    const dim3 grid((w + 31) / 32, (h + 7) / 8);
+    pd_video_nv12_rgb_ref_kernel<<<grid, block, 0, (cudaStream_t)stream>>>(
+        (const unsigned char*)luma, (const unsigned char*)chroma, pitch, (int)w, (int)h, *color,
+        (unsigned char*)dst, dpitch, (int)dst_bgr);
+    return (int)cudaGetLastError();
+}

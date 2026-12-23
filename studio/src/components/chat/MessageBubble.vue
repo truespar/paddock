@@ -3,7 +3,7 @@ import { providerErrorMessage } from '@/lib/provider-error'
 import { copyText } from '@/lib/clipboard'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { useSettingsStore } from '@/stores/settings'
-import type { AudioPart, ContentPart, FilePart, ImagePart, Message } from '@/types/chat'
+import type { AudioPart, ContentPart, FilePart, ImagePart, Message, VideoPart } from '@/types/chat'
 import { imageParamsOf, messageText } from '@/types/chat'
 import { taskLabel } from '@/lib/tasks'
 import { cleanOcrText, htmlTablesToMarkdown, ocrModeLabel } from '@/lib/ocr'
@@ -442,6 +442,18 @@ const hasRun = computed(
 const audios = computed(() =>
   props.message.content.filter((p): p is AudioPart => p.type === 'audio'),
 )
+// A movie plays in place from the attachments store; the poster stands in
+// until the player has a frame (and for a codec this browser cannot play).
+const videos = computed(() =>
+  props.message.content.filter((p): p is VideoPart => p.type === 'video'),
+)
+function videoSub(v: VideoPart): string {
+  const bits: string[] = []
+  if (v.durationS) bits.push(clock(v.durationS))
+  if (v.width && v.height) bits.push(`${v.width} x ${v.height}`)
+  if (v.size) bits.push(fmtFileSize(v.size))
+  return bits.join(' · ') || 'Video'
+}
 const transcript = computed(() => (isUser.value ? undefined : props.message.transcript))
 /** The clip a message carries: the first audio part that was actually STORED.
  *
@@ -903,6 +915,36 @@ onBeforeUnmount(() => {
           :fallback="clips.durationOf(clipId) || clipPart.durationS || 0"
           @time="clips.publishTime(clipId, $event)"
         />
+      </div>
+
+      <div v-if="videos.length" class="msg__files msg__videos">
+        <div v-for="(v, i) in videos" :key="i" class="msg__video">
+          <video
+            v-if="v.attachmentId"
+            class="msg__video-player"
+            :src="attachmentsApi.url(v.attachmentId)"
+            :poster="v.thumbUrl"
+            controls
+            preload="metadata"
+          />
+          <div class="msg__file msg__file--flat">
+            <span class="msg__file-icon"><Icon name="video" :size="18" /></span>
+            <span class="msg__file-meta">
+              <span class="msg__file-name">{{ v.name }}</span>
+              <span class="msg__file-sub">{{ videoSub(v) }}</span>
+            </span>
+            <Tooltip v-if="v.attachmentId" label="Download the video">
+              <a
+                class="msg__file-dl"
+                :href="`/api/attachments/${v.attachmentId}`"
+                :download="v.name || 'video'"
+                aria-label="Download the video"
+              >
+                <Icon name="arrow-down" :size="14" />
+              </a>
+            </Tooltip>
+          </div>
+        </div>
       </div>
 
       <div v-if="graphParts.length" class="msg__files">
@@ -1727,6 +1769,20 @@ button.tx__timing-act:disabled {
 .msg__file-dl:hover {
   color: var(--pk-text-primary);
   background: var(--pk-bg-hover);
+}
+
+/* an attached movie: the player, then the file's label under it */
+.msg__video {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: min(100%, 480px);
+}
+.msg__video-player {
+  width: 100%;
+  max-height: 320px;
+  border-radius: var(--pk-radius-md);
+  background: var(--pk-bg-surface);
 }
 
 /* attached PDF chips */

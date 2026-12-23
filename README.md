@@ -105,11 +105,14 @@ Every model below runs on the engine today. Sizes are the checkpoint's own, and
   GPUs for now
 - **DiffusionGemma** - 26B-A4B, which writes a whole block of text per step
 - **GPT-OSS** - 20B and 120B
-- **Bonsai 2** - 27B, in ternary weights
+- **Bonsai 2** and **2.5** - 27B, in ternary weights; 2.5 is tuned for agents and
+  runs on NVIDIA GPUs for now
 - **Granite** - 4.1 8B/30B, 4.2 8B/30B, and 4.1 Vision 4B
 - **Laguna 2.1** - XS (33B-A3B) and S (118B-A8B)
 - **MiniCPM5** - 2B
-- **Muse Glimmer** - 30B
+- **Muse Glimmer** - 30B, and **1.5** 30B, which also watches video (MP4 decoded
+  on the GPU); 1.5 runs on RTX 50-series and RTX PRO Blackwell cards and the
+  DGX Spark, not yet on the B200
 - **Nemotron 3.5 Lightning** - 30B-A3B
 - **Nemotron 3.5 Super VL** - 120B-A12B; reads pictures and documents. About
   75 GB of weights, on a DGX Spark or a 96 GB RTX PRO Blackwell card; not yet

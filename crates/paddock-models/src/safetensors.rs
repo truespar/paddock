@@ -198,6 +198,12 @@ impl SafetensorsFile {
         &self.tensors
     }
 
+    /// The file's map, its data section's offset and its tensor table - for a
+    /// view that serves the bytes under another format's directory.
+    pub fn into_parts(self) -> (memmap2::Mmap, usize, HashMap<String, StTensor>) {
+        (self.map, self.data_off, self.tensors)
+    }
+
     /// Raw bytes of `name`, or None if absent.
     pub fn bytes(&self, name: &str) -> Option<(&StTensor, &[u8])> {
         let t = self.tensors.get(name)?;

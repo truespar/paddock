@@ -486,6 +486,12 @@ const KNOWN_PARTS: &[&str] = &[
     "input_audio",
     "audio_url",
     "audio",
+    // video (`crate::video_input`): decoded frames, or a file / vLLM frame
+    // list as a data URL; a tower that takes no video refuses it in the
+    // handler, like the rest
+    "input_video",
+    "video_url",
+    "video",
 ];
 /// Parts the spec defines that we deliberately do not serve. Named separately
 /// so the refusal says why rather than "unknown".
@@ -1173,6 +1179,13 @@ pub fn normalize_messages(messages: &[serde_json::Value]) -> Vec<serde_json::Val
                     || matches!(ty, "input_audio" | "audio_url")
                 {
                     *part = serde_json::json!({"type": "audio"});
+                    continue;
+                }
+                // video frames: extracted by `video_input`; the Muse template
+                // renders its slot for type == "video" (and the other two
+                // spellings), which is all it needs once the frames are out
+                if crate::video_input::is_video_part(part) {
+                    *part = serde_json::json!({"type": "video"});
                     continue;
                 }
                 // /v1/responses passes image-bearing content arrays through

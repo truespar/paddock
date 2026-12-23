@@ -167,13 +167,23 @@ __device__ __forceinline__ void pd_f16_cpa_waitN() {
 // pd_af2_mma): A a0=(m=g,k=2t) a1=(m+8,2t) a2=(m,8+2t) a3=(m+8,8+2t);
 // B b0=(n=g,k=2t) b1=(n,8+2t); D d0=(m=g,n=2t) d1=(m,2t+1) d2=(m+8,2t)
 // d3=(m+8,2t+1); g=lane/4, t=lane%4.
+// BF: the same instruction on bf16 operands (same fragment maps, same rate on
+// GB10) - the rings move bits, so a bf16 plane rides them unchanged.
+template <bool BF = false>
 __device__ __forceinline__ void pd_f16_mma(float d[4], const uint32_t a[4],
                                            const uint32_t b[2]) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
-        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+    if constexpr (BF)
+        asm volatile(
+            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+    else
+        asm volatile(
+            "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+            : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
 }
 #endif
 
@@ -261,6 +271,11 @@ __device__ __forceinline__ void pd_f16_mma(float d[4], const uint32_t a[4],
 // bias rides the projection, then the residual add), so the f32 projection
 // plane between them never lands.
 #define PD_F16_EPI_BIAS_RES 9u
+// K-stages before the end of the loop at which a BIAS_RES tile asks its
+// residual lines into L2 (see res_prefetch in the kernel)
+#ifndef PD_F16_RES_PF
+#define PD_F16_RES_PF 4u
+#endif
 // SILU (H16): y = f16(silu(acc + bias[m])), bias optional - the RT-DETR
 // hybrid encoder's conv-BN-SiLU seams (PP-DocLayoutV3), x * sigmoid(x) as
 // torch spells it, x / (1 + exp(-x)) with the accurate exp.
@@ -275,6 +290,28 @@ __device__ __forceinline__ void pd_f16_mma(float d[4], const uint32_t a[4],
 // exp(-x)) with the accurate exp, as torch spells it; the two [N][F] f32
 // planes never land.
 #define PD_F16_EPI_SWIGLU 11u
+// QKV2D (H16 only, the blocked tile only): EPI_QKV's landing for a 2D-rope
+// tower - Muse Glimmer's: the q|k|v biases, the NORM-pair 2D rope on q and k
+// (dims 2i, 2i + 1 of a head rotate together; the head's first half by the
+// token's x position, the second by its y, theta = pos * ts^i by repeated
+// multiplication) and q's scale, into the three [N][d] half planes -
+// pd_rope2d_qkv_h's arithmetic on the accumulator, so the landing is
+// bit-for-bit that pass over this GEMM's f32 planes, and the three f32
+// planes it reads never exist. Pair partners are out-rows g and g + 1 of a
+// fragment: lanes four apart, met with one shuffle.
+#define PD_F16_EPI_QKV2D 13u
+// QKV2DT: EPI_QKV2D with each rotation's sin / cos read from a table built
+// once a tower pass (pd_rope2d_table: entry pos * hd/4 + i holds sinf / cosf
+// of that pair's serial theta, spelled as above) instead of formed per
+// element - the same numbers, so the same bits, without the theta loop and
+// the two accurate trig calls an element. qv.cs is the table, qv.rows its
+// positions (a position past them reads the last).
+#define PD_F16_EPI_QKV2DT 14u
+// SCALE (f32 landing): y = sums x qv.qs, one rounding, then + 0.0f - slot
+// 756's scaled plain landing (SC with no bias) spelled literally, -0 -> +0
+// included, so an NVFP4 plane's global scale lands as the W4A16 route's
+// bf16 tile lands it.
+#define PD_F16_EPI_SCALE 15u
 __device__ __forceinline__ float pd_f16_gelu_tanhf(float v) {
     return 0.5f * v * (1.0f + tanhf(0.79788456080286535587989211986876f * v
                                     * (1.0f + 0.044715f * v * v)));
@@ -347,7 +384,8 @@ struct PdF16Conv3 {
     uint32_t H, W, C, rows, S;
 };
 // EPI_QKV's destination: the three planes, the rope tables ([rows][32], row =
-// token % rows, null = no rope) and q's scale
+// token % rows, null = no rope) and q's scale; EPI_QKV2D's adds the tokens'
+// positions, the head width and the theta step (the tables unused)
 struct PdF16Qkv {
     __half* q;
     __half* k;
@@ -356,296 +394,24 @@ struct PdF16Qkv {
     const float* sn;
     uint32_t rows, d;
     float qs;
+    const uint32_t* px;
+    const uint32_t* py;
+    uint32_t hd;
+    float ts;
 };
-template <uint32_t BM, uint32_t BN, uint32_t NWARP, uint32_t ST, uint32_t KT,
-          uint32_t RG, uint32_t CG, bool KS = false, bool H16 = false, uint32_t EPI = 0u,
-          bool SWZ = false, bool B1 = false, bool CONV3 = false, uint32_t FRAG = 0u>
-__global__ void __launch_bounds__(NWARP * 32) pd_f16_gemm_mma_kernel(
-        const __half* __restrict__ W, const __half* __restrict__ X,
-        float* __restrict__ Y, float beta, uint32_t K, uint32_t M, uint32_t N,
-        float* __restrict__ Part = nullptr, uint32_t slab = 0u,
-        uint32_t gw = 0u, uint32_t gx = 0u, uint32_t nwg = 1u,
-        const float* __restrict__ bias = nullptr, PdF16Conv3 cv = {0u, 0u, 0u, 0u, 1u},
-        PdF16Qkv qv = {nullptr, nullptr, nullptr, nullptr, nullptr, 0u, 0u, 1.0f}) {
 #if PD_MMA_OK
-    // the f32 landing takes the bias epilogue too (the conv entry's FPN levels)
-    static_assert(EPI == PD_F16_EPI_NONE || H16 || EPI == PD_F16_EPI_BIAS ||
-                      EPI == PD_F16_EPI_BIAS_RES,
-                  "the fused epilogues are half-landing features");
-    static_assert(EPI != PD_F16_EPI_BIAS_RES || (!H16 && !KS), "the residual is an f32 stream");
-    static_assert(!(CONV3 && KS), "the conv entry never K-splits");
-    constexpr uint32_t NTH = NWARP * 32u;
-    constexpr uint32_t WM = RG * 16u;      // warp tile rows
-    constexpr uint32_t WN = CG * 8u;       // warp tile cols
-    constexpr uint32_t WR = BM / WM;       // warp-rows in the CTA tile
-    constexpr uint32_t WC = BN / WN;       // warp-cols in the CTA tile
-    constexpr uint32_t NSUBK = KT / 16u;   // k16 sub-tiles per stage
-    constexpr uint32_t KPAD = SWZ ? KT : KT + 8u;  // shared K-stride (halfs)
-    constexpr uint32_t H8PR = KT / 8u;     // int4 (8-half) loads per staged row
-
-    // K-split: this CTA owns the KT-aligned slab [k_lo, k_hi) named by
-    // blockIdx.z and writes its own partial plane; the combine sums the planes
-    // in fixed z order, so the result stays deterministic. slab is a multiple
-    // of KT, so only the final slab is ragged and the existing K-tail path in
-    // stage() covers it unchanged. Every bound below is k_hi -- the row STRIDES
-    // stay K, since the operands are not resliced, only the reduction is.
-    const uint32_t k_lo = KS ? blockIdx.z * slab : 0u;
-    const uint32_t k_hi = KS ? (K < k_lo + slab ? K : k_lo + slab) : K;
-    static_assert(WR * WC == NWARP, "warp grid");
-    static_assert(WM * WR == BM && WN * WC == BN, "tile cover");
-    static_assert(KT % 16u == 0u, "KT k16-multiple");
-    static_assert(ST >= 1u && ST <= 4u, "stage count");
-
-    // dynamic smem: [ST][BM*KPAD] weights then [ST][BN*KPAD] acts. Dynamic (not
-    // static) so KT/ST can scale past the 48 KB static window into B200's 228 KB
-    // opt-in budget - bytes-in-flight is the sm_100 GEMM lever (int8_mma saga).
-    // The 2D pointer casts keep every sh_a[buf][idx] access below unchanged.
-    extern __shared__ __align__(16) __half pd_f16_dyn[];
-    auto sh_a = reinterpret_cast<__half(*)[BM * KPAD]>(pd_f16_dyn);
-    auto sh_b = reinterpret_cast<__half(*)[BN * KPAD]>(pd_f16_dyn + ST * BM * KPAD);
-
-    const uint32_t tid = threadIdx.x;
-    const uint32_t lane = tid & 31u, warp = tid >> 5;
-    const uint32_t g = lane >> 2, t = lane & 3u;
-    const uint32_t wr = (warp % WR) * WM;   // warp row base within tile
-    const uint32_t wc = (warp / WR) * WN;   // warp col base within tile
-    // Blocked raster (gw != 0): grid.z walks (X group, W group) pairs and
-    // x/y walk the tiles inside a group, so the blocks in flight at any moment
-    // touch gw weight tiles and a handful of activation tiles instead of the
-    // whole weight plane. Pure scheduling - which block computes which tile
-    // moves, no element's arithmetic does.
-    uint32_t wt = blockIdx.x, xt = blockIdx.y;
-    if (!KS && gw != 0u) {
-        const uint32_t zx = blockIdx.z / nwg, zw = blockIdx.z - zx * nwg;
-        wt += zw * gw;
-        xt += zx * gx;
-    }
-    const uint32_t row_base = wt * BM;
-    const uint32_t col_base = xt * BN;
-    // a ragged group's overhang: nothing to stage, nothing to land. Uniform
-    // across the block, so no barrier below is left half-attended.
-    if (!KS && gw != 0u && (row_base >= M || col_base >= N)) return;
-    const __half zero = __float2half(0.0f);
-
-    // CONV3: the activation rows this thread stages are the same every stage
-    // (i = tid + j * NTH), so their pixel is decomposed once here
-    constexpr uint32_t XCH = CONV3 ? (BN * H8PR + NTH - 1u) / NTH : 1u;
-    int32_t cv_y[XCH], cv_x[XCH];
-    size_t cv_base[XCH];
-    if (CONV3) {
-        const uint32_t P = cv.H * cv.W;
-        #pragma unroll
-        for (uint32_t j = 0; j < XCH; ++j) {
-            const uint32_t i = tid + j * NTH;
-            const uint32_t n = col_base + i / H8PR;
-            const uint32_t chip = n / P, pix = n - chip * P;
-            const uint32_t y = pix / cv.W;
-            cv_y[j] = (i < BN * H8PR && n < N) ? (int32_t)y : -2;  // -2: never in range
-            cv_x[j] = (int32_t)(pix - y * cv.W);
-            cv_base[j] = (size_t)chip * cv.rows;
-        }
-    }
-
-    // stage kt's A/B planes into buffer `buf`. async 16B when ST>=2 (commit at
-    // the call site); synchronous int4 stores when ST=1.
-    auto stage = [&](uint32_t k0, uint32_t buf) {
-        #pragma unroll
-        for (uint32_t i = tid; i < BM * H8PR; i += NTH) {
-            const uint32_t row = i / H8PR, h8 = (i % H8PR) * 8u, gk = k0 + h8;
-            const bool rowok = (row_base + row) < M;
-            __half* dst = &sh_a[buf][pd_f16_sidx<KT, SWZ>(row, h8)];
-            const __half* src = W + (size_t)(row_base + row) * K + gk;
-            if (rowok && gk + 8u <= k_hi) {
-                if (ST >= 2u) pd_f16_cpa16(dst, src, true);
-                else *reinterpret_cast<int4*>(dst) = *reinterpret_cast<const int4*>(src);
-            } else if (!rowok || gk >= k_hi) {
-                if (ST >= 2u) pd_f16_cpa16(dst, src, false);
-                else *reinterpret_cast<int4*>(dst) = make_int4(0, 0, 0, 0);
-            } else {  // ragged K tail: rowok && gk < K < gk+8
-                #pragma unroll
-                for (uint32_t e = 0; e < 8u; ++e)
-                    dst[e] = (gk + e < k_hi) ? W[(size_t)(row_base + row) * K + gk + e] : zero;
-            }
-        }
-        if (CONV3) {
-            // the source grid; S = 1 is the same integer arithmetic as before
-            const int32_t S = (int32_t)cv.S, SH = S * (int32_t)cv.H, SW = S * (int32_t)cv.W;
-            #pragma unroll
-            for (uint32_t j = 0; j < XCH; ++j) {
-                const uint32_t i = tid + j * NTH;
-                if (i >= BN * H8PR) break;
-                const uint32_t col = i / H8PR, h8 = (i % H8PR) * 8u, gk = k0 + h8;
-                const uint32_t tap = gk / cv.C, c = gk - tap * cv.C;
-                const int32_t yy = cv_y[j] * S + (int32_t)(tap / 3u) - 1;
-                const int32_t xx = cv_x[j] * S + (int32_t)(tap % 3u) - 1;
-                const bool ok = gk < k_hi && yy >= 0 && yy < SH && xx >= 0 && xx < SW;
-                __half* dst = &sh_b[buf][pd_f16_sidx<KT, SWZ>(col, h8)];
-                const __half* src =
-                    ok ? X + (cv_base[j] + (size_t)yy * (size_t)SW + (size_t)xx) * cv.C + c : X;
-                if (ST >= 2u) pd_f16_cpa16(dst, src, ok);
-                else *reinterpret_cast<int4*>(dst) =
-                         ok ? *reinterpret_cast<const int4*>(src) : make_int4(0, 0, 0, 0);
-            }
-        } else {
-            #pragma unroll
-            for (uint32_t i = tid; i < BN * H8PR; i += NTH) {
-                const uint32_t col = i / H8PR, h8 = (i % H8PR) * 8u, gk = k0 + h8;
-                const bool colok = (col_base + col) < N;
-                __half* dst = &sh_b[buf][pd_f16_sidx<KT, SWZ>(col, h8)];
-                const __half* src = X + (size_t)(col_base + col) * K + gk;
-                if (colok && gk + 8u <= k_hi) {
-                    if (ST >= 2u) pd_f16_cpa16(dst, src, true);
-                    else *reinterpret_cast<int4*>(dst) = *reinterpret_cast<const int4*>(src);
-                } else if (!colok || gk >= k_hi) {
-                    if (ST >= 2u) pd_f16_cpa16(dst, src, false);
-                    else *reinterpret_cast<int4*>(dst) = make_int4(0, 0, 0, 0);
-                } else {
-                    #pragma unroll
-                    for (uint32_t e = 0; e < 8u; ++e)
-                        dst[e] = (gk + e < k_hi) ? X[(size_t)(col_base + col) * K + gk + e] : zero;
-                }
-            }
-        }
-    };
-
-    // ldmatrix per-lane offsets. A x4 covers a 16x16 tile (rows +0/+8 by lane&8,
-    // k +0/+8 by lane&16); B x2 covers an 8x16 tile (cols by lane&7, k +0/+8 by
-    // lane&8) - lanes 16+ pass a benign in-range address. a_roff/b_coff are the
-    // per-lane row/col within a group; the rg*16 / cg*8 group base is added below.
-    const uint32_t l7 = lane & 7u;
-    const uint32_t a_roff = ((lane & 8u) ? 8u : 0u) + l7;
-    const uint32_t a_kof = (lane & 16u) ? 8u : 0u;
-    const uint32_t b_kof = (lane & 8u) ? 8u : 0u;
-
-    float acc[RG][CG][4] = {};
-    // FRAG (sweep arms, 2026-10-06): bit 0 loads two B column groups per
-    // ldmatrix.x4 (lanes 16+ address the second group) instead of one per
-    // .x2; bit 1 double-buffers the fragments, loading k16 step sk + 1 before
-    // issuing step sk's mmas (the asm is volatile, so the compiler never
-    // interleaves them on its own). The same fragments into the same mmas in
-    // the same order: bit-identical.
-    auto load_frags = [&](uint32_t buf, uint32_t ko, uint32_t (&a)[RG][4], uint32_t (&b)[CG][2]) {
-        #pragma unroll
-        for (uint32_t rg = 0; rg < RG; ++rg)
-            pd_f16_ldm_x4(&sh_a[buf][pd_f16_sidx<KT, SWZ>(wr + rg * 16u + a_roff, ko + a_kof)],
-                          a[rg][0], a[rg][1], a[rg][2], a[rg][3]);
-        if ((FRAG & 1u) && CG % 2u == 0u) {
-            const uint32_t bx_col = ((lane >> 4) & 1u) * 8u + l7;
-            #pragma unroll
-            for (uint32_t cg = 0; cg < CG; cg += 2u)
-                pd_f16_ldm_x4(&sh_b[buf][pd_f16_sidx<KT, SWZ>(wc + cg * 8u + bx_col, ko + b_kof)],
-                              b[cg][0], b[cg][1], b[cg + 1u][0], b[cg + 1u][1]);
-        } else {
-            #pragma unroll
-            for (uint32_t cg = 0; cg < CG; ++cg)
-                pd_f16_ldm_x2(&sh_b[buf][pd_f16_sidx<KT, SWZ>(wc + cg * 8u + l7, ko + b_kof)],
-                              b[cg][0], b[cg][1]);
-        }
-    };
-    auto compute_db = [&](uint32_t buf) {
-        uint32_t a[2][RG][4], b[2][CG][2];
-        load_frags(buf, 0u, a[0], b[0]);
-        #pragma unroll
-        for (uint32_t sk = 0; sk < NSUBK; ++sk) {
-            if (sk + 1u < NSUBK) load_frags(buf, (sk + 1u) * 16u, a[(sk + 1u) & 1u], b[(sk + 1u) & 1u]);
-            #pragma unroll
-            for (uint32_t rg = 0; rg < RG; ++rg)
-                #pragma unroll
-                for (uint32_t cg = 0; cg < CG; ++cg)
-                    pd_f16_mma(acc[rg][cg], a[sk & 1u][rg], b[sk & 1u][cg]);
-        }
-    };
-    auto compute = [&](uint32_t buf) {
-        if (FRAG != 0u) {
-            if (FRAG & 2u) {
-                compute_db(buf);
-            } else {
-                #pragma unroll
-                for (uint32_t sk = 0; sk < NSUBK; ++sk) {
-                    uint32_t a[RG][4], b[CG][2];
-                    load_frags(buf, sk * 16u, a, b);
-                    #pragma unroll
-                    for (uint32_t rg = 0; rg < RG; ++rg)
-                        #pragma unroll
-                        for (uint32_t cg = 0; cg < CG; ++cg)
-                            pd_f16_mma(acc[rg][cg], a[rg], b[cg]);
-                }
-            }
-        } else {
-            #pragma unroll
-            for (uint32_t sk = 0; sk < NSUBK; ++sk) {
-                const uint32_t ko = sk * 16u;
-                // load this warp's RG A-fragments and CG B-fragments once...
-                uint32_t a[RG][4];
-                #pragma unroll
-                for (uint32_t rg = 0; rg < RG; ++rg)
-                    pd_f16_ldm_x4(&sh_a[buf][pd_f16_sidx<KT, SWZ>(wr + rg * 16u + a_roff, ko + a_kof)],
-                                  a[rg][0], a[rg][1], a[rg][2], a[rg][3]);
-                uint32_t b[CG][2];
-                #pragma unroll
-                for (uint32_t cg = 0; cg < CG; ++cg)
-                    pd_f16_ldm_x2(&sh_b[buf][pd_f16_sidx<KT, SWZ>(wc + cg * 8u + l7, ko + b_kof)],
-                                  b[cg][0], b[cg][1]);
-                // ...then the RG*CG outer-product mmas reuse them from registers
-                #pragma unroll
-                for (uint32_t rg = 0; rg < RG; ++rg)
-                    #pragma unroll
-                    for (uint32_t cg = 0; cg < CG; ++cg)
-                        pd_f16_mma(acc[rg][cg], a[rg], b[cg]);
-            }
-        }
-    };
-
-    if (ST >= 2u && B1) {
-        #pragma unroll
-        for (uint32_t s = 0; s < ST - 1u; ++s) {
-            const uint32_t k0 = k_lo + s * KT;
-            if (k0 < k_hi) stage(k0, s);
-            pd_f16_cpa_commit();
-        }
-        uint32_t p = 0;
-        for (uint32_t k0 = k_lo; k0 < k_hi; k0 += KT) {
-            // ST-1 groups ahead of this step were committed; this step's is
-            // the oldest, so ST-2 may still fly
-            pd_f16_cpa_waitN<(int)ST - 2>();
-            __syncthreads();
-            const uint32_t pre = k0 + (ST - 1u) * KT;
-            if (pre < k_hi) stage(pre, (p + ST - 1u) % ST);
-            pd_f16_cpa_commit();
-            compute(p);
-            p = (p + 1u) % ST;
-        }
-    } else if (ST >= 2u) {
-        // ST-deep ring: buffer p computes while up to ST-1 stages stream in.
-        // One commit group per iteration always (empty groups are legal PTX)
-        // so the wait immediate stays uniform. Byte-identical to the int8
-        // ring this is copied from.
-        #pragma unroll
-        for (uint32_t s = 0; s < ST - 1u; ++s) {
-            const uint32_t k0 = k_lo + s * KT;
-            if (k0 < k_hi) stage(k0, s);
-            pd_f16_cpa_commit();
-        }
-        uint32_t p = 0;
-        for (uint32_t k0 = k_lo; k0 < k_hi; k0 += KT) {
-            const uint32_t pre = k0 + (ST - 1u) * KT;
-            if (pre < k_hi) stage(pre, (p + ST - 1u) % ST);
-            pd_f16_cpa_commit();
-            pd_f16_cpa_waitN<(int)ST - 1>();
-            __syncthreads();
-            compute(p);
-            __syncthreads();
-            p = (p + 1u) % ST;
-        }
-    } else {
-        for (uint32_t k0 = k_lo; k0 < k_hi; k0 += KT) {
-            stage(k0, 0);
-            __syncthreads();
-            compute(0);
-            __syncthreads();
-        }
-    }
-
+// The ring's landing: a warp's RG x CG fragment accumulators (rows row_base +
+// wr + rg * 16 + g (+ 8), cols col_base + wc + cg * 8 + 2 t (+ 1)) into the
+// EPI's destination. Every tile that keeps the ring's fragment map and k walk
+// (the f16 ring, the wide TMA tile) lands through it, so a landing is one
+// spelling whichever tile computed the sums.
+template <uint32_t RG, uint32_t CG, bool KS, bool H16, uint32_t EPI>
+__device__ __forceinline__ void pd_f16_land(float (&acc)[RG][CG][4], float* __restrict__ Y,
+                                            float* __restrict__ Part, float beta, uint32_t M,
+                                            uint32_t N, const float* __restrict__ bias,
+                                            const PdF16Qkv& qv, uint32_t row_base,
+                                            uint32_t col_base, uint32_t wr, uint32_t wc,
+                                            uint32_t g, uint32_t t) {
     // store: element (m=out row, n=batch col) -> Y[n*M + m], beta accumulate.
     // D frag: d0=(m=g,n=2t) d1=(m,2t+1) d2=(m+8,2t) d3=(m+8,2t+1). Each element
     // is written by exactly one thread, so the beta read-modify-write is safe.
@@ -659,7 +425,72 @@ __global__ void __launch_bounds__(NWARP * 32) pd_f16_gemm_mma_kernel(
     static_assert(EPI != PD_F16_EPI_QKV || (H16 && RG == 4u), "QKV pairs m-groups rg, rg + 2");
     float* __restrict__ out = KS ? (Part + (size_t)blockIdx.z * M * N) : Y;
     const float b = KS ? 0.0f : beta;
-    if (EPI == PD_F16_EPI_QKV) {
+    static_assert((EPI != PD_F16_EPI_QKV2D && EPI != PD_F16_EPI_QKV2DT) || H16,
+                  "QKV2D lands halves");
+    if (EPI == PD_F16_EPI_QKV2D || EPI == PD_F16_EPI_QKV2DT) {
+        const uint32_t plane = row_base / qv.d;  // 0 q, 1 k, 2 v
+        __half* __restrict__ dst = plane == 0u ? qv.q : (plane == 1u ? qv.k : qv.v);
+        const uint32_t quarter = qv.hd >> 2;
+        // QKV2DT: each column's table rows (x and y position), read once
+        uint32_t tx[CG][2], ty[CG][2];
+        if (EPI == PD_F16_EPI_QKV2DT && plane < 2u) {
+            #pragma unroll
+            for (uint32_t cg = 0; cg < CG; ++cg) {
+                #pragma unroll
+                for (uint32_t e1 = 0; e1 < 2u; ++e1) {
+                    const uint32_t cc = col_base + wc + cg * 8u + 2u * t + e1;
+                    const bool in = cc < N;
+                    tx[cg][e1] = in ? min(qv.px[cc], qv.rows - 1u) * quarter : 0u;
+                    ty[cg][e1] = in ? min(qv.py[cc], qv.rows - 1u) * quarter : 0u;
+                }
+            }
+        }
+        #pragma unroll
+        for (uint32_t rg = 0; rg < RG; ++rg) {
+            #pragma unroll
+            for (uint32_t h8 = 0; h8 < 2u; ++h8) {
+                const uint32_t r = row_base + wr + rg * 16u + g + 8u * h8;
+                const bool live = r < M;
+                const uint32_t f = r - plane * qv.d;   // feature in its plane
+                const float bf = live ? bias[r] : 0.0f;
+                const uint32_t dh = f % qv.hd;         // dim in its head
+                const uint32_t j = dh >> 1;            // the pair
+                const uint32_t i = j < quarter ? j : j - quarter;
+                #pragma unroll
+                for (uint32_t cg = 0; cg < CG; ++cg) {
+                    #pragma unroll
+                    for (uint32_t e1 = 0; e1 < 2u; ++e1) {
+                        const uint32_t cc = col_base + wc + cg * 8u + 2u * t + e1;
+                        const float own = acc[rg][cg][2u * h8 + e1] + bf;
+                        // every lane shuffles - the bounds only gate the store
+                        const float mate = __shfl_xor_sync(0xffffffffu, own, 4);
+                        float y = own;
+                        if (plane < 2u && live && cc < N) {
+                            float sn, cs;
+                            if (EPI == PD_F16_EPI_QKV2DT) {
+                                const float2 sc = reinterpret_cast<const float2*>(qv.cs)
+                                        [(j < quarter ? tx[cg][e1] : ty[cg][e1]) + i];
+                                sn = sc.x;
+                                cs = sc.y;
+                            } else {
+                                float theta = j < quarter ? (float)qv.px[cc] : (float)qv.py[cc];
+                                for (uint32_t s2 = 0; s2 < i; ++s2) theta *= qv.ts;
+                                sn = sinf(theta);
+                                cs = cosf(theta);
+                            }
+                            // (a, b) = (dim 2i, dim 2i + 1)
+                            const float a = (dh & 1u) ? mate : own;
+                            const float bb = (dh & 1u) ? own : mate;
+                            y = (dh & 1u) ? fmaf(a, sn, __fmul_rn(bb, cs))
+                                          : fmaf(a, cs, -__fmul_rn(bb, sn));
+                            if (plane == 0u) y = __fmul_rn(y, qv.qs);
+                        }
+                        if (live && cc < N) dst[(size_t)cc * qv.d + f] = __float2half_rn(y);
+                    }
+                }
+            }
+        }
+    } else if (EPI == PD_F16_EPI_QKV) {
         const uint32_t plane = row_base / qv.d;  // 0 q, 1 k, 2 v
         __half* __restrict__ dst = plane == 0u ? qv.q : (plane == 1u ? qv.k : qv.v);
         const bool rope = plane < 2u && qv.cs != nullptr;
@@ -859,6 +690,12 @@ __global__ void __launch_bounds__(NWARP * 32) pd_f16_gemm_mma_kernel(
                     v10 += r8 < M ? bias[r8] : 0.0f;
                     v11 += r8 < M ? bias[r8] : 0.0f;
                 }
+                if (EPI == PD_F16_EPI_SCALE) {
+                    v00 = __fmul_rn(v00, qv.qs) + 0.0f;
+                    v01 = __fmul_rn(v01, qv.qs) + 0.0f;
+                    v10 = __fmul_rn(v10, qv.qs) + 0.0f;
+                    v11 = __fmul_rn(v11, qv.qs) + 0.0f;
+                }
                 if (r0 < M) {
                     if (c0 < N) out[(size_t)c0 * M + r0] = v00;
                     if (c1 < N) out[(size_t)c1 * M + r0] = v01;
@@ -870,6 +707,331 @@ __global__ void __launch_bounds__(NWARP * 32) pd_f16_gemm_mma_kernel(
             }
         }
     }
+}
+
+#endif
+template <uint32_t BM, uint32_t BN, uint32_t NWARP, uint32_t ST, uint32_t KT,
+          uint32_t RG, uint32_t CG, bool KS = false, bool H16 = false, uint32_t EPI = 0u,
+          bool SWZ = false, bool B1 = false, bool CONV3 = false, uint32_t FRAG = 0u,
+          bool BF = false>
+__global__ void __launch_bounds__(NWARP * 32) pd_f16_gemm_mma_kernel(
+        const __half* __restrict__ W, const __half* __restrict__ X,
+        float* __restrict__ Y, float beta, uint32_t K, uint32_t M, uint32_t N,
+        float* __restrict__ Part = nullptr, uint32_t slab = 0u,
+        uint32_t gw = 0u, uint32_t gx = 0u, uint32_t nwg = 1u,
+        const float* __restrict__ bias = nullptr, PdF16Conv3 cv = {0u, 0u, 0u, 0u, 1u},
+        PdF16Qkv qv = {nullptr, nullptr, nullptr, nullptr, nullptr, 0u, 0u, 1.0f,
+                       nullptr, nullptr, 0u, 1.0f}) {
+#if PD_MMA_OK
+    // the f32 landing takes the bias epilogue too (the conv entry's FPN levels)
+    static_assert(EPI == PD_F16_EPI_NONE || H16 || EPI == PD_F16_EPI_BIAS ||
+                      EPI == PD_F16_EPI_BIAS_RES || EPI == PD_F16_EPI_SCALE,
+                  "the fused epilogues are half-landing features");
+    static_assert(EPI != PD_F16_EPI_SCALE || (!H16 && !KS), "the scaled landing is f32, unsplit");
+    static_assert(!BF || (EPI == PD_F16_EPI_NONE || EPI == PD_F16_EPI_SCALE) && !CONV3,
+                  "bf16 operands land f32 only");
+    static_assert(EPI != PD_F16_EPI_BIAS_RES || (!H16 && !KS), "the residual is an f32 stream");
+    static_assert(!(CONV3 && KS), "the conv entry never K-splits");
+    constexpr uint32_t NTH = NWARP * 32u;
+    constexpr uint32_t WM = RG * 16u;      // warp tile rows
+    constexpr uint32_t WN = CG * 8u;       // warp tile cols
+    constexpr uint32_t WR = BM / WM;       // warp-rows in the CTA tile
+    constexpr uint32_t WC = BN / WN;       // warp-cols in the CTA tile
+    constexpr uint32_t NSUBK = KT / 16u;   // k16 sub-tiles per stage
+    constexpr uint32_t KPAD = SWZ ? KT : KT + 8u;  // shared K-stride (halfs)
+    constexpr uint32_t H8PR = KT / 8u;     // int4 (8-half) loads per staged row
+
+    // K-split: this CTA owns the KT-aligned slab [k_lo, k_hi) named by
+    // blockIdx.z and writes its own partial plane; the combine sums the planes
+    // in fixed z order, so the result stays deterministic. slab is a multiple
+    // of KT, so only the final slab is ragged and the existing K-tail path in
+    // stage() covers it unchanged. Every bound below is k_hi -- the row STRIDES
+    // stay K, since the operands are not resliced, only the reduction is.
+    const uint32_t k_lo = KS ? blockIdx.z * slab : 0u;
+    const uint32_t k_hi = KS ? (K < k_lo + slab ? K : k_lo + slab) : K;
+    static_assert(WR * WC == NWARP, "warp grid");
+    static_assert(WM * WR == BM && WN * WC == BN, "tile cover");
+    static_assert(KT % 16u == 0u, "KT k16-multiple");
+    static_assert(ST >= 1u && ST <= 4u, "stage count");
+
+    // dynamic smem: [ST][BM*KPAD] weights then [ST][BN*KPAD] acts. Dynamic (not
+    // static) so KT/ST can scale past the 48 KB static window into B200's 228 KB
+    // opt-in budget - bytes-in-flight is the sm_100 GEMM lever (int8_mma saga).
+    // The 2D pointer casts keep every sh_a[buf][idx] access below unchanged.
+    extern __shared__ __align__(16) __half pd_f16_dyn[];
+    auto sh_a = reinterpret_cast<__half(*)[BM * KPAD]>(pd_f16_dyn);
+    auto sh_b = reinterpret_cast<__half(*)[BN * KPAD]>(pd_f16_dyn + ST * BM * KPAD);
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u, warp = tid >> 5;
+    const uint32_t g = lane >> 2, t = lane & 3u;
+    const uint32_t wr = (warp % WR) * WM;   // warp row base within tile
+    const uint32_t wc = (warp / WR) * WN;   // warp col base within tile
+    // Blocked raster (gw != 0): grid.z walks (X group, W group) pairs and
+    // x/y walk the tiles inside a group, so the blocks in flight at any moment
+    // touch gw weight tiles and a handful of activation tiles instead of the
+    // whole weight plane. Pure scheduling - which block computes which tile
+    // moves, no element's arithmetic does.
+    uint32_t wt = blockIdx.x, xt = blockIdx.y;
+    if (!KS && gw != 0u) {
+        const uint32_t zx = blockIdx.z / nwg, zw = blockIdx.z - zx * nwg;
+        wt += zw * gw;
+        xt += zx * gx;
+    }
+    const uint32_t row_base = wt * BM;
+    const uint32_t col_base = xt * BN;
+    // a ragged group's overhang: nothing to stage, nothing to land. Uniform
+    // across the block, so no barrier below is left half-attended.
+    if (!KS && gw != 0u && (row_base >= M || col_base >= N)) return;
+    const __half zero = __float2half(0.0f);
+
+    // CONV3: the activation rows this thread stages are the same every stage
+    // (i = tid + j * NTH), so their pixel is decomposed once here
+    constexpr uint32_t XCH = CONV3 ? (BN * H8PR + NTH - 1u) / NTH : 1u;
+    int32_t cv_y[XCH], cv_x[XCH];
+    size_t cv_base[XCH];
+    if (CONV3) {
+        const uint32_t P = cv.H * cv.W;
+        #pragma unroll
+        for (uint32_t j = 0; j < XCH; ++j) {
+            const uint32_t i = tid + j * NTH;
+            const uint32_t n = col_base + i / H8PR;
+            const uint32_t chip = n / P, pix = n - chip * P;
+            const uint32_t y = pix / cv.W;
+            cv_y[j] = (i < BN * H8PR && n < N) ? (int32_t)y : -2;  // -2: never in range
+            cv_x[j] = (int32_t)(pix - y * cv.W);
+            cv_base[j] = (size_t)chip * cv.rows;
+        }
+    }
+
+    // stage kt's A/B planes into buffer `buf`. async 16B when ST>=2 (commit at
+    // the call site); synchronous int4 stores when ST=1.
+    auto stage = [&](uint32_t k0, uint32_t buf) {
+        #pragma unroll
+        for (uint32_t i = tid; i < BM * H8PR; i += NTH) {
+            const uint32_t row = i / H8PR, h8 = (i % H8PR) * 8u, gk = k0 + h8;
+            const bool rowok = (row_base + row) < M;
+            __half* dst = &sh_a[buf][pd_f16_sidx<KT, SWZ>(row, h8)];
+            const __half* src = W + (size_t)(row_base + row) * K + gk;
+            if (rowok && gk + 8u <= k_hi) {
+                if (ST >= 2u) pd_f16_cpa16(dst, src, true);
+                else *reinterpret_cast<int4*>(dst) = *reinterpret_cast<const int4*>(src);
+            } else if (!rowok || gk >= k_hi) {
+                if (ST >= 2u) pd_f16_cpa16(dst, src, false);
+                else *reinterpret_cast<int4*>(dst) = make_int4(0, 0, 0, 0);
+            } else {  // ragged K tail: rowok && gk < K < gk+8
+                #pragma unroll
+                for (uint32_t e = 0; e < 8u; ++e)
+                    dst[e] = (gk + e < k_hi) ? W[(size_t)(row_base + row) * K + gk + e] : zero;
+            }
+        }
+        if (CONV3) {
+            // the source grid; S = 1 is the same integer arithmetic as before
+            const int32_t S = (int32_t)cv.S, SH = S * (int32_t)cv.H, SW = S * (int32_t)cv.W;
+            #pragma unroll
+            for (uint32_t j = 0; j < XCH; ++j) {
+                const uint32_t i = tid + j * NTH;
+                if (i >= BN * H8PR) break;
+                const uint32_t col = i / H8PR, h8 = (i % H8PR) * 8u, gk = k0 + h8;
+                const uint32_t tap = gk / cv.C, c = gk - tap * cv.C;
+                const int32_t yy = cv_y[j] * S + (int32_t)(tap / 3u) - 1;
+                const int32_t xx = cv_x[j] * S + (int32_t)(tap % 3u) - 1;
+                const bool ok = gk < k_hi && yy >= 0 && yy < SH && xx >= 0 && xx < SW;
+                __half* dst = &sh_b[buf][pd_f16_sidx<KT, SWZ>(col, h8)];
+                const __half* src =
+                    ok ? X + (cv_base[j] + (size_t)yy * (size_t)SW + (size_t)xx) * cv.C + c : X;
+                if (ST >= 2u) pd_f16_cpa16(dst, src, ok);
+                else *reinterpret_cast<int4*>(dst) =
+                         ok ? *reinterpret_cast<const int4*>(src) : make_int4(0, 0, 0, 0);
+            }
+        } else {
+            #pragma unroll
+            for (uint32_t i = tid; i < BN * H8PR; i += NTH) {
+                const uint32_t col = i / H8PR, h8 = (i % H8PR) * 8u, gk = k0 + h8;
+                const bool colok = (col_base + col) < N;
+                __half* dst = &sh_b[buf][pd_f16_sidx<KT, SWZ>(col, h8)];
+                const __half* src = X + (size_t)(col_base + col) * K + gk;
+                if (colok && gk + 8u <= k_hi) {
+                    if (ST >= 2u) pd_f16_cpa16(dst, src, true);
+                    else *reinterpret_cast<int4*>(dst) = *reinterpret_cast<const int4*>(src);
+                } else if (!colok || gk >= k_hi) {
+                    if (ST >= 2u) pd_f16_cpa16(dst, src, false);
+                    else *reinterpret_cast<int4*>(dst) = make_int4(0, 0, 0, 0);
+                } else {
+                    #pragma unroll
+                    for (uint32_t e = 0; e < 8u; ++e)
+                        dst[e] = (gk + e < k_hi) ? X[(size_t)(col_base + col) * K + gk + e] : zero;
+                }
+            }
+        }
+    };
+
+    // ldmatrix per-lane offsets. A x4 covers a 16x16 tile (rows +0/+8 by lane&8,
+    // k +0/+8 by lane&16); B x2 covers an 8x16 tile (cols by lane&7, k +0/+8 by
+    // lane&8) - lanes 16+ pass a benign in-range address. a_roff/b_coff are the
+    // per-lane row/col within a group; the rg*16 / cg*8 group base is added below.
+    const uint32_t l7 = lane & 7u;
+    const uint32_t a_roff = ((lane & 8u) ? 8u : 0u) + l7;
+    const uint32_t a_kof = (lane & 16u) ? 8u : 0u;
+    const uint32_t b_kof = (lane & 8u) ? 8u : 0u;
+
+    float acc[RG][CG][4] = {};
+    // FRAG (sweep arms, 2026-10-06): bit 0 loads two B column groups per
+    // ldmatrix.x4 (lanes 16+ address the second group) instead of one per
+    // .x2; bit 1 double-buffers the fragments, loading k16 step sk + 1 before
+    // issuing step sk's mmas (the asm is volatile, so the compiler never
+    // interleaves them on its own). The same fragments into the same mmas in
+    // the same order: bit-identical.
+    auto load_frags = [&](uint32_t buf, uint32_t ko, uint32_t (&a)[RG][4], uint32_t (&b)[CG][2]) {
+        #pragma unroll
+        for (uint32_t rg = 0; rg < RG; ++rg)
+            pd_f16_ldm_x4(&sh_a[buf][pd_f16_sidx<KT, SWZ>(wr + rg * 16u + a_roff, ko + a_kof)],
+                          a[rg][0], a[rg][1], a[rg][2], a[rg][3]);
+        if ((FRAG & 1u) && CG % 2u == 0u) {
+            const uint32_t bx_col = ((lane >> 4) & 1u) * 8u + l7;
+            #pragma unroll
+            for (uint32_t cg = 0; cg < CG; cg += 2u)
+                pd_f16_ldm_x4(&sh_b[buf][pd_f16_sidx<KT, SWZ>(wc + cg * 8u + bx_col, ko + b_kof)],
+                              b[cg][0], b[cg][1], b[cg + 1u][0], b[cg + 1u][1]);
+        } else {
+            #pragma unroll
+            for (uint32_t cg = 0; cg < CG; ++cg)
+                pd_f16_ldm_x2(&sh_b[buf][pd_f16_sidx<KT, SWZ>(wc + cg * 8u + l7, ko + b_kof)],
+                              b[cg][0], b[cg][1]);
+        }
+    };
+    auto compute_db = [&](uint32_t buf) {
+        uint32_t a[2][RG][4], b[2][CG][2];
+        load_frags(buf, 0u, a[0], b[0]);
+        #pragma unroll
+        for (uint32_t sk = 0; sk < NSUBK; ++sk) {
+            if (sk + 1u < NSUBK) load_frags(buf, (sk + 1u) * 16u, a[(sk + 1u) & 1u], b[(sk + 1u) & 1u]);
+            #pragma unroll
+            for (uint32_t rg = 0; rg < RG; ++rg)
+                #pragma unroll
+                for (uint32_t cg = 0; cg < CG; ++cg)
+                    pd_f16_mma<BF>(acc[rg][cg], a[sk & 1u][rg], b[sk & 1u][cg]);
+        }
+    };
+    auto compute = [&](uint32_t buf) {
+        if (FRAG != 0u) {
+            if (FRAG & 2u) {
+                compute_db(buf);
+            } else {
+                #pragma unroll
+                for (uint32_t sk = 0; sk < NSUBK; ++sk) {
+                    uint32_t a[RG][4], b[CG][2];
+                    load_frags(buf, sk * 16u, a, b);
+                    #pragma unroll
+                    for (uint32_t rg = 0; rg < RG; ++rg)
+                        #pragma unroll
+                        for (uint32_t cg = 0; cg < CG; ++cg)
+                            pd_f16_mma<BF>(acc[rg][cg], a[rg], b[cg]);
+                }
+            }
+        } else {
+            #pragma unroll
+            for (uint32_t sk = 0; sk < NSUBK; ++sk) {
+                const uint32_t ko = sk * 16u;
+                // load this warp's RG A-fragments and CG B-fragments once...
+                uint32_t a[RG][4];
+                #pragma unroll
+                for (uint32_t rg = 0; rg < RG; ++rg)
+                    pd_f16_ldm_x4(&sh_a[buf][pd_f16_sidx<KT, SWZ>(wr + rg * 16u + a_roff, ko + a_kof)],
+                                  a[rg][0], a[rg][1], a[rg][2], a[rg][3]);
+                uint32_t b[CG][2];
+                #pragma unroll
+                for (uint32_t cg = 0; cg < CG; ++cg)
+                    pd_f16_ldm_x2(&sh_b[buf][pd_f16_sidx<KT, SWZ>(wc + cg * 8u + l7, ko + b_kof)],
+                                  b[cg][0], b[cg][1]);
+                // ...then the RG*CG outer-product mmas reuse them from registers
+                #pragma unroll
+                for (uint32_t rg = 0; rg < RG; ++rg)
+                    #pragma unroll
+                    for (uint32_t cg = 0; cg < CG; ++cg)
+                        pd_f16_mma<BF>(acc[rg][cg], a[rg], b[cg]);
+            }
+        }
+    };
+
+    // BIAS_RES lands onto the f32 residual it reads: a dependent DRAM read
+    // after the last mma, with nothing left to hide it behind (o / down of a
+    // tower layer: +60% / +18% over the plain landing). The tile's residual
+    // lines are asked into L2 (evict_last, against the operand stream)
+    // PD_F16_RES_PF K-stages before the loop ends, so the landing finds them
+    // there. Scheduling only - no element's arithmetic moves.
+    const uint32_t res_pf_at = (k_hi - k_lo + KT - 1u) / KT > PD_F16_RES_PF
+                                   ? k_lo + ((k_hi - k_lo + KT - 1u) / KT - PD_F16_RES_PF) * KT
+                                   : k_lo;
+    auto res_prefetch = [&](uint32_t k0) {
+        if constexpr (EPI == PD_F16_EPI_BIAS_RES && !KS) {
+            if (k0 != res_pf_at) return;
+            constexpr uint32_t LPR = (BM * 4u + 127u) / 128u;  // 128 B lines a column
+            #pragma unroll
+            for (uint32_t i = tid; i < BN * LPR; i += NTH) {
+                const uint32_t n = col_base + i / LPR, m = row_base + (i % LPR) * 32u;
+                if (n < N && m < M)
+                    asm volatile("prefetch.global.L2::evict_last [%0];" ::"l"(Y + (size_t)n * M + m));
+            }
+        } else {
+            (void)k0;
+        }
+    };
+
+    if (ST >= 2u && B1) {
+        #pragma unroll
+        for (uint32_t s = 0; s < ST - 1u; ++s) {
+            const uint32_t k0 = k_lo + s * KT;
+            if (k0 < k_hi) stage(k0, s);
+            pd_f16_cpa_commit();
+        }
+        uint32_t p = 0;
+        for (uint32_t k0 = k_lo; k0 < k_hi; k0 += KT) {
+            // ST-1 groups ahead of this step were committed; this step's is
+            // the oldest, so ST-2 may still fly
+            pd_f16_cpa_waitN<(int)ST - 2>();
+            __syncthreads();
+            const uint32_t pre = k0 + (ST - 1u) * KT;
+            if (pre < k_hi) stage(pre, (p + ST - 1u) % ST);
+            pd_f16_cpa_commit();
+            res_prefetch(k0);
+            compute(p);
+            p = (p + 1u) % ST;
+        }
+    } else if (ST >= 2u) {
+        // ST-deep ring: buffer p computes while up to ST-1 stages stream in.
+        // One commit group per iteration always (empty groups are legal PTX)
+        // so the wait immediate stays uniform. Byte-identical to the int8
+        // ring this is copied from.
+        #pragma unroll
+        for (uint32_t s = 0; s < ST - 1u; ++s) {
+            const uint32_t k0 = k_lo + s * KT;
+            if (k0 < k_hi) stage(k0, s);
+            pd_f16_cpa_commit();
+        }
+        uint32_t p = 0;
+        for (uint32_t k0 = k_lo; k0 < k_hi; k0 += KT) {
+            const uint32_t pre = k0 + (ST - 1u) * KT;
+            if (pre < k_hi) stage(pre, (p + ST - 1u) % ST);
+            pd_f16_cpa_commit();
+            pd_f16_cpa_waitN<(int)ST - 1>();
+            __syncthreads();
+            res_prefetch(k0);
+            compute(p);
+            __syncthreads();
+            p = (p + 1u) % ST;
+        }
+    } else {
+        for (uint32_t k0 = k_lo; k0 < k_hi; k0 += KT) {
+            stage(k0, 0);
+            __syncthreads();
+            compute(0);
+            __syncthreads();
+        }
+    }
+
+    pd_f16_land<RG, CG, KS, H16, EPI>(acc, Y, Part, beta, M, N, bias, qv, row_base, col_base, wr,
+                                      wc, g, t);
 #else
     (void)W; (void)X; (void)Y; (void)beta; (void)K; (void)M; (void)N;
 #endif
@@ -2555,17 +2717,19 @@ static bool pd_f16_blk_deep(uint32_t in_dim, uint32_t batch) {
     return pd_f16_blk_gb10() && in_dim >= 8192u && batch >= 4096u;
 }
 
-template <bool H16, uint32_t EPI>
+template <bool H16, uint32_t EPI, bool BF = false>
 static int pd_f16_mma_blocked_deep(const __half* w, const __half* x, void* y, float beta,
                                    unsigned in_dim, unsigned out_dim, unsigned batch,
-                                   cudaStream_t st, const float* bias) {
+                                   cudaStream_t st, const float* bias,
+                                   PdF16Qkv qv = {nullptr, nullptr, nullptr, nullptr, nullptr,
+                                                  0u, 0u, 1.0f, nullptr, nullptr, 0u, 1.0f}) {
     constexpr uint32_t BM = 128u, BN = 128u, NW = 4u, ST = 3u, KT = 32u, RG = 4u, CG = 8u;
     constexpr unsigned smem = 2u * ST * (BM + BN) * KT;
     static bool set = false;
     if (!set) {
         cudaFuncSetAttribute(
                 pd_f16_gemm_mma_kernel<BM, BN, NW, ST, KT, RG, CG, false, H16, EPI, true, true,
-                                       false, 3u>,
+                                       false, 3u, BF>,
                 cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
         set = true;
     }
@@ -2573,23 +2737,35 @@ static int pd_f16_mma_blocked_deep(const __half* w, const __half* x, void* y, fl
     const uint32_t gw = pd_f16_blk_gw(nwt, out_dim, batch, in_dim);
     const uint32_t nwg = (nwt + gw - 1u) / gw;
     dim3 grid(gw, nxt, nwg);
-    pd_f16_gemm_mma_kernel<BM, BN, NW, ST, KT, RG, CG, false, H16, EPI, true, true, false, 3u>
+    pd_f16_gemm_mma_kernel<BM, BN, NW, ST, KT, RG, CG, false, H16, EPI, true, true, false, 3u, BF>
             <<<grid, NW * 32u, smem, st>>>(w, x, reinterpret_cast<float*>(y), beta, in_dim,
-                                           out_dim, batch, nullptr, 0u, gw, nxt, nwg, bias);
+                                           out_dim, batch, nullptr, 0u, gw, nxt, nwg, bias,
+                                           PdF16Conv3{0u, 0u, 0u, 0u, 1u}, qv);
     return (int)cudaGetLastError();
 }
 
-template <bool H16, uint32_t EPI = 0u, bool CONV3 = false>
+// the wide TMA tile (gemm/f16_wide.cuh, included after this file): same bits
+// as every ring here, tried first by the blocked tile; -1 = not taken
+template <bool H16, uint32_t EPI, bool BF>
+static int pd_f16_wide(const __half* w, const __half* x, void* y, float beta, unsigned K,
+                       unsigned M, unsigned N, cudaStream_t st, const float* bias, PdF16Qkv qv);
+
+template <bool H16, uint32_t EPI = 0u, bool CONV3 = false, bool BF = false>
 static int pd_f16_mma_blocked(const __half* w, const __half* x, void* y, float beta,
                               unsigned in_dim, unsigned out_dim, unsigned batch,
                               cudaStream_t st, const float* bias = nullptr,
                               PdF16Conv3 cv = {0u, 0u, 0u, 0u, 1u},
                               PdF16Qkv qv = {nullptr, nullptr, nullptr, nullptr, nullptr, 0u, 0u,
-                                             1.0f}) {
-    if constexpr (!CONV3 && EPI != PD_F16_EPI_QKV) {
+                                             1.0f, nullptr, nullptr, 0u, 1.0f}) {
+    if constexpr (!CONV3) {
+        const int r = pd_f16_wide<H16, EPI, BF>(w, x, y, beta, in_dim, out_dim, batch, st, bias, qv);
+        if (r != -1) return r;
+    }
+    if constexpr (!CONV3 && EPI != PD_F16_EPI_QKV && EPI != PD_F16_EPI_QKV2D &&
+                  EPI != PD_F16_EPI_QKV2DT) {
         if (pd_f16_blk_deep(in_dim, batch))
-            return pd_f16_mma_blocked_deep<H16, EPI>(w, x, y, beta, in_dim, out_dim, batch, st,
-                                                     bias);
+            return pd_f16_mma_blocked_deep<H16, EPI, BF>(w, x, y, beta, in_dim, out_dim, batch,
+                                                         st, bias, qv);
     }
     // three swizzled stages, one barrier a K-step (see above): 48 KB a block
     constexpr uint32_t BM = 128u, BN = 128u, NW = 8u, ST = 3u, KT = 32u, RG = 4u, CG = 4u;
@@ -2598,7 +2774,7 @@ static int pd_f16_mma_blocked(const __half* w, const __half* x, void* y, float b
     if (!set) {
         cudaFuncSetAttribute(
                 pd_f16_gemm_mma_kernel<BM, BN, NW, ST, KT, RG, CG, false, H16, EPI, true, true,
-                                       CONV3>,
+                                       CONV3, 0u, BF>,
                 cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
         set = true;
     }
@@ -2606,7 +2782,7 @@ static int pd_f16_mma_blocked(const __half* w, const __half* x, void* y, float b
     const uint32_t gw = pd_f16_blk_gw(nwt, out_dim, batch, in_dim);
     const uint32_t nwg = (nwt + gw - 1u) / gw;
     dim3 grid(gw, nxt, nwg);
-    pd_f16_gemm_mma_kernel<BM, BN, NW, ST, KT, RG, CG, false, H16, EPI, true, true, CONV3>
+    pd_f16_gemm_mma_kernel<BM, BN, NW, ST, KT, RG, CG, false, H16, EPI, true, true, CONV3, 0u, BF>
             <<<grid, NW * 32u, smem, st>>>(w, x, reinterpret_cast<float*>(y),
                                            beta, in_dim, out_dim, batch, nullptr,
                                            0u, gw, nxt, nwg, bias, cv, qv);
@@ -3638,299 +3814,6 @@ PD_EXPORT int pd_f16_gemm_h_silu(const void* w, const void* x, void* y, const vo
                                                 batch, stream);
 }
 
-// ---- the tower FFN's seams in the GEMMs that feed them (834, 835) ----------
-// The qwen-family and PaddleOCR-VL towers ran each FFN up as pd_f16_gemm ->
-// pd_gelu_bias_f16 and each wo / down as pd_f16_gemm -> pd_add_bias_res: an
-// f32 plane written by the GEMM and read straight back by an elementwise pass
-// (a 1440x2048 page: 189 MB a layer for the up plane alone). Folded into the
-// landing those planes never exist - the same accumulator, the same f32 ops
-// in the same order, one round.
-//
-// Bit identity holds where the fused landing runs the tile pd_f16_gemm would
-// have run, unsplit: the mma rings above. pd_f16_gemm takes other arms at
-// some shapes - the GEMV band (decode rows), the K-split partials (small
-// grids), the per-element wmma stage (ragged K), the tcgen05 routes (cc
-// 10.0) - and there the entries below run the two passes through the
-// caller's f32 scratch plane instead, so every shape lands the unfused bits.
-// On B200 pd_f16_gemm runs a prefill-width tower plane (batch >= 256) on the
-// tcgen05 ::2 arms - tc5p where in_dim % 64 == 0, else tc5d - and those carry
-// the two landings as well (unsplit only), so the fused entries below take
-// the same arm the plain GEMM would. 0 = landed; nonzero = run the unfused pair.
-#if defined(PD_TC5_HOST) && (!defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 900))
-template <uint32_t EPI>
-static int pd_f16_tower_tc5(const __half* w, const __half* x, void* y, const float* bias,
-                            unsigned in_dim, unsigned out_dim, unsigned batch, cudaStream_t st) {
-    if (batch < 256u || (in_dim & 7u) != 0u || pd_f16_wmma_forced() || !pd_f16_tc5_on() ||
-        !pd_f16_ks_gate.load(std::memory_order_relaxed))
-        return (int)cudaErrorNotSupported;
-    static const bool off = std::getenv("PADDOCK_NO_F16TC5_TOWER") != nullptr;   // kill
-    if (off) return (int)cudaErrorNotSupported;
-    if (in_dim % 64u == 0u)
-        return pd_f16_gemm_tc5p_elect<EPI>(w, x, y, 0.0f, in_dim, out_dim, batch, st, bias);
-    if (EPI == PD_F16_EPI_BIAS_RES)
-        return pd_f16_gemm_tc5d_launch<4u, PD_F16_EPI_BIAS_RES>(w, x, (float*)y, 0.0f, in_dim,
-                                                                out_dim, batch, st, bias);
-    return (int)cudaErrorNotSupported;
-}
-#endif
-
-static bool pd_f16_tower_fusable(unsigned in_dim, unsigned out_dim, unsigned batch) {
-    if ((in_dim & 7u) != 0u || pd_f16_wmma_forced()) return false;
-#if defined(PD_TC5_HOST) && (!defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 900))
-    if (pd_f16_tc5_on()) return false;
-#endif
-    if (batch <= 8u) return false;  // the GEMV band lives here
-    if (!pd_f16_mma_wide_tile(out_dim, batch)) {
-        const uint32_t blocks2d = ((out_dim + 63u) / 64u) * ((batch + 63u) / 64u);
-        if (pd_f16ks_nz(blocks2d, in_dim, out_dim, batch) >= 2u) return false;
-    }
-    return true;
-}
-
-// 834: the tower FFN up - y16 [batch][out_dim] halves = f16(gelu(W x + bias))
-// in pd_gelu_bias_f16's form (GELU_TANHF). scratch is an f32 [batch][out_dim]
-// plane, used only where the landing is not fusable (see above). bias [out_dim].
-PD_EXPORT int pd_f16_gemm_h_gelu_tanhf(const void* w, const void* x, void* y16, const void* bias,
-                                        void* scratch, unsigned int in_dim, unsigned int out_dim,
-                                        unsigned int batch, void* stream) {
-    if (out_dim == 0u || batch == 0u) return 0;
-    if (bias == nullptr) return (int)cudaErrorInvalidValue;
-#if defined(PD_TC5_HOST) && (!defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 900))
-    if (pd_f16_tower_tc5<PD_F16_EPI_GELU_TANHF>((const __half*)w, (const __half*)x, y16,
-                                                (const float*)bias, in_dim, out_dim, batch,
-                                                (cudaStream_t)stream) == 0)
-        return 0;
-#endif
-    if (pd_f16_tower_fusable(in_dim, out_dim, batch))
-        return pd_f16_gemm_h_route<PD_F16_EPI_GELU_TANHF>(w, x, y16, (const float*)bias, in_dim,
-                                                          out_dim, batch, stream);
-    if (scratch == nullptr) return (int)cudaErrorInvalidValue;
-    const int r = pd_f16_gemm(w, x, scratch, 0.0f, in_dim, out_dim, batch, stream);
-    if (r != 0) return r;
-    return pd_gelu_bias_f16(scratch, bias, y16, batch, out_dim, stream);
-}
-
-// 835: a projection onto the f32 residual stream - y [batch][out_dim] f32 +=
-// (W x + bias), pd_add_bias_res's order (BIAS_RES). scratch as 834's.
-PD_EXPORT int pd_f16_gemm_bias_res(const void* w, const void* x, void* y, const void* bias,
-                                   void* scratch, unsigned int in_dim, unsigned int out_dim,
-                                   unsigned int batch, void* stream) {
-    if (out_dim == 0u || batch == 0u) return 0;
-    if (bias == nullptr) return (int)cudaErrorInvalidValue;
-    const __half* W = (const __half*)w;
-    const __half* X = (const __half*)x;
-    float* Y = (float*)y;
-    const float* B = (const float*)bias;
-    cudaStream_t st = (cudaStream_t)stream;
-#if defined(PD_TC5_HOST) && (!defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 900))
-    if (pd_f16_tower_tc5<PD_F16_EPI_BIAS_RES>(W, X, Y, B, in_dim, out_dim, batch, st) == 0)
-        return 0;
-#endif
-    if (pd_f16_tower_fusable(in_dim, out_dim, batch)) {
-        // pd_f16_gemm_mma_launch's election, arm for arm
-        if (!pd_f16_mma_wide_tile(out_dim, batch))
-            return pd_f16_mma_cfg<64u, 64u, 8u, 3u, 32u, 2u, 2u, false, PD_F16_EPI_BIAS_RES>(
-                W, X, Y, 0.0f, in_dim, out_dim, batch, st, B);
-        if (pd_f16_mma_blocked_elect(out_dim, batch))
-            return pd_f16_mma_blocked<false, PD_F16_EPI_BIAS_RES>(W, X, Y, 0.0f, in_dim, out_dim,
-                                                                  batch, st, B);
-        if (pd_f16_mma_ring2_elect(out_dim, batch))
-            return pd_f16_mma_cfg<128u, 128u, 8u, 2u, 32u, 4u, 4u, true, PD_F16_EPI_BIAS_RES>(
-                W, X, Y, 0.0f, in_dim, out_dim, batch, st, B);
-        return pd_f16_mma_cfg<128u, 128u, 8u, 3u, 32u, 4u, 4u, false, PD_F16_EPI_BIAS_RES>(
-            W, X, Y, 0.0f, in_dim, out_dim, batch, st, B);
-    }
-    if (scratch == nullptr) return (int)cudaErrorInvalidValue;
-    const int r = pd_f16_gemm(w, x, scratch, 0.0f, in_dim, out_dim, batch, stream);
-    if (r != 0) return r;
-    return pd_add_bias_res(y, scratch, bias, batch, out_dim, stream);
-}
-
-// 894: the f32-landing GEMM on the mma rings only - never the GEMV band and
-// never the K-split - so a row's bits do not move with the row count of the
-// call it rides in. Every unsplit ring walks one output's K in the same order:
-// the rows-invariance probe (GB10 2026-10-22) found the 64x64,
-// 128x128, ring2 and blocked rings bit-identical to each other at every row
-// count from 1 to 4096, while the elected pd_f16_gemm moved rows at <= 8 (the
-// GEMV band) and up to 64 (the K-split). A batch-invariant prefill (a prompt
-// row's projection the same whether its chunk is 3 rows or 3000, alone or
-// beside another request's rows) takes this entry; the ring election stays
-// by shape, the class does not. epi 0 = y = W x, 1 = y += W x + bias
-// (pd_add_bias_res's order). in_dim % 8 == 0; portable rings only (no
-// tcgen05 arm), so the same bits on every die it runs on.
-template <uint32_t BM, uint32_t BN, uint32_t NW, uint32_t ST, uint32_t KT, uint32_t RG,
-          uint32_t CG, bool SWZ, uint32_t EPI>
-static int pd_f16_ring_go(const __half* w, const __half* x, float* y, unsigned in_dim,
-                          unsigned out_dim, unsigned batch, cudaStream_t st, const float* bias) {
-    constexpr uint32_t KPAD = SWZ ? KT : KT + 8u;
-    constexpr unsigned smem = 2u * ST * (BM + BN) * KPAD;  // bytes
-    static bool set = false;
-    if (!set) {
-        cudaFuncSetAttribute(
-                pd_f16_gemm_mma_kernel<BM, BN, NW, ST, KT, RG, CG, false, false, EPI, SWZ>,
-                cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
-        set = true;
-    }
-    dim3 grid((out_dim + BM - 1u) / BM, (batch + BN - 1u) / BN);
-    pd_f16_gemm_mma_kernel<BM, BN, NW, ST, KT, RG, CG, false, false, EPI, SWZ>
-            <<<grid, NW * 32u, smem, st>>>(w, x, y, 0.0f, in_dim, out_dim, batch, nullptr, 0u,
-                                           0u, 0u, 1u, bias);
-    return (int)cudaGetLastError();
-}
-
-template <uint32_t EPI>
-static int pd_f16_gemm_ring_route(const __half* w, const __half* x, float* y, const float* bias,
-                                  unsigned in_dim, unsigned out_dim, unsigned batch,
-                                  cudaStream_t st) {
-    if (!pd_f16_mma_wide_tile(out_dim, batch))
-        return pd_f16_ring_go<64u, 64u, 8u, 3u, 32u, 2u, 2u, false, EPI>(w, x, y, in_dim, out_dim,
-                                                                       batch, st, bias);
-    if (pd_f16_mma_blocked_elect(out_dim, batch))
-        return pd_f16_mma_blocked<false, EPI>(w, x, y, 0.0f, in_dim, out_dim, batch, st, bias);
-    if (pd_f16_mma_ring2_elect(out_dim, batch))
-        return pd_f16_ring_go<128u, 128u, 8u, 2u, 32u, 4u, 4u, true, EPI>(w, x, y, in_dim,
-                                                                        out_dim, batch, st, bias);
-    return pd_f16_ring_go<128u, 128u, 8u, 3u, 32u, 4u, 4u, false, EPI>(w, x, y, in_dim, out_dim,
-                                                                     batch, st, bias);
-}
-
-PD_EXPORT int pd_f16_gemm_ring(const void* w, const void* x, void* y, const void* bias,
-                               unsigned int in_dim, unsigned int out_dim, unsigned int batch,
-                               unsigned int epi, void* stream) {
-    if (out_dim == 0u || batch == 0u) return 0;
-    if ((in_dim & 7u) != 0u || epi > 1u || (epi == 1u && bias == nullptr))
-        return (int)cudaErrorInvalidValue;
-    const __half* W = (const __half*)w;
-    const __half* X = (const __half*)x;
-    float* Y = (float*)y;
-    const cudaStream_t st = (cudaStream_t)stream;
-    if (epi == 1u)
-        return pd_f16_gemm_ring_route<PD_F16_EPI_BIAS_RES>(W, X, Y, (const float*)bias, in_dim,
-                                                           out_dim, batch, st);
-    return pd_f16_gemm_ring_route<PD_F16_EPI_NONE>(W, X, Y, nullptr, in_dim, out_dim, batch, st);
-}
-
-// 775: a 3x3 / stride 1 / pad 1 convolution as one GEMM with the im2row
-// gathered in the stage (CONV3 above): src is [chips][src_chip_rows][C]
-// halves (rows >= H*W), w is [out_dim][9 C] tap-major (pd_dp_im2row3's
-// layout), y is [chips * H * W][out_dim] f32, bias [out_dim] f32 optional
-// (the bias_add pass, folded). The ring is the cc 8.6 blocked election
-// (three swizzled stages, one barrier a K-step) at every grid size and on
-// every die - the same tile and k order as im2row + pd_f16_gemm there, so
-// the landing is bit-identical on cc 8.6; the engine elects it only where it
-// was measured. C % 8 == 0.
-PD_EXPORT int pd_f16_conv3_gemm(const void* w, const void* src, void* y, const void* bias,
-                                uint32_t chips, uint32_t H, uint32_t W, uint32_t C,
-                                uint32_t out_dim, uint32_t src_chip_rows, void* stream) {
-    if (chips == 0u || H == 0u || W == 0u || out_dim == 0u) return 0;
-    if (C == 0u || (C & 7u) != 0u || src_chip_rows < H * W) return (int)cudaErrorInvalidValue;
-    const uint64_t n = (uint64_t)chips * H * W;
-    if (n > 0xffffffffull || 9ull * C > 0xffffffffull) return (int)cudaErrorInvalidValue;
-    const PdF16Conv3 cv = {H, W, C, src_chip_rows, 1u};
-    if (bias != nullptr)
-        return pd_f16_mma_blocked<false, PD_F16_EPI_BIAS, true>(
-            (const __half*)w, (const __half*)src, y, 0.0f, 9u * C, out_dim, (unsigned)n,
-            (cudaStream_t)stream, (const float*)bias, cv);
-    return pd_f16_mma_blocked<false, PD_F16_EPI_NONE, true>(
-        (const __half*)w, (const __half*)src, y, 0.0f, 9u * C, out_dim, (unsigned)n,
-        (cudaStream_t)stream, nullptr, cv);
-}
-
-// 785: slot 775 at stride 2, Conv2d(k3, s2, p1) - SAM 3's memory-encoder
-// downsampler. H x W is the OUTPUT grid; src is [chips][src_chip_rows][C]
-// halves of a 2H x 2W image (src_chip_rows >= 4 H W), output pixel (y, x)
-// reads source (2y + ky - 1, 2x + kx - 1). w [out_dim][9 C] tap-major, y
-// [chips * H * W][out_dim] f32, bias [out_dim] f32 optional. Same ring and k
-// order as 775. C % 8 == 0.
-PD_EXPORT int pd_f16_conv3s2_gemm(const void* w, const void* src, void* y, const void* bias,
-                                  uint32_t chips, uint32_t H, uint32_t W, uint32_t C,
-                                  uint32_t out_dim, uint32_t src_chip_rows, void* stream) {
-    if (chips == 0u || H == 0u || W == 0u || out_dim == 0u) return 0;
-    if (C == 0u || (C & 7u) != 0u || (uint64_t)src_chip_rows < 4ull * H * W)
-        return (int)cudaErrorInvalidValue;
-    const uint64_t n = (uint64_t)chips * H * W;
-    if (n > 0xffffffffull || 9ull * C > 0xffffffffull || 2ull * W > 0x7fffffffull ||
-        2ull * H > 0x7fffffffull)
-        return (int)cudaErrorInvalidValue;
-    const PdF16Conv3 cv = {H, W, C, src_chip_rows, 2u};
-    if (bias != nullptr)
-        return pd_f16_mma_blocked<false, PD_F16_EPI_BIAS, true>(
-            (const __half*)w, (const __half*)src, y, 0.0f, 9u * C, out_dim, (unsigned)n,
-            (cudaStream_t)stream, (const float*)bias, cv);
-    return pd_f16_mma_blocked<false, PD_F16_EPI_NONE, true>(
-        (const __half*)w, (const __half*)src, y, 0.0f, 9u * C, out_dim, (unsigned)n,
-        (cudaStream_t)stream, nullptr, cv);
-}
-
-// 776: the q|k|v projection landed as the three planes pd_vision_attn_h eats
-// (EPI_QKV above): w [3 d][in_dim] rows q | k | v, x [batch][in_dim], q / k / v
-// [batch][d] halves, bias [3 d] f32 (all three), cs / sn [chip_rows][hd / 2]
-// f32 rope tables (row = token % chip_rows; both null = no rope), q scaled
-// by qscale after its rotation. hd 64 and d % 128 == 0 only - a warp's 64
-// rows are one head. The blocked ring at every grid size, like slot 775.
-PD_EXPORT int pd_f16_gemm_qkv_rope(const void* w, const void* x, void* q, void* k, void* v,
-                                   const void* bias, const void* cs, const void* sn,
-                                   uint32_t in_dim, uint32_t d, uint32_t hd, uint32_t batch,
-                                   uint32_t chip_rows, float qscale, void* stream) {
-    if (batch == 0u || d == 0u) return 0;
-    if (hd != 64u || d % 128u != 0u || (in_dim & 7u) != 0u || bias == nullptr ||
-        chip_rows == 0u || ((cs == nullptr) != (sn == nullptr)))
-        return (int)cudaErrorInvalidValue;
-    const PdF16Qkv qv = {(__half*)q, (__half*)k, (__half*)v, (const float*)cs,
-                         (const float*)sn, chip_rows, d, qscale};
-    return pd_f16_mma_blocked<true, PD_F16_EPI_QKV>(
-        (const __half*)w, (const __half*)x, q, 0.0f, in_dim, 3u * d, batch, (cudaStream_t)stream,
-        (const float*)bias, PdF16Conv3{0u, 0u, 0u, 0u, 1u}, qv);
-}
-
-// 671: the landing with bias (optional - null is none) + ReLU in the epilogue:
-// y = f16(max(acc + bias[m], 0)). Same election and K order as 618.
-PD_EXPORT int pd_f16_gemm_h_relu(const void* w, const void* x, void* y, const void* bias,
-                                  unsigned int in_dim, unsigned int out_dim,
-                                  unsigned int batch, void* stream) {
-    return pd_f16_gemm_h_route<PD_F16_EPI_RELU>(w, x, y, (const float*)bias, in_dim, out_dim, batch, stream);
-}
-
-// 672: the GEGLU landing - y is [batch][out_dim / 2] halves, gelu(input) *
-// gate per feature, off a weight re-laid in 16-row blocks (see the epilogue
-// note). out_dim must be a multiple of 16.
-PD_EXPORT int pd_f16_gemm_h_geglu(const void* w, const void* x, void* y,
-                                   unsigned int in_dim, unsigned int out_dim,
-                                   unsigned int batch, void* stream) {
-    if ((out_dim & 15u) != 0u) return (int)cudaErrorInvalidValue;
-    return pd_f16_gemm_h_route<PD_F16_EPI_GEGLU>(w, x, y, nullptr, in_dim, out_dim, batch, stream);
-}
-
-// 826: Gemma 4's vision GEGLU landing - y is [batch][out_dim / 2] halves,
-// gelu_tanh(gate) * up per feature (pd_geglu_kernel's form) off a weight
-// re-laid in 16-row blocks, gate rows first. out_dim a multiple of 16.
-PD_EXPORT int pd_f16_gemm_h_geglu_g4(const void* w, const void* x, void* y,
-                                      unsigned int in_dim, unsigned int out_dim,
-                                      unsigned int batch, void* stream) {
-    if ((out_dim & 15u) != 0u) return (int)cudaErrorInvalidValue;
-    return pd_f16_gemm_h_route<PD_F16_EPI_GEGLU_G4>(w, x, y, nullptr, in_dim, out_dim, batch, stream);
-}
-
-// 895: the gated-SiLU landing - y is [batch][out_dim / 2] halves, silu(gate) *
-// up per feature off a weight re-laid in 16-row blocks, gate rows first (826's
-// layout). out_dim a multiple of 16. The route is 618's - the mma rings only,
-// never the GEMV band or the K-split - so a row's bits do not depend on the
-// call's row count.
-PD_EXPORT int pd_f16_gemm_h_swiglu(const void* w, const void* x, void* y,
-                                    unsigned int in_dim, unsigned int out_dim,
-                                    unsigned int batch, void* stream) {
-    if ((out_dim & 15u) != 0u) return (int)cudaErrorInvalidValue;
-    return pd_f16_gemm_h_route<PD_F16_EPI_SWIGLU>(w, x, y, nullptr, in_dim, out_dim, batch, stream);
-}
-
-// 1 when the f16 landing is this device's elected wide-batch route, 0 when the
-// f32 entry owns an arm the landing has no twin of. That is cc 10.0 today: the
-// tcgen05 arms there run 2-4x the mma ring, so a tower keeps pd_f16_gemm and
-// pays a convert instead. The engine asks once, at load.
-PD_EXPORT int pd_f16_gemm_h_elected(void) {
-#if defined(PD_TC5_HOST) && (!defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 900))
-    return pd_f16_tc5_on() ? 0 : 1;
-#else
-    return 1;
-#endif
-}
+// the wide TMA tile pd_f16_mma_blocked tries first (declared above), here so
+// every includer of this segment gets its definition
+#include "f16_wide.cuh"

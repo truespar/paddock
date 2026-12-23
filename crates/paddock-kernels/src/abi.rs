@@ -10548,7 +10548,372 @@ pub struct KernelTableV1 {
     /// depend on the rows beside it (a packed prompt walk's bf16 planes).
     /// -2 = declined (in_dim % 16).
     pub bf16_gemm_mma_inv: Option<Bf16GemmF32Fn>,
+    /// Slot 1092: `pd_q8_0_moe_up_raw_dp4a` - [`Self::q8_0_moe_up_relu2`]'s
+    /// arguments and walk landing the raw dot (no activation): a split
+    /// gate|up whose activation needs both planes (Inkling 2's capped
+    /// SwiGLU) runs each half through it.
+    pub q8_0_moe_up_raw: Option<Q8MoeUpRelu2Fn>,
+    /// Slot 1093: `pd_q8_0_moe_up_raw_sorted` - the sorted twin
+    /// ([`Self::q8_0_moe_up_relu2_sorted`]'s arguments), PAD rows exact zeros.
+    pub q8_0_moe_up_raw_sorted: Option<Q8MoeUpRelu2SortedFn>,
+    /// Slot 1094: `pd_inkling2_attn_prep` - a decode pass's attention prep
+    /// in one launch: slot 980 on the query / relative heads, slot 981's K
+    /// / V convs (runs of one row), slot 980's key clip / value unit RMS and
+    /// slot 989's store, per row, bit-identical to those launches.
+    pub inkling2_attn_prep: Option<Inkling2AttnPrepFn>,
+    /// Slot 1095: `pd_l2_prefetch` - up to 8 device ranges (`ptrs[i]`,
+    /// `bytes[i]`, host arrays) staged into L2 by bulk prefetches, on the
+    /// stream given: weights a GEMV reads next, fetched while the critical
+    /// path runs latency-bound glue.
+    pub l2_prefetch: Option<L2PrefetchFn>,
+    /// Slot 1096: `pd_nvf4_embed_gather` - rows `ids[0..n]` of a ModelOpt
+    /// NVFP4 table (codes `[V, embd/2]`, e4m3 scales `[V, embd/16]`, f32
+    /// global) decoded exactly into `out [n, embd]`, times `mul`.
+    pub nvf4_embed_gather: Option<Nvf4EmbedGatherFn>,
+    /// Slot 1097: `pd_rope2d_qkv_h` - muse-glimmer's tower q / k / v off
+    /// the three f32 GEMM planes into the half attention's operands: bias,
+    /// the 2D NORM-pair rope on q and k, q pre-scaled by `q_mul`, one f16
+    /// round each.
+    pub rope2d_qkv_h: Option<Rope2dQkvHFn>,
+    /// Slot 1098: `pd_video_nv12_rgb_ref` - slot 1034's arguments with the
+    /// chroma replicated over its 2 x 2 luma block instead of interpolated:
+    /// the frames transformers' PyAV loader (FFmpeg's unscaled yuv420p ->
+    /// rgb24) hands a video model.
+    pub video_nv12_rgb_ref: Option<VideoNv12RgbFn>,
+    /// Slot 1099: `pd_f16_gemm_qkv_rope2d` - Muse Glimmer's tower q | k | v
+    /// projection as one GEMM over the stacked `[3 d][in_dim]` weight,
+    /// landed as the three half planes with the biases, the 2D NORM-pair
+    /// rope and q's scale in the epilogue: slot 1097's bits without the
+    /// three f32 planes it reads.
+    pub f16_gemm_qkv_rope2d: Option<F16GemmQkvRope2dFn>,
+    /// Slot 1100: `pd_nvf4_dequant_bf16` - a ModelOpt NVFP4 plane (row
+    /// layout) decoded to bf16, `bf16((e2m1 * e4m3) * scale2)` rounded once:
+    /// the W4A16 plane a prefill-width bf16 GEMM multiplies.
+    pub nvf4_dequant_bf16: Option<Nvf4DequantBf16Fn>,
+    /// Slot 1101: `pd_bf16_gemm_pf_sc` - slot 756 (no bias) with the sums
+    /// scaled once before landing: the W4A16 prefill route's tile, an NVFP4
+    /// plane's global scale applied to its exactly-decoded weights' sums.
+    pub bf16_gemm_pf_sc: Option<Bf16GemmPfScFn>,
+    /// Slot 1102: `pd_swiglu_quantize_nvf4_gs` - `pd_swiglu_kernel`'s value
+    /// and slot 971's static-scale nvf4 codes of it in one pass (the f32
+    /// swiglu plane never written): a W4A4 down projection's activations.
+    pub swiglu_quantize_nvf4_gs: Option<SwigluQuantizeNvf4GsFn>,
+    /// Slot 1103: `pd_rope2d_table` - the 2D NORM-pair rope's sin / cos for
+    /// every (position, pair) at one theta step, `[n_pos][hd / 4]` float2
+    /// `{sinf, cosf}` of the serial theta slot 1097 forms: built once a
+    /// tower pass for slot 1104.
+    pub rope2d_table: Option<Rope2dTableFn>,
+    /// Slot 1104: `pd_f16_gemm_qkv_rope2d_t` - slot 1099 reading each
+    /// rotation's sin / cos from slot 1103's table instead of forming them
+    /// per element: the same bits.
+    pub f16_gemm_qkv_rope2d_t: Option<F16GemmQkvRope2dTFn>,
+    /// Slot 1105: `pd_nvf4_gemm_f4t_swq2_gs` - the SWQ tile (f4t2) over the
+    /// gate and up planes as they are (no interleaved copy), landing the down
+    /// projection's activations quantized against its static input scale:
+    /// the codes of f4 GEMM gate + f4 GEMM up + slot 1102, without the two
+    /// f32 planes.
+    pub nvf4_gemm_f4t_swq2_gs: Option<Nvf4GemmF4tSwq2GsFn>,
+    /// Slot 1106: `pd_nvf4_dequant_bf16_tf` - slot 1100 over a FRAGMENT-
+    /// ordered plane (the tc_tf layout), landed row-major: the same bf16
+    /// weights for the W4A16 prefill route's tile.
+    pub nvf4_dequant_bf16_tf: Option<Nvf4DequantBf16Fn>,
+    /// Slot 1107: `pd_nvf4_gemm_tc_tf16` - slot `nvf4_gemm_tc_tf`'s tile over
+    /// activations already in bf16 (`x` is a bf16 `[batch, in_dim]` plane),
+    /// streamed by cp.async instead of converted from f32 every K-stage.
+    /// Bit-identical to the f32 entry on the rows the copy came from.
+    pub nvf4_gemm_tc_tf16: Option<Nvf4GemvBatchFn>,
+    /// Slot 1108: `pd_rmsnorm_add_scale_norm2` - slot 777 with the post norm
+    /// and the next norm at their own eps, each output optional (f32, bf16,
+    /// and the next norm's NVFP4 codes against a static global scale - the
+    /// bytes `quantize_nvf4_gs` writes). `-2` outside its band (rows < 256,
+    /// n % 4 / n % 128 with codes, unaligned planes): the caller keeps the
+    /// chain.
+    pub rmsnorm_add_scale_norm2: Option<RmsnormAddScaleNorm2Fn>,
+    /// Slot 1109: `pd_mul_sigmoid_bf16` - `mul_sigmoid`'s product landed as
+    /// bf16 rows (`convert_f32_bf16`'s rounding), the f32 product written
+    /// back only when `wx`. `-2` on n % 4 or unaligned planes.
+    pub mul_sigmoid_bf16: Option<MulSigmoidBf16Fn>,
+    /// Slot 1110: `pd_scale_softcap` - the logit epilogue in one pass,
+    /// `x = cap * tanh((x * s) / cap)` (cap 0: `x * s`), the scale and
+    /// softcap kernels' expression in their order: their bits, one read and
+    /// one write of the logits plane.
+    pub scale_softcap: Option<ScaleSoftcapFn>,
+    /// Slot 1111: `pd_nvf4_blocked_mark` - register a W4A4 NVFP4 plane the
+    /// engine uploaded BLOCKED (`[row tile 128][256-K chunk][128 rows][128
+    /// B]` codes, `[..][16 B]` scales): the f4 TMA tiles' map builders read
+    /// it through 4D maps, every row-major entry refuses it. `-2` off `out %
+    /// 128` / `in % 256`.
+    pub nvf4_blocked_mark: Option<Nvf4BlockedMarkFn>,
+    /// Slot 1112: `pd_nvf4_tcw_group` - the weights-as-B W4A16 tile over 2..4
+    /// fragment planes reading the same bf16 activations in ONE launch
+    /// (`x16`, `data[]`, `scale[]`, `y[]`, `s2[]`, `M[]`, `np`, `K`, `N`):
+    /// the stacked row tiles fill the die where each plane alone leaves SMs
+    /// idle; a thin last wave splits its tail over K. `-2` where it does not
+    /// apply (M % 128, np, N <= 16) - the caller keeps the per-plane GEMMs.
+    pub nvf4_tcw_group: Option<Nvf4TcwGroupFn>,
+    /// Slot 1113: `pd_attn_verify_rows_paged` - the spec verify chunk's
+    /// attention partial over fp8 paged pools, four rows of a slot a CTA
+    /// with every KV tile staged once (the per-row partial's args + `k1`
+    /// before `scale`), into the per-row partial's layout. `-2` off its
+    /// shapes (hd 128, G 9..16, fp8, k1 % 4, rows % k1, rows >= 64).
+    pub attn_verify_rows_paged: Option<AttnVerifyRowsPagedFn>,
+    /// Slot 1114: `pd_rmsnorm_bres` - the sandwich norms over a bf16
+    /// residual stream: `x = bf16((x + rmsnorm(bf16(proj)) * w_post) * s)`
+    /// when `proj` is set (f32, or bf16 with `proj16`), then the next norm of
+    /// the stored row when `wpre` is set, landed as any of f32 `xn`, bf16
+    /// `x16`, the NVFP4 codes `q4` / `qs4` at static scale `gs`. Any row
+    /// count; `-2` off n % 4 (n % 128 with q4) or the planes' alignment.
+    pub rmsnorm_bres: Option<RmsnormBresFn>,
+    /// Slot 1115: `pd_nvf4_gemm_tc16_o16` - tcw (slot 1110's fragment-plane
+    /// GEMM over staged bf16 rows) landed as BF16: the f32 landing rounded
+    /// to nearest, the projection class of a bf16 residual stream. No bias,
+    /// no general K-split; `-2` off tcw's shapes - the caller lands f32.
+    pub nvf4_gemm_tc16_o16: Option<Nvf4GemmTc16O16Fn>,
+    /// Slot 1116: `pd_nvf4_gemm_f4_o16` - the W4A4 f4 GEMM's f32 landing
+    /// (`pd_nvf4_gemm_f4t`, no bias) landed as BF16, rounded to nearest, on
+    /// the f4w tile: `(data, scale, xq, xs, y16, scale2, in, out, batch,
+    /// stream)`. `-2` off f4w's shapes and rows - the caller lands f32.
+    pub nvf4_gemm_f4_o16: Option<Nvf4GemmF4O16Fn>,
+    /// Slot 1117: `pd_sample_rows_ep` - the logit epilogue (slot 1110's
+    /// scale + softcap) fused into `sample_rows`: greedy / categorical rows
+    /// apply it in registers (same bits), every other row's plane is
+    /// written back as before. `(logits, params, out, rows, n, scale, cap,
+    /// stream)`; `-2` off the chunked sampler's shapes.
+    pub sample_rows_ep: Option<SampleRowsEpFn>,
+    /// Slot 1118: `pd_attn_prefill_paged_gate16` - the paged prefill
+    /// attention (hd128, G 16, fp8 or f16 pools, the wide rung) with
+    /// muse-glimmer's output gate in the store: `x16` rows =
+    /// `bf16(o * sigmoid(gate))`, slot 1109's bits without the f32 plane.
+    /// Slot 925's args with `x16` for `out`, then `gate` before `stream`;
+    /// `-2` off that rung.
+    pub attn_prefill_paged_gate16: Option<AttnPrefillPagedGate16Fn>,
+    /// Slot 1119: `pd_sample_rows_ept` - slot 1117 with the top-k rows
+    /// (mode 5) in it: they read the raw logits through the segmented chunk
+    /// heads and the trunc tail with the epilogue inline, so only modes 0,
+    /// 4 and 6 get the plane written back. `(logits, params, trunc, out,
+    /// rows, n, scale, cap, stream)`; `-2` off the shapes - the caller runs
+    /// slot 1117 / 1110 and `sample_rows_t`.
+    pub sample_rows_ept: Option<SampleRowsEptFn>,
+    /// Slot 1120: `pd_nvf4_tcw_group_o16` - slot 1112 with plane `p`
+    /// landing bf16 (the f32 landing rounded to nearest, in the plane's own
+    /// storage) where bit `p` of `o16m` is set: slot 1112's args with `o16m`
+    /// before `stream`.
+    pub nvf4_tcw_group_o16: Option<Nvf4TcwGroupO16Fn>,
+    /// Slot 1121: `pd_attn_prefill_paged_gate16q` - slot 1118 over q as f16
+    /// already scaled (slot 1122 / 929's rows: the halves the Q stage forms,
+    /// so 1118's bits). Slot 1118's args; `-2` off the rung, where the
+    /// caller has no f32 q to fall back on.
+    pub attn_prefill_paged_gate16q: Option<AttnPrefillPagedGate16Fn>,
+    /// Slot 1122: `pd_qkv_norm_rope_batch_q16i` - slot 929 over bf16 q / k /
+    /// v with rope factors kept: q as f16(value * qscale) from the f32 value
+    /// the i16 launcher would write. `-2` off the v3 closed-form arm.
+    pub qkv_norm_rope_batch_q16i: Option<QkvNormRopeBatchQ16iFn>,
 }
+
+/// See [`KernelTableV1::qkv_norm_rope_batch_q16i`] (slot 1122).
+pub type QkvNormRopeBatchQ16iFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    *const CVoid,
+    *const CVoid,
+    u32,
+    u32,
+    u32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    f32,
+    u32,
+    f32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::nvf4_tcw_group_o16`] (slot 1120).
+pub type Nvf4TcwGroupO16Fn = unsafe extern "C" fn(
+    *const CVoid,
+    *const *const CVoid,
+    *const *const CVoid,
+    *const *mut CVoid,
+    *const f32,
+    *const u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::sample_rows_ept`] (slot 1119).
+pub type SampleRowsEptFn = unsafe extern "C" fn(
+    *mut CVoid,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    u32,
+    u32,
+    f32,
+    f32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::attn_prefill_paged_gate16`] (slot 1118).
+pub type AttnPrefillPagedGate16Fn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    f32,
+    u32,
+    *const CVoid,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::sample_rows_ep`] (slot 1117).
+pub type SampleRowsEpFn = unsafe extern "C" fn(
+    *mut CVoid,
+    *const CVoid,
+    *mut CVoid,
+    u32,
+    u32,
+    f32,
+    f32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::nvf4_gemm_f4_o16`] (slot 1116).
+pub type Nvf4GemmF4O16Fn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    f32,
+    u32,
+    u32,
+    u32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::nvf4_gemm_tc16_o16`] (slot 1115).
+pub type Nvf4GemmTc16O16Fn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    f32,
+    u32,
+    u32,
+    u32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::rmsnorm_bres`] (slot 1114).
+pub type RmsnormBresFn = unsafe extern "C" fn(
+    *mut CVoid,
+    *const CVoid,
+    u32,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    u32,
+    f32,
+    f32,
+    f32,
+    f32,
+    u32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::attn_verify_rows_paged`] (slot 1113).
+pub type AttnVerifyRowsPagedFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    f32,
+    u32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::nvf4_tcw_group`] (slot 1112).
+pub type Nvf4TcwGroupFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const *const CVoid,
+    *const *const CVoid,
+    *const *mut CVoid,
+    *const f32,
+    *const u32,
+    u32,
+    u32,
+    u32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::nvf4_blocked_mark`] (slot 1111).
+pub type Nvf4BlockedMarkFn = unsafe extern "C" fn(*const CVoid, *const CVoid, u32, u32) -> i32;
+
+/// See [`KernelTableV1::scale_softcap`] (slot 1110).
+pub type ScaleSoftcapFn = unsafe extern "C" fn(*mut CVoid, u32, f32, f32, *mut CVoid) -> i32;
+
+/// See [`KernelTableV1::mul_sigmoid_bf16`] (slot 1109).
+pub type MulSigmoidBf16Fn =
+    unsafe extern "C" fn(*mut CVoid, *const CVoid, *mut CVoid, u32, u32, *mut CVoid) -> i32;
+
+/// See [`KernelTableV1::rmsnorm_add_scale_norm2`] (slot 1108).
+pub type RmsnormAddScaleNorm2Fn = unsafe extern "C" fn(
+    *mut CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    u32,
+    f32,
+    f32,
+    f32,
+    f32,
+    u32,
+    *mut CVoid,
+) -> i32;
 
 type CVoid = core::ffi::c_void;
 
@@ -12112,6 +12477,186 @@ pub type Inkling2KvStoreFn = unsafe extern "C" fn(
     dtype: u32,
     kv_dim: u32,
     rows: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::swiglu_quantize_nvf4_gs`] (slot 1102).
+pub type SwigluQuantizeNvf4GsFn = unsafe extern "C" fn(
+    gate: *const core::ffi::c_void,
+    up: *const core::ffi::c_void,
+    q: *mut core::ffi::c_void,
+    scale: *mut core::ffi::c_void,
+    n: u32,
+    gs: f32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::bf16_gemm_pf_sc`] (slot 1101).
+pub type Bf16GemmPfScFn = unsafe extern "C" fn(
+    w: *const core::ffi::c_void,
+    x16: *const core::ffi::c_void,
+    y: *mut core::ffi::c_void,
+    scale: f32,
+    in_dim: u32,
+    out_dim: u32,
+    batch: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::nvf4_dequant_bf16`] (slot 1100).
+pub type Nvf4DequantBf16Fn = unsafe extern "C" fn(
+    data: *const core::ffi::c_void,
+    scale: *const core::ffi::c_void,
+    scale2: f32,
+    y: *mut core::ffi::c_void,
+    in_dim: u32,
+    out_dim: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::nvf4_gemm_f4t_swq2_gs`] (slot 1105).
+pub type Nvf4GemmF4tSwq2GsFn = unsafe extern "C" fn(
+    gate_data: *const core::ffi::c_void,
+    gate_scale: *const core::ffi::c_void,
+    up_data: *const core::ffi::c_void,
+    up_scale: *const core::ffi::c_void,
+    xq: *const core::ffi::c_void,
+    xs: *const core::ffi::c_void,
+    q: *mut core::ffi::c_void,
+    qs: *mut core::ffi::c_void,
+    scale2: f32,
+    gs: f32,
+    in_dim: u32,
+    ff: u32,
+    batch: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::rope2d_table`] (slot 1103).
+pub type Rope2dTableFn = unsafe extern "C" fn(
+    tab: *mut core::ffi::c_void,
+    n_pos: u32,
+    head_dim: u32,
+    theta_scale: f32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::f16_gemm_qkv_rope2d_t`] (slot 1104).
+pub type F16GemmQkvRope2dTFn = unsafe extern "C" fn(
+    w: *const core::ffi::c_void,
+    x: *const core::ffi::c_void,
+    q: *mut core::ffi::c_void,
+    k: *mut core::ffi::c_void,
+    v: *mut core::ffi::c_void,
+    bias: *const core::ffi::c_void,
+    pos_x: *const core::ffi::c_void,
+    pos_y: *const core::ffi::c_void,
+    tab: *const core::ffi::c_void,
+    n_pos: u32,
+    in_dim: u32,
+    d: u32,
+    head_dim: u32,
+    batch: u32,
+    q_scale: f32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::f16_gemm_qkv_rope2d`] (slot 1099).
+pub type F16GemmQkvRope2dFn = unsafe extern "C" fn(
+    w: *const core::ffi::c_void,
+    x: *const core::ffi::c_void,
+    q: *mut core::ffi::c_void,
+    k: *mut core::ffi::c_void,
+    v: *mut core::ffi::c_void,
+    bias: *const core::ffi::c_void,
+    pos_x: *const core::ffi::c_void,
+    pos_y: *const core::ffi::c_void,
+    in_dim: u32,
+    d: u32,
+    head_dim: u32,
+    batch: u32,
+    theta_scale: f32,
+    q_scale: f32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::rope2d_qkv_h`] (slot 1097).
+pub type Rope2dQkvHFn = unsafe extern "C" fn(
+    q: *const core::ffi::c_void,
+    k: *const core::ffi::c_void,
+    v: *const core::ffi::c_void,
+    bq: *const core::ffi::c_void,
+    bk: *const core::ffi::c_void,
+    bv: *const core::ffi::c_void,
+    pos_x: *const core::ffi::c_void,
+    pos_y: *const core::ffi::c_void,
+    q16: *mut core::ffi::c_void,
+    k16: *mut core::ffi::c_void,
+    v16: *mut core::ffi::c_void,
+    n_tokens: u32,
+    n_heads: u32,
+    head_dim: u32,
+    theta_scale: f32,
+    q_mul: f32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::nvf4_embed_gather`] (slot 1096).
+pub type Nvf4EmbedGatherFn = unsafe extern "C" fn(
+    codes: *const core::ffi::c_void,
+    scales: *const core::ffi::c_void,
+    global: f32,
+    ids: *const core::ffi::c_void,
+    out: *mut core::ffi::c_void,
+    embd: u32,
+    n: u32,
+    mul: f32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::l2_prefetch`] (slot 1095).
+pub type L2PrefetchFn = unsafe extern "C" fn(
+    ptrs: *const *const core::ffi::c_void,
+    bytes: *const u64,
+    n: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::inkling2_attn_prep`] (slot 1094).
+pub type Inkling2AttnPrepFn = unsafe extern "C" fn(
+    qrs: *mut core::ffi::c_void,
+    qs: u32,
+    heads: u32,
+    d_rel: u32,
+    q_scale: *const core::ffi::c_void,
+    rel_scale: *const core::ffi::c_void,
+    q_clip: f32,
+    rel_clip: f32,
+    log: u32,
+    alpha: f32,
+    floor: f32,
+    ksrc: *const core::ffi::c_void,
+    vsrc: *const core::ffi::c_void,
+    ss: u32,
+    kw: *const core::ffi::c_void,
+    vw: *const core::ffi::c_void,
+    kstate: *mut core::ffi::c_void,
+    vstate: *mut core::ffi::c_void,
+    kstore: *mut core::ffi::c_void,
+    vstore: *mut core::ffi::c_void,
+    dyn_taps: u32,
+    run_off: *const core::ffi::c_void,
+    run_slot: *const core::ffi::c_void,
+    slots: *const core::ffi::c_void,
+    pos: *const core::ffi::c_void,
+    bt: *const core::ffi::c_void,
+    bps: u32,
+    ring: u32,
+    dtype: u32,
+    kv_heads: u32,
+    k_clip: f32,
+    eps: f32,
+    runs: u32,
     stream: *mut core::ffi::c_void,
 ) -> KernelStatus;
 
@@ -15332,7 +15877,7 @@ pub type AddRmsnormQ8XnFn = unsafe extern "C" fn(
 /// the copy to the smaller of declared and expected, so an old pack against a
 /// new engine (or the reverse) reads missing entries as None rather than a
 /// shifted slot.
-pub const KERNEL_TABLE_SLOTS: usize = 1077;
+pub const KERNEL_TABLE_SLOTS: usize = 1108;
 
 const _: () = assert!(
     core::mem::size_of::<KernelTableV1>() == 8 + KERNEL_TABLE_SLOTS * 8,

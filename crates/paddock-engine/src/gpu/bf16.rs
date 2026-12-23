@@ -16,7 +16,7 @@
 use cudarc::driver::{CudaSlice, DevicePtr, DevicePtrMut};
 
 use super::error::check;
-use super::{GpuError, GpuExecutor, QuantTensor};
+use super::{GpuError, GpuExecutor, Nvf4Layout, Nvf4Plane, QuantTensor};
 use paddock_models::ggml_type::GgmlType;
 
 impl GpuExecutor {
@@ -1099,6 +1099,103 @@ impl GpuExecutor {
         batch: usize,
     ) -> Result<(), GpuError> {
         self.bf16_gemm_pf_seg(w, first_row, out_dim, None, x16, y, batch)
+    }
+
+    /// The W4A16 prefill route's pair is in the pack: the NVFP4 -> bf16
+    /// plane decode (slot 1100) and the scaled prefill tile (slot 1101).
+    pub fn has_nvf4_pf16(&self) -> bool {
+        self.kernels.nvf4_dequant_bf16.is_some() && self.kernels.bf16_gemm_pf_sc.is_some()
+    }
+
+    /// Can [`Self::nvf4_dequant_bf16`] decode a plane in this layout?
+    pub fn has_nvf4_dequant_bf16(&self, layout: Nvf4Layout) -> bool {
+        match layout {
+            Nvf4Layout::Row => self.kernels.nvf4_dequant_bf16.is_some(),
+            Nvf4Layout::Frag => self.kernels.nvf4_dequant_bf16_tf.is_some(),
+            Nvf4Layout::Tiled | Nvf4Layout::Blocked => false,
+        }
+    }
+
+    /// An NVFP4 plane's codes times their block scales, decoded into the
+    /// first `out_dim * in_dim` elements of `y` (row-major `[out_dim]
+    /// [in_dim]`, the plane layout the prefill tile reads) - slot 1100 over a
+    /// row plane, slot 1106 over a fragment plane, at scale2 = 1, so every
+    /// value is exact in bf16 (2 x 4 significant bits). The global scale is
+    /// the tile's ([`Self::bf16_gemm_pf_sc`]).
+    pub fn nvf4_dequant_bf16(
+        &self,
+        w: &Nvf4Plane,
+        y: &mut CudaSlice<half::bf16>,
+    ) -> Result<(), GpuError> {
+        let f = match w.layout {
+            Nvf4Layout::Row => self.kernels.nvf4_dequant_bf16,
+            Nvf4Layout::Frag => self.kernels.nvf4_dequant_bf16_tf,
+            Nvf4Layout::Tiled | Nvf4Layout::Blocked => None,
+        }
+        .ok_or(GpuError::MissingOp("nvf4_dequant_bf16"))?;
+        if y.len() < w.out_dim * w.in_dim {
+            return Err(GpuError::Unsupported(format!(
+                "nvf4_dequant_bf16: {:?} plane {} x {} into {}",
+                w.layout,
+                w.out_dim,
+                w.in_dim,
+                y.len()
+            )));
+        }
+        let (dp, _g1) = w.data.device_ptr(&self.stream);
+        let (sp, _g2) = w.scale.device_ptr(&self.stream);
+        let (yp, _g3) = y.device_ptr_mut(&self.stream);
+        // SAFETY: ABI contract; layout elected and room checked above
+        check(unsafe {
+            f(
+                dp as *const _,
+                sp as *const _,
+                1.0,
+                yp as *mut _,
+                w.in_dim as u32,
+                w.out_dim as u32,
+                self.stream_ptr(),
+            )
+        })
+    }
+
+    /// `y = scale * (W x)` at prefill widths over a bf16 plane held in a
+    /// plain buffer (the decode scratch [`Self::nvf4_dequant_bf16`] fills) -
+    /// slot 1101, slot 756's tiles with the sums scaled once before landing.
+    pub fn bf16_gemm_pf_sc(
+        &self,
+        w16: &CudaSlice<half::bf16>,
+        (in_dim, out_dim): (usize, usize),
+        scale: f32,
+        x16: &CudaSlice<half::bf16>,
+        y: &mut CudaSlice<f32>,
+        batch: usize,
+    ) -> Result<(), GpuError> {
+        let f = self
+            .kernels
+            .bf16_gemm_pf_sc
+            .ok_or(GpuError::MissingOp("bf16_gemm_pf_sc"))?;
+        if w16.len() < in_dim * out_dim || x16.len() < batch * in_dim || y.len() < batch * out_dim {
+            return Err(GpuError::Unsupported(format!(
+                "bf16_gemm_pf_sc: {out_dim} x {in_dim} x {batch} past its buffers"
+            )));
+        }
+        let (wp, _g1) = w16.device_ptr(&self.stream);
+        let (xp, _g2) = x16.device_ptr(&self.stream);
+        let (yp, _g3) = y.device_ptr_mut(&self.stream);
+        // SAFETY: ABI contract (slot 1101); every buffer's room checked above
+        check(unsafe {
+            f(
+                wp as *const _,
+                xp as *const _,
+                yp as *mut _,
+                scale,
+                in_dim as u32,
+                out_dim as u32,
+                batch as u32,
+                self.stream_ptr(),
+            )
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

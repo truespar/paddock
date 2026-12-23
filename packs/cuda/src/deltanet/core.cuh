@@ -2655,6 +2655,47 @@ int pd_mul_sigmoid(void* x, const void* gate, uint32_t n, void* stream) {
     return pd_launch_status();
 }
 
+// Slot 1109: pd_mul_sigmoid's product landed as the bf16 rows the next GEMM
+// reads - x * (1 / (1 + expf(-g))) per element (the kernels' expression),
+// rounded as convert_f32_bf16 rounds (__float2bfloat16), with the f32
+// product written back only when `wx` (a consumer still reads it). Muse's
+// output gate before a W4A16 wo: the multiply pass and the staging pass in
+// one. Bit-identical to mul_sigmoid + convert_f32_bf16. n % 4, 16 B / 8 B
+// aligned planes; -2 elsewhere.
+__global__ void pd_mul_sigmoid_bf16_kernel(float4* __restrict__ x,
+                                           const float4* __restrict__ gate,
+                                           uint2* __restrict__ x16, uint32_t n4,
+                                           uint32_t wx) {
+    const uint32_t stride = gridDim.x * blockDim.x;
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += stride) {
+        float4 xv = x[i];
+        const float4 gv = gate[i];
+        xv.x *= 1.0f / (1.0f + expf(-gv.x));
+        xv.y *= 1.0f / (1.0f + expf(-gv.y));
+        xv.z *= 1.0f / (1.0f + expf(-gv.z));
+        xv.w *= 1.0f / (1.0f + expf(-gv.w));
+        if (wx) x[i] = xv;
+        __nv_bfloat16 t[4] = {__float2bfloat16(xv.x), __float2bfloat16(xv.y),
+                              __float2bfloat16(xv.z), __float2bfloat16(xv.w)};
+        x16[i] = *reinterpret_cast<const uint2*>(t);
+    }
+}
+
+PD_EXPORT
+int pd_mul_sigmoid_bf16(void* x, const void* gate, void* x16, uint32_t n, uint32_t wx,
+                        void* stream) {
+    if (n == 0) return 0;
+    if ((n & 3u) != 0 || (((uintptr_t)x | (uintptr_t)gate) & 15u) != 0 ||
+        (((uintptr_t)x16) & 7u) != 0)
+        return -2;
+    const uint32_t n4 = n >> 2;
+    uint32_t blocks = (n4 + 255u) / 256u;
+    if (blocks > 8192u) blocks = 8192u;
+    pd_mul_sigmoid_bf16_kernel<<<blocks, 256, 0, (cudaStream_t)stream>>>(
+        (float4*)x, (const float4*)gate, (uint2*)x16, n4, wx);
+    return pd_launch_status();
+}
+
 // Plain SwiGLU, in place on gate: gate[i] = silu(gate[i]) * up[i]. grid ceil(n/256).
 __global__ void pd_swiglu_kernel(float* __restrict__ gate, const float* __restrict__ up,
                                  uint32_t n) {

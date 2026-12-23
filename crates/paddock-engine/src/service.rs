@@ -53,6 +53,8 @@ pub(crate) use tick_rows::max_chunks_inflight;
 use tick_rows::{first_token_tick, mixed_tick_budget, prefill_tick_rows};
 mod timing;
 pub use finish::{FinishReason, next_event};
+mod mm_chunk;
+pub use mm_chunk::{MmChunk, OcrCropMode, PairRef, PairSource, video_pair_key};
 use timing::trace_us;
 
 /// Admit full-device truncation rows to the decode pipe and overlap tick.
@@ -161,64 +163,6 @@ pub struct TokenLogprobs {
     pub chosen: f32,
     /// top alternatives, (token id, logprob), probability-descending
     pub top: Vec<(u32, f32)>,
-}
-
-/// One piece of a multimodal prompt.
-#[derive(Clone, Debug)]
-pub enum MmChunk {
-    Text(Vec<u32>),
-    /// Interleaved 8-bit RGB, row-major, as decoded from the request image.
-    Image {
-        rgb: Vec<u8>,
-        w: usize,
-        h: usize,
-    },
-    /// Mono 16 kHz f32 audio, decoded + resampled by the runner. `mel` is the
-    /// clip's log-mel features when the runner already ran the host frontend
-    /// (on its own thread pool, off the engine thread - the
-    /// per-request mel used to serialize the batched engine's admission
-    /// pipeline); None = the engine computes it (serial back-compat and any
-    /// caller without the frontend). The tower always runs engine-side.
-    Audio {
-        samples: Vec<f32>,
-        mel: Option<crate::audio::MelFeatures>,
-    },
-    /// Per-request media-processing directive - the class of knob vLLM
-    /// carries as `mm_processor_kwargs` and SGLang as `images_config`.
-    /// Contributes no rows itself. Today only the deepseek2-ocr family reads
-    /// it (`Base` forces the single-image no-crop layout; multi-image is
-    /// always base); every other family errors loudly rather than skipping a
-    /// directive it does not understand.
-    OcrCrop(OcrCropMode),
-    /// Per-request smart-resize pixel budget - vLLM's
-    /// `mm_processor_kwargs.{min,max}_pixels`, which the official paddleocr
-    /// client sends per BLOCK CLASS (Spotting raises max to 1605632). The
-    /// paddleocr family runs its own bit-exact HF-processor resize from the
-    /// original pixels, so the caller's budget travels as a directive rather
-    /// than a runner-side resample. A missing half keeps the family's own
-    /// default (vLLM semantics). Contributes no rows; families that do not
-    /// understand it error loudly (the OcrCrop precedent).
-    VisionPixels {
-        min_pixels: Option<u64>,
-        max_pixels: Option<u64>,
-    },
-    /// Keep the recording for word timestamps (vLLM's `capture_ctc_timestamps`):
-    /// the server aligns the transcript via `Engine::media_aligner` under `id`.
-    /// No rows of its own; families without a timestamp head refuse it.
-    CtcTimestamps {
-        id: u64,
-    },
-}
-
-/// The deepseek2-ocr family's two image-serving geometries - the reference's
-/// `crop_mode` flag, SGLang's per-request `images_config.image_mode`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OcrCropMode {
-    /// One padded 1024² global view plus up to `max_tiles` 640² crops
-    /// (single image only - the family default there).
-    Gundam,
-    /// The no-crop layout: one padded 1024² view per image.
-    Base,
 }
 
 #[derive(Debug, Clone)]
@@ -549,6 +493,8 @@ pub struct Engine {
     /// signal out rather than needing a lock or a round-trip to the engine
     /// thread on every request that carries an image.
     vision_budget: Option<crate::generator::VisionBudget>,
+    /// How this endpoint's tower takes video, sampled at startup the same way.
+    video_budget: Option<crate::generator::VideoBudget>,
     /// The canvas width of a block-diffusion generator, 0 on next-token
     /// ones - sampled at startup like `vision_budget`, so the serving layer
     /// can offer (or refuse) the structured read without a round trip.
@@ -574,6 +520,7 @@ pub const READ_MAX_STEPS: u32 = 8;
 /// What the engine thread reports once the generator is built and warm.
 struct Ready {
     vision_budget: Option<crate::generator::VisionBudget>,
+    video_budget: Option<crate::generator::VideoBudget>,
     canvas_width: usize,
     canvas_read_steps: u32,
     canvas_images: bool,
@@ -953,6 +900,7 @@ impl Engine {
                 let batched_canvas = batched && diffusion;
                 let _ = ready_tx.send(Ok(Ready {
                     vision_budget: generator.vision_budget(),
+                    video_budget: generator.video_budget(),
                     aligner: generator.media_aligner(),
                     canvas_width,
                     canvas_read_steps: if canvas_width == 0 {
@@ -1016,6 +964,7 @@ impl Engine {
                 shutdown,
                 metrics,
                 vision_budget: ready.vision_budget,
+                video_budget: ready.video_budget,
                 canvas_width: ready.canvas_width,
                 canvas_read_steps: ready.canvas_read_steps,
                 canvas_images: ready.canvas_images,
@@ -1042,6 +991,11 @@ impl Engine {
     /// picker both size against this, so there is one number, from the file.
     pub fn vision_budget(&self) -> Option<crate::generator::VisionBudget> {
         self.vision_budget
+    }
+
+    /// How this endpoint takes video (frame pairs), or None when it does not.
+    pub fn video_budget(&self) -> Option<crate::generator::VideoBudget> {
+        self.video_budget
     }
 
     /// The canvas width when this engine serves a block-diffusion model

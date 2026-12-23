@@ -21,6 +21,18 @@ pub(crate) fn picture_key(rgb: &[u8], w: usize, h: usize) -> PictureKey {
     *hasher.finalize().as_bytes()
 }
 
+/// A video frame pair's identity: both frames, domain-separated so a pair can
+/// never key like a picture whose bytes happen to be its two frames end to end.
+pub(crate) fn video_pair_key(a: &[u8], b: &[u8], w: usize, h: usize) -> PictureKey {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"video frame pair");
+    hasher.update(&(w as u64).to_le_bytes());
+    hasher.update(&(h as u64).to_le_bytes());
+    hasher.update(a);
+    hasher.update(b);
+    *hasher.finalize().as_bytes()
+}
+
 /// A byte-budgeted LRU over shared payloads. An entry some prefill still
 /// holds (`Arc` count above one) is never evicted, so the budget can only be
 /// overrun by pictures in use - which a pass bounds.

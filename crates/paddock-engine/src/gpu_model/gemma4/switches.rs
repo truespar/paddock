@@ -168,6 +168,13 @@ pub(super) fn decode_graphs_on() -> bool {
 /// A/B kill for the r=1 ffn gate|up rung (see the FFN arm ladder): puts the
 /// single-row decode back on `q8_0_gemm_mma_ks`, the older route.
 /// Process-constant, so a captured decode graph bakes one arm and stays valid.
+/// PADDOCK_G4_NO_SAMPLE_EP: the sampled tick's logit epilogue as its own
+/// pass before sample_rows (slot 1117's fusion off) - A/B instrument.
+pub(super) fn sample_ep_off() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_G4_NO_SAMPLE_EP").is_some())
+}
+
 pub(super) fn r1_gu_off() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_G4_NO_R1GU").is_some())

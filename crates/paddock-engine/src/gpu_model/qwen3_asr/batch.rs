@@ -553,6 +553,11 @@ impl GpuQwen3Asr {
                         "pixel-budget directive on qwen3-asr - routing bug".into(),
                     ));
                 }
+                MmChunk::VideoPair { .. } => {
+                    return Err(GpuModelError::Unsupported(
+                        "qwen3-asr serves audio, not video".into(),
+                    ));
+                }
             }
         }
         if ids.is_empty() {
@@ -593,7 +598,8 @@ impl GpuQwen3Asr {
                 MmChunk::Image { .. }
                 | MmChunk::OcrCrop(_)
                 | MmChunk::VisionPixels { .. }
-                | MmChunk::CtcTimestamps { .. } => 0,
+                | MmChunk::CtcTimestamps { .. }
+                | MmChunk::VideoPair { .. } => 0,
             })
             .sum();
         self.admit_rows(slot, n_rows.max(1))?;
@@ -1405,7 +1411,8 @@ impl GpuQwen3Asr {
                             MmChunk::Image { .. }
                             | MmChunk::OcrCrop(_)
                             | MmChunk::VisionPixels { .. }
-                            | MmChunk::CtcTimestamps { .. } => 0,
+                            | MmChunk::CtcTimestamps { .. }
+                            | MmChunk::VideoPair { .. } => 0,
                         })
                         .sum();
                     self.admit_rows(slot, n_rows.max(1))?;

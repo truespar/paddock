@@ -2013,6 +2013,11 @@ fn build_mm_layout(
                     "pixel-budget directive on qwen35 - routing bug".into(),
                 ));
             }
+            MmChunk::VideoPair { .. } => {
+                return Err(GpuModelError::Unsupported(
+                    "video frame pairs are Muse Glimmer's - routing bug".into(),
+                ));
+            }
         }
     }
     if img_k != grids.len() {

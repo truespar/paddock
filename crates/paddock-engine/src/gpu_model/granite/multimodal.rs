@@ -273,6 +273,9 @@ impl GpuGranite {
             MmChunk::VisionPixels { .. } => Err(GpuError::Driver(
                 "pixel-budget directive on granite - routing bug".into(),
             )),
+            MmChunk::VideoPair { .. } => Err(GpuError::Driver(
+                "granite serves pictures and audio, not video - routing bug".into(),
+            )),
             MmChunk::Text(_) => unreachable!("text chunks never reach the media resolver"),
         })?;
 
@@ -327,7 +330,8 @@ impl GpuGranite {
                 MmChunk::Text(_)
                 | MmChunk::OcrCrop(_)
                 | MmChunk::VisionPixels { .. }
-                | MmChunk::CtcTimestamps { .. } => {
+                | MmChunk::CtcTimestamps { .. }
+                | MmChunk::VideoPair { .. } => {
                     unreachable!("placement indexes a media chunk")
                 }
             };
@@ -408,7 +412,8 @@ mod tests {
             MmChunk::Text(_)
             | MmChunk::OcrCrop(_)
             | MmChunk::VisionPixels { .. }
-            | MmChunk::CtcTimestamps { .. } => {
+            | MmChunk::CtcTimestamps { .. }
+            | MmChunk::VideoPair { .. } => {
                 unreachable!()
             }
         })

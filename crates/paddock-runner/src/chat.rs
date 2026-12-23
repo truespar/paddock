@@ -104,6 +104,14 @@ pub(crate) fn admitted_rows(
             MmChunk::Audio { samples, .. } => {
                 rows += model.audio_frontend.prompt_rows(samples.len());
             }
+            // a frame pair prices like a picture: its soft-token rows
+            MmChunk::VideoPair { w, h, .. } => {
+                n += 1;
+                rows += model
+                    .engine
+                    .video_budget()
+                    .map_or(0, |b| b.tokens_for(*w as u32, *h as u32) as usize);
+            }
             // directives add no rows (a crop or pixel budget can only SHRINK
             // the per-image estimate above - admission stays conservative)
             MmChunk::Text(_)
@@ -699,10 +707,9 @@ pub(crate) fn find_images(messages: &[serde_json::Value]) -> Result<Vec<ImageRef
             continue;
         };
         for part in parts {
-            if part.get("video").is_some()
-                || part.get("type").and_then(|t| t.as_str()) == Some("video")
-            {
-                return Err("video input is not supported".into());
+            // video parts are `video_input`'s
+            if crate::video_input::is_video_part(part) {
+                continue;
             }
             let is_image = part.get("image").is_some()
                 || part.get("image_url").is_some()
@@ -945,23 +952,56 @@ pub(crate) fn build_mm_chunks(
     media: Vec<MmChunk>,
     task: Option<&crate::chat_template::TaskTag>,
 ) -> Result<MmPrompt, String> {
-    let n_media = media.len();
-    let mut media = media.into_iter();
+    let groups = media.into_iter().map(|m| vec![m]).collect();
+    build_mm_groups(prompt_ids, vec![(pad_id, groups)], task)
+}
+
+/// [`build_mm_chunks`] over several pad kinds, each slot filled by a GROUP:
+/// a picture is a group of one, a video (`crate::video_input`) the markers
+/// and timestamps around its frame pairs. A group's text pieces are tokens
+/// the model reads, so they join `text_ids` like the template's own text.
+pub(crate) fn build_mm_groups(
+    prompt_ids: &[u32],
+    slots: Vec<(u32, Vec<Vec<MmChunk>>)>,
+    task: Option<&crate::chat_template::TaskTag>,
+) -> Result<MmPrompt, String> {
+    let mut queues: Vec<(u32, usize, usize, std::vec::IntoIter<Vec<MmChunk>>)> = slots
+        .into_iter()
+        .map(|(pad, groups)| (pad, groups.len(), 0, groups.into_iter()))
+        .collect();
     let mut chunks = Vec::new();
     let mut text: Vec<u32> = Vec::new();
     let mut text_ids: Vec<u32> = Vec::with_capacity(prompt_ids.len());
-    let mut n_pads = 0usize;
     for &t in prompt_ids {
-        if t == pad_id {
-            n_pads += 1;
-            let Some(m) = media.next() else { continue };
-            chunks.push(MmChunk::Text(std::mem::take(&mut text)));
-            chunks.push(m);
+        if let Some(q) = queues.iter_mut().find(|q| q.0 == t) {
+            q.2 += 1;
+            let Some(group) = q.3.next() else { continue };
+            for m in group {
+                if let MmChunk::Text(ids) = m {
+                    text.extend_from_slice(&ids);
+                    text_ids.extend_from_slice(&ids);
+                } else {
+                    chunks.push(MmChunk::Text(std::mem::take(&mut text)));
+                    chunks.push(m);
+                }
+            }
         } else {
             text.push(t);
             text_ids.push(t);
         }
     }
+    for &(_, n_media, n_pads, _) in &queues {
+        check_mm_slots(n_pads, n_media, task)?;
+    }
+    chunks.push(MmChunk::Text(text));
+    Ok(MmPrompt { chunks, text_ids })
+}
+
+fn check_mm_slots(
+    n_pads: usize,
+    n_media: usize,
+    task: Option<&crate::chat_template::TaskTag>,
+) -> Result<(), String> {
     if n_pads != n_media {
         // The one case with a known cause gets a message that says what to
         // change: granite-vision's template rebuilds a task-tagged turn as
@@ -982,8 +1022,7 @@ pub(crate) fn build_mm_chunks(
             "template rendered {n_pads} media slot(s) for {n_media} media item(s)"
         ));
     }
-    chunks.push(MmChunk::Text(text));
-    Ok(MmPrompt { chunks, text_ids })
+    Ok(())
 }
 
 /// The task tag whose canned instruction the rendered prompt carries, if any.
@@ -1467,6 +1506,13 @@ fn prepare(
         return Err(PICTURES_AND_AUDIO.into());
     }
     let audio = decode_audio_parts(audio_refs, model.audio_frontend)?;
+    // video parts (frame pairs - Muse Glimmer 1.5): capability first, then
+    // the processor's sampling and layout; each part's <|video|> slot
+    // expands to its markers, timestamps and pairs
+    let videos = crate::video_input::expand_all(model, &req.messages)?;
+    if videos.is_some() && !audio.is_empty() {
+        return Err(PICTURES_AND_AUDIO.into());
+    }
 
     // verbosity: current-spec length hint, validated for conformance; local
     // models have no verbosity knob, so a valid value changes nothing
@@ -1615,13 +1661,18 @@ fn prepare(
         prompt_ids.insert(0, bos);
     }
 
-    let (mut mm_chunks, engine_prompt) = if !images.is_empty() {
-        let pad = model
-            .image_pad_id
-            .ok_or("model has no <|image_pad|> token")?;
-        let media = images.into_iter().map(RequestImage::into_chunk).collect();
+    let (mut mm_chunks, engine_prompt) = if !images.is_empty() || videos.is_some() {
+        let mut slots = Vec::new();
+        if !images.is_empty() {
+            let pad = model
+                .image_pad_id
+                .ok_or("model has no <|image_pad|> token")?;
+            let media = images.into_iter().map(|i| vec![i.into_chunk()]).collect();
+            slots.push((pad, media));
+        }
+        slots.extend(videos);
         let task = fired_task_tag(&prompt, &model.task_tags);
-        let mm = build_mm_chunks(&prompt_ids, pad, media, task)?;
+        let mm = build_mm_groups(&prompt_ids, slots, task)?;
         (Some(mm.chunks), mm.text_ids)
     } else if !audio.is_empty() {
         let pad = model
@@ -3191,11 +3242,12 @@ mod tests {
                 .contains("data:")
         );
 
+        // a video part is not a picture (video_input reads it)
         let video = vec![serde_json::json!({
             "role": "user",
             "content": [{"type": "video", "video": "data:video/mp4;base64,AAAA"}]
         })];
-        assert!(find_images(&video).unwrap_err().contains("video"));
+        assert!(find_images(&video).expect("no pictures").is_empty());
     }
 
     #[test]
@@ -3644,7 +3696,8 @@ mod tests {
                 | MmChunk::Audio { .. }
                 | MmChunk::OcrCrop(_)
                 | MmChunk::VisionPixels { .. }
-                | MmChunk::CtcTimestamps { .. } => None,
+                | MmChunk::CtcTimestamps { .. }
+                | MmChunk::VideoPair { .. } => None,
             })
             .flatten()
             .collect();

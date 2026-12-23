@@ -18,10 +18,13 @@
 #include "src/attn/dash.cuh"        // Unlimited-OCR-2 SR-SWA: page-2D rope, router summaries + route/select, sparse attention, page guard
 #include "src/gemm/f32_mv_staged.cuh"  // the f32 tile matvec with K staged in smem (cc 10, bit-identical); f32_mv_batch's launcher tries it first
 #include "src/gemm/f32_qkv.cuh"
+#include "src/attn/lagd_rows.cuh"   // lagd for a spec verify chunk: R rows of a slot a CTA, the KV tile staged once (slot 1113; needs lagd + f32_qkv's pd_launch_status)
+#include "src/l2_prefetch.cuh"  // weight ranges staged into L2 from a stream beside the critical path (slot 1095)
 #include "src/gemm/f32_mv_batch.cuh"  // pd_matvec_f32_batch: the batch matvec launcher over f32_qkv.cuh's kernels
 #include "src/gemm/f32_kwin.cuh"  // one f32 association at every row count (slot 1090; f32_qkv's K-split kernel + part scratch)
 #include "src/gemm/f32_gemm.cuh"     // the f32 GEMM entries over f32_qkv.cuh's tiled kernel (pd_gemm_f32, slot 928)
 #include "src/sandwich_norm.cuh"  // sandwich post-norm + next norm (slot 777; elementwise + abi helpers)
+#include "src/bres_norm.cuh"      // the sandwich norms over a bf16 residual stream (slot 1114; after sandwich_norm.cuh)
 #include "src/attn/rows.cuh"        // split-K decode attention over runs of one slot's rows (spec verify + block drafter); needs decode's cpa/ldm/mma helpers + f32_qkv's pd_launch_status
 #include "src/qwen4exp.cuh"   // qwen4_exp (Qwen3.8-Flash-Next) new math: grouped (1+w) norm, hyper-connection mix/combine, PLE gate, dilated conv, GDN sigmoid gated-norm + repeat-interleave split; plain CUDA, needs f32_qkv's pd_launch_status
 #include "src/attn/kv_nvf4.cuh"     // the NVFP4 KV class (Qwen4's trained K/V format): head-row layout, exact rounding, the paged writer (1048), the widening the QSA readers use; needs f32_qkv's pd_launch_status
@@ -40,6 +43,7 @@
 #include "src/gemm/int8_decode_mma.cuh"  // the int8 decode class's wide GEMM on tensor cores at 33+ rows, bit for bit (needs int8_mma's PD_MMA_OK; int8_decode's launcher elects it)
 #include "src/gemm/int8_decode.cuh"   // int8 dp4a decode class: wide GEMM, slot 1079 rows, K <= 256 half-warp rows, slot 1081 split-K
 #include"src/gemm/f16_dense.cuh"   // in-house f16xf16->f32 wmma GEMM (PADDOCK_INHOUSE_F16 cuBLAS-removal); needs int8_mma's PD_MMA_OK
+#include "src/gemm/f16_landings.cuh"   // the ring's fused landings as entry points (tower FFN seams, conv3, q|k|v + rope, activations); needs f16_dense.cuh
 #include "src/gemm/f16_tower.cuh"  // tower FFN-up landings, exact / quick GELU with a scratch fallback (needs f16_dense's tile election)
 #include "src/deltanet/split.cuh"   // split walk/o-pass + shared tf32 mma helpers (needs int8_mma's PD_DNC_* defines; stage2_sample's launcher dispatches it)
 #include "src/deltanet/walk_rs.cuh"  // register-state bf16-operand walk (needs split.cuh's pd_dnc_cpa16; stage2_sample's launcher dispatches it)
@@ -76,11 +80,19 @@
 #include "src/gemm/f8_lin_tall.cuh" // kt3t: the kt3 frame on a 256x128 tile (f8_lin forward-declares its try-launch)
 #include "src/attn/decode_tc5d.cuh"  // qwen3.8 G6 decode on tcgen05 with a decoupled TMA ring; pd_attn_decode_tc5_paged routes to it
 #include"src/attn/decode_tc5.cuh"  // tcgen05 decode attention (needs tma_desc's pd_tc5_sdesc + f32_qkv's pd_attn_tmap_kv_f8s - no longer tied to dense_fp4_w8)
+#include "src/quant/nvf4_raster.cuh" // the f4 prefill tiles' L2-sized batch-group raster (f4t / f4t2)
+#include "src/quant/nvf4_blocked.cuh" // the blocked W4A4 plane layout: its registry (slot 1111), 4D maps, the tiles' load helpers
 #include "src/quant/nvf4.cuh"
+#include "src/quant/nvf4_f4tp.cuh"  // the persistent SWQ f4t (opt-in), split from quant/nvf4.cuh
+#include "src/quant/nvf4_f4t2.cuh"   // f4t2 (the SWQ tile at two CTAs per SM) + the SWQ launcher (533); needs quant/nvf4.cuh
+#include "src/quant/nvf4_f4w.cuh"    // f4w: the warp-specialized 128 x 256 prefill tile (f4t's f32 landing, slot 1105's codes); needs quant/nvf4_f4t2.cuh
 #include "src/quant/nvf4_f4tn.cuh" // the f4t tile at decode / verify widths (slots 597, 972), split from quant/nvf4.cuh
 #include "src/quant/nvf4_il.cuh"   // swiglu_fused_nvf4_il(_sw), split from quant/nvf4.cuh
 #include "src/quant/nvf4_gs.cuh"   // quantize_nvf4_gs (slot 971), split from quant/nvf4.cuh
+#include "src/quant/nvf4_pf16.cuh" // the W4A16 prefill route: plane decode (1100) + scaled bf16 prefill tile (1101)
+#include "src/quant/nvf4_embed.cuh"  // an NVFP4 table's rows gathered and decoded exactly (slot 1096)
 #include "src/moe/nvf4_expert.cuh"   // NVFP4 MoE expert consumers + persistent raw-ring + TM/TF plane twins (split from quant/nvf4.cuh); needs its quantizers/mma helpers
+#include "src/moe/nvf4_tcw.cuh"   // the fragment-plane W4A16 tile with the weights as the mma's B operand (slot 1107 elects it); needs nvf4_expert + f16_wide's wait/swizzle helpers
 #include "src/moe/nvf4_sorted.cuh"   // NVFP4 MoE over the sorted layout + sm_100 sorted-tile arm + decode expert GEMVs; follows nvf4_expert
 #include"src/moe/nvf4_st.cuh"      // tiled-layout MoE consumers (skinny-tile pair; needs nvf4's mma/dot4w helpers)
 #include "src/moe/nvf4_w16.cuh"    // W4A16 expert pair on tensor cores over the tiled plane, batch-invariant (needs nvf4_st's layout, decode.cuh's PD_MOE_PAD)
@@ -136,7 +148,7 @@
 #include "src/face/pipnet.cuh"  // faces lane PIPNet landmark decode: score-map argmax, offsets, meanface-neighbour merge (slot 1040)
 #include "src/face/seg.cuh"     // faces lane segmentation: torch-exact feature-map resampling with a folded channel affine, logits -> class mask (slots 1041, 1042)
 #include "src/face/layout.cuh"  // MRZ read (PP-OCRv6): pooling / nearest-into-slice / depth-to-space, CTC subset log-probs (slots 1045, 1046)
-#include "src/video/nv12.cuh"   // decoded video: NVDEC NV12 surfaces to RGB / BGR u8, bilinear chroma, the stream's matrix + range, f32-emulation exact (slot 1034)
+#include "src/video/nv12.cuh"   // decoded video: NVDEC NV12 surfaces to RGB / BGR u8, bilinear chroma (slot 1034) or replicated (the reference frames, slot 1098), the stream's matrix + range, f32-emulation exact
 #include "src/diar_bf16.cuh"  // the diarization encoder's projections in the BF16 class (Transcribe's speaker branch): the bf16 twin of the f16 blocked tile with slot 722's epilogues (needs f16_dense's ring helpers, kumo's GELU)
 #include "src/clef.cuh"         // Clef's joint schema head: LayerNorm, span/lexical means, varlen F32 attention, option routing, scorer (needs f32_qkv's pd_launch_status)
 #include "src/asr/nemotron_asr.cuh"  // Nemotron 3.5 ASR: cache-aware FastConformer subsampler, rel-position chunked attention, causal dwconv, RNN-T greedy walk (needs diarization.cuh's stored-weight GEMM + f32_qkv's pd_launch_status)

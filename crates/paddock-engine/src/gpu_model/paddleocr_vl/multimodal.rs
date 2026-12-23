@@ -217,6 +217,11 @@ pub(super) fn mm_plan(
                     "CTC timestamp directive on paddleocr-vl - routing bug".into(),
                 ));
             }
+            MmChunk::VideoPair { .. } => {
+                return Err(GpuModelError::Unsupported(
+                    "paddleocr-vl reads pages, not video - routing bug".into(),
+                ));
+            }
         }
     }
     if grids.is_empty() {
@@ -359,6 +364,11 @@ impl GpuPaddleOcrVl {
                 MmChunk::CtcTimestamps { .. } => {
                     return Err(GpuModelError::Unsupported(
                         "CTC timestamp directive on paddleocr-vl - routing bug".into(),
+                    ));
+                }
+                MmChunk::VideoPair { .. } => {
+                    return Err(GpuModelError::Unsupported(
+                        "paddleocr-vl reads pages, not video - routing bug".into(),
                     ));
                 }
             }

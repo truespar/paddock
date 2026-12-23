@@ -212,7 +212,8 @@ fn image_at(items: &[(usize, Vec<MmChunk>)], at: (usize, usize)) -> (&[u8], usiz
         | MmChunk::Audio { .. }
         | MmChunk::OcrCrop(_)
         | MmChunk::VisionPixels { .. }
-        | MmChunk::CtcTimestamps { .. } => {
+        | MmChunk::CtcTimestamps { .. }
+        | MmChunk::VideoPair { .. } => {
             unreachable!("flat indexes image chunks only")
         }
     }

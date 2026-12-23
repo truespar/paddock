@@ -1235,6 +1235,7 @@ int pd_nvf4_gemm_f4(const void* data, const void* scale, const void* bias,
                     const void* xq, const void* xs, void* y, float scale2,
                     uint32_t in_dim, uint32_t out_dim, uint32_t batch,
                     void* stream) {
+    if (pd_nvf4_blocked(data, scale)) return -2;   // blocked planes: the f4 TMA tiles only
 #ifndef PD_BS_HOST
     (void)data; (void)scale; (void)bias; (void)xq; (void)xs; (void)y;
     (void)scale2; (void)in_dim; (void)out_dim; (void)batch; (void)stream;
@@ -1435,6 +1436,7 @@ int pd_nvf4_gemm_f4b(const void* data, const void* scale, const void* bias,
                      const void* xq, const void* xs, void* y, float scale2,
                      uint32_t in_dim, uint32_t out_dim, uint32_t batch,
                      uint32_t st, void* stream) {
+    if (pd_nvf4_blocked(data, scale)) return -2;   // blocked planes: the f4 TMA tiles only
 #ifndef PD_BS_HOST
     (void)data; (void)scale; (void)bias; (void)xq; (void)xs; (void)y;
     (void)scale2; (void)in_dim; (void)out_dim; (void)batch; (void)st;
@@ -1709,6 +1711,7 @@ int pd_nvf4_gemm_f4cn(const void* data, const void* scale, const void* bias,
                       const void* xq, const void* xs, void* part, void* y,
                       float scale2, uint32_t in_dim, uint32_t out_dim,
                       uint32_t batch, uint32_t sk, void* stream) {
+    if (pd_nvf4_blocked(data, scale)) return -2;   // blocked planes: the f4 TMA tiles only
 #ifndef PD_BS_HOST
     (void)data;(void)scale;(void)bias;(void)xq;(void)xs;(void)part;(void)y;
     (void)scale2;(void)in_dim;(void)out_dim;(void)batch;(void)sk;(void)stream;
@@ -1796,6 +1799,7 @@ int pd_nvf4_gemm_f4cd(const void* data, const void* scale, const void* bias,
                       const void* xq, const void* xs, void* part, void* y,
                       float scale2, uint32_t in_dim, uint32_t out_dim,
                       uint32_t batch, uint32_t sk, uint32_t st, uint32_t rt, void* stream) {
+    if (pd_nvf4_blocked(data, scale)) return -2;   // blocked planes: the f4 TMA tiles only
 #ifndef PD_BS_HOST
     (void)data;(void)scale;(void)bias;(void)xq;(void)xs;(void)part;(void)y;
     (void)scale2;(void)in_dim;(void)out_dim;(void)batch;(void)sk;(void)st;(void)rt;(void)stream;
@@ -1823,6 +1827,7 @@ int pd_nvf4_gemm_f4cd_raw(const void* data, const void* scale, const void* bias,
                           const void* xq, const void* xs, void* part,
                           float scale2, uint32_t in_dim, uint32_t out_dim,
                           uint32_t batch, uint32_t sk, uint32_t st, uint32_t rt, void* stream) {
+    if (pd_nvf4_blocked(data, scale)) return -2;   // blocked planes: the f4 TMA tiles only
 #ifndef PD_BS_HOST
     (void)data;(void)scale;(void)bias;(void)xq;(void)xs;(void)part;
     (void)scale2;(void)in_dim;(void)out_dim;(void)batch;(void)sk;(void)st;(void)rt;(void)stream;
@@ -1847,6 +1852,7 @@ int pd_nvf4_gemm_f4cn_raw(const void* data, const void* scale, const void* bias,
                           const void* xq, const void* xs, void* part,
                           float scale2, uint32_t in_dim, uint32_t out_dim,
                           uint32_t batch, uint32_t sk, void* stream) {
+    if (pd_nvf4_blocked(data, scale)) return -2;   // blocked planes: the f4 TMA tiles only
 #ifndef PD_BS_HOST
     (void)data;(void)scale;(void)bias;(void)xq;(void)xs;(void)part;
     (void)scale2;(void)in_dim;(void)out_dim;(void)batch;(void)sk;(void)stream;
@@ -1877,6 +1883,7 @@ int pd_nvf4_gemm_f4c(const void* data, const void* scale, const void* bias,
                      const void* xq, const void* xs, void* part, void* y,
                      float scale2, uint32_t in_dim, uint32_t out_dim,
                      uint32_t batch, uint32_t sk, void* stream) {
+    if (pd_nvf4_blocked(data, scale)) return -2;   // blocked planes: the f4 TMA tiles only
 #ifndef PD_BS_HOST
     (void)data; (void)scale; (void)bias; (void)xq; (void)xs; (void)part;
     (void)y; (void)scale2; (void)in_dim; (void)out_dim; (void)batch; (void)sk;
@@ -1935,6 +1942,7 @@ int pd_nvf4_gemm_f4c_raw(const void* data, const void* scale, const void* xq,
                          const void* xs, void* part, uint32_t in_dim,
                          uint32_t out_dim, uint32_t batch, uint32_t sk,
                          void* stream) {
+    if (pd_nvf4_blocked(data, scale)) return -2;   // blocked planes: the f4 TMA tiles only
 #ifndef PD_BS_HOST
     (void)data; (void)scale; (void)xq; (void)xs; (void)part; (void)in_dim;
     (void)out_dim; (void)batch; (void)sk; (void)stream;
@@ -1990,6 +1998,7 @@ int pd_nvf4_gemm_f4s(const void* data, const void* scale, const void* bias,
                      const void* xq, const void* xs, void* part, void* y,
                      float scale2, uint32_t in_dim, uint32_t out_dim,
                      uint32_t batch, uint32_t sk, void* stream) {
+    if (pd_nvf4_blocked(data, scale)) return -2;   // blocked planes: the f4 TMA tiles only
 #ifndef PD_BS_HOST
     (void)data; (void)scale; (void)bias; (void)xq; (void)xs; (void)part;
     (void)y; (void)scale2; (void)in_dim; (void)out_dim; (void)batch; (void)sk;
@@ -2303,7 +2312,7 @@ __global__ void __launch_bounds__(384, 1) pd_nvf4_gemm_f4t_kernel(
     const __grid_constant__ PdTmap ydm, const __grid_constant__ PdTmap ysm,
     float* __restrict__ y, unsigned char* __restrict__ qo, unsigned char* __restrict__ qs,
     float scale2, const float* __restrict__ bias,
-    uint32_t in_dim, uint32_t out_dim, uint32_t batch) {
+    uint32_t in_dim, uint32_t out_dim, uint32_t batch, uint32_t gb, uint32_t pf, uint32_t blk) {
 #if PD_BS_OK
     extern __shared__ __align__(1024) unsigned char pd_f4t_sh[];
     // per buffer b: wdat 16 KB | wsc 2 KB | ydat 16 KB | ysc 2 KB
@@ -2317,9 +2326,8 @@ __global__ void __launch_bounds__(384, 1) pd_nvf4_gemm_f4t_kernel(
     const uint32_t nk = in_dim >> 8;  // KC=256 chunks (launcher gates %256)
     const uint32_t batch_pad = (batch + 127u) & ~127u;
     const uint32_t nct = batch_pad >> 7;
-    const uint32_t tile = blockIdx.x;
-    const uint32_t row_base = (tile / nct) * 128u;
-    const uint32_t col_base = (tile % nct) * 128u;
+    uint32_t row_base, col_base;
+    pd_f4_tile_rc(blockIdx.x, nct, (out_dim + 127u) >> 7, gb, row_base, col_base);
 
     if (tid == 0u) {
         const uint32_t m0 = (uint32_t)__cvta_generic_to_shared(mb);
@@ -2351,14 +2359,8 @@ __global__ void __launch_bounds__(384, 1) pd_nvf4_gemm_f4t_kernel(
                 const uint32_t yd = (uint32_t)__cvta_generic_to_shared(ydat + b * 16384u);
                 const uint32_t ys = (uint32_t)__cvta_generic_to_shared(ysc + b * 2048u);
                 const int ck = (int)(kt * 128u), sk16 = (int)(kt * 16u);
-                asm volatile(
-                    "cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes"
-                    " [%0], [%1, {%2, %3}], [%4];" ::"r"(wd), "l"(&wdm), "r"(ck),
-                    "r"((int)row_base), "r"(m) : "memory");
-                asm volatile(
-                    "cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes"
-                    " [%0], [%1, {%2, %3}], [%4];" ::"r"(ws), "l"(&wsm), "r"(sk16),
-                    "r"((int)row_base), "r"(m) : "memory");
+                pd_f4b_load<128u>(wd, &wdm, ck, (int)row_base, m, blk);
+                pd_f4b_load<16u>(ws, &wsm, sk16, (int)row_base, m, blk);
                 asm volatile(
                     "cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes"
                     " [%0], [%1, {%2, %3}], [%4];" ::"r"(yd), "l"(&ydm), "r"(ck),
@@ -2367,6 +2369,13 @@ __global__ void __launch_bounds__(384, 1) pd_nvf4_gemm_f4t_kernel(
                     "cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes"
                     " [%0], [%1, {%2, %3}], [%4];" ::"r"(ys), "l"(&ysm), "r"(sk16),
                     "r"((int)col_base), "r"(m) : "memory");
+                // pf: the weight boxes `pf` stages ahead into L2 (f4tn's
+                // stream-ahead; pd_f4_prefetch_stages elects it)
+                if (pf && kt + pf < nk) {
+                    const int pck = (int)((kt + pf) * 128u), psk = (int)((kt + pf) * 16u);
+                    pd_f4b_prefetch<128u>(&wdm, pck, (int)row_base, blk);
+                    pd_f4b_prefetch<16u>(&wsm, psk, (int)row_base, blk);
+                }
             } else {
                 asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(m));
             }
@@ -2685,8 +2694,12 @@ static inline bool pd_f4t_maps(const void* data, const void* scale, const void* 
         if (wc[i].p == data && wc[i].s == scale && wc[i].k == in_dim && wc[i].o == out_dim) { *wdm = &wc[i].dm; *wsm = &wc[i].sm; break; }
     if (!*wdm) {
         PdF4tWEnt& e = wc[wn % 256u];
-        if (!pd_tmap_2d(&e.dm, data, in_dim >> 1, out_dim) ||
-            !pd_tmap_2d_s16(&e.sm, scale, in_dim >> 4, out_dim))
+        if (pd_nvf4_blocked(data, scale)) {   // 128 B x 128 rows, a chunk's whole block
+            if (!pd_tmap_blk(&e.dm, data, out_dim, in_dim, 128u, 128u, 128u, CU_TENSOR_MAP_SWIZZLE_128B) ||
+                !pd_tmap_blk(&e.sm, scale, out_dim, in_dim, 16u, 16u, 128u, CU_TENSOR_MAP_SWIZZLE_NONE))
+                return false;
+        } else if (!pd_tmap_2d(&e.dm, data, in_dim >> 1, out_dim) ||
+                   !pd_tmap_2d_s16(&e.sm, scale, in_dim >> 4, out_dim))
             return false;
         e.p = data; e.s = scale; e.k = in_dim; e.o = out_dim; *wdm = &e.dm; *wsm = &e.sm; wn = wn < 256u ? wn + 1u : wn;
     }
@@ -2929,8 +2942,12 @@ static inline bool pd_f4t4_maps(const void* data, const void* scale, const void*
         if (wc[i].p == data && wc[i].s == scale && wc[i].k == in_dim && wc[i].o == out_dim) { *wdm = &wc[i].dm; *wsm = &wc[i].sm; break; }
     if (!*wdm) {
         PdF4tWEnt& e = wc[wn % 256u];
-        if (!pd_tmap_2d_k64(&e.dm, data, in_dim >> 1, out_dim) ||
-            !pd_tmap_2d_s16(&e.sm, scale, in_dim >> 4, out_dim))
+        if (pd_nvf4_blocked(data, scale)) {   // 64 B x 128 rows: half a chunk's block
+            if (!pd_tmap_blk(&e.dm, data, out_dim, in_dim, 128u, 64u, 128u, CU_TENSOR_MAP_SWIZZLE_64B) ||
+                !pd_tmap_blk(&e.sm, scale, out_dim, in_dim, 16u, 16u, 128u, CU_TENSOR_MAP_SWIZZLE_NONE))
+                return false;
+        } else if (!pd_tmap_2d_k64(&e.dm, data, in_dim >> 1, out_dim) ||
+                   !pd_tmap_2d_s16(&e.sm, scale, in_dim >> 4, out_dim))
             return false;
         e.p = data; e.s = scale; e.k = in_dim; e.o = out_dim; *wdm = &e.dm; *wsm = &e.sm; wn = wn < 256u ? wn + 1u : wn;
     }
@@ -2953,6 +2970,7 @@ int pd_nvf4_gemm_f4t4(const void* data, const void* scale, const void* bias,
                       const void* xq, const void* xs, void* y, float scale2,
                       uint32_t in_dim, uint32_t out_dim, uint32_t batch,
                       void* stream) {
+    if (pd_nvf4_blocked(data, scale)) return -2;   // blocked planes: the f4 TMA tiles only
 #ifndef PD_BS_HOST
     (void)data; (void)scale; (void)bias; (void)xq; (void)xs; (void)y;
     (void)scale2; (void)in_dim; (void)out_dim; (void)batch; (void)stream;
@@ -2983,7 +3001,7 @@ template <bool SWQ, int EPI>
 static int pd_f4t_run(const CUtensorMap* wdm, const CUtensorMap* wsm, const CUtensorMap* ydm,
                       const CUtensorMap* ysm, float* y, unsigned char* q, unsigned char* qs,
                       float scale2, const float* bias, uint32_t in_dim, uint32_t out_dim,
-                      uint32_t batch, uint32_t ntiles, cudaStream_t stream) {
+                      uint32_t batch, uint32_t ntiles, cudaStream_t stream, uint32_t blk = 0u) {
     static int smem_set = 0;   // one per instantiation
     if (!smem_set) {
         cudaFuncSetAttribute(pd_nvf4_gemm_f4t_kernel<SWQ, EPI>,
@@ -2991,7 +3009,8 @@ static int pd_f4t_run(const CUtensorMap* wdm, const CUtensorMap* wsm, const CUte
         smem_set = 1;
     }
     pd_nvf4_gemm_f4t_kernel<SWQ, EPI><<<ntiles, 384, PD_F4T_SMEM, stream>>>(
-        *wdm, *wsm, *ydm, *ysm, y, q, qs, scale2, bias, in_dim, out_dim, batch);
+        *wdm, *wsm, *ydm, *ysm, y, q, qs, scale2, bias, in_dim, out_dim, batch,
+        pd_f4_raster_gb(in_dim, ((batch + 127u) & ~127u) >> 7), pd_f4_prefetch_stages(batch), blk);
     return pd_launch_status();
 }
 
@@ -3015,14 +3034,15 @@ static int pd_f4t_variant(bool swq, int epi, const void* data, const void* scale
     unsigned char* sp = swq ? (unsigned char*)qs : nullptr;
     const float* bp = swq ? nullptr : (const float*)bias;
     cudaStream_t st = (cudaStream_t)stream;
+    const uint32_t blk = pd_nvf4_blocked(data, scale) ? 1u : 0u;
     switch (epi * 2 + (swq ? 1 : 0)) {
-        case 0: return pd_f4t_run<false, 0>(wdm, wsm, ydm, ysm, yp, qp, sp, scale2, bp, in_dim, out_dim, batch, ntiles, st);
-        case 1: return pd_f4t_run<true, 0>(wdm, wsm, ydm, ysm, yp, qp, sp, scale2, bp, in_dim, out_dim, batch, ntiles, st);
-        case 2: return pd_f4t_run<false, 1>(wdm, wsm, ydm, ysm, yp, qp, sp, scale2, bp, in_dim, out_dim, batch, ntiles, st);
-        case 3: return pd_f4t_run<true, 1>(wdm, wsm, ydm, ysm, yp, qp, sp, scale2, bp, in_dim, out_dim, batch, ntiles, st);
+        case 0: return pd_f4t_run<false, 0>(wdm, wsm, ydm, ysm, yp, qp, sp, scale2, bp, in_dim, out_dim, batch, ntiles, st, blk);
+        case 1: return pd_f4t_run<true, 0>(wdm, wsm, ydm, ysm, yp, qp, sp, scale2, bp, in_dim, out_dim, batch, ntiles, st, blk);
+        case 2: return pd_f4t_run<false, 1>(wdm, wsm, ydm, ysm, yp, qp, sp, scale2, bp, in_dim, out_dim, batch, ntiles, st, blk);
+        case 3: return pd_f4t_run<true, 1>(wdm, wsm, ydm, ysm, yp, qp, sp, scale2, bp, in_dim, out_dim, batch, ntiles, st, blk);
 #ifdef PD_F4T_PROBE
-        case 4: return pd_f4t_run<false, 2>(wdm, wsm, ydm, ysm, yp, qp, sp, scale2, bp, in_dim, out_dim, batch, ntiles, st);
-        case 5: return pd_f4t_run<true, 2>(wdm, wsm, ydm, ysm, yp, qp, sp, scale2, bp, in_dim, out_dim, batch, ntiles, st);
+        case 4: return pd_f4t_run<false, 2>(wdm, wsm, ydm, ysm, yp, qp, sp, scale2, bp, in_dim, out_dim, batch, ntiles, st, blk);
+        case 5: return pd_f4t_run<true, 2>(wdm, wsm, ydm, ysm, yp, qp, sp, scale2, bp, in_dim, out_dim, batch, ntiles, st, blk);
 #endif
         default: return cudaErrorInvalidValue;
     }
@@ -3033,6 +3053,24 @@ static int pd_f4t_variant(bool swq, int epi, const void* data, const void* scale
 static inline int pd_f4t_epi_default(void) {
     static const int epi = pd_env("PADDOCK_NO_NVF4_F4T_PARK") ? 0 : 1;
     return epi;
+}
+
+// the f32 landing on the warp-specialized 128 x 256 tile (quant/nvf4_f4w.cuh)
+static int pd_f4w_f32(const void*, const void*, const void*, const void*, float*, float, uint32_t,
+                      uint32_t, uint32_t, cudaStream_t);
+// the f32 landing on the two-CTA tile (quant/nvf4_f4t2.cuh)
+static int pd_f4t2_f32(const void*, const void*, const void*, const void*, float*, float,
+                       uint32_t, uint32_t, uint32_t, cudaStream_t);
+// f4t's f32 landing takes the f4t2 tile (two CTAs an SM, the same bits) up to
+// this many rows - one batch tile, where a plane of 52 row tiles (Muse's
+// down) otherwise leaves a 4-tile second wave on f4t's one CTA an SM (GB10,
+// cold, pf 2: 96 rows 447 -> 423 us, 128 rows 459 -> 405; 256 rows 486 ->
+// 520 keeps f4t): 0 = never. Kill PADDOCK_NO_NVF4_F4T2_F32; bench override.
+static int pd_f4t2_f32_rows = -1;
+static uint32_t pd_f4t2_f32_cap(void) {
+    static const bool off = pd_env("PADDOCK_NO_NVF4_F4T2_F32") != nullptr;
+    if (pd_f4t2_f32_rows >= 0) return (uint32_t)pd_f4t2_f32_rows;
+    return off ? 0u : 128u;
 }
 #endif
 
@@ -3046,590 +3084,18 @@ int pd_nvf4_gemm_f4t(const void* data, const void* scale, const void* bias,
     (void)scale2; (void)in_dim; (void)out_dim; (void)batch; (void)stream;
     return cudaErrorNotSupported;
 #else
+    if (!bias && batch != 0 && out_dim != 0 && batch <= pd_f4t2_f32_cap()) {
+        const int rc = pd_f4t2_f32(data, scale, xq, xs, (float*)y, scale2, in_dim, out_dim, batch,
+                                   (cudaStream_t)stream);
+        if (rc != cudaErrorNotSupported) return rc;
+    }
+    if (!bias && batch != 0 && out_dim != 0) {   // prefill widths: f4w, the same bits
+        const int rc = pd_f4w_f32(data, scale, xq, xs, (float*)y, scale2, in_dim, out_dim, batch,
+                                  (cudaStream_t)stream);
+        if (rc != cudaErrorNotSupported) return rc;
+    }
     return pd_f4t_variant(false, pd_f4t_epi_default(), data, scale, bias, xq, xs, y, nullptr,
                           nullptr, scale2, in_dim, out_dim, batch, stream);
-#endif
-}
-
-// ---- f4tp: the PERSISTENT SWQ f4t (2026-09-11, GB10 session 21) - FALSIFIED,
-// kept as an opt-in (PADDOCK_NVF4_F4T_PERSIST=1) to re-test on the next die.
-// One CTA per SM walks tiles blockIdx.x + i*gridDim.x with f4t's ring (two
-// 256-K stages, laid out per stage: wdat | wsc | ydat | ysc, 36 KB each,
-// 1024-aligned), f4t's fragment plan and per-acc K order, and session 20's
-// parked epilogue (all twelve warps) between tiles. What persistence could
-// buy: the CTA launch and ramp amortized over ~45 tiles, and the producer
-// asking the TMA unit to PREFETCH the next tile's first two stages into L2
-// (cp.async.bulk.prefetch.tensor) before it joins the epilogue. Measured on
-// GB10: NEUTRAL (1468 vs 1473 us at 1k rows, bit-identical) - the block
-// scheduler already back-fills, and a tile's first stages are already
-// L2-warm (eight column-tile CTAs share each weight row block). The in-loop
-// prefetch (PF = 2) LOSES 12% at prefill width. The two cuts measured before
-// this one, both bit-identical, tried the real thing - a warp-specialized
-// epilogue overlapped under the next mainloop: (1) products parked in ring
-// region 1, three worker warps quantizing while the ring refills - the
-// producer must wait on the drain before refilling region 1 and the ring
-// stalls, +17% at 1k rows (+11% with prefetch); (2) raw accumulators parked
-// to a per-CTA L2-resident global scratch, the ring never touched, the
-// workers doing the whole silu+quant - +51%: three warps cannot drain 512
-// blocks under a 24 us mainloop, and 168 regs x 384 threads is the SM's
-// whole register file, so there are no more warps to give them. Ring + park
-// do not fit in this die's 99 KB either (72 + 64, or 72 + 32 for products).
-// Gates: in_dim % 256, out_dim % 256, batch any (masked at the store).
-#define PD_F4TP_REGION 36864u
-#define PD_F4TP_SMEM (2u * PD_F4TP_REGION + 32u)
-
-template <uint32_t PF>
-__global__ void __launch_bounds__(384, 1) pd_nvf4_gemm_f4tp_kernel(
-    const __grid_constant__ PdTmap wdm, const __grid_constant__ PdTmap wsm,
-    const __grid_constant__ PdTmap ydm, const __grid_constant__ PdTmap ysm,
-    unsigned char* __restrict__ qo, unsigned char* __restrict__ qs, float scale2,
-    uint32_t in_dim, uint32_t out_dim, uint32_t batch, uint32_t ntiles) {
-#if PD_BS_OK
-    extern __shared__ __align__(1024) unsigned char pd_f4tp_sh[];
-    unsigned long long* mb = (unsigned long long*)(pd_f4tp_sh + 2u * PD_F4TP_REGION);
-    const uint32_t tid = threadIdx.x;
-    const uint32_t nk = in_dim >> 8;
-    const uint32_t nct = ((batch + 127u) & ~127u) >> 7;
-    const uint32_t ff = out_dim >> 1;
-    const uint32_t lane = tid & 31u, warp = tid >> 5;
-    const uint32_t g = lane >> 2, tq = lane & 3u;
-    const uint32_t i0 = (warp >> 1) * 32u;
-    const uint32_t joff = (warp & 1u) * 8u;
-    float* otile = (float*)pd_f4tp_sh;   // the park: [128 cols][132 f32] across both regions
-
-    if (tid == 0u) {
-        const uint32_t m0 = (uint32_t)__cvta_generic_to_shared(mb);
-        asm volatile("mbarrier.init.shared::cta.b64 [%0], 32;" ::"r"(m0));
-        asm volatile("mbarrier.init.shared::cta.b64 [%0], 32;" ::"r"(m0 + 8u));
-        asm volatile("fence.mbarrier_init.release.cluster;");
-    }
-    asm volatile("bar.sync 0, 384;");
-
-    uint32_t ph = 0u, kt = 0u;
-    for (uint32_t tile = blockIdx.x; tile < ntiles; tile += gridDim.x) {
-        const int row_base = (int)((tile / nct) * 128u), col_base = (int)((tile % nct) * 128u);
-        float acc[16][4] = {};
-        if (warp == 8u) {
-            // ---------------- producer: warp 8, lane 0 issues ----------------
-            for (uint32_t k = 0; k < nk; ++k, ++kt) {
-                const uint32_t b = kt & 1u;
-                if (kt >= 2u) asm volatile("bar.sync %0, 288;" ::"r"(1u + b) : "memory");   // region b released
-                const uint32_t m = (uint32_t)__cvta_generic_to_shared(mb) + b * 8u;
-                if (lane == 0u) {
-                    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(m),
-                                 "r"(2u * PD_F4T_STAGE));
-                    const uint32_t r0 = (uint32_t)__cvta_generic_to_shared(pd_f4tp_sh + b * PD_F4TP_REGION);
-                    const int ck = (int)(k * 128u), sk16 = (int)(k * 16u);
-                    asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes"
-                                 " [%0], [%1, {%2, %3}], [%4];" ::"r"(r0), "l"(&wdm), "r"(ck), "r"(row_base), "r"(m) : "memory");
-                    asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes"
-                                 " [%0], [%1, {%2, %3}], [%4];" ::"r"(r0 + 16384u), "l"(&wsm), "r"(sk16), "r"(row_base), "r"(m) : "memory");
-                    asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes"
-                                 " [%0], [%1, {%2, %3}], [%4];" ::"r"(r0 + 18432u), "l"(&ydm), "r"(ck), "r"(col_base), "r"(m) : "memory");
-                    asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes"
-                                 " [%0], [%1, {%2, %3}], [%4];" ::"r"(r0 + 34816u), "l"(&ysm), "r"(sk16), "r"(col_base), "r"(m) : "memory");
-                    if constexpr (PF > 0u) {
-                        // Unconditional: the stage index is CLAMPED to the last stage
-                        // instead of guarded. A guard here made ptxas emit a uniform-
-                        // predicated UTMAPF (`@!UP1 UTMAPF.L2.2D`) that this die
-                        // rejects with "illegal instruction" (sm_121a, CUDA 13.3;
-                        // compute-sanitizer, 2026-09-11) - the unpredicated form runs.
-                        const uint32_t kp = (k + PF < nk) ? k + PF : nk - 1u;
-                        const int pck = (int)(kp * 128u), psk = (int)(kp * 16u);
-                        asm volatile("cp.async.bulk.prefetch.tensor.2d.L2.global.tile [%0, {%1, %2}];"
-                                     ::"l"(&wdm), "r"(pck), "r"(row_base) : "memory");
-                        asm volatile("cp.async.bulk.prefetch.tensor.2d.L2.global.tile [%0, {%1, %2}];"
-                                     ::"l"(&wsm), "r"(psk), "r"(row_base) : "memory");
-                    }
-                } else {
-                    asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(m));
-                }
-            }
-            // the next tile's first two stages into L2 while this tile's
-            // epilogue runs (clamped coordinates: never predicated, see above)
-            const uint32_t nt = tile + gridDim.x;
-            const uint32_t ntc = nt < ntiles ? nt : tile;
-            const int nrb = (int)((ntc / nct) * 128u), ncb = (int)((ntc % nct) * 128u);
-            if (lane == 0u) {
-                #pragma unroll
-                for (uint32_t k = 0; k < 2u; ++k) {
-                    const int ck = (int)(k * 128u), sk16 = (int)(k * 16u);
-                    asm volatile("cp.async.bulk.prefetch.tensor.2d.L2.global.tile [%0, {%1, %2}];" ::"l"(&wdm), "r"(ck), "r"(nrb) : "memory");
-                    asm volatile("cp.async.bulk.prefetch.tensor.2d.L2.global.tile [%0, {%1, %2}];" ::"l"(&wsm), "r"(sk16), "r"(nrb) : "memory");
-                    asm volatile("cp.async.bulk.prefetch.tensor.2d.L2.global.tile [%0, {%1, %2}];" ::"l"(&ydm), "r"(ck), "r"(ncb) : "memory");
-                    asm volatile("cp.async.bulk.prefetch.tensor.2d.L2.global.tile [%0, {%1, %2}];" ::"l"(&ysm), "r"(sk16), "r"(ncb) : "memory");
-                }
-            }
-        } else if (warp < 8u) {
-            // ---------------- consumers: warps 0-7 ----------------
-            for (uint32_t k = 0; k < nk; ++k, ++kt) {
-                const uint32_t b = kt & 1u;
-                const uint32_t m = (uint32_t)__cvta_generic_to_shared(mb) + b * 8u;
-                asm volatile(
-                    "{\n\t.reg .pred P;\n"
-                    "PD_F4TP_WAIT_%=:\n\t"
-                    "mbarrier.try_wait.parity.shared::cta.b64 P, [%0], %1;\n\t"
-                    "@!P bra PD_F4TP_WAIT_%=;\n\t}" ::"r"(m), "r"((ph >> b) & 1u) : "memory");
-                ph ^= 1u << b;
-                const unsigned char* tw = pd_f4tp_sh + b * PD_F4TP_REGION;
-                const unsigned char* tws = tw + 16384u;
-                const unsigned char* ty = tw + 18432u;
-                const unsigned char* tys = tw + 34816u;
-                #pragma unroll
-                for (uint32_t kh = 0; kh < 2u; ++kh) {
-                    const uint32_t sb8 = kh * 8u;
-                    uint32_t am[2][2][4], sa[2][2];
-                    #pragma unroll
-                    for (uint32_t n = 0; n < 2u; ++n) {
-                        const uint32_t r0 = i0 + n * 16u + g;
-                        const uint32_t rs = (tq & 1u) ? r0 + 8u : r0;
-                        const uint32_t rr = i0 + n * 16u + ((lane >> 3) & 1u) * 8u + (lane & 7u);
-                        #pragma unroll
-                        for (uint32_t k64 = 0; k64 < 2u; ++k64) {
-                            const uint32_t c = kh * 4u + k64 * 2u + (lane >> 4);
-                            pd_ldm_x4(am[n][k64], tw + rr * 128u + ((c ^ (rr & 7u)) * 16u));
-                            sa[n][k64] = *(const uint32_t*)(tws + rs * 16u + sb8 + k64 * 4u);
-                        }
-                    }
-                    #pragma unroll
-                    for (uint32_t j0 = 0; j0 < 128u; j0 += 16u) {
-                        const uint32_t col = j0 + joff + (lane & 7u);
-                        const uint32_t cy = kh * 4u + (lane >> 3);
-                        uint32_t bm[4];
-                        pd_ldm_x4(bm, ty + col * 128u + ((cy ^ (col & 7u)) * 16u));
-                        const unsigned char* ysr = tys + (j0 + joff + g) * 16u + sb8;
-                        #pragma unroll
-                        for (uint32_t k64 = 0; k64 < 2u; ++k64) {
-                            const uint32_t sbv = *(const uint32_t*)(ysr + k64 * 4u);
-                            #pragma unroll
-                            for (uint32_t n = 0; n < 2u; ++n)
-                                pd_nv4_mma(acc[(j0 >> 3) + n], am[n][k64][0], am[n][k64][1],
-                                           am[n][k64][2], am[n][k64][3], bm[k64 * 2u],
-                                           bm[k64 * 2u + 1u], sa[n][k64], sbv);
-                        }
-                    }
-                }
-                asm volatile("bar.arrive %0, 288;" ::"r"(1u + b) : "memory");
-            }
-        }
-        // ---------------- session 20's parked epilogue, all twelve warps ----------------
-        asm volatile("bar.sync 7, 384;" ::: "memory");   // consumers past their last ring read; loads all landed
-        if (tid < 256u) {
-            #pragma unroll
-            for (uint32_t j0 = 0; j0 < 128u; j0 += 16u) {
-                const uint32_t cl = j0 + joff + 2u * tq;
-                #pragma unroll
-                for (uint32_t n = 0; n < 2u; ++n) {
-                    const uint32_t rl = i0 + n * 16u + g;
-                    otile[cl * 132u + rl] = acc[(j0 >> 3) + n][0] * scale2;
-                    otile[(cl + 1u) * 132u + rl] = acc[(j0 >> 3) + n][1] * scale2;
-                    otile[cl * 132u + rl + 8u] = acc[(j0 >> 3) + n][2] * scale2;
-                    otile[(cl + 1u) * 132u + rl + 8u] = acc[(j0 >> 3) + n][3] * scale2;
-                }
-            }
-        }
-        asm volatile("bar.sync 7, 384;" ::: "memory");
-        for (uint32_t it = tid; it < 512u; it += 384u) {
-            const uint32_t cl = it & 127u, blk = it >> 7;
-            const uint32_t c = (uint32_t)col_base + cl;
-            const uint32_t pb = ((uint32_t)row_base + blk * 32u) >> 1;
-            if (c >= batch || pb >= ff) continue;
-            const float* src = otile + cl * 132u + blk * 32u;
-            float v[16];
-            #pragma unroll
-            for (uint32_t h = 0; h < 8u; ++h) {
-                const float4 p = *(const float4*)(src + h * 4u);   // g, u, g, u
-                v[2u * h] = (p.x / (1.0f + expf(-p.x))) * p.y;
-                v[2u * h + 1u] = (p.z / (1.0f + expf(-p.z))) * p.w;
-            }
-            float amax = fabsf(v[0]);
-            #pragma unroll
-            for (uint32_t k = 1; k < 16u; ++k) amax = fmaxf(amax, fabsf(v[k]));
-            float inv;
-            const unsigned sbyte = pd_nvf4_scale(amax, &inv);
-            uint32_t lo = 0u, hi = 0u;
-            #pragma unroll
-            for (uint32_t k = 0; k < 8u; ++k) {
-                lo |= pd_e2m1_rn(v[k] * inv) << (4u * k);
-                hi |= pd_e2m1_rn(v[8u + k] * inv) << (4u * k);
-            }
-            *(uint2*)(qo + (size_t)c * (ff >> 1) + (pb >> 1)) = make_uint2(lo, hi);
-            qs[(size_t)c * (ff >> 4) + (pb >> 4)] = (unsigned char)sbyte;
-        }
-        asm volatile("bar.sync 7, 384;" ::: "memory");   // the park is read out before the ring refills
-    }
-#else
-    (void)wdm; (void)wsm; (void)ydm; (void)ysm; (void)qo; (void)qs; (void)scale2;
-    (void)in_dim; (void)out_dim; (void)batch; (void)ntiles;
-#endif
-}
-
-#ifdef PD_BS_HOST
-template <uint32_t PF>
-static int pd_f4tp_run(const CUtensorMap* wdm, const CUtensorMap* wsm, const CUtensorMap* ydm,
-                       const CUtensorMap* ysm, unsigned char* q, unsigned char* qs, float scale2,
-                       uint32_t in_dim, uint32_t out_dim, uint32_t batch, uint32_t grid,
-                       uint32_t ntiles, cudaStream_t stream) {
-    static int smem_set = 0;
-    if (!smem_set) {
-        cudaFuncSetAttribute(pd_nvf4_gemm_f4tp_kernel<PF>,
-                             cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_F4TP_SMEM);
-        smem_set = 1;
-    }
-    pd_nvf4_gemm_f4tp_kernel<PF><<<grid, 384, PD_F4TP_SMEM, stream>>>(
-        *wdm, *wsm, *ydm, *ysm, q, qs, scale2, in_dim, out_dim, batch, ntiles);
-    return pd_launch_status();
-}
-
-// The persistent SWQ launch by in-loop L2-prefetch depth (0 = none, 2 = two
-// stages ahead as f4tn; the next-tile prefetch is always on).
-static int pd_f4tp_variant(uint32_t pf, const void* data, const void* scale, const void* xq,
-                           const void* xs, void* q, void* qs, float scale2, uint32_t in_dim,
-                           uint32_t out_dim, uint32_t batch, void* stream) {
-    if (out_dim == 0 || batch == 0) return 0;
-    if ((in_dim & 255u) != 0 || (out_dim & 255u) != 0) return cudaErrorInvalidValue;
-    static int sms = 0;
-    if (!sms) { cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0); if (sms <= 0) sms = 1; }
-    CUtensorMap *wdm, *wsm, *ydm, *ysm;
-    if (!pd_f4t_maps(data, scale, xq, xs, in_dim, out_dim, batch, &wdm, &wsm, &ydm, &ysm))
-        return cudaErrorNotSupported;
-    const uint32_t batch_pad = (batch + 127u) & ~127u;
-    const uint32_t ntiles = ((out_dim + 127u) / 128u) * (batch_pad >> 7);
-    const uint32_t grid = ntiles < (uint32_t)sms ? ntiles : (uint32_t)sms;
-    cudaStream_t st = (cudaStream_t)stream;
-    switch (pf) {
-        case 0u: return pd_f4tp_run<0u>(wdm, wsm, ydm, ysm, (unsigned char*)q, (unsigned char*)qs, scale2, in_dim, out_dim, batch, grid, ntiles, st);
-        case 2u: return pd_f4tp_run<2u>(wdm, wsm, ydm, ysm, (unsigned char*)q, (unsigned char*)qs, scale2, in_dim, out_dim, batch, grid, ntiles, st);
-        default: return cudaErrorInvalidValue;
-    }
-}
-#define PD_F4TP_PF 0u
-#endif
-
-// ---- f4t2: the SWQ tile at two CTAs per SM (2026-09-11, GB10 session 22) -----
-// Session 21 priced why the SWQ epilogue cannot be overlapped inside one CTA
-// on this die: ring + park exceed the 99 KB block cap, and 168 registers x
-// 384 threads is the register file. The structure left was two CTAs per SM,
-// so that one CTA's epilogue runs while the other's mainloop streams. The
-// budget per CTA is then <= 49 KB of smem and <= 128 registers at 256
-// threads (launch_bounds(256, 2)):
-//   - 8 warps, all consumers, f4t's exact fragment plan and per-acc K order
-//     (bit-exact vs f4t / f4t4 / f4c); no producer warps - warp 0 lane 0
-//     issues the TMA ring and waits on "empty" mbarriers (one arrive per
-//     warp after its last read of a slot) before refilling;
-//   - f4t4's 128-K loader: 64-byte data boxes under the 64B swizzle, the
-//     e4m3 scales per PAIR of stages (a TMA box inner must be >= 16 B),
-//     two data slots (2 x 2 x 8 KB) and two scale pair-slots (2 x 2 x 2 KB)
-//     = 40 KB; the pair-slot WAR follows from the data-slot WAR;
-//   - session 20's parked SWQ epilogue in two 64-column halves (a half
-//     park is 33.8 KB, inside the 40 KB ring): park, quantize one 16-pair
-//     block per thread (256 blocks per half over 256 threads), repeat.
-// Per CTA the ring holds one 18 KB load in flight while one stage computes
-// - half f4t's bytes in flight - but the SM holds two such CTAs, so the
-// SM's stream is f4t's, and when one CTA parks and quantizes the other has
-// the tensor pipe and the TMA unit to itself. Measured on GB10 (cold, the
-// fused gate|up plane, bench/nv4_f4t_epi_probe.cu): 1157 us at 1024 rows
-// against the parked single-CTA kernel's 1504 (-23%, 316 TF/s with the
-// swiglu and the e2m1 quant in the epilogue), 2233 vs 2923 at 2048, 679 vs
-// 812 at 512. Its mainloop alone runs 1020 us (f4t's 1111: two CTAs with 18
-// KB in flight each beat one with 36 KB), and its epilogue exposes 137 us
-// of the 393 the parked kernel exposes; the same kernel forced to one CTA
-// per SM is 1614 us - the overlap made visible. Two traps on the way:
-// a dynamic half index into acc[] sent the
-// accumulators through local memory (the half loop is unrolled), and a
-// waiting issuer lane diverged from its warp (the last-arriver issue
-// below). 128 registers, 0 spills. Gates: in_dim % 256, out_dim % 256,
-// batch any (columns >= batch masked at the store).
-#define PD_F4T2_WD (128u * 64u)     // 8 KB data box per stage
-#define PD_F4T2_SC (128u * 16u)     // 2 KB scale box per pair
-#define PD_F4T2_SMEM (2u * 2u * PD_F4T2_WD + 2u * 2u * PD_F4T2_SC + 32u)   // 40992
-
-template <int EPI>   // 1 = the parked SWQ epilogue; 2 = none (bench-only, PD_F4T_PROBE: the mainloop's own time)
-__global__ void __launch_bounds__(256, 2) pd_nvf4_gemm_f4t2_kernel(
-    const __grid_constant__ PdTmap wdm, const __grid_constant__ PdTmap wsm,
-    const __grid_constant__ PdTmap ydm, const __grid_constant__ PdTmap ysm,
-    unsigned char* __restrict__ qo, unsigned char* __restrict__ qs, float scale2,
-    uint32_t in_dim, uint32_t out_dim, uint32_t batch) {
-#if PD_BS_OK
-    extern __shared__ __align__(1024) unsigned char pd_f4t2_sh[];
-    unsigned char* wdat = pd_f4t2_sh;                              // 2 x 8 KB
-    unsigned char* ydat = pd_f4t2_sh + 2u * PD_F4T2_WD;            // 2 x 8 KB
-    unsigned char* wsc = pd_f4t2_sh + 4u * PD_F4T2_WD;             // 2 x 2 KB
-    unsigned char* ysc = wsc + 2u * PD_F4T2_SC;                    // 2 x 2 KB
-    unsigned long long* mb = (unsigned long long*)(ysc + 2u * PD_F4T2_SC);   // full[2]
-    uint32_t* rel = (uint32_t*)(mb + 2);                                     // release counters per slot
-
-    const uint32_t tid = threadIdx.x;
-    const uint32_t nk = in_dim >> 7;   // 128-K stages (launcher gates in_dim % 256: nk even)
-    const uint32_t batch_pad = (batch + 127u) & ~127u;
-    const uint32_t nct = batch_pad >> 7;
-    const uint32_t tile = blockIdx.x;
-    const uint32_t row_base = (tile / nct) * 128u;
-    const uint32_t col_base = (tile % nct) * 128u;
-    const uint32_t lane = tid & 31u, warp = tid >> 5;
-    const uint32_t g = lane >> 2, tq = lane & 3u;
-    const uint32_t i0 = (warp >> 1) * 32u;
-    const uint32_t joff = (warp & 1u) * 8u;
-    const uint32_t m0 = (uint32_t)__cvta_generic_to_shared(mb);
-
-    if (tid == 0u) {
-        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(m0));          // full[0]
-        asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(m0 + 8u));     // full[1]
-        asm volatile("fence.mbarrier_init.release.cluster;");
-        rel[0] = 0u; rel[1] = 0u;
-    }
-    __syncthreads();
-
-    // the issue of stage kt into data slot kt & 1 (+ the pair's scales on even kt)
-    auto issue = [&](uint32_t kt) {
-        const uint32_t s = kt & 1u, p = (kt >> 1) & 1u;
-        const bool even = (kt & 1u) == 0u;
-        const uint32_t m = m0 + s * 8u;
-        const uint32_t tx = 2u * PD_F4T2_WD + (even ? 2u * PD_F4T2_SC : 0u);
-        asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(m), "r"(tx));
-        const uint32_t wd = (uint32_t)__cvta_generic_to_shared(wdat + s * PD_F4T2_WD);
-        const uint32_t yd = (uint32_t)__cvta_generic_to_shared(ydat + s * PD_F4T2_WD);
-        const int ck = (int)(kt * 64u);
-        asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes"
-                     " [%0], [%1, {%2, %3}], [%4];" ::"r"(wd), "l"(&wdm), "r"(ck), "r"((int)row_base), "r"(m) : "memory");
-        asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes"
-                     " [%0], [%1, {%2, %3}], [%4];" ::"r"(yd), "l"(&ydm), "r"(ck), "r"((int)col_base), "r"(m) : "memory");
-        if (even) {
-            const uint32_t ws = (uint32_t)__cvta_generic_to_shared(wsc + p * PD_F4T2_SC);
-            const uint32_t ys = (uint32_t)__cvta_generic_to_shared(ysc + p * PD_F4T2_SC);
-            const int sk16 = (int)((kt >> 1) * 16u);
-            asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes"
-                         " [%0], [%1, {%2, %3}], [%4];" ::"r"(ws), "l"(&wsm), "r"(sk16), "r"((int)row_base), "r"(m) : "memory");
-            asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes"
-                         " [%0], [%1, {%2, %3}], [%4];" ::"r"(ys), "l"(&ysm), "r"(sk16), "r"((int)col_base), "r"(m) : "memory");
-        }
-    };
-    if (tid == 0u) { issue(0u); if (nk > 1u) issue(1u); }
-    __syncwarp();   // warp 0 reconverges behind its issuing lane before the collective loads
-
-    float acc[16][4] = {};
-    uint32_t fph = 0u;   // full parities, bit s
-    for (uint32_t kt = 0; kt < nk; ++kt) {
-        const uint32_t s = kt & 1u, p = (kt >> 1) & 1u;
-        const uint32_t sb8 = (kt & 1u) * 8u;
-        const uint32_t m = m0 + s * 8u;
-        asm volatile(
-            "{\n\t.reg .pred P;\n"
-            "PD_F4T2_WAIT_%=:\n\t"
-            "mbarrier.try_wait.parity.shared::cta.b64 P, [%0], %1;\n\t"
-            "@!P bra PD_F4T2_WAIT_%=;\n\t}" ::"r"(m), "r"((fph >> s) & 1u) : "memory");
-        fph ^= 1u << s;
-
-        const unsigned char* tw = wdat + s * PD_F4T2_WD;
-        const unsigned char* ty = ydat + s * PD_F4T2_WD;
-        const unsigned char* tws = wsc + p * PD_F4T2_SC;
-        const unsigned char* tys = ysc + p * PD_F4T2_SC;
-
-        uint32_t am[2][2][4], sa[2][2];
-        #pragma unroll
-        for (uint32_t n = 0; n < 2u; ++n) {
-            const uint32_t r0 = i0 + n * 16u + g;
-            const uint32_t rs = (tq & 1u) ? r0 + 8u : r0;
-            const uint32_t rr = i0 + n * 16u + ((lane >> 3) & 1u) * 8u + (lane & 7u);
-            #pragma unroll
-            for (uint32_t k64 = 0; k64 < 2u; ++k64) {
-                const uint32_t c = k64 * 2u + (lane >> 4);                    // 16 B chunk 0..3
-                pd_ldm_x4(am[n][k64], tw + rr * 64u + ((c ^ ((rr >> 1) & 3u)) * 16u));
-                sa[n][k64] = *(const uint32_t*)(tws + rs * 16u + sb8 + k64 * 4u);
-            }
-        }
-        #pragma unroll
-        for (uint32_t j0 = 0; j0 < 128u; j0 += 16u) {
-            const uint32_t col = j0 + joff + (lane & 7u);
-            const uint32_t cy = (lane >> 3);                                  // 0..3
-            uint32_t bm[4];
-            pd_ldm_x4(bm, ty + col * 64u + ((cy ^ ((col >> 1) & 3u)) * 16u));
-            const unsigned char* ysr = tys + (j0 + joff + g) * 16u + sb8;
-            #pragma unroll
-            for (uint32_t k64 = 0; k64 < 2u; ++k64) {
-                const uint32_t sbv = *(const uint32_t*)(ysr + k64 * 4u);
-                #pragma unroll
-                for (uint32_t n = 0; n < 2u; ++n)
-                    pd_nv4_mma(acc[(j0 >> 3) + n], am[n][k64][0], am[n][k64][1],
-                               am[n][k64][2], am[n][k64][3], bm[k64 * 2u],
-                               bm[k64 * 2u + 1u], sa[n][k64], sbv);
-            }
-        }
-        // Release slot s: each warp's lane 0 counts itself out after every
-        // lane's last read of the slot, and the last warp to release it issues
-        // the refill (stage kt + 2) - nobody waits. (The first cut had lane 0
-        // of warp 0 spin on an "empty" mbarrier: with independent thread
-        // scheduling its lanes 1-31 ran on into the next stage's ldmatrix /
-        // mma.sync while it spun - the bench never showed a byte, the PPL
-        // example gave three answers in three runs - and once reconverged
-        // with a __syncwarp the whole warp stalled behind the slowest warp
-        // every stage: 1257 us at 1k rows against 1132. The last-arriver
-        // issue keeps the divergence window to the issue itself.)
-        __syncwarp();
-        if (lane == 0u) {
-            const uint32_t old = atomicAdd(&rel[s], 1u);
-            if (((old + 1u) & 7u) == 0u && kt + 2u < nk) issue(kt + 2u);
-        }
-        __syncwarp();
-    }
-
-    if constexpr (EPI == 2) {
-        float sum = 0.0f;
-        #pragma unroll
-        for (uint32_t i = 0; i < 16u; ++i) sum += acc[i][0] + acc[i][1] + acc[i][2] + acc[i][3];
-        ((float*)qo)[(size_t)blockIdx.x * 256u + tid] = sum;
-        return;
-    }
-    // ---------------- the parked SWQ epilogue, two 64-column halves ----------------
-    // (unrolled: a dynamic half index would send acc through local memory)
-    const uint32_t ff = out_dim >> 1;
-    float* otile = (float*)pd_f4t2_sh;   // [64 cols][132 f32] = 33.8 KB inside the 40 KB ring
-    #pragma unroll
-    for (uint32_t half = 0; half < 2u; ++half) {
-        __syncthreads();   // every warp is past its last ring read (half 0) / park read (half 1)
-        #pragma unroll
-        for (uint32_t j0 = 0; j0 < 64u; j0 += 16u) {
-            const uint32_t cl = j0 + joff + 2u * tq;           // local column within the half
-            const uint32_t ai = ((j0 + half * 64u) >> 3);
-            #pragma unroll
-            for (uint32_t n = 0; n < 2u; ++n) {
-                const uint32_t rl = i0 + n * 16u + g;
-                otile[cl * 132u + rl] = acc[ai + n][0] * scale2;
-                otile[(cl + 1u) * 132u + rl] = acc[ai + n][1] * scale2;
-                otile[cl * 132u + rl + 8u] = acc[ai + n][2] * scale2;
-                otile[(cl + 1u) * 132u + rl + 8u] = acc[ai + n][3] * scale2;
-            }
-        }
-        __syncthreads();
-        {
-            const uint32_t cl = tid & 63u, blk = tid >> 6;     // 256 blocks over 256 threads
-            const uint32_t c = col_base + half * 64u + cl;
-            const uint32_t pb = (row_base + blk * 32u) >> 1;   // block's first pair (multiple of 16)
-            if (c < batch && pb < ff) {
-                const float* src = otile + cl * 132u + blk * 32u;
-                float v[16];
-                #pragma unroll
-                for (uint32_t h = 0; h < 8u; ++h) {
-                    const float4 pr = *(const float4*)(src + h * 4u);   // g, u, g, u
-                    v[2u * h] = (pr.x / (1.0f + expf(-pr.x))) * pr.y;
-                    v[2u * h + 1u] = (pr.z / (1.0f + expf(-pr.z))) * pr.w;
-                }
-                float amax = fabsf(v[0]);
-                #pragma unroll
-                for (uint32_t k = 1; k < 16u; ++k) amax = fmaxf(amax, fabsf(v[k]));
-                float inv;
-                const unsigned sbyte = pd_nvf4_scale(amax, &inv);
-                uint32_t lo = 0u, hi = 0u;
-                #pragma unroll
-                for (uint32_t k = 0; k < 8u; ++k) {
-                    lo |= pd_e2m1_rn(v[k] * inv) << (4u * k);
-                    hi |= pd_e2m1_rn(v[8u + k] * inv) << (4u * k);
-                }
-                *(uint2*)(qo + (size_t)c * (ff >> 1) + (pb >> 1)) = make_uint2(lo, hi);
-                qs[(size_t)c * (ff >> 4) + (pb >> 4)] = (unsigned char)sbyte;
-            }
-        }
-    }
-#else
-    (void)wdm; (void)wsm; (void)ydm; (void)ysm; (void)qo; (void)qs; (void)scale2;
-    (void)in_dim; (void)out_dim; (void)batch;
-#endif
-}
-
-#ifdef PD_BS_HOST
-// CTAs per SM the driver grants the f4t2 kernel at PD_F4T2_SMEM (2 on GB10).
-static int pd_f4t2_occupancy(void) {
-    static int n = -1;
-    if (n < 0) {
-        cudaFuncSetAttribute(pd_nvf4_gemm_f4t2_kernel<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_F4T2_SMEM);
-        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, pd_nvf4_gemm_f4t2_kernel<1>, 256, PD_F4T2_SMEM) != cudaSuccess) n = 0;
-    }
-    return n;
-}
-
-// epi: 1 = shipped, 2 = bench-only no-epilogue; smem_pad: extra dynamic smem
-// requested (bench-only) to force one CTA per SM for the A/B.
-template <int EPI>
-static int pd_f4t2_run(const CUtensorMap* wdm, const CUtensorMap* wsm, const CUtensorMap* ydm,
-                       const CUtensorMap* ysm, unsigned char* q, unsigned char* qs, float scale2,
-                       uint32_t in_dim, uint32_t out_dim, uint32_t batch, uint32_t ntiles,
-                       uint32_t smem, cudaStream_t stream) {
-    static uint32_t smem_set = 0;
-    if (smem_set < smem) {
-        cudaFuncSetAttribute(pd_nvf4_gemm_f4t2_kernel<EPI>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
-        smem_set = smem;
-    }
-    pd_nvf4_gemm_f4t2_kernel<EPI><<<ntiles, 256, smem, stream>>>(
-        *wdm, *wsm, *ydm, *ysm, q, qs, scale2, in_dim, out_dim, batch);
-    return pd_launch_status();
-}
-
-static int pd_f4t2_variant_probe(int epi, uint32_t smem_pad, const void* data, const void* scale,
-                                 const void* xq, const void* xs, void* q, void* qs, float scale2,
-                                 uint32_t in_dim, uint32_t out_dim, uint32_t batch, void* stream) {
-    if (out_dim == 0 || batch == 0) return 0;
-    if ((in_dim & 255u) != 0 || (out_dim & 255u) != 0) return cudaErrorInvalidValue;
-    CUtensorMap *wdm, *wsm, *ydm, *ysm;
-    if (!pd_f4t4_maps(data, scale, xq, xs, in_dim, out_dim, batch, &wdm, &wsm, &ydm, &ysm))
-        return cudaErrorNotSupported;
-    const uint32_t batch_pad = (batch + 127u) & ~127u;
-    const uint32_t ntiles = ((out_dim + 127u) / 128u) * (batch_pad >> 7);
-    const uint32_t smem = PD_F4T2_SMEM + smem_pad;
-    cudaStream_t st = (cudaStream_t)stream;
-    switch (epi) {
-        case 1: return pd_f4t2_run<1>(wdm, wsm, ydm, ysm, (unsigned char*)q, (unsigned char*)qs, scale2, in_dim, out_dim, batch, ntiles, smem, st);
-#ifdef PD_F4T_PROBE
-        case 2: return pd_f4t2_run<2>(wdm, wsm, ydm, ysm, (unsigned char*)q, (unsigned char*)qs, scale2, in_dim, out_dim, batch, ntiles, smem, st);
-#endif
-        default: return cudaErrorInvalidValue;
-    }
-}
-
-static int pd_f4t2_variant(const void* data, const void* scale, const void* xq, const void* xs,
-                           void* q, void* qs, float scale2, uint32_t in_dim, uint32_t out_dim,
-                           uint32_t batch, void* stream) {
-    return pd_f4t2_variant_probe(1, 0u, data, scale, xq, xs, q, qs, scale2, in_dim, out_dim, batch, stream);
-}
-// Default election of f4t2 for the SWQ launcher on dies under 128 SMs (the
-// measured one); PADDOCK_NVF4_F4T2=1|0 pins it either way.
-#define PD_F4T2_SMALL_DIE_DEFAULT 1
-#endif
-
-// f4t with the swiglu + nvf4-quant epilogue over an INTERLEAVED gate|up plane
-// (out_dim = 2*ff, rows 2j/2j+1 = gate_j/up_j): writes the down GEMM's
-// activation planes q [batch, ff/2] and qs [batch, ff/16] directly -- no f32
-// landing. Same geometry gates as f4t; out_dim % 256 == 0 keeps every warp's
-// 32 rows one whole 16-pair block. Bit-identical to f4t + pd_swiglu_fused_nvf4
-// on the plain plane (bench/nv4_swq_cmp.cu).
-PD_EXPORT
-int pd_nvf4_gemm_f4t_swq(const void* data, const void* scale, const void* xq,
-                         const void* xs, void* q, void* qs, float scale2,
-                         uint32_t in_dim, uint32_t out_dim, uint32_t batch,
-                         void* stream) {
-#ifndef PD_BS_HOST
-    (void)data; (void)scale; (void)xq; (void)xs; (void)q; (void)qs;
-    (void)scale2; (void)in_dim; (void)out_dim; (void)batch; (void)stream;
-    return cudaErrorNotSupported;
-#else
-    // The persistent twin (session 21) is OPT-IN: measured neutral on GB10
-    // (its comment has the ledger); PADDOCK_NVF4_F4T_PERSIST=1 elects it
-    // where its geometry holds, PADDOCK_NO_NVF4_F4T_PARK=1 pins the fragment
-    // epilogue of the single-tile kernel.
-    static const bool persist = pd_env("PADDOCK_NVF4_F4T_PERSIST") != nullptr;
-    if (persist && (in_dim & 255u) == 0 && (out_dim & 255u) == 0 && batch != 0 && out_dim != 0) {
-        return pd_f4tp_variant(PD_F4TP_PF, data, scale, xq, xs, q, qs, scale2, in_dim, out_dim, batch, stream);
-    }
-    // f4t2 (session 22): two CTAs per SM, the epilogue of one under the
-    // mainloop of the other - the default on dies under 128 SMs where it
-    // was measured, when the driver grants the second CTA.
-    static const int f4t2_pin = pd_env("PADDOCK_NVF4_F4T2") ? (pd_env("PADDOCK_NVF4_F4T2")[0] != '0') : -1;
-    static int sms = 0;
-    if (!sms) { cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0); if (sms <= 0) sms = 1; }
-    const bool f4t2_on = f4t2_pin >= 0 ? (f4t2_pin != 0) : (PD_F4T2_SMALL_DIE_DEFAULT && sms < 128 && pd_f4t2_occupancy() >= 2);
-    if (f4t2_on && pd_f4t_epi_default() == 1 && (in_dim & 255u) == 0 && (out_dim & 255u) == 0 && batch != 0 && out_dim != 0)
-        return pd_f4t2_variant(data, scale, xq, xs, q, qs, scale2, in_dim, out_dim, batch, stream);
-    return pd_f4t_variant(true, pd_f4t_epi_default(), data, scale, nullptr, xq, xs, nullptr, q,
-                          qs, scale2, in_dim, out_dim, batch, stream);
 #endif
 }
 
@@ -4090,6 +3556,7 @@ __global__ void pd_nvf4_dequant_kernel(const uint8_t* __restrict__ data,
 PD_EXPORT
 int pd_nvf4_dequant(const void* data, const void* scale, float scale2, void* y,
                     uint32_t in_dim, uint32_t out_dim, void* stream) {
+    if (pd_nvf4_blocked(data, scale)) return -2;   // blocked planes: the f4 TMA tiles only
 #ifndef PD_BS_HOST
     (void)data; (void)scale; (void)scale2; (void)y; (void)in_dim; (void)out_dim;
     (void)stream;

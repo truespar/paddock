@@ -1630,57 +1630,7 @@ impl GpuExecutor {
         bias: Option<&CudaSlice<f32>>,
         batch: usize,
     ) -> Result<(), GpuError> {
-        // tiled/frag planes ride their layout's twin - each bit-exact vs
-        // the row-major tc family's class on the same logical plane
-        let f = match w.layout {
-            Nvf4Layout::Frag => self
-                .kernels
-                .nvf4_gemm_tc_tf
-                .ok_or(GpuError::MissingOp("nvf4_gemm_tc_tf"))?,
-            Nvf4Layout::Tiled => self
-                .kernels
-                .nvf4_gemm_tc_tm
-                .ok_or(GpuError::MissingOp("nvf4_gemm_tc_tm"))?,
-            Nvf4Layout::Row => self
-                .kernels
-                .nvf4_gemm_tc
-                .ok_or(GpuError::MissingOp("nvf4_gemm_tc"))?,
-        };
-        if x.len() < batch * w.in_dim || y.len() < batch * w.out_dim {
-            return Err(GpuError::Unsupported(format!(
-                "nvf4_gemm_tc x {} / y {} too small for {batch} x [{}, {}]",
-                x.len(),
-                y.len(),
-                w.out_dim,
-                w.in_dim
-            )));
-        }
-        let (dp, _g1) = w.data.device_ptr(&self.stream);
-        let (sp, _g2) = w.scale.device_ptr(&self.stream);
-        let (xp, _g3) = x.device_ptr(&self.stream);
-        let (yp, _g4) = y.device_ptr_mut(&self.stream);
-        let bp = match bias {
-            Some(b) => {
-                let (p, _g) = b.device_ptr(&self.stream);
-                p as *const core::ffi::c_void
-            }
-            None => core::ptr::null(),
-        };
-        // SAFETY: ABI contract; geometry validated above
-        check(unsafe {
-            f(
-                dp as *const _,
-                sp as *const _,
-                bp,
-                xp as *const _,
-                yp as *mut _,
-                w.scale2,
-                w.in_dim as u32,
-                w.out_dim as u32,
-                batch as u32,
-                self.stream_ptr(),
-            )
-        })
+        self.nvf4_gemm_tc_at(w, (x, 0), y, bias, batch)
     }
 
     /// True when the checkpoint-plane W4A4 GEMM is loadable: slot 426 (the
@@ -1929,7 +1879,9 @@ impl GpuExecutor {
         mut part: Option<&mut CudaSlice<f32>>,
     ) -> Result<(), GpuError> {
         let s2 = w.scale2 * act_scale;
-        if w.layout != Nvf4Layout::Row {
+        // a blocked plane rides the f4 TMA tiles only (f4tn / f4tn64 / f4t)
+        let blocked = w.layout == Nvf4Layout::Blocked;
+        if w.layout != Nvf4Layout::Row && !blocked {
             return Err(GpuError::Unsupported(
                 "nvf4_gemm_f4 reads the row-major layout; tiled/frag plane refused".into(),
             ));
@@ -2048,6 +2000,7 @@ impl GpuExecutor {
         let f4t4_on = f4t4_pin.unwrap_or(self.sm_count() < 128 && w.out_dim > w.in_dim);
         if f4t_on
             && f4t4_on
+            && !blocked
             && w.in_dim.is_multiple_of(256)
             && batch >= 128
             && ntiles >= 64
@@ -2070,10 +2023,15 @@ impl GpuExecutor {
                 )
             });
         }
+        // f4t from 65 rows: at one batch tile the weight-box prefetch carries
+        // a grid of a tile or more an SM past f4c (GB10, Muse's down, 52
+        // tiles, at 96 / 128 rows: 426 / 435 vs 572 / 580 us); narrower
+        // planes keep f4c's K-split, f4tn64 keeps 33..64
         if f4t_on
             && w.in_dim.is_multiple_of(256)
-            && batch >= 128
-            && ntiles >= 64
+            && ((batch >= 128 && ntiles >= 64)
+                || ((65..=128).contains(&batch) && ntiles >= self.sm_count())
+                || (blocked && batch > 64))
             && let Some(ft) = self.kernels.nvf4_gemm_f4t
         {
             // SAFETY: ABI contract; geometry validated above
@@ -2175,7 +2133,7 @@ impl GpuExecutor {
         if f4t_dec
             && f4t_on
             && batch <= 64
-            && !(ntiles < 64 && sk_e >= 2 && room)
+            && (blocked || !(ntiles < 64 && sk_e >= 2 && room))
             && w.in_dim.is_multiple_of(256)
             && let Some(f) = self.kernels.nvf4_gemm_f4tn64
         {
@@ -2204,6 +2162,11 @@ impl GpuExecutor {
         // shape (nv4_dec_cmp.cu: diffs=0 at B=8/16/32), ~21-34% faster on every
         // granite decode projection. batch<=32 only (its 32-col tile). sk=4
         // (probe-best); needs `part`. Kill: PADDOCK_NO_NV4_F4CN.
+        if blocked {
+            return Err(GpuError::Unsupported(format!(
+                "blocked nvf4 plane: no f4 tile for {batch} rows"
+            )));
+        }
         static F4CN_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let f4cn_on = *F4CN_ON.get_or_init(|| {
             paddock_models::dev_var!("PADDOCK_NO_NV4_F4CN")
@@ -2605,6 +2568,9 @@ impl GpuExecutor {
         // planes take the same election over their layout's twins
         // (bit-exact per class; the upload gates guarantee the slots).
         let f = match w.layout {
+            Nvf4Layout::Blocked => {
+                return Err(GpuError::Unsupported("blocked plane on a GEMV".into()));
+            }
             Nvf4Layout::Frag => match (batch >= 2, self.kernels.nvf4_gemm_mr_tf) {
                 (true, Some(mr)) => mr,
                 _ => self

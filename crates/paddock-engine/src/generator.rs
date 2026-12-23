@@ -1256,6 +1256,12 @@ pub trait Generator: Send {
     fn vision_budget(&self) -> Option<VisionBudget> {
         None
     }
+
+    /// How this endpoint's tower takes video, from the loaded mmproj. `None`
+    /// = no video input (every tower but Muse Glimmer 1.5's today).
+    fn video_budget(&self) -> Option<VideoBudget> {
+        None
+    }
 }
 
 /// Word timestamps and speaker labels for a captured recording: vLLM's
@@ -1373,6 +1379,73 @@ impl VisionBudget {
         let (w, h) = self.fit_tokens(w, h, tokens);
         let n = (w as u64 * h as u64).div_ceil(self.pixels_per_token.max(1));
         (n as u32).clamp(self.min_tokens, self.max_tokens)
+    }
+}
+
+/// How a tower that embeds video takes it: the sampled frames go in PAIRS
+/// (one temporal patch of two frames, `MmChunk::VideoPair`), each pair's frames
+/// stretched onto whole `cell_px` cells, at most `pair_tokens` soft tokens a
+/// pair. The sampling numbers are the checkpoint's video processor's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VideoBudget {
+    pub cell_px: u32,
+    pub pair_tokens: u32,
+    /// frames sampled per second of video (`video_processor.fps`)
+    pub fps: f64,
+    /// the most frames one video is sampled to (`video_processor.num_frames`)
+    pub max_frames: u32,
+}
+
+impl VideoBudget {
+    /// Soft tokens one pair of `w`x`h` frames costs.
+    pub fn tokens_for(&self, w: u32, h: u32) -> u32 {
+        let (gw, gh) = self.cells(w, h);
+        gw * gh
+    }
+
+    /// The size, in pixels, a `w`x`h` frame is stretched to: whole cells.
+    pub fn frame_px(&self, w: u32, h: u32) -> (u32, u32) {
+        let (gw, gh) = self.cells(w, h);
+        (gw * self.cell_px, gh * self.cell_px)
+    }
+
+    fn cells(&self, w: u32, h: u32) -> (u32, u32) {
+        let (gw, gh) = crate::gpu_model::gemma4::muse_vision::grid_tokens(
+            w as usize,
+            h as usize,
+            self.cell_px as usize,
+            self.pair_tokens as usize,
+        );
+        (gw as u32, gh as u32)
+    }
+
+    /// The frames the reference samples from a video of `total` frames at
+    /// `src_fps`: `n = int(total * fps / src_fps)`, clamped to
+    /// `[2, min(max_frames, total)]` and rounded down to a whole number of
+    /// pairs (never under one), taken at `linspace(0, total - 1, n)` floored.
+    /// A one-frame video samples its frame twice - one pair, as the reference
+    /// pads it.
+    pub fn sample(&self, total: usize, src_fps: f64) -> Vec<usize> {
+        if total == 0 {
+            return Vec::new();
+        }
+        let want = (total as f64 * self.fps / src_fps) as usize;
+        let n = want.max(2).min(self.max_frames as usize).min(total);
+        let n = (n / 2 * 2).max(2);
+        // torch.linspace in f64, then `.long()` (truncation)
+        let step = (total - 1) as f64 / (n - 1) as f64;
+        (0..n)
+            .map(|i| {
+                // linspace computes the back half from the end, so the last
+                // index is exactly total - 1
+                let v = if i < n / 2 {
+                    i as f64 * step
+                } else {
+                    (total - 1) as f64 - (n - 1 - i) as f64 * step
+                };
+                v as usize
+            })
+            .collect()
     }
 }
 

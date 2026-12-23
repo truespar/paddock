@@ -152,6 +152,12 @@ pub enum Nvf4Layout {
     /// additionally permuted to `[w][k16][g][u32 of a0..a3 mma-fragment
     /// bytes per lane]`. `nvf4_upload_frag`.
     Frag,
+    /// BLOCKED (a W4A4 plane for the f4 TMA tiles): codes `[row tile
+    /// 128][256-K chunk][128 rows][128 B]`, scales `[row tile][chunk][128
+    /// rows][16 B]` - every box a tile stages one contiguous run. Registered
+    /// with the pack (slot 1111) at upload; only f4t / f4t2 / f4tn read it.
+    /// `nvf4_upload_blocked`.
+    Blocked,
 }
 
 pub struct Nvf4Plane {

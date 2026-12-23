@@ -165,9 +165,11 @@ function toApiContent(
   vision: boolean,
   fileData: Map<string, string>,
   hears = false,
+  watches = false,
 ): unknown {
   const hasAttachment = m.content.some(
-    (p) => p.type === 'image' || p.type === 'file' || (hears && p.type === 'audio'),
+    (p) =>
+      p.type === 'image' || p.type === 'file' || (hears && p.type === 'audio') || (watches && p.type === 'video'),
   )
   // An audio clip reaches a CHAT model as a note, not as bytes - except on a
   // lane that HEARS in chat (`hears`: Nemotron 3.5 Transcribe, which answers
@@ -189,7 +191,16 @@ function toApiContent(
     .filter((p) => p.type === 'graph')
     .map((p) => `[attached graph database: ${(p as { name: string }).name} - query it with graph_query]`)
     .join(' ')
-  const lead = [clipLead, graphLead].filter(Boolean).join(' ')
+  // A movie reaches a lane that does not watch video (the conversation moved
+  // to another model since it was attached) as a note for the same reason a
+  // clip does: never bytes it cannot read, never a silently empty turn.
+  const videoLead = watches
+    ? ''
+    : m.content
+        .filter((p) => p.type === 'video')
+        .map((p) => `[video: ${(p as { name: string }).name || 'video'} - this model does not watch video]`)
+        .join(' ')
+  const lead = [clipLead, graphLead, videoLead].filter(Boolean).join(' ')
   const said = messageText(m)
   const plain = lead ? (said ? `${lead}\n${said}` : lead) : said
   if (!hasAttachment) return plain
@@ -222,6 +233,15 @@ function toApiContent(
         if (p.pageRange) part.pages = p.pageRange
         parts.push(part)
       }
+    } else if (p.type === 'video' && watches) {
+      // the movie's own bytes as a data URL - the runner demuxes MP4 /
+      // QuickTime and samples its frames (the checkpoint processor's rule)
+      const src = p.attachmentId ? fileData.get(p.attachmentId) : undefined
+      parts.push(
+        src
+          ? { type: 'input_video', video_url: src }
+          : { type: 'input_text', text: `[video: ${p.name || 'video'} - no longer stored]` },
+      )
     } else if (p.type === 'audio' && hears) {
       // the clip's own bytes, base64 without the data: prefix; the runner
       // sniffs the container, so `format` is the file's kind as a hint
@@ -272,7 +292,7 @@ function audioFormat(p: AudioPart): string {
  *  them into `input_file` / `input_image` parts. Images ride this path so the
  *  server sees ORIGINAL bytes (EXIF metadata + orientation intact). Failures
  *  are skipped (the part falls back to its inline copy, or drops out). */
-async function resolveFileData(conv: Conversation, audio = false): Promise<Map<string, string>> {
+async function resolveFileData(conv: Conversation, audio = false, video = false): Promise<Map<string, string>> {
   const ids = new Set<string>()
   // Only the branch that will actually be sent - resolving an abandoned
   // branch's attachments would refetch photos nothing is going to reference.
@@ -285,6 +305,8 @@ async function resolveFileData(conv: Conversation, audio = false): Promise<Map<s
       if ((p.type === 'file' || p.type === 'image') && p.attachmentId) ids.add(p.attachmentId)
       // clips only for a lane that hears them in chat (see toApiContent)
       if (audio && p.type === 'audio' && p.attachmentId) ids.add(p.attachmentId)
+      // movies only for a lane that watches them
+      if (video && p.type === 'video' && p.attachmentId) ids.add(p.attachmentId)
     }
   }
   const map = new Map<string, string>()
@@ -328,6 +350,7 @@ function buildInput(
   const store = useModelsStore()
   const vision = store.visionFor(modelId)
   const hears = store.asksInChat(modelId)
+  const watches = store.videoFor(modelId)
   // Preserving prior thinking is both the chat's choice and the lane's
   // capability: a model whose template ignores preserve_thinking would just be
   // sent context it cannot act on. Continue mode never keeps it - that turn is
@@ -365,7 +388,7 @@ function buildInput(
         content: [{ type: 'reasoning_text', text: m.reasoning }],
       })
     }
-    items.push({ type: 'message', role: m.role, content: toApiContent(m, vision, fileData, hears) })
+    items.push({ type: 'message', role: m.role, content: toApiContent(m, vision, fileData, hears, watches) })
   })
   if (cont) {
     items.push({
@@ -1807,7 +1830,7 @@ export function useChatStream() {
     // Pre-pass: fetch PDF attachment bytes (kept out of the doc) so the sync
     // body-builder can inline them as `input_file` parts - and the clips, on
     // a lane that hears them in chat.
-    const fileData = await resolveFileData(conv, models.asksInChat(modelId))
+    const fileData = await resolveFileData(conv, models.asksInChat(modelId), models.videoFor(modelId))
     try {
       // Studio chats go through the manager's relay (doc §10): the manager
       // originates the runner call as a client, keyed by the runner serving

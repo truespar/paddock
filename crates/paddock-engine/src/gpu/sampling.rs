@@ -468,6 +468,102 @@ impl GpuExecutor {
         })
     }
 
+    /// [`Self::sample_rows`] over RAW logits with the logit epilogue fused
+    /// (slot 1117): greedy / categorical rows apply `scale` + `cap` (slot
+    /// 1110's operations) in registers - the same tokens - and every other
+    /// row's plane is written back epilogued for the readers after the tick
+    /// (truncation samplers, host rows, the RS resolve). `Ok(false)` (nothing
+    /// launched) without the slot or off its shapes: run the epilogue pass
+    /// and `sample_rows`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_rows_ep(
+        &self,
+        logits: &mut CudaSlice<f32>,
+        params: &CudaSlice<u32>,
+        out: &mut CudaSlice<u32>,
+        rows: usize,
+        n: usize,
+        scale: f32,
+        cap: f32,
+    ) -> Result<bool, GpuError> {
+        let Some(f) = self.kernels.sample_rows_ep else {
+            return Ok(false);
+        };
+        if logits.len() < rows * n || params.len() < rows * 4 || out.len() < rows {
+            return Ok(false);
+        }
+        let (lp, _g1) = logits.device_ptr_mut(&self.stream);
+        let (pp, _g2) = params.device_ptr(&self.stream);
+        let (op, _g3) = out.device_ptr_mut(&self.stream);
+        // SAFETY: ABI contract (slot 1117); plane sizes checked above
+        let rc = unsafe {
+            f(
+                lp as *mut _,
+                pp as *const _,
+                op as *mut _,
+                rows as u32,
+                n as u32,
+                scale,
+                cap,
+                self.stream_ptr(),
+            )
+        };
+        if rc == -2 {
+            return Ok(false);
+        }
+        check(rc).map(|_| true)
+    }
+
+    /// [`Self::sample_rows_ep`] with the top-k rows (mode 5) drawn in it too
+    /// (slot 1119): they read the raw logits through the chunk heads and the
+    /// trunc tail (`trunc`, `sample_rows_t`'s plane) with the epilogue
+    /// inline. `Ok(false)`: nothing launched - run slot 1117 and
+    /// `sample_rows_t`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sample_rows_ept(
+        &self,
+        logits: &mut CudaSlice<f32>,
+        params: &CudaSlice<u32>,
+        trunc: &CudaSlice<u32>,
+        out: &mut CudaSlice<u32>,
+        rows: usize,
+        n: usize,
+        (scale, cap): (f32, f32),
+    ) -> Result<bool, GpuError> {
+        let Some(f) = self.kernels.sample_rows_ept else {
+            return Ok(false);
+        };
+        if logits.len() < rows * n
+            || params.len() < rows * 4
+            || trunc.len() < rows * 4
+            || out.len() < rows
+        {
+            return Ok(false);
+        }
+        let (lp, _g1) = logits.device_ptr_mut(&self.stream);
+        let (pp, _g2) = params.device_ptr(&self.stream);
+        let (tp, _g3) = trunc.device_ptr(&self.stream);
+        let (op, _g4) = out.device_ptr_mut(&self.stream);
+        // SAFETY: ABI contract (slot 1119); plane sizes checked above
+        let rc = unsafe {
+            f(
+                lp as *mut _,
+                pp as *const _,
+                tp as *const _,
+                op as *mut _,
+                rows as u32,
+                n as u32,
+                scale,
+                cap,
+                self.stream_ptr(),
+            )
+        };
+        if rc == -2 {
+            return Ok(false);
+        }
+        check(rc).map(|_| true)
+    }
+
     /// True when the pack ships the P65 device top-K prefilter (slot 434).
     pub fn has_topk_rows(&self) -> bool {
         self.kernels.topk_rows.is_some()

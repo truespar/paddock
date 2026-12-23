@@ -115,18 +115,33 @@ use axum::response::IntoResponse;
 fn every_default_mmproj_companion_reaches_the_composition() {
     let reg = Registry::new(std::path::PathBuf::from("./this-dir-does-not-exist"));
     let mut checked = 0;
+    // every weights artifact's own composition, not just the default's: a
+    // checkpoint whose tower rides inside it takes no companion
+    // (`companions = []`) while a GGUF sibling of the same model takes the
+    // mmproj (Inkling 2 Mini)
     for m in &reg.catalog().models {
-        let Some((_, mmproj, _)) = reg.planned_paths(&m.id, None) else {
-            continue;
-        };
-        let declares = m.artifacts.iter().any(|a| a.kind.is_mmproj() && a.default);
-        assert_eq!(
-            declares,
-            mmproj.is_some(),
-            "{}: declares a default mmproj companion = {declares}, composition carries one = {}",
-            m.id,
-            mmproj.is_some()
-        );
+        for w in m
+            .artifacts
+            .iter()
+            .filter(|a| a.kind == ArtifactKind::Weights)
+        {
+            let Some((_, mmproj, _)) = reg.planned_paths(&m.id, Some(&w.id)) else {
+                continue;
+            };
+            let declares = m
+                .artifacts
+                .iter()
+                .any(|a| a.kind.is_mmproj() && a.default && w.runtime.allows_companion(&a.id));
+            assert_eq!(
+                declares,
+                mmproj.is_some(),
+                "{}/{}: declares a default mmproj companion = {declares}, composition carries \
+                 one = {}",
+                m.id,
+                w.id,
+                mmproj.is_some()
+            );
+        }
         checked += 1;
     }
     assert!(

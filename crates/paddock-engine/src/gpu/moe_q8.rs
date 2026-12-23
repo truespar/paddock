@@ -420,6 +420,97 @@ impl GpuExecutor {
         })
     }
 
+    /// Slot 1092: [`Self::q8_0_moe_up_relu2`] landing the raw dot `out`
+    /// [batch, n_active, ff] - one half of a split gate|up whose activation
+    /// needs both planes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn q8_0_moe_up_raw(
+        &self,
+        up: &RepackedQ8,
+        idx: &CudaSlice<u32>,
+        xq: &CudaSlice<i8>,
+        xs: &CudaSlice<f32>,
+        out: &mut CudaSlice<f32>,
+        n_active: usize,
+        batch: usize,
+    ) -> Result<(), GpuError> {
+        let f = self
+            .kernels
+            .q8_0_moe_up_raw
+            .ok_or(GpuError::MissingOp("q8_0_moe_up_raw"))?;
+        let (in_dim, ff) = (up.dims[0], up.dims[1]);
+        let (ud, _g1) = up.data.device_ptr(&self.stream);
+        let (us, _g2) = up.scale.device_ptr(&self.stream);
+        let (ip, _g3) = idx.device_ptr(&self.stream);
+        let (xp, _g4) = xq.device_ptr(&self.stream);
+        let (sp, _g5) = xs.device_ptr(&self.stream);
+        let (op, _g6) = out.device_ptr_mut(&self.stream);
+        // SAFETY: ABI contract (slot 1092), q8_0_moe_up_relu2's arguments
+        check(unsafe {
+            f(
+                ud as *const _,
+                us as *const _,
+                ip as *const _,
+                xp as *const _,
+                sp as *const _,
+                op as *mut _,
+                in_dim as u32,
+                ff as u32,
+                n_active as u32,
+                batch as u32,
+                self.stream_ptr(),
+            )
+        })
+    }
+
+    /// Slot 1093: [`Self::q8_0_moe_up_relu2_sorted`] landing the raw dot
+    /// over the moe_align layout (PAD rows exact zeros).
+    #[allow(clippy::too_many_arguments)]
+    pub fn q8_0_moe_up_raw_sorted(
+        &self,
+        up: &RepackedQ8,
+        sorted_row: &CudaSlice<u32>,
+        block_expert: &CudaSlice<u32>,
+        xq: &CudaSlice<i8>,
+        xs: &CudaSlice<f32>,
+        fused: &mut CudaSlice<f32>,
+        max_blocks: usize,
+    ) -> Result<(), GpuError> {
+        let f = self
+            .kernels
+            .q8_0_moe_up_raw_sorted
+            .ok_or(GpuError::MissingOp("q8_0_moe_up_raw_sorted"))?;
+        let (in_dim, ff) = (up.dims[0], up.dims[1]);
+        let (ud, _g1) = up.data.device_ptr(&self.stream);
+        let (us, _g2) = up.scale.device_ptr(&self.stream);
+        let (rp, _g3) = sorted_row.device_ptr(&self.stream);
+        let (bp, _g4) = block_expert.device_ptr(&self.stream);
+        let (xp, _g5) = xq.device_ptr(&self.stream);
+        let (sp, _g6) = xs.device_ptr(&self.stream);
+        let (op, _g7) = fused.device_ptr_mut(&self.stream);
+        // SAFETY: ABI contract (slot 1093), q8_0_moe_up_relu2_sorted's
+        check(unsafe {
+            f(
+                ud as *const _,
+                us as *const _,
+                rp as *const _,
+                bp as *const _,
+                xp as *const _,
+                sp as *const _,
+                op as *mut _,
+                in_dim as u32,
+                ff as u32,
+                max_blocks as u32,
+                self.stream_ptr(),
+            )
+        })
+    }
+
+    /// Both raw single-plane expert kernels present (slots 1092-1093).
+    pub fn has_q8_0_moe_raw(&self) -> bool {
+        self.kernels.q8_0_moe_up_raw.is_some() && self.kernels.q8_0_moe_up_raw_sorted.is_some()
+    }
+
     /// Both relu^2 expert kernels present (the nemotron GGUF lane's MoE
     /// requirement; the activation-agnostic down/align/combine glue has its
     /// own gates).

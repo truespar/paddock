@@ -48,7 +48,7 @@ int pd_attn_prefill_tree(const void* q, const void* pool_k, const void* pool_v,
                 (const unsigned int*)positions, (const uint32_t*)block_tables,       \
                 blocks_per_slot, (const unsigned int*)slots, n_heads, kv_dim,        \
                 swa_window, rows, scale, nullptr, nullptr,                           \
-                (const unsigned int*)win_pos, (const uint32_t*)tmask);               \
+                (const unsigned int*)win_pos, (const uint32_t*)tmask, nullptr);      \
         }
         if (g_ == 4u) PD_TREE_FP8(4u)
         else if (g_ == 6u) PD_TREE_FP8(6u)
@@ -74,7 +74,7 @@ int pd_attn_prefill_tree(const void* q, const void* pool_k, const void* pool_v,
             (const unsigned int*)positions, (const uint32_t*)block_tables,           \
             blocks_per_slot, (const unsigned int*)slots, n_heads, kv_dim,            \
             swa_window, rows, scale, nullptr, nullptr,                               \
-            (const unsigned int*)win_pos, (const uint32_t*)tmask);                   \
+            (const unsigned int*)win_pos, (const uint32_t*)tmask, nullptr);          \
     }
     if (g_ == 4u) PD_TREE_F16(4u)
     else if (g_ == 6u) PD_TREE_F16(6u)

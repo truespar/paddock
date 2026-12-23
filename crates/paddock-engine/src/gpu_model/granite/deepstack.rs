@@ -444,7 +444,8 @@ impl crate::gpu_model::granite::GpuGranite {
                     | MmChunk::Audio { .. }
                     | MmChunk::OcrCrop(_)
                     | MmChunk::VisionPixels { .. }
-                    | MmChunk::CtcTimestamps { .. } => None,
+                    | MmChunk::CtcTimestamps { .. }
+                    | MmChunk::VideoPair { .. } => None,
                 })
             })
             .collect();

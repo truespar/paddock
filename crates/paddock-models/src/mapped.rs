@@ -173,6 +173,38 @@ pub struct MappedGguf {
 }
 
 impl MappedGguf {
+    /// A model assembled from parts another format supplies - each part a
+    /// read-only map, the GGUF directory that describes it (offsets relative
+    /// to its `data_offset`) and the path it reports. Metadata comes from the
+    /// first part, as with a split family. The safetensors views
+    /// (`muse_view`) build these: the checkpoint's own files mapped, their
+    /// tensors listed under GGUF names, with an anonymous first part holding
+    /// the synthesized metadata and any tensor the conversion transforms.
+    pub fn from_parts(parts: Vec<(memmap2::Mmap, GgufFile, PathBuf)>) -> Result<Self, MapError> {
+        let shards: Vec<Shard> = parts
+            .into_iter()
+            .map(|(mmap, gguf, path)| Shard { mmap, gguf, path })
+            .collect();
+        let mut by_name = HashMap::new();
+        for (si, shard) in shards.iter().enumerate() {
+            for (ti, t) in shard.gguf.tensors.iter().enumerate() {
+                if let Some(&(prev, _)) = by_name.get(&t.name) {
+                    return Err(MapError::DuplicateAcrossShards {
+                        name: t.name.clone(),
+                        first_shard: prev,
+                        second_shard: si,
+                    });
+                }
+                let end = shard.gguf.data_offset + t.offset + t.byte_size().unwrap_or(u64::MAX);
+                if end > shard.mmap.len() as u64 {
+                    return Err(MapError::Unsizable(t.name.clone()));
+                }
+                by_name.insert(t.name.clone(), (si, ti));
+            }
+        }
+        Ok(Self { shards, by_name })
+    }
+
     pub fn open(path: &Path) -> Result<Self, MapError> {
         let first = Shard::open(path)?;
 

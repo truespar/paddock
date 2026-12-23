@@ -23,7 +23,8 @@ use cudarc::driver::sys::CUstreamCaptureMode;
 use crate::gpu::GpuExecutor;
 use crate::kv_plan;
 
-use super::forward::{PF_ROWS, g4_e4m3_glu, pf_down_q8, pf_gu_q8_arm, pf_mmq};
+use super::attn_arms::{attn_fmha16_arm, attn_fused16_arm};
+use super::forward::{g4_e4m3_glu, pf_down_q8, pf_gu_q8_arm, pf_mmq};
 use super::switches::r1_gu_off;
 pub(crate) use super::switches::{
     attn16_on, chunk16_on, f8t16_on, f8t16_wo_in, fae4_on, fae4s_on, fp4_on, gu_fuse_on,
@@ -33,7 +34,7 @@ pub(super) use super::switches::{
     decode_graphs_on, glb_sp4_on, kvf_on, lazy_cap_on, pc_floor, pf_cap, pf_overlap_min,
     spec_fin_on, spec_fin_pos_floor, spec_lco_on, spec_lco_pos_floor, spec_sp_on,
 };
-use super::{EmbdTable, ExpertPlanes, kq_rows, kq_stage, planes};
+use super::{EmbdTable, kq_rows, kq_rows16, kq_stage, planes};
 
 /// Issue-ahead: outcome of forward_mixed_spec_launch_impl.
 pub(crate) enum MixLaunch {
@@ -128,14 +129,14 @@ pub(super) const MAX_ATTN_SPLITS: usize = 16;
 /// attention at 1k ctx vs <1 ms of KV bytes). Position-INDEPENDENT so the
 /// captured graph can bake it per row count.
 /// Scratch bound shared by every split election: `attn_scratch` holds
-/// n_head × n_slots × MAX_ATTN_SPLITS rows and a launch consumes
-/// rows × splits of that budget - splits beyond slots×MAX/rows write past
-/// the plane. Found live: any --max-batch < 16 serve with 2
-/// concurrent requests -> 16 verify rows × 16 dense splits vs a sub-16-slot
-/// scratch = CUDA_ERROR_ILLEGAL_ADDRESS + poisoned server; batch-16 sat
-/// exactly at the boundary and every bench config (32) sailed above it.
+/// n_head × n_slots × 2·MAX_ATTN_SPLITS rows and a launch consumes rows ×
+/// splits - slots×MAX/rows, floored at 2 up to slots×MAX rows (16-row verify
+/// on every slot: one split fell to the scalar per-row walk, 51 ms a c8
+/// round). Found live: any --max-batch < 16 serve with 2 concurrent requests
+/// -> 16 verify rows × 16 dense splits vs a sub-16-slot scratch =
+/// CUDA_ERROR_ILLEGAL_ADDRESS + poisoned server; never size past the plane.
 pub(super) fn attn_splits_cap(slots: usize, rows: usize) -> usize {
-    ((slots * MAX_ATTN_SPLITS) / rows.max(1)).max(1)
+    ((slots * MAX_ATTN_SPLITS) / rows.max(1)).max(1 + usize::from(rows <= slots * MAX_ATTN_SPLITS))
 }
 
 pub(super) fn attn_splits(n_heads: usize, batch: usize, sm_count: usize, slots: usize) -> usize {
@@ -263,82 +264,6 @@ pub(super) fn ksabs_on() -> bool {
 pub(super) fn ksabs_down_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_KSABS_DOWN").is_some())
-}
-
-/// slot 458: Q16xKv128 tensor-core decode attention for the muse
-/// hd128/G16 geometry - the trtllm-gen-class arm. FINAL output, sink folded,
-/// no combine. Unlike `attn_fused16_arm` this carries no row gate (it wins at
-/// every rung including B=1: bench/muse_fmha16_bench.cu, us/layer vs the
-/// shipped vec8 splits=2 + combine pair - B=1/ctx128 13.60 -> 7.69, B=8/ctx256
-/// 22.59 -> 10.25, B=32/ctx256 64.74 -> 12.11) and no context band gate (the
-/// KV walk is KVT-chunked, so smem is constant in ctx).
-///
-/// OPT-IN (PADDOCK_ATTN_FMHA16=1) until the serve A/B and the acceptance
-/// battery land. Two reasons to hold the default: this die has already shown
-/// an isolated attention win turn into a live LOSS (see `attn_fused16_arm` -
-/// the tick is ~97% die-occupied and vec8's tiny CTAs hide inside PDL
-/// bubbles), and the arm is a NUMERICS CLASS CHANGE (relRMS 2.5e-6 vs the
-/// production pair; K/V are exact but Q and P ride bf16 big+residual).
-pub(super) fn attn_fmha16_arm(
-    exec: &GpuExecutor,
-    n_head: usize,
-    n_kv: usize,
-    hd: usize,
-    dtype: crate::gpu::KvDtype,
-) -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("PADDOCK_ATTN_FMHA16").is_some())
-        && exec.has_attn_decode_fmha16()
-        && dtype == crate::gpu::KvDtype::Fp8E4m3
-        && hd == 128
-        && n_kv * 16 == n_head
-}
-
-///  FIN gate: single-split + in-kernel finalize is only sound when a
-/// FIN-capable kernel will actually serve the shape - v8<256,2(,F8)> or
-/// v8ks<512,8> (f16 only until v8ks grows its fp8 arm). Mirrors the pack
-///  election: the fused single-pass GQA-16 decode arm (slot 380) -
-/// one CTA per (kv-head, row), whole windowed K/V smem-staged, FINAL output
-/// with the sink folded in-kernel; no partials, no combine. Bench
-/// (muse_dec_attn_bench.cu, B=32): clearly ahead of vec8 splits=2 + combine
-/// at ctx 128..768 (64.89 -> 40.76 us at ctx 256, rel 2.4e-7; note it needs
-/// ../build/cutgemm.o on the link line).
-/// Loses at B<=16 (few fat CTAs, latency-bound) - rows >= 24 keeps vec8
-/// everywhere it wins. The band gate (<= 6, i.e. pos_max <= 768) is both the
-/// measured win region AND the smem cap; graphs bake per band so the arm is
-/// capture-safe. The muse geometry only (fp8 KV, hd128, G16).
-///
-/// FALSIFIED as A DEFAULT - the isolated-bench law again: the live decode
-/// tick runs it slower, because vec8+combine's thousands of tiny CTAs hide
-/// inside the PDL cascade's bubbles while the weight-bound GEMM stream owns
-/// the wall, whereas the fused kernel's staged prologue sits on the critical
-/// path. OPT-IN via PADDOCK_ATTN_FUSED16=1.
-///
-/// Attention is this tick's one real lever, though - attributing kernels by
-/// DIE-TIME (duration x min(1, CTAs/148)) rather than raw duration, which
-/// over-credits part-die kernels, the SWA attention band dominates what is
-/// left to win. The shape to beat is a single fused paged-KV
-/// sliding-window kernel per layer at ~128 CTAs / 512 threads / ~8us, the
-/// design TensorRT-LLM's generated fmha kernels use; ours is vec8
-/// (2048-3072 CTAs, ~55us) plus a separate full-die combine (1024 CTAs,
-/// ~27us). This proto does not reach that yet.
-pub(super) fn attn_fused16_arm(
-    exec: &GpuExecutor,
-    n_head: usize,
-    n_kv: usize,
-    hd: usize,
-    dtype: crate::gpu::KvDtype,
-    rows: usize,
-    pmax: usize,
-) -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_ATTN_FUSED16").is_some())
-        && exec.has_attn_decode_fused_gqa16()
-        && dtype == crate::gpu::KvDtype::Fp8E4m3
-        && hd == 128
-        && n_kv * 16 == n_head
-        && rows >= 24
-        && kv_split_band(pmax) <= 6
 }
 
 /// Whether a one-split paged decode finalizes IN-KERNEL (o / l in the
@@ -933,7 +858,7 @@ impl GpuGemma4 {
         // FlashDecoding scratch: [n_head*slots*MAX_SPLITS] × (head_dim + 2)
         {
             let hd_max = self.layers.iter().map(|l| l.head_dim).max().unwrap_or(512);
-            let rows = self.hp.n_head * max_batch.max(1) * MAX_ATTN_SPLITS;
+            let rows = self.hp.n_head * max_batch.max(1) * 2 * MAX_ATTN_SPLITS;
             self.attn_scratch = Some((
                 self.exec
                     .stream
@@ -951,9 +876,7 @@ impl GpuGemma4 {
             self.lco_tickets = Some(
                 self.exec
                     .stream
-                    .alloc_zeros::<u32>(
-                        self.hp.n_head * max_batch.max(1) * super::spec::SPEC_K1_MAX,
-                    )
+                    .alloc_zeros::<u32>(self.hp.n_head * max_batch.max(1) * self.verify_k1_rows())
                     .map_err(|e| GpuError::Driver(e.to_string()))?,
             );
         }
@@ -969,7 +892,7 @@ impl GpuGemma4 {
         // ragged multi-row tick. Both drafters attach at load, before the
         // service calls enable_batch, so the flag is settled by here.
         let vrows = if self.mtp.is_some() || self.dflash.is_some() {
-            slots * super::spec::SPEC_K1_MAX
+            slots * self.verify_k1_rows()
         } else {
             slots
         };
@@ -1248,7 +1171,7 @@ impl GpuGemma4 {
         let n_embd = self.hp.n_embd;
         {
             let sc = &mut self.scratch;
-            EmbdTable::of(&self.token_embd, &self.head).gather(
+            EmbdTable::of(&self.token_embd, &self.embd_nvf4, &self.head).gather(
                 &self.exec,
                 &sc.pf_toks,
                 &mut sc.pf_x,
@@ -1546,9 +1469,16 @@ impl GpuGemma4 {
     /// gated by a post-copy event - so commit/SSE/launch-API host work all
     /// overlap the in-flight tick. Identity slot map (rows = slots, holes
     /// ride as (0,0) rows exactly like the classic dense phase).
+    /// Not with a DFlash drafter attached: a pipe tick's rows never reach the
+    /// drafter's feature ring (positions and tokens advance on device), and
+    /// `dflash_warm` wants coverage contiguous up to the slot's position - one
+    /// pipe segment left every slot it carried cold for a whole window, so at
+    /// c4 three streams of four stopped drafting. The sampled decode tick
+    /// feeds the ring.
     pub(crate) fn supports_decode_pipe_impl(&self) -> bool {
         self.exec.has_pipe_advance()
             && self.d_tokens.is_some()
+            && self.dflash.is_none()
             && paddock_models::dev_var_os!("PADDOCK_NO_DECODE_PIPE").is_none()
     }
 
@@ -1815,7 +1745,7 @@ impl GpuGemma4 {
 
         // token rows straight from the embedding plane, the arch's
         // embedding scale folded into the gather
-        EmbdTable::of(&self.token_embd, &self.head).gather(
+        EmbdTable::of(&self.token_embd, &self.embd_nvf4, &self.head).gather(
             exec,
             self.d_tokens.as_ref().expect("enable_batch"),
             &mut sc.pf_x,
@@ -1824,6 +1754,12 @@ impl GpuGemma4 {
             hp.embd_scale(),
         )?;
         super::GpuGemma4::embd_preamble(exec, hp, self.embd_ones.as_ref(), &mut sc.pf_x, r)?;
+        // the bf16 residual stream (scratch.rs `bres_on`), as prefill_layers
+        let bres = sc.bres;
+        if bres {
+            exec.convert_f32_bf16(&sc.pf_x, &mut sc.pf_xb, r * hp.n_embd)?;
+        }
+        let mut bres_next = super::pf_q8::NextNorm::None; // what a tail staged
 
         // fused decode walk: ~17 kernels/layer (from ~25) - the c1 gap is
         // GPU-side execution of many tiny kernels, so count is the currency.
@@ -1862,6 +1798,9 @@ impl GpuGemma4 {
                     "dflash tap at layer {li} with a deferred post - pf_x is not this \
                      layer's input"
                 );
+                if bres {
+                    exec.convert_bf16_f32(&sc.pf_xb, &mut sc.pf_x, r * hp.n_embd)?;
+                }
                 super::dflash::tap_band(exec, df, &sc.pf_x, band, hp.n_embd, r)?;
             }
             let kvl = &mut self.kv[li];
@@ -1934,7 +1873,12 @@ impl GpuGemma4 {
                 && lw.fused_norm_ok()
                 && exec.has_rmsnorm_e4m3()
                 && paddock_models::dev_var_os!("PADDOCK_G4_NO_NFUSE").is_none();
-            if let Some((pi, ps, dnz)) = pending_post.take() {
+            let mut bres_x16 = false; // the last tail staged this layer's input
+            if bres {
+                let refused = pending_post.is_some() || nqf_row_attn || nqf_attn || fuse_attn_norm;
+                let prev = std::mem::replace(&mut bres_next, super::pf_q8::NextNorm::None);
+                bres_x16 = super::pf_q8::bres_attn_in(exec, sc, (lw, hp, r), prev, refused)?;
+            } else if let Some((pi, ps, dnz)) = pending_post.take() {
                 let p16 = std::mem::take(&mut post_b16);
                 if nqf_row_attn && dnz > 1 {
                     // b16 down never K-splits (cutlass returns nz=1)
@@ -2093,6 +2037,9 @@ impl GpuGemma4 {
             // quantized fused-GEMM arm (marker dispatch lands pd_f8_gemm_lin,
             // qwen's exact r==1 rung) and the strided nra2s epilogue
             let qkv_lin = lw.f8a_wqkv.as_ref().is_some_and(|w| w.is_lin());
+            let pf16 =
+                bres_x16 || planes::pf16_stage(exec, &lw.wq, &sc.pf_normed, &mut sc.pf_x16, r)?;
+            sc.agate_landed = false; // a failed tick never leaves it set
             if r == 1 && !qkv_lin {
                 if let Some(qkv8) = &lw.f8a_wqkv {
                     // One fused gemv lands q|k(|v) concatenated in pf_q -
@@ -2739,15 +2686,26 @@ impl GpuGemma4 {
                         },
                         None => exec.copy_slice(&sc.pf_k, 0, r * kv_dim, &mut sc.pf_v)?,
                     }
+                } else if pf16
+                    && let Some(gate) = super::attn_gate::qkvg_grouped(
+                        exec,
+                        lw,
+                        &sc.pf_x16,
+                        (&mut sc.pf_q, &mut sc.pf_k, &mut sc.pf_v, &mut sc.pf_agate),
+                        (r, false),
+                    )?
+                {
+                    sc.agate_landed = gate;
                 } else {
-                    // a k-quant q plane: every segment on its own class -
-                    // the W4A8 ladder (planes.rs) picks the rung per r
+                    // k-quant / NVFP4 q: each segment on its own class's rungs
                     lw.wq
-                        .gemm(exec, kq_rows!(sc), &sc.pf_normed, &mut sc.pf_q, r)?;
+                        .gemm(exec, kq_rows16!(sc, pf16), &sc.pf_normed, &mut sc.pf_q, r)?;
                     lw.wk
-                        .gemm(exec, kq_rows!(sc), &sc.pf_normed, &mut sc.pf_k, r)?;
+                        .gemm(exec, kq_rows16!(sc, pf16), &sc.pf_normed, &mut sc.pf_k, r)?;
                     match &lw.wv {
-                        Some(wv) => wv.gemm(exec, kq_rows!(sc), &sc.pf_normed, &mut sc.pf_v, r)?,
+                        Some(wv) => {
+                            wv.gemm(exec, kq_rows16!(sc, pf16), &sc.pf_normed, &mut sc.pf_v, r)?
+                        }
                         None => exec.copy_slice(&sc.pf_k, 0, r * kv_dim, &mut sc.pf_v)?,
                     }
                 }
@@ -2925,11 +2883,16 @@ impl GpuGemma4 {
             // always-on share costs narrow batches badly.
             let spec_arm = self
                 .spec_k1
-                .filter(|&k1| k1 > 1 && r.is_multiple_of(k1) && exec.has_attn_spec_batch_paged())
+                .filter(|&k1| {
+                    k1 > 1
+                        && k1 <= super::spec::SPEC_ATTN_K1_MAX
+                        && r.is_multiple_of(k1)
+                        && exec.has_attn_spec_batch_paged()
+                })
                 // the gate itself (FA-f8 floor, context-volume calculus)
                 // lives in spec_width_ok, because the mixed tick's front
                 // verify rows share it (verify-fold rung A)
-                .filter(|&k1| spec_width_ok(r / k1, window, n_kv, hd, kvl.dtype));
+                .filter(|&k1| super::attn_arms::spec_width_ok(r / k1, window, n_kv, hd, kvl.dtype));
             // (a fused combine+row-quant for the wo input was tried
             // and REVERTED - its one-CTA-per-row grid (64 CTAs) serializes
             // what attn_combine_batch spreads over n_heads x batch = 2048
@@ -3335,7 +3298,10 @@ impl GpuGemma4 {
                     .as_mut()
                     .expect("enable_batch allocates attention scratch");
                 match layer_bt {
-                    Some((bt, bps)) => exec.attn_partial_batch_paged(
+                    // verify chunks too deep for the spec arms: four rows of a
+                    // slot a CTA (slot 1113) where it takes the shape
+                    Some((bt, bps)) => exec.attn_partial_verify_paged(
+                        self.spec_k1,
                         &sc.pf_qn,
                         &kvl.k,
                         &kvl.v,
@@ -3344,14 +3310,8 @@ impl GpuGemma4 {
                         &sc.pf_pos,
                         Some(d_slots),
                         bt,
-                        bps,
-                        hp.n_head,
-                        n_kv,
-                        hd,
-                        kv_dim,
-                        window,
-                        dsplits,
-                        r,
+                        (bps, hp.n_head, n_kv, hd),
+                        (kv_dim, window, dsplits, r),
                         ascale,
                         kvl.dtype,
                     )?,
@@ -3533,22 +3493,7 @@ impl GpuGemma4 {
             // several quantize pf_attn on the way in, so this cannot move
             // after them. pf_normed is f32-live here: the fused attn-norm arms
             // are all gated off on gated layers (fused_norm_ok).
-            super::GpuGemma4::attn_gate_apply(
-                exec,
-                lw,
-                &sc.pf_normed,
-                &mut sc.pf_agate,
-                &mut sc.pf_attn,
-                &mut sc.pf_xq,
-                &mut sc.pf_xs,
-                &mut sc.pf_yq,
-                &mut sc.pf_skfix,
-                &mut sc.pf_e4q,
-                &mut sc.pf_e4rs,
-                hp.n_embd,
-                hp.n_head * hd,
-                r,
-            )?;
+            let o16 = super::GpuGemma4::attn_gate_tick(exec, lw, sc, pf16, (hp.n_embd, q_dim, r))?;
             // >1 when the wo GEMM left K-split partials in pf_skfix
             // for the fused addnorm to absorb
             let mut wo_nz: u32 = 1;
@@ -3712,13 +3657,19 @@ impl GpuGemma4 {
             } else if let Some(wo8) = lw.wo.q8() {
                 exec.quantize_q8_mmq(&sc.pf_attn, &mut sc.pf_yq, hp.n_head * hd, r)?;
                 pf_mmq(exec, wo8, &sc.pf_yq, &mut sc.pf_skfix, &mut sc.pf_proj, r)?;
+            } else if bres {
+                planes::wo_bres(exec, lw, sc, r, o16)?;
             } else {
+                let pf16 = planes::pf16_stage(exec, &lw.wo, &sc.pf_attn, &mut sc.pf_x16, r)?;
                 lw.wo
-                    .gemm(exec, kq_rows!(sc), &sc.pf_attn, &mut sc.pf_proj, r)?;
+                    .gemm(exec, kq_rows16!(sc, pf16), &sc.pf_attn, &mut sc.pf_proj, r)?;
             }
             // x = x + rmsnorm(proj)·w  (attention half: scale 1) - fused
             // with the FFN pre-norm + row quant on the nqf_row_ffn arm
-            if nqf_row_ffn {
+            if bres {
+                let refused = nqf_row_ffn || pc_gu_b || nqf_b32_ffn || wo_nz > 1 || wo_o16;
+                super::pf_q8::bres_ffn(exec, sc, lw, hp, r, (r > 1, refused))?;
+            } else if nqf_row_ffn {
                 if wo_nz > 1 {
                     exec.addnorm_e4m3_row_nz(
                         &mut sc.pf_x,
@@ -3849,11 +3800,12 @@ impl GpuGemma4 {
             // stream and its PDL adjacency. g4_moe_tail's side_join()
             // re-serializes before the tail consumes pf_proj. Scheduling
             // only - every kernel, input, and value is unchanged.
-            let moe_fork = lw.moe.is_some() && g4_moe_fork();
+            let moe_fork = lw.moe.is_some() && super::moe_tail::g4_moe_fork();
             if moe_fork {
                 exec.side_fork()?;
             }
             let mut gu_q8 = false; // gate|up landed the down's mmq input (pf_yq_ff)
+            let mut glu_later = false; // the down takes the glu fused (planes::glu_down)
             if f8r {
                 let gu = lw.f8_gu.as_ref();
                 let d8 = lw.f8_down.as_ref().expect("f8 FFN planes built as a set");
@@ -4441,19 +4393,11 @@ impl GpuGemma4 {
                     r,
                 )?;
             } else if r == 1 && !lw.ffn_gate.is_stub() && !lw.ffn_up.is_stub() && !r1_gu_off() {
-                // One row: mma_ks fills 1 of its 16 MMA rows, so it streams the
-                // plane at 579 GB/s where the plain repacked GEMM does 692 on
-                // the identical 141 MB plane (measured on sm_86). `ffn_down`
-                // three arms below already had exactly this carve-out; gate and
-                // up never got it, so a single-stream decode ran two
-                // tensor-core batch GEMMs per layer for nothing.
-                //
-                // It also RE-ALIGNS this lane with the dense r=1 walk in
-                // forward.rs, which feeds f32 activations straight to the
-                // repacked kernel - the mma arm's quantize_q8 was the only
-                // thing making batch-r1 and dense-r1 numerically different
-                // here. (Kept the mma arm reachable via PADDOCK_G4_NO_R1GU for
-                // A/B work; it stays the right rung the moment r > 1.)
+                // One row: mma_ks fills 1 of its 16 MMA rows (579 GB/s vs the
+                // plain repacked GEMM's 692 on the same 141 MB plane, sm_86),
+                // as ffn_down's carve-out below. It also matches the dense r=1
+                // walk in forward.rs (f32 activations, no quantize_q8). The mma
+                // arm stays reachable via PADDOCK_G4_NO_R1GU; it wins at r > 1.
                 lw.ffn_gate
                     .gemm(exec, kq_rows!(sc), &sc.pf_normed, &mut sc.pf_gate, r)?;
                 lw.ffn_up
@@ -4485,27 +4429,21 @@ impl GpuGemma4 {
                 let fuse = r > 192 && lw.ffn_down.q8().is_some();
                 gu_q8 = pf_gu_q8_arm(exec, sc, g8, u8_, hp.n_embd, r, hp.glu_act(), fuse)?;
             } else {
-                // k-quant gate/up: the W4A8 ladder per plane (r == 1 stages
-                // the row twice here; the dense decode walk in forward.rs
-                // is the c1 path and merges the pair into one launch)
-                lw.ffn_gate
-                    .gemm(exec, kq_rows!(sc), &sc.pf_normed, &mut sc.pf_gate, r)?;
-                lw.ffn_up
-                    .gemm(exec, kq_rows!(sc), &sc.pf_normed, &mut sc.pf_up, r)?;
-                exec.glu(&mut sc.pf_gate, &sc.pf_up, r * n_ff, hp.glu_act())?;
+                // k-quant / NVFP4 gate|up: each plane's own rungs; a W4A4 down
+                // takes the glu fused into its quantize (planes::glu_down)
+                planes::gate_up(exec, lw, sc, (r, hp.glu_act()))?;
+                glu_later = planes::glu_fuses(exec, &lw.ffn_down, hp.glu_act());
+                if !glu_later {
+                    exec.glu(&mut sc.pf_gate, &sc.pf_up, r * n_ff, hp.glu_act())?;
+                }
             }
             if f8r || ffn_f8w_pf || ffn_f8row_pf || ffn_f8t {
                 // handled above (down folded into the f8/rowwise/f8t arms)
-            } else if ffn_f8w_r1 && lw.f8_down.is_some() {
+            } else if glu_later {
+                planes::glu_down(exec, &lw.ffn_down, sc, (n_ff, r), hp.glu_act())?;
+            } else if ffn_f8w_r1 && let Some(f8_down) = &lw.f8_down {
                 // Q8-reclaim + KEEP_F8W: stubbed original -> f8w gemv
-                exec.f8_gemv_at(
-                    lw.f8_down.as_ref().expect("f8_down checked above"),
-                    &sc.pf_gate,
-                    &mut sc.pf_proj,
-                    0,
-                    n_ff,
-                    hp.n_embd,
-                )?;
+                exec.f8_gemv_at(f8_down, &sc.pf_gate, &mut sc.pf_proj, 0, n_ff, hp.n_embd)?;
             } else if r == 1 && !lw.ffn_down.is_stub() {
                 lw.ffn_down
                     .gemm(exec, kq_rows!(sc), &sc.pf_gate, &mut sc.pf_proj, r)?;
@@ -4540,7 +4478,24 @@ impl GpuGemma4 {
                 // down-absorb arm excludes them - down_nz stays 1) and never
                 // produce a pending_post.
                 debug_assert!(down_nz == 1, "moe layer with absorbed down planes");
-                g4_moe_tail(exec, sc, moe, &lw.ffn_post_norm, hp, lw.out_scale, r, true)?;
+                super::moe_tail::g4_moe_tail(
+                    exec,
+                    sc,
+                    moe,
+                    &lw.ffn_post_norm,
+                    hp,
+                    lw.out_scale,
+                    r,
+                    true,
+                )?;
+            } else if bres {
+                if down_nz > 1 {
+                    return Err(GpuError::Unsupported(
+                        "bf16 residual: the down GEMM left K-split planes".into(),
+                    ));
+                }
+                let next = self.layers.get(li + 1);
+                bres_next = super::pf_q8::bres_tail(exec, sc, lw, next, hp, false, r)?;
             } else if next_fuses || next_fuses_b32 {
                 pending_post = Some((li, lw.out_scale, down_nz));
             } else {
@@ -4557,6 +4512,9 @@ impl GpuGemma4 {
                     )?;
                 }
             }
+        }
+        if bres {
+            exec.convert_bf16_f32(&sc.pf_xb, &mut sc.pf_x, r * hp.n_embd)?;
         }
         // safety net: a pending post that never found a consumer (cannot
         // happen with the li+1 bound, but keep the drain exact)
@@ -4648,12 +4606,12 @@ impl GpuGemma4 {
                 pf_mmq(exec, hq, &sc.pf_yq, &mut sc.pf_skfix, logits_dev, r)?;
             }
         } else {
-            // bf16 head (muse-glimmer): the int8 rungs above all want a
-            // repacked Q8 plane, so the whole r-ladder collapses to the
-            // plane's own dispatch. The f8t twin is what puts this band back
-            // on the tile route - see head_f8t's note in the loader.
+            // bf16 / NVFP4 head (muse-glimmer): the plane's own dispatch, a
+            // fragment plane over a staged bf16 copy at verify widths (slot
+            // 1107); head_f8t's twin puts other bands on the tile route.
+            let p16 = planes::pf16_stage(exec, &self.head, &sc.pf_normed, &mut sc.pf_x16, r)?;
             self.head
-                .gemm(exec, kq_rows!(sc), &sc.pf_normed, logits_dev, r)?;
+                .gemm(exec, kq_rows16!(sc, p16), &sc.pf_normed, logits_dev, r)?;
         }
         Ok(())
     }
@@ -4686,21 +4644,16 @@ impl GpuGemma4 {
         let lscale = self.hp.logit_scale;
         let exec = self.exec.clone();
         let logits_dev = self.batch_logits.as_mut().expect("enable_batch allocates");
-        super::logit_epilogue_dev(&exec, logits_dev, r * vocab, lscale, cap)?;
         let (d_par, d_out) = self.samp.as_mut().expect("sampler buffers");
-        exec.sample_rows(logits_dev, d_par, d_out, r, vocab)?;
-        // mode-5 truncation rows draw fully on device from the same
-        // softcapped plane. Unconditional inside the captured body - graphs
-        // are static, so the launch always rides and each block early-outs
-        // on mode != 5 (the sample_rows family's per-mode skip). Because
-        // this body is the pipe's replay and the spec verify's tick, one
-        // launch here re-admits trunc rows everywhere at once.
-        if exec.has_sample_rows_t() && exec.has_sample_rows_p() {
-            let d_tpar = self.samp_tpar.as_ref().expect("allocated with samp");
-            exec.sample_rows_t(logits_dev, d_par, d_tpar, d_out, r, vocab)?;
-            exec.sample_rows_p(logits_dev, d_par, d_tpar, d_out, r, vocab)?;
-        }
-        Ok(())
+        // the truncation rows ride the same sampler (`epilogue_sample`)
+        let tp = self.samp_tpar.as_ref();
+        super::epilogue_sample(
+            &exec,
+            logits_dev,
+            (d_par, tp, d_out),
+            (r, vocab),
+            (lscale, cap),
+        )
     }
 
     /// Device-sampled lane: softcap on device (categorical needs the capped
@@ -5010,7 +4963,7 @@ impl GpuGemma4 {
             Some(n) => budget.min(n),
             None => budget,
         }
-        .clamp(1, mixed_tick_rows());
+        .clamp(1, self.prompt_tick_rows(decodes.len()));
         // PEEK, don't drain: the queue commits only once the chunk pass
         // succeeds (`chunk_commit` at the success point) - same contract as
         // the unified/spec sites. The earlier conversion MISSED this site's
@@ -5024,7 +4977,8 @@ impl GpuGemma4 {
         // Cap rule unchanged: stop before exceeding the cap (always take
         // at least one) - an overshooting batch splits into a full chunk
         // + a small tail chunk on the sub-1024 mmq rung.
-        let batch = self.chunk_pick(budget, cap)?;
+        // the prompt rows walk their own pass here, nothing riding them
+        let batch = self.chunk_pick(budget, cap, Some(0))?;
         //  lever-sizing (PADDOCK_MIXTIME): host-wall the two SPLIT-path
         // forwards separately so the c32 tail-attribution aggregate can size
         // stream-overlap's ceiling. Both calls end in a readback (logits d2h /
@@ -5161,7 +5115,7 @@ impl GpuGemma4 {
         assert_eq!(plans.len(), nd, "one plan per verify row");
         let row_plans: Vec<RowSample> = plans.iter().map(|p| RowSample::Device(*p)).collect();
         // prompt chunk drain (the unified rules)
-        let cap = budget.clamp(1, mixed_tick_rows());
+        let cap = budget.clamp(1, super::chunked::mixed_tick_rows());
         // PEEK, don't drain: the queue commits only once the chunk pass
         // succeeds (`chunk_commit` in the wait half). The old destructive
         // take lost these entries when the pass hit PoolExhausted - the
@@ -5171,7 +5125,15 @@ impl GpuGemma4 {
         // prompt's admission prologue (fresh-sequence clear + prefix adopt +
         // pool grow).
         let t_adm = std::time::Instant::now();
-        let batch = self.chunk_pick(budget, cap)?;
+        // the verify rows as they will ride (padded below), for the tile fill
+        let kmax = reqs.iter().map(|(_, _, c)| c.len()).max().unwrap_or(0);
+        let pad_to = (nd > 64
+            && kmax > 1
+            && reqs.len() * kmax <= cap_rows
+            && reqs.len() * kmax < self.pf_rows)
+            .then_some(kmax);
+        let riders = pad_to.map_or(nd, |k| reqs.len() * k);
+        let batch = self.chunk_pick(budget, cap, Some(riders))?;
         if batch.is_empty() {
             // nothing chunking after all - the pure (graph-captured) verify
             let picks = self.forward_spec_rows_impl(reqs, &row_plans)?;
@@ -5187,13 +5149,7 @@ impl GpuGemma4 {
         // positions; pad rows sample Greedy and are discarded - their KV
         // writes sit beyond the committed cursor and are overwritten.
         // Picks compact back to the service's raw layout in _wait.
-        let kmax = reqs.iter().map(|(_, _, c)| c.len()).max().unwrap_or(0);
-        let pad_to = (nd > 64
-            && kmax > 1
-            && reqs.len() * kmax <= cap_rows
-            && reqs.len() * kmax < self.pf_rows)
-            .then_some(kmax);
-        let nd = pad_to.map_or(nd, |k| reqs.len() * k);
+        let nd = riders;
         let row_plans: Vec<RowSample> = if let Some(k1p) = pad_to {
             let mut v = Vec::with_capacity(nd);
             let mut flat = 0usize;
@@ -5381,7 +5337,7 @@ impl GpuGemma4 {
                         rr,
                     )?;
                 }
-                EmbdTable::of(&self.token_embd, &self.head).gather(
+                EmbdTable::of(&self.token_embd, &self.embd_nvf4, &self.head).gather(
                     &self.exec,
                     &sc.pf_toks,
                     &mut sc.pf_x,
@@ -5405,6 +5361,17 @@ impl GpuGemma4 {
             self.spec_k1 = None;
             self.spec_long = false;
             pl?;
+            // DFlash: the walk tapped the PROMPT rows too - ring-append them
+            // before the next chunk's walk overwrites the taps. Without this
+            // a prompt admitted beside a verify round left its slot's ring
+            // empty, and `dflash_warm` (coverage back to p - window) kept
+            // that slot from drafting for its whole answer: at c4 three slots
+            // of four never drafted. The verify rows in front wait for the
+            // accept replay in the wait half (`dflash_spec_commit`).
+            if r > nd_here && self.dflash_armed() {
+                let toks: Vec<u32> = chunk.iter().map(|x| x.2).collect();
+                self.dflash_append_features(&toks, &positions, &slots_v, Some(&runs))?;
+            }
             if nd_here > 0 {
                 // enqueue only - the ids readback moves to _wait
                 self.unified_decode_head_launch(nd, &row_plans)?;
@@ -5775,7 +5742,7 @@ impl GpuGemma4 {
         use crate::generator::SampledStep;
         assert_eq!(plans.len(), decodes.len(), "one plan per decode row");
         // same tick rules as the mixed path (chunked.rs)
-        let cap = budget.clamp(1, mixed_tick_rows());
+        let cap = budget.clamp(1, self.prompt_tick_rows(decodes.len()));
         // PEEK, don't drain: the queue commits only once the chunk pass
         // succeeds (`chunk_commit` at the success point). The old
         // destructive take lost these entries when the pass hit
@@ -5785,7 +5752,7 @@ impl GpuGemma4 {
         // runs each picked prompt's admission prologue (fresh-sequence
         // clear + prefix adopt + pool grow).
         let t_adm = std::time::Instant::now();
-        let batch = self.chunk_pick(budget, cap)?;
+        let batch = self.chunk_pick(budget, cap, Some(decodes.len()))?;
         // degenerate ticks keep their specialized fast paths (graph replay
         // for pure decode; the plain coalesced pass for pure prefill)
         if batch.is_empty() {
@@ -5892,7 +5859,7 @@ impl GpuGemma4 {
                     .stream
                     .memcpy_htod(&toks, &mut v)
                     .map_err(|e| GpuError::Driver(e.to_string()))?;
-                EmbdTable::of(&self.token_embd, &self.head).gather(
+                EmbdTable::of(&self.token_embd, &self.embd_nvf4, &self.head).gather(
                     &self.exec,
                     &sc.pf_toks,
                     &mut sc.pf_x,
@@ -6067,10 +6034,20 @@ impl GpuGemma4 {
                         exec.quantize_q8_mmq(&sc.pf_normed, &mut sc.pf_yq, self.hp.n_embd, nd)?;
                         pf_mmq(&exec, hq, &sc.pf_yq, &mut sc.pf_skfix, logits_dev, nd)?;
                     }
-                    // bf16 head: no int8 rung applies (see the decode head)
-                    None => self
-                        .head
-                        .gemm(&exec, kq_rows!(sc), &sc.pf_normed, logits_dev, nd)?,
+                    // bf16 / NVFP4 head: no int8 rung applies - the decode
+                    // head's dispatch, its staged bf16 copy included (the
+                    // fragment tile reads it at verify widths, slot 1107)
+                    None => {
+                        let p16 = planes::pf16_stage(
+                            &exec,
+                            &self.head,
+                            &sc.pf_normed,
+                            &mut sc.pf_x16,
+                            nd,
+                        )?;
+                        self.head
+                            .gemm(&exec, kq_rows16!(sc, p16), &sc.pf_normed, logits_dev, nd)?
+                    }
                 }
             }
             super::logit_epilogue_dev(&exec, logits_dev, nd * vocab, lscale, cap)?;
@@ -6175,1324 +6152,6 @@ impl GpuGemma4 {
         }
         Ok(SampledStep { ids, host_rows })
     }
-}
-
-/// 26B-A4B hybrid-FFN tail, all lanes (ref lines 291-344 of the pinned
-/// b9895 gemma4 graph; design). On entry
-/// the shared branch's down output sits in proj (pf_proj / proj) and x
-/// (pf_x / x) still holds attn_out - this replaces the dense
-/// `rmsnorm_add_scale(x, proj, ffn_post_norm, out_scale)` tail with:
-///
-///   s = post_ffw_norm_1(proj)
-///   m = post_ffw_norm_2( moe( pre_ffw_norm_2(x) ) )
-///   x = (x + ffn_post_norm(s + m)) * out_scale
-///
-/// MoE = router(one folded weighted rmsnorm -> f32 GEMV -> top-8 softmax,
-/// which EQUALS the ref's softmax-all-128 -> top-8 -> renorm: the 6.1e-5
-/// sum clamp is unreachable since the top-8 of a 128-way softmax hold
-/// >= 1/16 of the mass) -> routed geglu experts -> down + weighted combine
-/// > with the per-expert down scale pre-folded into the weights.
-/// > Token-batched dp4a class for bring-up; the sorted/mma port is the perf
-/// > follow-up. `pf` picks the lane's residual/proj pair.
-#[allow(clippy::too_many_arguments)]
-/// > Default-ON gate for the shared-vs-routed branch overlap fork
-/// > (kill: PADDOCK_NO_MOE_FORK). A clear wide-batch throughput and ITL win,
-/// > and greedy-identical - it only changes scheduling.
-fn g4_moe_fork() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_NO_MOE_FORK").is_none())
-}
-
-pub(super) fn g4_moe_tail(
-    exec: &GpuExecutor,
-    sc: &mut super::Scratch,
-    moe: &super::MoeWeights,
-    ffn_post_norm: &CudaSlice<f32>,
-    hp: &super::Hparams,
-    out_scale: f32,
-    r: usize,
-    pf: bool,
-) -> Result<(), GpuError> {
-    let (k, ff) = (hp.n_expert_used, hp.ff_exp);
-    // Fused head/router (depth cuts): one kernel norms x for both the
-    // router (gamma) and the expert input (pre_ffw_norm_2, f32 + q8 forms),
-    // and the topk folds the per-expert down scale - 13 moe nodes/layer -> 7.
-    // PADDOCK_NO_MOE_FUSE pins the legacy chain for A/B.
-    let fused =
-        exec.has_moe_fusions() && paddock_models::dev_var_os!("PADDOCK_NO_MOE_FUSE").is_none();
-    // K-split router (slot 486, g26a4b act): the tile matvec ran the decode
-    // router shape at 0.34 waves / 15.8us; the K-split fills the die (~3us).
-    // moe_part is dead between the previous tick's combine and this tick's
-    // down half, so it serves as the partials scratch - no new allocation.
-    // r < 16 keeps the PDL-cascade matvec route. OPT-IN
-    // (PADDOCK_ROUTER_KS=1) because a serve A/B measured it NET NEGATIVE:
-    // it costs TTFT (a prefill r=2048 re-reads the plane per 4-token tile x
-    // 512) and buys no ITL at decode, so the 15.8us tile matvec is not the
-    // critical-path cost a kernel census makes it look like. Kept as an arm
-    // for a shaped retune (prefill keeps
-    // the tile route; decode needs kernel-level proof first).
-    let rks = r >= 16
-        && exec.has_matvec_f32_ks()
-        && paddock_models::dev_var_os!("PADDOCK_ROUTER_KS").is_some();
-    // tail+combine fold (slot 491): arms that produce per-(token,slot)
-    // partials skip the standalone combine - the tail sums part directly
-    // (bitwise the combine_init -> moe_tail chain). Only valid when the
-    // fused tail actually runs. PADDOCK_NO_TAIL_FOLD = A/B.
-    let tail_fold = fused
-        && exec.has_moe_tail_combine()
-        && paddock_models::dev_var_os!("PADDOCK_NO_TAIL_FOLD").is_none();
-    // hibatch lane elections (function scope: consumed at the router AND gu
-    // sites). PADDOCK_HIBATCH_MIN_ROWS default 48; both lanes opt-in.
-    let hb_min: usize = paddock_models::dev_var!("PADDOCK_HIBATCH_MIN_ROWS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(48);
-    // P1-2 per-128 activation-scale lane (PADDOCK_HIBATCH_XG=1): engages the
-    // head_xg producer + mma2g consumer together (coherent per tick).
-    let xg_lane = r >= hb_min
-        && hp.n_embd.is_multiple_of(128)
-        && exec.has_moe_head_xg()
-        && exec.has_q8_moe_mma2g()
-        && std::env::var("PADDOCK_HIBATCH_XG")
-            .ok()
-            .is_some_and(|v| v != "0");
-    // P1-1 bf16-partials lane (PADDOCK_HIBATCH_PARTBF16, r>=thresh): runtime
-    // coherence via part_is_bf16 - set only when the bf16 down twin ran, so
-    // the tail can never misread the plane whatever arm produced it.
-    let pbf16_env = r >= hb_min
-        && tail_fold  // combine_init fallback reads f32 part - never mix
-        && exec.has_q8_moe_down_pbf16()
-        && exec.has_moe_tail_combine_bf16()
-        && std::env::var("PADDOCK_HIBATCH_PARTBF16").ok().is_some_and(|v| v != "0");
-    // dn64: per-64 Y-scale pair - the mma2g y64 producer
-    // and fs64 down consumer flip together (fs encoding coherence within
-    // the tick; fs_is_64 is set only when the y64 gu actually ran, so the
-    // down site can never misread the fs stride). Requires the xg lane
-    // (the producer is the per-128-X mma2g). The finer fq grid adds about a
-    // percent, and passes the quality gates.
-    let dn64_env = r >= hb_min
-        && exec.has_q8_moe_mma2g_y64()
-        && exec.has_q8_moe_down_fs64()
-        && paddock_models::dev_var!("PADDOCK_HIBATCH_DN64")
-            .ok()
-            .is_some_and(|v| v != "0");
-    let mut fs_is_64 = false;
-    let mut part_is_bf16 = false;
-    let mut part_combined = false;
-    if fused {
-        // slot 487 (g26a4b act): head + router GEMV + scaled top-k in one
-        // launch - bit-identical to the three-node chain below (the
-        // in-kernel logit walk is the tile matvec's exact summation order,
-        // top-k/scale fold verbatim); rn never touches gmem.
-        // PADDOCK_NO_HEADR restores the chain for A/B.
-        // r >= 16 only: below that the chain's matvec is the b<16 kernel
-        // (256-thread-strided sums) - a different summation order than the
-        // fused warp walk, so r=1 identity is impossible by construction
-        // (the 08-25 greedy gate caught exactly that; PPL saw +0.049 nats
-        // on the r=1 reorder). At r >= 16 the chain runs the tile matvec,
-        // whose per-token walk the fused kernel reproduces exactly.
-        // OPT-IN (PADDOCK_HEADR=1): bitwise vs the chain at r>=16 (offline
-        // probe, a4b_headr_probe) but FALSIFIED as a default on perf - the
-        // per-token-block router phase re-reads the 1.4MB plane per token
-        // (spec verify r=128: ~180MB/tick, serve spec arm -12%), and the
-        // c32 arm showed no win outside boot-lottery noise. A shared-plane
-        // router phase is the shape that could revive it.
-        let headr = r >= 16
-            && exec.has_moe_head_router()
-            && paddock_models::dev_var_os!("PADDOCK_HEADR").is_some();
-        let hb = r >= hb_min
-            && exec.has_moe_head_router_hb()
-            && paddock_models::dev_var_os!("PADDOCK_HIBATCH_LANE").is_some();
-        if hb {
-            let x = if pf { &sc.pf_x } else { &sc.x };
-            exec.moe_head_router_hb(
-                x,
-                &moe.router_gamma,
-                &moe.pre_norm2,
-                &moe.router_w,
-                &moe.down_scale,
-                &mut sc.moe_out,
-                &mut sc.moe_xq,
-                &mut sc.moe_xs,
-                &mut sc.moe_idx,
-                &mut sc.moe_w,
-                hp.n_embd,
-                hp.n_expert,
-                k,
-                hp.eps,
-                r,
-            )?;
-        } else if headr {
-            let x = if pf { &sc.pf_x } else { &sc.x };
-            exec.moe_head_router(
-                x,
-                &moe.router_gamma,
-                &moe.pre_norm2,
-                &moe.router_w,
-                &moe.down_scale,
-                &mut sc.moe_out,
-                &mut sc.moe_xq,
-                &mut sc.moe_xs,
-                &mut sc.moe_idx,
-                &mut sc.moe_w,
-                hp.n_embd,
-                hp.n_expert,
-                k,
-                hp.eps,
-                r,
-            )?;
-        } else {
-            {
-                let x = if pf { &sc.pf_x } else { &sc.x };
-                // P1-2 lane (path 1): per-128 activation-scale head twin. The gu
-                // consumer flips with it (xg_lane checked at the gu site below) -
-                // producer/consumer coherence within the tick.
-                if xg_lane && exec.has_moe_head_xg() {
-                    exec.moe_head_xg(
-                        x,
-                        &moe.router_gamma,
-                        &moe.pre_norm2,
-                        &mut sc.moe_xn,
-                        &mut sc.moe_out,
-                        &mut sc.moe_xq,
-                        &mut sc.moe_xs,
-                        hp.n_embd,
-                        hp.eps,
-                        r,
-                    )?;
-                } else {
-                    exec.moe_head(
-                        x,
-                        &moe.router_gamma,
-                        &moe.pre_norm2,
-                        &mut sc.moe_xn,
-                        &mut sc.moe_out,
-                        &mut sc.moe_xq,
-                        &mut sc.moe_xs,
-                        hp.n_embd,
-                        hp.eps,
-                        r,
-                    )?;
-                }
-            }
-            // B3-1 cooperative router stage (PADDOCK_HIBATCH_RSTAGE=1, r>=thresh):
-            // matvec + topk in one die-filling kernel; per-logit math verbatim
-            // (bit-identical logits at the tile-matvec shape, r>=16 class).
-            let rstage = r >= hb_min
-                && exec.has_moe_router_stage()
-                && paddock_models::dev_var!("PADDOCK_HIBATCH_RSTAGE")
-                    .ok()
-                    .is_some_and(|v| v != "0");
-            if rstage {
-                exec.moe_router_stage(
-                    &moe.router_w,
-                    &sc.moe_xn,
-                    &mut sc.moe_logits,
-                    &moe.down_scale,
-                    &mut sc.moe_idx,
-                    &mut sc.moe_w,
-                    hp.n_embd,
-                    hp.n_expert,
-                    r,
-                    k,
-                )?;
-            } else {
-                if rks {
-                    exec.matvec_f32_ks(
-                        &moe.router_w,
-                        &sc.moe_xn,
-                        &mut sc.moe_part,
-                        &mut sc.moe_logits,
-                        r,
-                    )?;
-                } else {
-                    exec.matvec_f32_batch(&moe.router_w, &sc.moe_xn, &mut sc.moe_logits, r)?;
-                }
-                exec.moe_topk_scaled(
-                    &sc.moe_logits,
-                    &moe.down_scale,
-                    hp.n_expert,
-                    k,
-                    &mut sc.moe_idx,
-                    &mut sc.moe_w,
-                    r,
-                )?;
-            }
-        }
-    } else {
-        // legacy chain (gamma = gate_inp_s/sqrt(d), folded at load)
-        {
-            let x = if pf { &sc.pf_x } else { &sc.x };
-            exec.rmsnorm_batch(x, &moe.router_gamma, &mut sc.moe_xn, hp.n_embd, hp.eps, r)?;
-        }
-        exec.matvec_f32_batch(&moe.router_w, &sc.moe_xn, &mut sc.moe_logits, r)?;
-        exec.moe_topk_batch(
-            &sc.moe_logits,
-            &sc.moe_zbias,
-            hp.n_expert,
-            k,
-            &mut sc.moe_idx,
-            &mut sc.moe_w,
-            r,
-        )?;
-        exec.moe_scale_w(&mut sc.moe_w, &sc.moe_idx, &moe.down_scale, r * k)?;
-        {
-            let x = if pf { &sc.pf_x } else { &sc.x };
-            exec.rmsnorm_batch(x, &moe.pre_norm2, &mut sc.moe_xn, hp.n_embd, hp.eps, r)?;
-        }
-        exec.quantize_q8(&sc.moe_xn, &mut sc.moe_xq, &mut sc.moe_xs, r * hp.n_embd)?;
-    }
-    //  diagnostic (PADDOCK_MOE_UNIQ=path): accumulate the real
-    // uniq-experts-per-(tick,layer) histogram - the number that prices a
-    // decode-band expert kernel's true weight bytes (uniform kbench cells
-    // assume uniq = min(r*k, n_expert); real routing overlaps). Sits
-    // before the arm branches so every route is measured. Launch-only
-    // (~2us) so captured decode graphs bake it in and it keeps counting on
-    // replays; the dump runs on a detached thread (g4_moe_uniq_arm).
-    // P1-0 activation census dump (hibatch path 1):
-    // env-gated raw capture. pn = this layer's pre-quantize MoE activations;
-    // fq/fs = the previous layer-tick's GEGLU outputs (still resident in the
-    // scratch - valid census data, avoids a second hook site). Capped at 12.
-    if let Ok(dir) = std::env::var("PADDOCK_ACT_DUMP") {
-        static PN_N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        // only steady serving rows (boot warmup runs r=4 and would eat the cap)
-        let i = if r >= 32 {
-            PN_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        } else {
-            usize::MAX
-        };
-        if i < 12 {
-            let host: Vec<f32> = exec.stream.clone_dtoh(&sc.moe_out).expect("act dump pn");
-            let m = (r * hp.n_embd).min(host.len());
-            let bytes: Vec<u8> = host[..m].iter().flat_map(|v| v.to_le_bytes()).collect();
-            let _ = std::fs::write(format!("{dir}/pn_{i:03}.f32"), bytes);
-            if i > 0 {
-                let hq: Vec<i8> = exec.stream.clone_dtoh(&sc.moe_fq).expect("act dump fq");
-                let hs: Vec<f32> = exec.stream.clone_dtoh(&sc.moe_fs).expect("act dump fs");
-                let bq: Vec<u8> = hq.iter().map(|v| *v as u8).collect();
-                let bs: Vec<u8> = hs.iter().flat_map(|v| v.to_le_bytes()).collect();
-                let _ = std::fs::write(format!("{dir}/fq_{i:03}.i8"), bq);
-                let _ = std::fs::write(format!("{dir}/fs_{i:03}.f32"), bs);
-            }
-        }
-    }
-    if sc.moe_uniq_dev != 0 {
-        exec.moe_uniq_hist(&sc.moe_idx, r * k, hp.n_expert, sc.moe_uniq_dev)?;
-    }
-    // The expert planes' class picks the whole expert path: k-quant seats
-    // take their own two-band routine (planes.rs), the Q8 trio the ladder
-    // of arms below.
-    match &moe.experts {
-        ExpertPlanes::Kq { gate, up, down } => {
-            planes::g4_moe_experts_kq(exec, sc, hp, gate, up, down, r)?;
-        }
-        ExpertPlanes::Q8 {
-            gate: gate_exps,
-            up: up_exps,
-            down: down_exps,
-        } => {
-            // Sorted (moe_align) vs token-batched: sorted reads each touched
-            // expert's weights once per pass; token-batched re-reads routed rows per
-            // token (the qwen bring-up measured 0.18x llama at prefill on exactly
-            // that). Boundary default = qwen's measured mma crossover (128 pairs);
-            // PADDOCK_QMOE_SORTED_MIN retunes, PADDOCK_NO_SORTED_QMOE pins
-            // token-batched for A/B. BM=64 (wider prefill block) engages on the
-            // same fill heuristic as qwen (only pays when blocks populate).
-            //
-            // A spec VERIFY tick takes it from 16 pairs: its rows are one
-            // sequence's consecutive tokens, whose experts overlap, so the
-            // one-read-per-expert path pays where it would not for unrelated
-            // decode rows (GB10, 26B-A4B + assistant at depth 3: single stream
-            // 47.3-70.7 -> 52.9-76.9 tok/s;
-            // four streams 124 -> 132; four undrafted streams on it measured
-            // 84 -> 82, so plain decode keeps 128).
-            let sorted_min: usize = std::env::var("PADDOCK_QMOE_SORTED_MIN")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(if sc.moe_verify { 16 } else { 128 });
-            let sorted = r * k >= sorted_min
-                && exec.has_q8_moe_geglu_sorted()
-                && paddock_models::dev_var_os!("PADDOCK_NO_SORTED_QMOE").is_none();
-            // tcgen05 e4m3 expert lane (a4b-expert-tcgen05.md): the sorted layout at
-            // BM=128 (a block is a tc5 Y tile) over the fused/K-padded f8 planes.
-            // Engages only at prefill-scale pair counts - the 128-row blocks are
-            // mostly PAD below that (the sorted-min=1 falsification, amplified).
-            // PADDOCK_MOE_F8_MIN retunes; PADDOCK_NO_MOE_F8_RUN pins the s8 route.
-            // The boundary was swept: 64 regresses badly (PAD overhead on
-            // pure-decode 64-pair ticks vs dec2) and 512 wins every config, so
-            // mixed ticks from ~512 pairs ride tc5 and pure decode keeps the dec2
-            // pair.
-            let f8_min: usize = paddock_models::dev_var!("PADDOCK_MOE_F8_MIN")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(512);
-            // v2 ring-pair band routing: at
-            // verify-scale pair counts the exact-class sorted v2 pair beats the
-            // e4m3 f8s band outright (kbench uni:128 = 1024 pairs: v2 gu+dn 228.9us
-            // vs f8s 418.5 + its quantize/gather interstitials), so ticks up to
-            // PADDOCK_QMMA2_MAX pairs (default 2048; uni:256 priced the boundary)
-            // stay on the sorted route. PADDOCK_NO_MOE_QMMA2 restores the f8s band
-            // (one-env A/B, same switch as the pair itself).
-            let qmma2_max: usize = paddock_models::dev_var!("PADDOCK_QMMA2_MAX")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                // 4096 (was 2048): kbench uni:512 = 4096 pairs has v2 at 315.2us vs
-                // f8s 448.8 + interstitials; uni:1024 (8192) is a wash - and 8192 is
-                // exactly the bm=64 election edge, so the bound stays below it.
-                .unwrap_or(4096);
-            let qmma2_route = exec.has_q8_moe_qmma2()
-                && hp.n_embd.is_multiple_of(256)
-                && ff % 64 == 0
-                && paddock_models::dev_var_os!("PADDOCK_NO_MOE_QMMA2").is_none();
-            let f8s = r * k >= f8_min
-                && !(qmma2_route && r * k <= qmma2_max)
-                && moe.gu_f8.is_some()
-                && exec.has_f8bs_moe()
-                && paddock_models::dev_var_os!("PADDOCK_NO_MOE_F8_RUN").is_none();
-            // decode-band f8 shapes - OPT-IN (PADDOCK_MOE_F8D=1) until the serve
-            // gates arbitrate. Profiling the f8_min=64 arm showed the M=128 gu
-            // already beat dec2 at decode (55 vs 71us) and the chain lost on the
-            // dn geometry (81us) + worst-case-srp interstitials (41us); this band
-            // reruns the tc5 pipe at BM=32 with the Y-resident dn and PAD-aware
-            // geglu. e4m3-expert numeric class (same as the >=512 default band).
-            // PADDOCK_MOE_F8D_MIN sets the lower edge (default 8 = everything).
-            let f8d_min: usize = paddock_models::dev_var!("PADDOCK_MOE_F8D_MIN")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(8);
-            let f8d = !f8s
-                && r * k >= f8d_min
-                && moe.gu_f8.is_some()
-                && exec.has_f8d_moe()
-                && paddock_models::dev_var_os!("PADDOCK_MOE_F8D").is_some()
-                && paddock_models::dev_var_os!("PADDOCK_NO_MOE_F8_RUN").is_none();
-            if f8s {
-                let bm = 128usize;
-                let mb = (r * k + hp.n_expert * (bm - 1)).div_ceil(bm);
-                let srp = mb * bm;
-                let ffp = ff.next_multiple_of(128);
-                {
-                    // pre2-normed f32 rows: the fused head lands them in moe_out
-                    let pn = if fused { &sc.moe_out } else { &sc.moe_xn };
-                    exec.quantize_e4m3(pn, &mut sc.moe_e4q, &mut sc.moe_e4s, r * hp.n_embd)?;
-                }
-                exec.moe_align_bm(
-                    &sc.moe_idx,
-                    &mut sc.moe_srow,
-                    &mut sc.moe_sslot,
-                    &mut sc.moe_bexp,
-                    r,
-                    k,
-                    hp.n_expert,
-                    bm,
-                    mb,
-                )?;
-                exec.moe_gather_e4m3(
-                    &sc.moe_e4q,
-                    &sc.moe_e4s,
-                    &sc.moe_srow,
-                    &mut sc.moe_xg,
-                    &mut sc.moe_sg,
-                    hp.n_embd,
-                    srp,
-                )?;
-                exec.f8bs_moe_gemm_gu(
-                    moe.gu_f8.as_ref().expect("checked by f8s"),
-                    &sc.moe_xg,
-                    &sc.moe_sg,
-                    &sc.moe_bexp,
-                    &mut sc.moe_gu,
-                    hp.n_embd,
-                    2 * ff,
-                    hp.n_expert,
-                    srp,
-                    mb,
-                )?;
-                // prefill dn hybrid (slots 489/490): at every measured width the
-                // BM=128 tc5 down loses to the v2 BM=32 down (uni:1024 8192p: 424
-                // vs 213us), so the f8s-gu f32 output is GEGLU-quantized to q8
-                // STRAIGHT into bm32 rows (pair map) and the v2 down runs the
-                // band. fq moves e4m3 -> q8 (finer); PPL_PREFIX=2048 + the serve
-                // cells gate it. PADDOCK_NO_PF_HYBRID restores the tc5 down.
-                let hybrid = exec.has_pf_dn_hybrid()
-                    && exec.has_q8_moe_qmma2()
-                    && ff % 64 == 0
-                    && paddock_models::dev_var_os!("PADDOCK_NO_PF_HYBRID").is_none();
-                if hybrid {
-                    let mb32 = (r * k + hp.n_expert * 31).div_ceil(32);
-                    exec.moe_align(
-                        &sc.moe_idx,
-                        &mut sc.moe_srow2,
-                        &mut sc.moe_sslot2,
-                        &mut sc.moe_bexp2,
-                        r,
-                        k,
-                        hp.n_expert,
-                        mb32,
-                    )?;
-                    exec.moe_pair_map(
-                        &sc.moe_srow2,
-                        &sc.moe_sslot2,
-                        &mut sc.moe_pairmap,
-                        k,
-                        mb32 * 32,
-                    )?;
-                    exec.quantize_q8_geglu_remap(
-                        &sc.moe_gu,
-                        &sc.moe_srow,
-                        &sc.moe_sslot,
-                        &sc.moe_pairmap,
-                        &mut sc.moe_fq,
-                        &mut sc.moe_fs,
-                        ff,
-                        k,
-                        srp,
-                        0,
-                    )?;
-                    // DBG bisect: =1 exercises every hybrid WRITE (align2/map/remap)
-                    // but keeps the old e4m3 + f8s down producing the output - an
-                    // OOB write in the new kernels still corrupts, a v2-down issue
-                    // does not.
-                    if paddock_models::dev_var_os!("PADDOCK_PF_HYBRID_DBG").is_some() {
-                        exec.quantize_e4m3_geglu2_pad(
-                            &sc.moe_gu,
-                            &mut sc.moe_fq8,
-                            &mut sc.moe_fs8,
-                            ff,
-                            ffp,
-                            srp,
-                        )?;
-                        exec.f8bs_moe_gemm_dn(
-                            moe.dn_f8.as_ref().expect("dn_f8 pairs gu_f8"),
-                            &sc.moe_fq8,
-                            &sc.moe_fs8,
-                            &sc.moe_bexp,
-                            &sc.moe_srow,
-                            &sc.moe_sslot,
-                            &sc.moe_w,
-                            &mut sc.moe_part,
-                            ffp,
-                            hp.n_embd,
-                            hp.n_expert,
-                            srp,
-                            mb,
-                            k,
-                        )?;
-                    } else {
-                        if exec.has_q8_moe_qmma2t()
-                            && paddock_models::dev_var_os!("PADDOCK_MOE_QMMA2_TMA").is_some()
-                        {
-                            // v3t twin on the hybrid prefill down (bitwise)
-                            exec.q8_0_moe_down_mma2t(
-                                down_exps,
-                                &sc.moe_srow2,
-                                &sc.moe_sslot2,
-                                &sc.moe_bexp2,
-                                &sc.moe_w,
-                                &sc.moe_fq,
-                                &sc.moe_fs,
-                                &mut sc.moe_part,
-                                k,
-                                mb32,
-                                32,
-                            )?;
-                        } else {
-                            exec.q8_0_moe_down_mma2(
-                                down_exps,
-                                &sc.moe_srow2,
-                                &sc.moe_sslot2,
-                                &sc.moe_bexp2,
-                                &sc.moe_w,
-                                &sc.moe_fq,
-                                &sc.moe_fs,
-                                &mut sc.moe_part,
-                                k,
-                                mb32,
-                                32,
-                            )?;
-                        }
-                    }
-                } else {
-                    exec.quantize_e4m3_geglu2_pad(
-                        &sc.moe_gu,
-                        &mut sc.moe_fq8,
-                        &mut sc.moe_fs8,
-                        ff,
-                        ffp,
-                        srp,
-                    )?;
-                    exec.f8bs_moe_gemm_dn(
-                        moe.dn_f8.as_ref().expect("dn_f8 pairs gu_f8"),
-                        &sc.moe_fq8,
-                        &sc.moe_fs8,
-                        &sc.moe_bexp,
-                        &sc.moe_srow,
-                        &sc.moe_sslot,
-                        &sc.moe_w,
-                        &mut sc.moe_part,
-                        ffp,
-                        hp.n_embd,
-                        hp.n_expert,
-                        srp,
-                        mb,
-                        k,
-                    )?;
-                }
-                if tail_fold {
-                    part_combined = true; // the tail fold sums part directly
-                } else if exec.has_moe_combine_init()
-                    && paddock_models::dev_var_os!("PADDOCK_NO_COMBINE_INIT").is_none()
-                {
-                    // slot 485: write-out fold - bitwise the memset + combine chain
-                    // (0.0f + x == x), minus the ~8.8us/tick driver memset the gap
-                    // census caught idling the die after every down launch.
-                    exec.moe_slot_combine_init(&sc.moe_part, &mut sc.moe_xn, hp.n_embd, k, r)?;
-                } else {
-                    exec.stream
-                        .memset_zeros(&mut sc.moe_xn)
-                        .map_err(|e| GpuError::Driver(e.to_string()))?;
-                    exec.moe_slot_combine(&sc.moe_part, &mut sc.moe_xn, hp.n_embd, k, r)?;
-                }
-            } else if f8d {
-                // decode band at BM=32: the histogram worst case caps ~140 blocks
-                // below f8_min=512 and every live block holds >= 1 pair, so
-                // min(r*k, worst) is a true bound - it shrinks the srp-scaled
-                // interstitials 2-16x at small r. f8s-sized scratch covers all of it.
-                let bm = 32usize;
-                let mb = (r * k + hp.n_expert * (bm - 1)).div_ceil(bm).min(r * k);
-                let srp = mb * bm;
-                let ffp = ff.next_multiple_of(128);
-                {
-                    let pn = if fused { &sc.moe_out } else { &sc.moe_xn };
-                    exec.quantize_e4m3(pn, &mut sc.moe_e4q, &mut sc.moe_e4s, r * hp.n_embd)?;
-                }
-                exec.moe_align_bm(
-                    &sc.moe_idx,
-                    &mut sc.moe_srow,
-                    &mut sc.moe_sslot,
-                    &mut sc.moe_bexp,
-                    r,
-                    k,
-                    hp.n_expert,
-                    bm,
-                    mb,
-                )?;
-                exec.moe_gather_e4m3(
-                    &sc.moe_e4q,
-                    &sc.moe_e4s,
-                    &sc.moe_srow,
-                    &mut sc.moe_xg,
-                    &mut sc.moe_sg,
-                    hp.n_embd,
-                    srp,
-                )?;
-                exec.f8bs_moe_gemm_gu_d32(
-                    moe.gu_f8.as_ref().expect("checked by f8d"),
-                    &sc.moe_xg,
-                    &sc.moe_sg,
-                    &sc.moe_bexp,
-                    &mut sc.moe_gu,
-                    hp.n_embd,
-                    2 * ff,
-                    hp.n_expert,
-                    srp,
-                    mb,
-                )?;
-                exec.quantize_e4m3_geglu2_pad_b(
-                    &sc.moe_gu,
-                    &mut sc.moe_fq8,
-                    &mut sc.moe_fs8,
-                    &sc.moe_bexp,
-                    ff,
-                    ffp,
-                    bm,
-                    srp,
-                )?;
-                exec.f8bs_moe_gemm_dn_d32(
-                    moe.dn_f8.as_ref().expect("dn_f8 pairs gu_f8"),
-                    &sc.moe_fq8,
-                    &sc.moe_fs8,
-                    &sc.moe_bexp,
-                    &sc.moe_srow,
-                    &sc.moe_sslot,
-                    &sc.moe_w,
-                    &mut sc.moe_part,
-                    ffp,
-                    hp.n_embd,
-                    hp.n_expert,
-                    srp,
-                    mb,
-                    k,
-                )?;
-                if tail_fold {
-                    part_combined = true; // the tail fold sums part directly
-                } else if exec.has_moe_combine_init()
-                    && paddock_models::dev_var_os!("PADDOCK_NO_COMBINE_INIT").is_none()
-                {
-                    // slot 485: write-out fold - bitwise the memset + combine chain
-                    // (0.0f + x == x), minus the ~8.8us/tick driver memset the gap
-                    // census caught idling the die after every down launch.
-                    exec.moe_slot_combine_init(&sc.moe_part, &mut sc.moe_xn, hp.n_embd, k, r)?;
-                } else {
-                    exec.stream
-                        .memset_zeros(&mut sc.moe_xn)
-                        .map_err(|e| GpuError::Driver(e.to_string()))?;
-                    exec.moe_slot_combine(&sc.moe_part, &mut sc.moe_xn, hp.n_embd, k, r)?;
-                }
-            } else if sorted {
-                let bm64_fill: usize = paddock_models::dev_var!("PADDOCK_QMOE_BM64_FILL")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(64);
-                let bm = if r * k >= hp.n_expert * bm64_fill
-                    && paddock_models::dev_var_os!("PADDOCK_NO_QMOE_BM64").is_none()
-                {
-                    64usize
-                } else {
-                    32usize
-                };
-                let max_blocks = (r * k + hp.n_expert * (bm - 1)).div_ceil(bm);
-                // g2 lane pre-gate: when the token-major GU will
-                // run, one dual-output align emits the bm32 CSR + bm16 CSR + pair
-                // map (saves two launches vs align+align16+pair_map).
-                let g2_max: usize = paddock_models::dev_var!("PADDOCK_MOE_G2_MAX")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(2048);
-                let g2_align = bm == 32
-                    && !xg_lane
-                    && r * k <= g2_max
-                    && hp.n_embd.is_multiple_of(256)
-                    && ff % 64 == 0
-                    && exec.has_q8_moe_g2()
-                    && paddock_models::dev_var_os!("PADDOCK_NO_MOE_QMMA2").is_none()
-                    && std::env::var("PADDOCK_MOE_G2")
-                        .ok()
-                        .is_some_and(|v| v != "0");
-                let g2_mb16 = (r * k + hp.n_expert * 15).div_ceil(16);
-                if g2_align {
-                    exec.moe_align_dual(
-                        &sc.moe_idx,
-                        &mut sc.moe_srow,
-                        &mut sc.moe_sslot,
-                        &mut sc.moe_bexp,
-                        &mut sc.moe_srow2,
-                        &mut sc.moe_sslot2,
-                        &mut sc.moe_bexp2,
-                        &mut sc.moe_pairmap,
-                        r,
-                        k,
-                        hp.n_expert,
-                        max_blocks,
-                        g2_mb16,
-                    )?;
-                } else if bm == 64 {
-                    exec.moe_align_bm(
-                        &sc.moe_idx,
-                        &mut sc.moe_srow,
-                        &mut sc.moe_sslot,
-                        &mut sc.moe_bexp,
-                        r,
-                        k,
-                        hp.n_expert,
-                        bm,
-                        max_blocks,
-                    )?;
-                } else {
-                    exec.moe_align(
-                        &sc.moe_idx,
-                        &mut sc.moe_srow,
-                        &mut sc.moe_sslot,
-                        &mut sc.moe_bexp,
-                        r,
-                        k,
-                        hp.n_expert,
-                        max_blocks,
-                    )?;
-                }
-                // Flat-scale e4m3 gate_up (change A) - same sorted layout,
-                // same fq/fs handshake into the q8 down GEMM, but the weight scale is
-                // per-OUTPUT-ROW so it never enters the k walk. That drops 6.25% of
-                // the weight bytes (no per-32 scale plane to stream) and ~5x the
-                // per-mma ALU. Lossy requant: OPT-IN until the greedy gate says
-                // otherwise, and it needs the planes built at load.
-                let f8row = moe.gate_f8r.is_some() && exec.has_f8row_moe();
-                // The down half is a separate arm: with it, gate_up must use the
-                // e4m3-out epilogue so the two agree on fq's encoding. Without it,
-                // gate_up emits int8 and the Q8_0 down keeps serving.
-                let f8row_dn = f8row && moe.down_f8r.is_some() && exec.has_f8row_moe_down();
-                // v2 ring twins of the q8 pair:
-                // S-stage cp.async ring + live-quarter skip, BITWISE vs the shipped
-                // pair on live outputs -- default-on where the shape qualifies
-                // (BM=32 blocks, in_dim % 256, ff % 64). PADDOCK_NO_MOE_QMMA2 = A/B.
-                let qmma2 = bm == 32
-                    && exec.has_q8_moe_qmma2()
-                    && hp.n_embd.is_multiple_of(256)
-                    && ff % 64 == 0
-                    && paddock_models::dev_var_os!("PADDOCK_NO_MOE_QMMA2").is_none();
-                // v3t: TMA-staged v2 twins - bitwise, opt-in
-                // (PADDOCK_MOE_QMMA2_TMA=1), sm_90+ packs only. Excludes the xg/dn64
-                // encodings (v3t writes the v2 fq/fs layout).
-                let qmma2t = qmma2
-                    && !xg_lane
-                    && exec.has_q8_moe_qmma2t()
-                    && paddock_models::dev_var_os!("PADDOCK_MOE_QMMA2_TMA").is_some();
-                // g2 (slot 504): the dual align already ran when g2_align is set.
-                let g2 = qmma2 && g2_align;
-                if f8row {
-                    let pn = if fused { &sc.moe_out } else { &sc.moe_xn };
-                    exec.quantize_e4m3_b32f(pn, &mut sc.moe_x8q, &mut sc.moe_x8s, r * hp.n_embd)?;
-                    let (g, u) = (
-                        moe.gate_f8r.as_ref().expect("checked by f8row"),
-                        moe.up_f8r.as_ref().expect("up_f8r pairs gate_f8r"),
-                    );
-                    if f8row_dn {
-                        exec.f8row_moe_gate_up_mma_geglu_f8(
-                            g,
-                            u,
-                            &sc.moe_srow,
-                            &sc.moe_bexp,
-                            &sc.moe_x8q,
-                            &sc.moe_x8s,
-                            &mut sc.moe_fq,
-                            &mut sc.moe_fs,
-                            hp.n_embd,
-                            ff,
-                            max_blocks,
-                            bm,
-                        )?;
-                    } else {
-                        exec.f8row_moe_gate_up_mma_geglu(
-                            g,
-                            u,
-                            &sc.moe_srow,
-                            &sc.moe_bexp,
-                            &sc.moe_x8q,
-                            &sc.moe_x8s,
-                            &mut sc.moe_fq,
-                            &mut sc.moe_fs,
-                            hp.n_embd,
-                            ff,
-                            max_blocks,
-                            bm,
-                        )?;
-                    }
-                } else if qmma2 {
-                    // v5 (slot 488): the rival-geometry gate_up (BM16 tile view,
-                    // 128 thr) - BITWISE the v2 kernel but FALSIFIED on perf
-                    // (u64r32 73.9 vs 72.4 wash; u48r8 70.1 vs 58.7 worse): the
-                    // rival's tile geometry is not the differentiator. OPT-IN for
-                    // the record (PADDOCK_MOE_QMMA3=1).
-                    if g2 {
-                        static G2_ONCE: std::sync::Once = std::sync::Once::new();
-                        G2_ONCE.call_once(|| {
-                            tracing::info!("g2 token-major GU lane ENGAGED (dual align)")
-                        });
-                        let mb16 = g2_mb16;
-                        exec.q8_0_moe_gate_up_g2_geglu(
-                            gate_exps,
-                            up_exps,
-                            &sc.moe_srow2,
-                            &sc.moe_sslot2,
-                            &sc.moe_bexp2,
-                            &sc.moe_pairmap,
-                            &sc.moe_xq,
-                            &sc.moe_xs,
-                            &mut sc.moe_fq,
-                            &mut sc.moe_fs,
-                            k,
-                            mb16,
-                            16,
-                        )?;
-                    } else if qmma2t {
-                        static Q2T_ONCE: std::sync::Once = std::sync::Once::new();
-                        Q2T_ONCE.call_once(|| tracing::info!("v3t qmma2t lane ENGAGED (decode)"));
-                        exec.q8_0_moe_gate_up_mma2t_geglu(
-                            gate_exps,
-                            up_exps,
-                            &sc.moe_srow,
-                            &sc.moe_bexp,
-                            &sc.moe_xq,
-                            &sc.moe_xs,
-                            &mut sc.moe_fq,
-                            &mut sc.moe_fs,
-                            max_blocks,
-                            bm,
-                        )?;
-                    } else if exec.has_q8_moe_mma3()
-                        && paddock_models::dev_var_os!("PADDOCK_MOE_QMMA3").is_some()
-                    {
-                        exec.q8_0_moe_gate_up_mma3_geglu(
-                            gate_exps,
-                            up_exps,
-                            &sc.moe_srow,
-                            &sc.moe_bexp,
-                            &sc.moe_xq,
-                            &sc.moe_xs,
-                            &mut sc.moe_fq,
-                            &mut sc.moe_fs,
-                            max_blocks,
-                            bm,
-                        )?;
-                    } else if xg_lane && dn64_env {
-                        exec.q8_0_moe_gate_up_mma2g_y64_geglu(
-                            gate_exps,
-                            up_exps,
-                            &sc.moe_srow,
-                            &sc.moe_bexp,
-                            &sc.moe_xq,
-                            &sc.moe_xs,
-                            &mut sc.moe_fq,
-                            &mut sc.moe_fs,
-                            max_blocks,
-                            bm,
-                        )?;
-                        fs_is_64 = true;
-                    } else if xg_lane {
-                        exec.q8_0_moe_gate_up_mma2g_geglu(
-                            gate_exps,
-                            up_exps,
-                            &sc.moe_srow,
-                            &sc.moe_bexp,
-                            &sc.moe_xq,
-                            &sc.moe_xs,
-                            &mut sc.moe_fq,
-                            &mut sc.moe_fs,
-                            max_blocks,
-                            bm,
-                        )?;
-                    } else {
-                        exec.q8_0_moe_gate_up_mma2_geglu(
-                            gate_exps,
-                            up_exps,
-                            &sc.moe_srow,
-                            &sc.moe_bexp,
-                            &sc.moe_xq,
-                            &sc.moe_xs,
-                            &mut sc.moe_fq,
-                            &mut sc.moe_fs,
-                            max_blocks,
-                            bm,
-                        )?;
-                    }
-                } else {
-                    exec.q8_0_moe_gate_up_mma_geglu(
-                        gate_exps,
-                        up_exps,
-                        &sc.moe_srow,
-                        &sc.moe_bexp,
-                        &sc.moe_xq,
-                        &sc.moe_xs,
-                        &mut sc.moe_fq,
-                        &mut sc.moe_fs,
-                        max_blocks,
-                        bm,
-                    )?;
-                }
-                if f8row_dn {
-                    exec.f8row_moe_down_mma(
-                        moe.down_f8r.as_ref().expect("checked by f8row_dn"),
-                        &sc.moe_srow,
-                        &sc.moe_sslot,
-                        &sc.moe_bexp,
-                        &sc.moe_w,
-                        &sc.moe_fq,
-                        &sc.moe_fs,
-                        &mut sc.moe_part,
-                        ff,
-                        hp.n_embd,
-                        k,
-                        max_blocks,
-                        bm,
-                    )?;
-                } else if qmma2 {
-                    if fs_is_64 {
-                        // dn64: fs was written per-64 this tick - the fs64 consumer
-                        // is the only down that reads that stride (pbf16 composes).
-                        exec.q8_0_moe_down_mma2_fs64(
-                            down_exps,
-                            &sc.moe_srow,
-                            &sc.moe_sslot,
-                            &sc.moe_bexp,
-                            &sc.moe_w,
-                            &sc.moe_fq,
-                            &sc.moe_fs,
-                            &mut sc.moe_part,
-                            k,
-                            max_blocks,
-                            bm,
-                            pbf16_env,
-                        )?;
-                        part_is_bf16 = pbf16_env;
-                    } else if pbf16_env {
-                        exec.q8_0_moe_down_mma2_pbf16(
-                            down_exps,
-                            &sc.moe_srow,
-                            &sc.moe_sslot,
-                            &sc.moe_bexp,
-                            &sc.moe_w,
-                            &sc.moe_fq,
-                            &sc.moe_fs,
-                            &mut sc.moe_part,
-                            k,
-                            max_blocks,
-                            bm,
-                        )?;
-                        part_is_bf16 = true;
-                    } else if qmma2t {
-                        exec.q8_0_moe_down_mma2t(
-                            down_exps,
-                            &sc.moe_srow,
-                            &sc.moe_sslot,
-                            &sc.moe_bexp,
-                            &sc.moe_w,
-                            &sc.moe_fq,
-                            &sc.moe_fs,
-                            &mut sc.moe_part,
-                            k,
-                            max_blocks,
-                            bm,
-                        )?;
-                    } else {
-                        exec.q8_0_moe_down_mma2(
-                            down_exps,
-                            &sc.moe_srow,
-                            &sc.moe_sslot,
-                            &sc.moe_bexp,
-                            &sc.moe_w,
-                            &sc.moe_fq,
-                            &sc.moe_fs,
-                            &mut sc.moe_part,
-                            k,
-                            max_blocks,
-                            bm,
-                        )?;
-                    }
-                } else {
-                    exec.q8_0_moe_down_mma(
-                        down_exps,
-                        &sc.moe_srow,
-                        &sc.moe_sslot,
-                        &sc.moe_bexp,
-                        &sc.moe_w,
-                        &sc.moe_fq,
-                        &sc.moe_fs,
-                        &mut sc.moe_part,
-                        k,
-                        max_blocks,
-                        bm,
-                    )?;
-                }
-                if tail_fold {
-                    part_combined = true; // the tail fold sums part directly
-                } else if exec.has_moe_combine_init()
-                    && paddock_models::dev_var_os!("PADDOCK_NO_COMBINE_INIT").is_none()
-                {
-                    // slot 485: write-out fold - bitwise the memset + combine chain
-                    // (0.0f + x == x), minus the ~8.8us/tick driver memset the gap
-                    // census caught idling the die after every down launch.
-                    exec.moe_slot_combine_init(&sc.moe_part, &mut sc.moe_xn, hp.n_embd, k, r)?;
-                } else {
-                    exec.stream
-                        .memset_zeros(&mut sc.moe_xn)
-                        .map_err(|e| GpuError::Driver(e.to_string()))?;
-                    exec.moe_slot_combine(&sc.moe_part, &mut sc.moe_xn, hp.n_embd, k, r)?;
-                }
-            } else if exec
-                .kernels()
-                .map(|kt| kt.q8_0_moe_gu_dec2_geglu.is_some())
-                .unwrap_or(false)
-                && paddock_models::dev_var_os!("PADDOCK_MOE_DEC2").is_some()
-            {
-                // decode-band intensity twins - now OPT-IN (PADDOCK_MOE_DEC2=1).
-                // GREEDY-REFUTED 2026-09-04 on gemma-4-26b-A4B: the gu_dec2 + dn_dec2
-                // PAIR produces token-repetition garbage ("CAPITAL.- Ezil, own-own..."
-                // deterministic), while either twin paired with its original
-                // counterpart is correct (bisected: gu_dec2 + original down = OK;
-                // original gate_up + dn_dec2 = OK; both dec2 = garbage). So neither
-                // kernel is wrong alone - the defect is an interaction between the
-                // two (a value-/state-dependent hazard; survives PADDOCK_NO_MOE_FORK,
-                // so not the side-stream fork). The old "greedy-identical" claim held
-                // only because aiperf never reads the text. Root cause still open;
-                // default routes the correct original gate_up_geglu + down below.
-                // The 1.5x/1.25x decode-band win (a4b_moe_kbench: gu 110.5->74.5us,
-                // dn 67.6->53.3us at r=8) is forfeited until the pair is fixed;
-                // it only ever engaged at r*k < 128 (the sorted path owns >=128).
-                //
-                // dec3 gate_up - OPT-IN only, FALSIFIED as default. The
-                // bulk-streamed kernel (moe_align BM=2 + one TMA-ring CTA per
-                // (block, out tile)) is bitwise gu dec2 and won every UNIFORM-routing
-                // kbench cell from r=4 - but the serve A/B LOST, and profiling told
-                // why: real routing is SKEWED, hot experts make straggler CTAs
-                // (gu dec3 median 96us stdev 20 vs dec2 stdev 1.1), and the kbench
-                // `hot` case then showed dec2 on skewed routing beats everything
-                // (40us at r=8: the hot slabs are L2-RESIDENT, so dec2's per-pair
-                // "re-reads" are L2 hits - the dedup dec3 streams for, the cache
-                // already gives dec2 for free, and evict_first bypasses it). Kept
-                // for the uniform/large-uniq regime study; the down half always
-                // stays dec2 (dn dec3 lost at every r).
-                let dec3_min: usize = paddock_models::dev_var!("PADDOCK_MOE_DEC3_MIN")
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or(32);
-                let dec3 = r * k >= dec3_min
-                    && exec.has_moe_dec3()
-                    && paddock_models::dev_var_os!("PADDOCK_MOE_DEC3").is_some();
-                if dec3 {
-                    let mb2 = (r * k + hp.n_expert).div_ceil(2);
-                    exec.moe_align_bm(
-                        &sc.moe_idx,
-                        &mut sc.moe_srow,
-                        &mut sc.moe_sslot,
-                        &mut sc.moe_bexp,
-                        r,
-                        k,
-                        hp.n_expert,
-                        2,
-                        mb2,
-                    )?;
-                    exec.q8_0_moe_gu_dec3_geglu(
-                        gate_exps,
-                        up_exps,
-                        &sc.moe_bexp,
-                        &sc.moe_srow,
-                        &sc.moe_sslot,
-                        &sc.moe_xq,
-                        &sc.moe_xs,
-                        &mut sc.moe_fused,
-                        k,
-                        mb2,
-                        r * k,
-                    )?;
-                } else {
-                    exec.q8_0_moe_gu_dec2_geglu(
-                        gate_exps,
-                        up_exps,
-                        &sc.moe_idx,
-                        &sc.moe_xq,
-                        &sc.moe_xs,
-                        &mut sc.moe_fused,
-                        k,
-                        r,
-                    )?;
-                }
-                exec.quantize_q8(&sc.moe_fused, &mut sc.moe_fq, &mut sc.moe_fs, r * k * ff)?;
-                exec.q8_0_moe_dn_dec2(
-                    down_exps,
-                    &sc.moe_idx,
-                    &sc.moe_w,
-                    &sc.moe_fq,
-                    &sc.moe_fs,
-                    &mut sc.moe_xn,
-                    k,
-                    r,
-                )?;
-            } else {
-                exec.q8_0_moe_gate_up_geglu(
-                    gate_exps,
-                    up_exps,
-                    &sc.moe_idx,
-                    &sc.moe_xq,
-                    &sc.moe_xs,
-                    &mut sc.moe_fused,
-                    k,
-                    r,
-                )?;
-                exec.quantize_q8(&sc.moe_fused, &mut sc.moe_fq, &mut sc.moe_fs, r * k * ff)?;
-                exec.q8_0_moe_down(
-                    down_exps,
-                    &sc.moe_idx,
-                    &sc.moe_w,
-                    &sc.moe_fq,
-                    &sc.moe_fs,
-                    &mut sc.moe_xn,
-                    k,
-                    r,
-                )?;
-            }
-        }
-    }
-    // Join the forked shared branch (no-op when not forked): the tail below
-    // is the first consumer of both branches (proj + the routed dn output).
-    exec.side_join()?;
-    if fused {
-        // combine trailer in one launch: x = (x + rmsnorm(rmsnorm(proj)*pn1
-        // + rmsnorm(dn)*pn2) * postw) * out_scale
-        let (x, proj) = if pf {
-            (&mut sc.pf_x, &sc.pf_proj)
-        } else {
-            (&mut sc.x, &sc.proj)
-        };
-        if part_combined {
-            if part_is_bf16 {
-                exec.moe_tail_combine_bf16(
-                    x,
-                    proj,
-                    &sc.moe_part,
-                    &moe.post_norm1,
-                    &moe.post_norm2,
-                    ffn_post_norm,
-                    hp.n_embd,
-                    k,
-                    hp.eps,
-                    out_scale,
-                    r,
-                )?;
-            } else {
-                exec.moe_tail_combine(
-                    x,
-                    proj,
-                    &sc.moe_part,
-                    &moe.post_norm1,
-                    &moe.post_norm2,
-                    ffn_post_norm,
-                    hp.n_embd,
-                    k,
-                    hp.eps,
-                    out_scale,
-                    r,
-                )?;
-            }
-        } else {
-            exec.moe_tail(
-                x,
-                proj,
-                &sc.moe_xn,
-                &moe.post_norm1,
-                &moe.post_norm2,
-                ffn_post_norm,
-                hp.n_embd,
-                hp.eps,
-                out_scale,
-                r,
-            )?;
-        }
-        return Ok(());
-    }
-    exec.rmsnorm_batch(
-        &sc.moe_xn,
-        &moe.post_norm2,
-        &mut sc.moe_out,
-        hp.n_embd,
-        hp.eps,
-        r,
-    )?;
-    // shared-branch post-norm, branch sum, outer post-norm+residual+scale
-    {
-        let proj = if pf { &sc.pf_proj } else { &sc.proj };
-        exec.rmsnorm_batch(proj, &moe.post_norm1, &mut sc.moe_xn, hp.n_embd, hp.eps, r)?;
-    }
-    exec.add(&mut sc.moe_xn, &sc.moe_out, r * hp.n_embd)?;
-    {
-        let x = if pf { &mut sc.pf_x } else { &mut sc.x };
-        exec.rmsnorm_add_scale(
-            x,
-            &sc.moe_xn,
-            ffn_post_norm,
-            hp.n_embd,
-            hp.post_norm_eps,
-            out_scale,
-            r,
-        )?;
-    }
-    Ok(())
-}
-
-/// Mixed/unified tick prefill budget. DECOUPLED from PF_ROWS: 4096-row
-/// chunks amortize weights for long single prompts, but a 4096-row TICK
-/// doubles first-token granularity (measured: c32 TTFT p50 3063 -> 5718 ms)
-/// - and every live decode stream advances only one token per tick, so tick
-///   size is also the decode CADENCE under load. ~2048 rows (~500 ms) is the
-///   measured c8 sweet spot; PADDOCK_G4_TICK_ROWS overrides for shaping
-///   experiments (floor 1088: chunks at or under 1024 rows fall off the
-///   mmq-pipe rung).
-///   The widest row count one serving tick can present to the layer walk:
-///   a mixed tick's prefill budget plus every slot's verify rows. Consumers
-///   that must record a whole tick (the DFlash feature taps) size themselves
-///   off this - a band that can't hold the tick leaves a hole in the drafter's
-///   ring, which is worse than not drafting.
-pub(crate) fn tick_row_cap(slots: usize) -> usize {
-    mixed_tick_rows() + slots * (super::spec::SPEC_K1_MAX + 1) + 64
-}
-
-pub(crate) fn mixed_tick_rows() -> usize {
-    static ROWS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *ROWS.get_or_init(|| {
-        std::env::var("PADDOCK_G4_TICK_ROWS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .filter(|&n| (1088..=PF_ROWS).contains(&n))
-            .unwrap_or(2048.min(PF_ROWS))
-    })
-}
-
-/// Width gate for the k1-deep spec attention arm (both layer classes):
-/// engage only at this many chunks (slots) or more - below it the KV is
-/// L2-resident and the shared walk serializes issue-bound work (c8 258->201
-/// when always-on). 32 slots × 4MB window ≈ the 128MB L2; 16 is the
-/// measured-safe midpoint, env-tunable for A/Bs.
-fn spec_swa_min_chunks() -> usize {
-    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| {
-        paddock_models::dev_var!("PADDOCK_G4_SPEC_SWA_MIN_CHUNKS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(16)
-    })
-}
-
-/// Mirrors the pack's spec-FA fp8 kill (PADDOCK_NO_SPEC_FA_F8): the fp8
-/// share-floor in the spec width gate is only sound when the pack will take
-/// the FA route - with FA killed, sharing lands on the fused fp8 walk
-/// (measured 615.5 vs per-row 840.1 at c8).
-fn spec_fa_f8_on() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_NO_SPEC_FA_F8").is_none())
-}
-
-/// Width gate for the k1-deep spec attention arm, shared by the pure
-/// verify tick and the mixed tick's front verify rows (verify-fold rung
-/// A). Sharing the KV walk only pays when the walk is DRAM-bound; below
-/// these widths both classes are L2-resident on the 128MB GB202 and the
-/// shared walk just serializes issue-bound work, which costs narrow batches
-/// badly.
-/// - chunk floor: see `spec_swa_min_chunks`.
-/// - FA-f8 floor: under fp8 KV the pack's spec-FA route replaces the
-///   serializing shared walk, and beats both per-row and shared-walk.
-///   Floor 8, not the pack's 4: at live=4 the FA grid (n_kv x 4 x splits)
-///   starves the die and per-row still wins.
-/// - Context-volume gate: once the live slots' layer KV spills L2, per-row
-///   verify re-reads pay k1x DRAM and the calculus inverts, so sharing wins
-///   from roughly 1.2k ctx up. Global layers (window 0) use a 2k span
-///   bound.
-pub(super) fn spec_width_ok(
-    live: usize,
-    window: usize,
-    n_kv: usize,
-    hd: usize,
-    dtype: crate::gpu::KvDtype,
-) -> bool {
-    if live >= spec_swa_min_chunks() {
-        return true;
-    }
-    if dtype == crate::gpu::KvDtype::Fp8E4m3 && live >= 8 && spec_fa_f8_on() {
-        return true;
-    }
-    let kvb: usize = if dtype == crate::gpu::KvDtype::Fp8E4m3 {
-        1
-    } else {
-        2
-    };
-    let span = if window > 0 { window } else { 2048 };
-    live * span * n_kv * hd * kvb * 2 >= (96 << 20)
-}
-
-/// Verify-fold rung A kill: PADDOCK_G4_NO_MIXED_SPECFA=1
-/// restores the per-row decode kernels for the mixed tick's front verify
-/// rows - the A/B surface for the spec-arm route in prefill_layers.
-pub(super) fn mixed_specfa_on() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_G4_NO_MIXED_SPECFA").is_none())
 }
 
 /// tcgen05/TMEM decode attention election (SWA decode arm, final-output

@@ -2014,8 +2014,10 @@ pub(crate) fn load_with_residency(
             // lane served spec = "on" at the no-spec rate)
             mtp,
             // Qwen4's checkpoint serves pictures through the mmproj companion
-            // (its `model.visual.*` is that file's tensors, bit for bit)
+            // (its `model.visual.*` is that file's tensors, bit for bit), Muse
+            // Glimmer 1.5's NVFP4 release through its BF16 tower's
             mmproj,
+            max_image_tokens,
             residency,
         );
     }
@@ -2027,6 +2029,13 @@ pub(crate) fn load_with_residency(
         .architecture()
         .ok_or(ServeError::NoArch)?
         .to_owned();
+    // Inkling 2's GGUF exports name their graph (`inkling2_loop`); the lane,
+    // its dialect and its sampling row go by "inkling2", as the release's do
+    let arch = if arch == "inkling2_loop" {
+        "inkling2".to_owned()
+    } else {
+        arch
+    };
 
     // sidecar-aware: SPM-class GGUFs (paddleocr) carry no merges, so the
     // checkpoint's tokenizer.json next to the weights is the source of truth
@@ -2220,6 +2229,10 @@ pub(crate) fn load_with_residency(
         // its vocab also holds an <|image_pad|> the template never emits -
         // the exact muse trap; the ERNIE template renders <|IMAGE_PLACEHOLDER|>
         tokenizer.token_to_id("<|IMAGE_PLACEHOLDER|>")
+    } else if arch == "inkling2" {
+        // one per picture in the render, as on the release's lane; the
+        // engine expands it a cell at a time
+        tokenizer.token_to_id("<|unused_200054|>")
     } else {
         tokenizer
             .token_to_id("<|image_pad|>")
@@ -2293,7 +2306,9 @@ pub(crate) fn load_with_residency(
                 || arch == "muse-glimmer"
                 || arch == "granite"
                 || arch == "deepseek2-ocr"
-                || arch == "paddleocr"),
+                || arch == "paddleocr"
+                // Inkling 2's GGUF lane (`Tower::load_mmproj` refuses another tower)
+                || arch == "inkling2"),
         // same contract: the qwen3vl (ASR) and granite-speech arms hard-require
         // the audio tower and `attach_audio` refuses a mismatched file, so
         // reaching here means transcription really serves
@@ -2346,6 +2361,7 @@ fn load_hf_dir(
     vram_budget: Option<u64>,
     mtp: Option<&Path>,
     mmproj: Option<&Path>,
+    max_image_tokens: Option<u32>,
     residency: Option<crate::generation_residency::Options>,
 ) -> Result<ServingModel, ServeError> {
     let splash = dir.join("manifest.json").is_file() && dir.join("target").is_dir();
@@ -2430,6 +2446,22 @@ fn load_hf_dir(
                 paddock_models::mlx::MultimodalFamily::Muse30 => "muse-glimmer",
             }
             .to_owned()
+        }
+        // Muse Glimmer 1.5's ModelOpt NVFP4 release on CUDA: the weights reach
+        // the GGUF-shaped muse lane through a zero-copy view
+        // (`paddock_models::muse_view`), the tokenizer and template come from
+        // the checkpoint's own files like every directory lane
+        "muse_glimmer" => {
+            if device != "cuda" || !paddock_models::muse_view::is_nvfp4_dir(dir) {
+                return Err(ServeError::Open(
+                    dir.to_path_buf(),
+                    format!(
+                        "Muse Glimmer checkpoint directories serve on CUDA from the ModelOpt \
+                         NVFP4 release (got {device:?})"
+                    ),
+                ));
+            }
+            "muse-glimmer".to_owned()
         }
         "qwen3_5" if device == "metal" => {
             let cfg = paddock_models::mlx::QwenConfig::read(&tokenizer_dir)
@@ -2591,7 +2623,10 @@ fn load_hf_dir(
         } else {
             mmproj.is_some() || model_type == "qwen4_moe" && qwen4_checkpoint_tower(dir)
         };
-    if mmproj.is_some() && !qwen4_vision {
+    // Muse Glimmer 1.5's NVFP4 release: its tower is the BF16 mmproj
+    // companion (the release's own is a PTQ cut)
+    let muse_vision = arch == "muse-glimmer" && device == "cuda" && mmproj.is_some();
+    if mmproj.is_some() && !qwen4_vision && !muse_vision {
         tracing::warn!(
             arch,
             "mmproj is set, but this checkpoint lane loads no GGUF tower - serving without it"
@@ -2601,6 +2636,7 @@ fn load_hf_dir(
         || super_vl
         || inkling_vision
         || qwen4_vision
+        || muse_vision
         || device == "metal"
             && (splash
                 || bonsai
@@ -2640,12 +2676,15 @@ fn load_hf_dir(
         pack.map(Path::to_path_buf),
         max_ctx,
         max_batch,
-        mmproj.filter(|_| qwen4_vision).map(Path::to_path_buf),
+        mmproj
+            .filter(|_| qwen4_vision || muse_vision)
+            .map(Path::to_path_buf),
         mtp.map(Path::to_path_buf),
         None,
         vram_budget,
-        // Embedded MLX towers use their validated checkpoint processor budget.
-        None,
+        // Embedded MLX towers use their validated checkpoint processor budget;
+        // the muse tower takes the endpoint's like the GGUF lane's
+        max_image_tokens.filter(|_| muse_vision),
         residency,
         lightonocr,
     )?;
@@ -2792,6 +2831,10 @@ fn build_engine(
     // every picture prompt is a one-shot page (`Generator::set_page_reader`)
     page_reader: bool,
 ) -> Result<crate::generation_residency::Handle, ServeError> {
+    // a video request decodes on this model's GPU, through its pack
+    if device == "cuda" {
+        crate::video_mp4::set_device(gpu, pack.clone());
+    }
     let (residency, reservation) = if let Some(options) = residency {
         if arch != "diffusion-gemma"
             || device != "metal"
@@ -2930,11 +2973,11 @@ fn build_generator(
                 arch,
                 "max_image_tokens is set but this endpoint has no mmproj - it serves no images"
             );
-        } else if arch != "gemma4" || device != "cuda" {
+        } else if !matches!(arch, "gemma4" | "muse-glimmer") || device != "cuda" {
             tracing::warn!(
                 arch,
                 device,
-                "max_image_tokens is set but only the CUDA gemma4 tower reads it - this endpoint keeps its checkpoint's own image budget"
+                "max_image_tokens is set but only the CUDA gemma4 / muse towers read it - this endpoint keeps its checkpoint's own image budget"
             );
         }
     }
@@ -3287,7 +3330,10 @@ fn build_generator(
     // The fork is on the PATH SHAPE, not on the arch string: granite serves
     // both lanes under the same `general.architecture`, so "is this a
     // directory" is the only thing that actually distinguishes them.
-    if path.is_dir() {
+    // Muse Glimmer 1.5's NVFP4 directory is the exception: a zero-copy GGUF
+    // view over its shards serves it through the shared gemma4 / muse arm.
+    let muse_dir = arch == "muse-glimmer" && path.is_dir();
+    if path.is_dir() && !muse_dir {
         if device != "cuda" {
             return Err(format!("{arch} needs cuda (got {device:?})"));
         }
@@ -3434,7 +3480,11 @@ fn build_generator(
             other => Err(format!("{other}: no safetensors-primary lane")),
         };
     }
-    let map = MappedGguf::open(path).map_err(|e| e.to_string())?;
+    let map = if muse_dir {
+        paddock_models::muse_view::open_nvfp4(path).map_err(|e| e.to_string())?
+    } else {
+        MappedGguf::open(path).map_err(|e| e.to_string())?
+    };
     match arch {
         "gpt-oss" => match device {
             "cuda" => {
@@ -3447,6 +3497,43 @@ fn build_generator(
             }
             other => Err(format!("gpt-oss needs cuda (got {other:?})")),
         },
+        // Inkling 2 Mini off a GGUF export (unsloth's mainline-layout UD
+        // files): the release's NVFP4 experts repacked to its own layout, the
+        // Q8_0 dense planes and expert layers on their 8-bit classes, the
+        // mmproj's picture tower, the release's DSpark drafter sideloaded.
+        "inkling2" => {
+            match device {
+                "cuda" => {
+                    // the release's DSpark drafter, sideloaded on the `mtp` key:
+                    // its directory (or the mtp.safetensors in it). Anything else
+                    // (a drafter discovered beside the export, e.g. a GGUF one)
+                    // is not a drafter this lane reads: say so, serve plain.
+                    let draft = mtp.and_then(|m| {
+                    let dir = if m.is_dir() { m } else { m.parent().unwrap_or(m) };
+                    if dir.join("mtp.safetensors").is_file() {
+                        Some(dir)
+                    } else {
+                        tracing::warn!(
+                            mtp = %m.display(),
+                            "inkling2 GGUF lane: the drafter it reads is the release's DSpark \
+                             (a directory holding mtp.safetensors) - serving without speculation"
+                        );
+                        None
+                    }
+                });
+                    let exec = make_exec(pack)?;
+                    drop(map);
+                    let mut kv = paddock_engine::gpu::KvDtype::Fp8E4m3;
+                    apply_kv_dtype(|d| kv = d);
+                    let model = paddock_engine::gpu_model::inkling2::GpuInkling2::load_gguf(
+                        exec, path, mmproj, draft, max_ctx, 4096, kv as u32,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    Ok(Box::new(model) as Box<dyn Generator>)
+                }
+                other => Err(format!("inkling2 needs cuda (got {other:?})")),
+            }
+        }
         // Qwen3.8-Flash-Next off a llama.cpp GGUF (the Unsloth UD exports):
         // the consumer-card lane - k-quant dense planes, k-quant / i-quant
         // expert seats, host-mapped under [moe_offload] with the VRAM slot
@@ -3599,8 +3686,21 @@ projection floors restored (W8_MIN=64, F8_DEC_MIN=8) - planes resident"
                 // `dflash` block-diffusion drafter. Dispatch on the
                 // checkpoint's own architecture rather than the target's, so
                 // a mismatched pair fails at attach with a real message
-                // instead of loading half a graph.
-                if let Some(dp) = mtp {
+                // instead of loading half a graph. A drafter DIRECTORY is Muse
+                // Glimmer 1.5's assistant (DFlash-2 safetensors, read through
+                // its view) - and so is a file inside one: the catalog names a
+                // drafter by its first file.
+                let dir = mtp.and_then(|p| {
+                    if p.is_dir() {
+                        Some(p)
+                    } else {
+                        p.parent()
+                            .filter(|d| paddock_models::muse_view::is_dflash_dir(d))
+                    }
+                });
+                if let Some(dp) = dir {
+                    model.attach_dflash(dp).map_err(|e| e.to_string())?;
+                } else if let Some(dp) = mtp {
                     let dmap = MappedGguf::open(dp).map_err(|e| e.to_string())?;
                     let darch = dmap
                         .gguf()
