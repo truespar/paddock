@@ -2715,8 +2715,15 @@ fn admit(
     }
     let mut req = req;
     req.max_tokens = req.max_tokens.min(room);
+    let n = slots.len();
     for (k, s) in slots.iter_mut().enumerate() {
         if s.is_none() {
+            // A slot emptied in this pass still maps its pages, and the request
+            // may wait in it before its first row: they go back now.
+            if generator.steps_hole_rows() {
+                let others: Vec<bool> = (0..n).map(|i| i != k).collect();
+                generator.release_inactive_slots(&others);
+            }
             let mut slot = Slot::new(req, metrics.clone());
             // a backend that masks stops on device keeps a reasoning reply's
             // device plans (sampler/reasoning.rs)
@@ -3019,6 +3026,8 @@ fn run_batched(
     let mut mix_bnd: Option<std::time::Instant> = None;
     // decode-priority interleave counter (see the mixed-tick gate below)
     let mut dp_count: u32 = 0;
+    // the last pass gave its plain tick to the next prompt chunk (phase 2)
+    let mut tick_held = false;
     // Quiet-period pipe economics: a pipe segment's cold begin (~1.4 ms
     // 2000-node graph launch) only amortizes over LONG decode stretches.
     // Admission-heavy regimes (short-prompt churn: an arrival every ~4
@@ -4064,7 +4073,8 @@ fn run_batched(
         // cadence to the ~400 ms mixed-tick wall (decode cadence sags
         // through admissions unless something decodes between chunk steps).
         // TTFT pays ~N*13 ms per chunk. Chunking slots simply wait the
-        // interleaved ticks; nothing else changes.
+        // interleaved ticks; nothing else changes. (Where the backend steps
+        // hole rows, only speculative rounds interleave.)
         // A client that hung up mid-prefill used to burn the GPU for the whole
         // (possibly minutes-long) prompt: disconnection was only noticed at
         // the first token SEND, which a prefill never reaches. Sweep the
@@ -4084,6 +4094,7 @@ fn run_batched(
                 }
             }
         }
+        let held = std::mem::take(&mut tick_held);
         // nothing chunking: still a mixed round when it can host the encoder
         let run_mixed = if chunking.is_empty() {
             !enc_stalled
@@ -4107,7 +4118,9 @@ fn run_batched(
                 s.as_ref().is_some_and(|s| s.prefilled && s.generated == 1)
                     && !chunking.contains(&k)
             });
-            if fresh && first_token_tick() {
+            if held {
+                true
+            } else if fresh && first_token_tick() {
                 false
             } else if dpc > 0 && has_decode {
                 dp_count += 1;
@@ -6215,7 +6228,7 @@ fn run_batched(
         ph_spec = tick_t0.elapsed();
         // Phase 2 - one decode step over the active (prefilled) slots. Dense batch
         // over [0, high_water): active rows feed their pending token at their
-        // position, holes feed (0, 0) and are ignored. "Active" means PREFILLED,
+        // position, holes feed (0, 0) and get no answer. "Active" means PREFILLED,
         // not merely occupied: an occupied slot with no KV behind it would
         // sample a token out of a hole row and stream it (one junk token per
         // encode tick once the encoder budget let slots sit unprefilled). And
@@ -6227,6 +6240,24 @@ fn run_batched(
         if !slots.iter().flatten().any(|s| s.prefilled) {
             std::thread::sleep(std::time::Duration::from_micros(100));
             continue;
+        }
+        // Not every backend leaves a hole out: one that steps it like a row
+        // writes token 0 into the first row that the slot's table maps.
+        if generator.steps_hole_rows() {
+            // A prompt that is still being read: no speculative round took
+            // this tick, so the next chunk goes first.
+            if !chunking.is_empty() {
+                tick_open = None; // nothing ran that it could be booked on
+                tick_held = true;
+                continue;
+            }
+            // An empty slot: one emptied in this pass still maps its pages,
+            // which the prefix cache may share. They go back before the tick.
+            if slots[..high_water].iter().any(Option::is_none) {
+                occupied.clear();
+                occupied.extend(slots.iter().map(Option::is_some));
+                generator.release_inactive_slots(&occupied);
+            }
         }
         let mut tokens = vec![0u32; high_water];
         let mut positions = vec![0u32; high_water];
