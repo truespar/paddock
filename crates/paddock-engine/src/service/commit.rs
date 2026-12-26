@@ -261,4 +261,176 @@ mod tests {
             "only the in-block device ticks carried a mask"
         );
     }
+
+    /// A backend that verifies on device the way the families with a stop
+    /// mask do: it commits the accept walk capped at `run_cut` over the masks
+    /// it was handed, and it refuses a round that starts anywhere but at its
+    /// own position, as qwen4exp's verify walk does. Its drafter proposes the
+    /// reply itself, so every draft matches.
+    struct Cutter {
+        reply: Vec<u32>,
+        prompt: usize,
+        pos: usize,
+        masks: Vec<Option<StopMask>>,
+        rounds: usize,
+        masked_rounds: usize,
+    }
+
+    fn top(id: u32) -> Vec<f32> {
+        let mut row = vec![0.0; 8];
+        row[id as usize] = 9.0;
+        row
+    }
+
+    impl Generator for Cutter {
+        fn reset(&mut self) {}
+        fn vocab(&self) -> usize {
+            8
+        }
+        fn forward(&mut self, _: u32) -> Result<Vec<f32>, GenError> {
+            Ok(top(self.reply[0]))
+        }
+        fn forward_prefill_batch(
+            &mut self,
+            items: &[(usize, Vec<u32>)],
+        ) -> Result<Vec<Vec<f32>>, GenError> {
+            self.pos = items[0].1.len();
+            Ok(vec![top(self.reply[0])])
+        }
+        fn forward_batch(&mut self, _: &[u32], _: &[u32]) -> Result<Vec<f32>, GenError> {
+            Err(GenError::Backend(
+                "a dense tick: every round here verifies".into(),
+            ))
+        }
+        fn spec_ensure_warm(&mut self, _: usize, _: &[u32], _: u32) -> Result<bool, GenError> {
+            Ok(true)
+        }
+        fn spec_draft_batch(
+            &mut self,
+            pendings: &[(usize, u32)],
+            k: usize,
+        ) -> Result<Option<Vec<Vec<u32>>>, GenError> {
+            let g = self.pos - self.prompt;
+            Ok(Some(
+                pendings
+                    .iter()
+                    .map(|_| self.reply[g + 1..g + 1 + k].to_vec())
+                    .collect(),
+            ))
+        }
+        fn forward_spec_batch(
+            &mut self,
+            reqs: &[(usize, usize, Vec<u32>)],
+        ) -> Result<Option<Vec<u32>>, GenError> {
+            let masks = std::mem::take(&mut self.masks);
+            let (slot, pos, chunk) = &reqs[0];
+            if *pos != self.pos {
+                return Err(GenError::Backend(format!(
+                    "verify: slot {slot}: scheduler says position {pos}, model is at {}",
+                    self.pos
+                )));
+            }
+            let g = pos - self.prompt;
+            let picks: Vec<u32> = (0..chunk.len()).map(|j| self.reply[g + j + 1]).collect();
+            let mut accepted = 0;
+            while accepted + 1 < chunk.len() && chunk[accepted + 1] == picks[accepted] {
+                accepted += 1;
+            }
+            let cut = match masks.get(..chunk.len()) {
+                Some(m) => crate::sampler::run_cut(m, &picks, &[]),
+                None => chunk.len() - 1,
+            };
+            self.masked_rounds += usize::from(masks.iter().any(Option::is_some));
+            self.rounds += 1;
+            self.pos += accepted.min(cut) + 1;
+            Ok(Some(picks))
+        }
+        fn supports_stop_mask(&self) -> bool {
+            true
+        }
+        fn set_stop_masks(&mut self, masks: Vec<Option<StopMask>>) {
+            self.masks = masks;
+        }
+        fn take_stop_pressure(&mut self) -> Vec<bool> {
+            self.masks.clear();
+            Vec::new()
+        }
+    }
+
+    /// A greedy reply inside an open think block whose close the drafter
+    /// proposes mid-run, and the target takes: the service's count and the
+    /// backend's stay one. With a stop to mask both end the run at the close;
+    /// without one (ignore_eos) neither does. A service that cut the run
+    /// without a mask stood a row behind its backend, and the next round was
+    /// answered with the backend's refusal.
+    #[test]
+    fn a_drafted_close_leaves_the_service_in_step_with_its_backend() {
+        for stops in [vec![EOS], Vec::new()] {
+            let masked = !stops.is_empty();
+            let kind = if masked {
+                "with a stop"
+            } else {
+                "without stops"
+            };
+            let (send, requests) = std::sync::mpsc::channel();
+            let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            send.send(GenRequest {
+                prompt: vec![1; 4],
+                max_tokens: 12,
+                sampler: SamplingParams {
+                    temperature: 0.0,
+                    reasoning: Some(ReasoningStop {
+                        leave: vec![CLOSE],
+                        exit: vec![5, 6, CLOSE],
+                        open: Vec::new(),
+                        lead: Vec::new(),
+                    }),
+                    ..SamplingParams::default()
+                },
+                stop_tokens: stops,
+                events,
+                mm_chunks: None,
+                constraint: None,
+                logprobs: None,
+                submitted: None,
+                canvas_read: None,
+                user_turn: false,
+                background: false,
+            })
+            .unwrap();
+            drop(send);
+            let mut g = Cutter {
+                // the close is the reply's third token: a draft of its first run
+                reply: (0..64)
+                    .map(|i| if i == 2 { CLOSE } else { 1 + i % 5 })
+                    .collect(),
+                prompt: 4,
+                pos: 0,
+                masks: Vec::new(),
+                rounds: 0,
+                masked_rounds: 0,
+            };
+            let metrics = Arc::new(EngineMetrics::default());
+            run_batched(&mut g, &requests, 2, 8, &metrics, &ShutdownCtl::new(), None);
+            let (mut ids, mut done) = (Vec::new(), None);
+            while let Ok(e) = rx.try_recv() {
+                match e {
+                    TokenEvent::Token { id, .. } => ids.push(id),
+                    TokenEvent::Done(r, _) => done = Some(r),
+                    TokenEvent::Error(e) => panic!("{kind}: {}", e.message),
+                    _ => {}
+                }
+            }
+            assert_eq!(ids, [1, 2, CLOSE, 4, 5, 1, 2, 3, 4, 5, 1, 2]);
+            assert!(matches!(done, Some(FinishReason::Length)));
+            if masked {
+                assert!(
+                    g.masked_rounds >= 1 && g.rounds > g.masked_rounds,
+                    "the rounds inside the block carried masks, the later ones none"
+                );
+            } else {
+                assert_eq!(g.masked_rounds, 0, "a reply without stops rides no mask");
+            }
+        }
+    }
 }

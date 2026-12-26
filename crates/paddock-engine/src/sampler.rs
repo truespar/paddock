@@ -198,6 +198,10 @@ pub struct Sampler {
     /// the backend masks stops on device ([`Self::arm_stop_mask`]), for a
     /// block the reply opens later
     mask_device: bool,
+    /// ...and the reply has no stop for it to mask: none of its device rows
+    /// carries a mask, inside the block or out of it (the stops are the
+    /// slot's, the ones every [`Self::stop_mask`] call is given)
+    unmasked: bool,
 }
 
 impl Sampler {
@@ -212,6 +216,7 @@ impl Sampler {
             reasoning,
             reasoning_open: (opens == Some(true)).then_some(0),
             mask_device: false,
+            unmasked: false,
         }
     }
 
@@ -379,6 +384,7 @@ impl Sampler {
             reasoning: None,
             reasoning_open: None,
             mask_device: false,
+            unmasked: false,
         };
         tmp.device_plan_trunc()
     }
@@ -467,6 +473,7 @@ impl Sampler {
             reasoning: None,
             reasoning_open: None,
             mask_device: false,
+            unmasked: false,
         };
         tmp.device_plan()
     }
