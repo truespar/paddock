@@ -23,7 +23,7 @@ use crate::gpu::{
     DeviceTensor, GpuError, GpuExecutor, KvDtype, QuantTensor, RepackedMxfp4, RepackedQ8,
 };
 use crate::kv_plan;
-use crate::kv_pool::{BlockTable, KvPool};
+use crate::kv_pool::{BLOCK_TOKENS, BlockTable, KvPool};
 use crate::paged_radix::PagedRadix;
 use crate::spec::NgramDraft;
 
@@ -182,6 +182,31 @@ const MIN_CACHE_PREFIX: usize = 32;
 /// so this many distinct reusable prefixes can carry an exact SWA resume. The
 /// radix reclaims the LRU checkpoint (keeping its KV page) when they run out.
 const SWA_CKPT_SLOTS: usize = 48;
+
+/// Pages beyond its shortfall that a growth takes back when no prompt can
+/// resume at them, so that the next ones find some free: looking for them
+/// walks the whole tree.
+const GROW_SLACK: usize = 64;
+
+/// Back logical position `pos` of a slot's `table`. A pool that is short takes
+/// pages back from the prefix `cache` first, which `pool_free_blocks` counts as
+/// free: what no prompt can resume at, then the stalest prompts from their
+/// ends. False when live slots hold every page; what the table got it keeps.
+fn grow_table(
+    table: &mut BlockTable,
+    pos: usize,
+    pool: &mut KvPool,
+    cache: Option<&mut PagedRadix>,
+) -> bool {
+    let short = (pos / BLOCK_TOKENS + 1).saturating_sub(table.blocks().len());
+    if short > pool.free_blocks()
+        && let Some(cache) = cache
+    {
+        cache.evict_dead_leaves(pool, short + GROW_SLACK, 0);
+        cache.evict_lone_pages(pool, short);
+    }
+    table.ensure(pos, pool).is_ok()
+}
 
 /// FlashDecoding: cap on how many KV-chunks one head's attention splits into
 /// (bounds the partial scratch). One block per (head, split) fills the GPU that
@@ -1393,9 +1418,11 @@ impl GpuGptOss {
     /// pair this pass will touch is backed by a physical block, then re-upload
     /// the changed device table (`d_bt[0]`) once - outside any captured graph,
     /// into the same buffer the graph baked by pointer, so replay reads the
-    /// fresh mapping. No-op unless a budget pool is active. `PoolExhausted` on a
-    /// dry pool (G4a errors the batch cleanly; preemption is G4b). The SWA ring
-    /// (`d_bt[1]`) is static and never grows here.
+    /// fresh mapping. No-op unless a budget pool is active. `PoolExhausted` when
+    /// live slots hold every page (G4a errors the batch cleanly; preemption is
+    /// G4b); the rows that got theirs before that are uploaded all the same,
+    /// since the next pass finds them backed and has nothing to grow. The SWA
+    /// ring (`d_bt[1]`) is static and never grows here.
     fn ensure_pool_rows(&mut self, slots: &[u32], positions: &[u32]) -> Result<(), GpuModelError> {
         debug_assert_eq!(slots.len(), positions.len());
         let exec = self.exec.clone();
@@ -1405,16 +1432,13 @@ impl GpuGptOss {
         }
         let bps = bs.blocks_per_slot;
         let mut grew = false;
+        let mut dry = false;
         for (i, &s) in slots.iter().enumerate() {
             let s = s as usize;
             let pos = positions[i] as usize;
             let before = bs.tables[s].blocks().len();
-            {
-                let pool = bs.pool.as_mut().expect("pool checked above");
-                bs.tables[s]
-                    .ensure(pos, pool)
-                    .map_err(|_| GpuModelError::PoolExhausted)?;
-            }
+            let pool = bs.pool.as_mut().expect("pool checked above");
+            dry = !grow_table(&mut bs.tables[s], pos, pool, bs.paged_prefix.as_mut());
             let now = bs.tables[s].blocks().len();
             if now > before {
                 grew = true;
@@ -1422,6 +1446,9 @@ impl GpuGptOss {
                 for j in before..now {
                     bs.block_table_host[base + j] = bs.tables[s].blocks()[j];
                 }
+            }
+            if dry {
+                break;
             }
         }
         if grew {
@@ -1437,6 +1464,9 @@ impl GpuGptOss {
                     pool.capacity()
                 );
             }
+        }
+        if dry {
+            return Err(GpuModelError::PoolExhausted);
         }
         Ok(())
     }
@@ -4749,3 +4779,89 @@ impl GpuGptOss {
 
 mod dense_mm;
 use dense_mm::{mm_pre, mm_quant};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The cache of a pool of `pages`, with the places `enable_batch` gives it.
+    fn cache_over(pages: u32) -> (KvPool, PagedRadix) {
+        let mut cache = PagedRadix::new();
+        cache.set_state_capacity(SWA_CKPT_SLOTS as u32);
+        (KvPool::with_blocks(pages), cache)
+    }
+
+    /// What `paged_prefix_store` files: the pages, and a window every 128 rows.
+    fn file(cache: &mut PagedRadix, pool: &mut KvPool, prompt: &[u32], of: &BlockTable) {
+        cache.insert(prompt, of.blocks(), pool);
+        for pos in (128..=prompt.len()).step_by(128) {
+            cache.attach_state(prompt, pos);
+        }
+    }
+
+    /// Prompts with nothing in common, one after another: each leaves its
+    /// pages in the cache, and the next takes them back. The conversation in
+    /// slot 1 has the oldest pages of all. They stay, and so does the
+    /// checkpoint its next turn resumes at, also when the pool is dry.
+    #[test]
+    fn a_short_pool_takes_cached_pages_back() {
+        let (mut pool, mut cache) = cache_over(256);
+        let [mut slot, mut live] = [BlockTable::new(), BlockTable::new()];
+        let talk: Vec<u32> = (0..1600).collect();
+        assert!(grow_table(&mut live, 1599, &mut pool, Some(&mut cache)));
+        file(&mut cache, &mut pool, &talk, &live);
+        for p in 1..20 {
+            let prompt: Vec<u32> = (0..1000).map(|t| 10_000 * p + t).collect();
+            let backed = grow_table(&mut slot, 999, &mut pool, Some(&mut cache));
+            assert!(backed, "prompt {p}: {} pages free", pool.free_blocks());
+            file(&mut cache, &mut pool, &prompt, &slot);
+            slot.clear(&mut pool);
+        }
+        // the 156 pages that are not the conversation's, and one more
+        let (last, past) = (156 * BLOCK_TOKENS - 1, 156 * BLOCK_TOKENS);
+        assert!(grow_table(&mut slot, last, &mut pool, Some(&mut cache)));
+        assert!(!grow_table(&mut slot, past, &mut pool, Some(&mut cache)));
+        assert_eq!(slot.blocks().len(), 156);
+        let next = cache.match_full(&talk);
+        assert_eq!(next.blocks, live.blocks()[..99]);
+        assert_eq!(next.ckpt.map(|(pos, _)| pos), Some(1536));
+    }
+
+    /// A prompt that has lost its checkpoints to others cannot be resumed at:
+    /// its pages go first, though it came last.
+    #[test]
+    fn pages_no_prompt_can_resume_at_go_first() {
+        let (mut pool, mut cache) = cache_over(128);
+        let mut slot = BlockTable::new();
+        let prompt = |from: u32| -> Vec<u32> { (from..from + 1000).collect() };
+        assert!(grow_table(&mut slot, 999, &mut pool, Some(&mut cache)));
+        file(&mut cache, &mut pool, &prompt(0), &slot);
+        slot.clear(&mut pool);
+        assert!(grow_table(&mut slot, 999, &mut pool, Some(&mut cache)));
+        cache.insert(&prompt(5000), slot.blocks(), &mut pool);
+        slot.clear(&mut pool);
+        assert!(grow_table(&mut slot, 999, &mut pool, Some(&mut cache)));
+        let resumes = cache.match_full(&prompt(0)).ckpt.map(|(pos, _)| pos);
+        assert_eq!(resumes, Some(896));
+    }
+
+    /// A second turn resumes at 896 of 1000 and reads the rest into pages of
+    /// its own: the first turn's stay in the cache, above the new ones. The
+    /// reply still gets the whole window, which is all the pool holds.
+    #[test]
+    fn a_second_turn_gets_its_whole_window() {
+        let (mut pool, mut cache) = cache_over(128);
+        let mut slot = BlockTable::new();
+        let turn: Vec<u32> = (0..1040).collect();
+        assert!(grow_table(&mut slot, 999, &mut pool, Some(&mut cache)));
+        file(&mut cache, &mut pool, &turn[..1000], &slot);
+        slot.clear(&mut pool);
+        let m = cache.match_full(&turn);
+        assert_eq!(m.ckpt.map(|(pos, _)| pos), Some(896));
+        slot.share_prefix(&m.blocks[..896 / BLOCK_TOKENS], &mut pool);
+        assert!(grow_table(&mut slot, 1039, &mut pool, Some(&mut cache)));
+        file(&mut cache, &mut pool, &turn, &slot);
+        let backed = grow_table(&mut slot, 2047, &mut pool, Some(&mut cache));
+        assert!(backed, "{} of 128 pages", slot.blocks().len());
+    }
+}

@@ -10,7 +10,7 @@
 mod common;
 
 use paddock_engine::gpu::{GpuExecutor, KvDtype};
-use paddock_engine::gpu_model::gpt_oss::GpuGptOss;
+use paddock_engine::gpu_model::gpt_oss::{GpuGptOss, GpuModelError};
 use paddock_engine::spec::NgramDraft;
 use paddock_models::mapped::MappedGguf;
 use paddock_tokenizer::GgufTokenizer;
@@ -1347,6 +1347,82 @@ fn paged_prefix_reuse_mixed_path() {
         "B diverged (chunked P5c reuse): rb {rb} vs ra {ra}"
     );
     eprintln!("P5c chunked-path prefix reuse matches cold single-stream");
+}
+
+/// A finished prompt leaves its pages in the prefix cache. Prompts that share
+/// nothing fill the pool that way, and the next one takes the pages it needs
+/// back: twelve of them through a pool that holds five.
+#[test]
+fn a_full_prefix_cache_gives_pages_back() {
+    if !common::heavy() {
+        return;
+    }
+    let Some(model_path) = common::model("PADDOCK_MODEL", common::GPT_OSS_20B) else {
+        return;
+    };
+    let Some(exec) = common::gpu() else {
+        return;
+    };
+    let map = MappedGguf::open(&model_path).expect("open");
+    let mut m = GpuGptOss::load(std::sync::Arc::new(exec), &map, 512).expect("load");
+    // SAFETY: heavy GPU tests run serial
+    unsafe { std::env::set_var("PADDOCK_KV_POOL_BLOCKS", "64") };
+    m.enable_batch(2).expect("enable_batch");
+    unsafe { std::env::remove_var("PADDOCK_KV_POOL_BLOCKS") };
+    for i in 0..12 {
+        let prompt: Vec<u32> = (0..200).map(|j| 1000 + 200 * i + j).collect();
+        m.prefill_begin(0, prompt).expect("prefill_begin");
+        loop {
+            match m.forward_mixed(&[], 8192) {
+                Ok((_dec, fin)) if fin.is_empty() => {}
+                Ok(_) => break,
+                Err(e) => panic!("prompt {i} of 12: {e}"),
+            }
+        }
+        m.release_inactive_slots(&[false, false]);
+        eprintln!("prompt {i}: {:?} blocks to take", m.pool_free_blocks());
+    }
+}
+
+/// Two rows need a page and the pool has one. The tick fails, and the scheduler
+/// preempts a request; the row that got the page finds itself backed next time,
+/// so its reply is right only if the device's table has the page too.
+#[test]
+fn a_dry_pool_uploads_the_rows_it_backed() {
+    if !common::heavy() {
+        return;
+    }
+    let Some(model_path) = common::model("PADDOCK_MODEL", common::GPT_OSS_20B) else {
+        return;
+    };
+    let Some(exec) = common::gpu() else {
+        return;
+    };
+    let map = MappedGguf::open(&model_path).expect("open");
+    let mut m = GpuGptOss::load(std::sync::Arc::new(exec), &map, 512).expect("load");
+    let row = |slot: u32, pos: u32| 1000 + 100 * slot + pos;
+    // slot 0's logits at position 47, through a pool of `blocks`
+    let mut run = |blocks: &str| -> Vec<f32> {
+        // SAFETY: heavy GPU tests run serial
+        unsafe { std::env::set_var("PADDOCK_KV_POOL_BLOCKS", blocks) };
+        m.enable_batch(2).expect("enable_batch");
+        unsafe { std::env::remove_var("PADDOCK_KV_POOL_BLOCKS") };
+        for slot in 0..2 {
+            let prompt = (0..32).map(|pos| row(slot, pos)).collect();
+            m.prefill_begin(slot as usize, prompt).expect("begin");
+            while m.forward_mixed(&[], 8192).expect("prompt").1.is_empty() {}
+        }
+        if blocks == "5" {
+            let tick = m.forward_batch(&[row(0, 32), row(1, 32)], &[32, 32]);
+            assert!(matches!(tick, Err(GpuModelError::PoolExhausted)));
+            assert_eq!(m.pool_slot_blocks(0), Some(3), "slot 0 got the last page");
+        }
+        m.release_inactive_slots(&[true, false]);
+        let mut step = |pos| m.forward_batch(&[row(0, pos)], &[pos]).expect("step");
+        (32..48).map(&mut step).last().expect("16 steps")
+    };
+    let (roomy, dry) = (run("64"), run("5"));
+    assert!(roomy == dry, "slot 0's reply changed after the dry tick");
 }
 
 /// Speculative verify under the budget pool grows the slot's paged block

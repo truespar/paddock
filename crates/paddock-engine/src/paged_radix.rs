@@ -832,6 +832,54 @@ impl PagedRadix {
             && pool.refcount(n.block) == 1
     }
 
+    /// Make `want` blocks free out of the pages that only the tree holds
+    /// ([`KvPool::lone_cached`]): the stalest path first, from its end, each
+    /// node with its checkpoint. Such a page can lie above a live slot's own,
+    /// when the slot read the same tokens into a copy: that path goes after all
+    /// the others. For a tree whose checkpoints lie beside the pool, where
+    /// [`Self::make_room`] would take those first, a live slot's too, and gain
+    /// no page by it.
+    pub fn evict_lone_pages(&mut self, pool: &mut KvPool, want: usize) {
+        for through_live in [false, true] {
+            if pool.free_blocks() >= want {
+                return;
+            }
+            let mut ends: Vec<((bool, u64), u32)> = self
+                .nodes
+                .iter()
+                .enumerate()
+                .filter(|(i, n)| *i != 0 && n.alive && n.children.is_empty())
+                .map(|(i, n)| ((!n.low, n.last_used), i as u32))
+                .collect();
+            ends.sort_unstable();
+            for (_, end) in ends {
+                // the highest page to take on this path; 0 (the root): none
+                let (mut top, mut v) = (0, end);
+                while v != 0 {
+                    let n = &self.nodes[v as usize];
+                    if pool.refcount(n.block) == 1 {
+                        top = v;
+                    } else if !through_live {
+                        break;
+                    }
+                    v = n.parent;
+                }
+                let mut v = end;
+                while top != 0 && self.nodes[v as usize].children.is_empty() {
+                    if pool.free_blocks() >= want {
+                        return;
+                    }
+                    let parent = self.nodes[v as usize].parent;
+                    self.evict_node(v, pool);
+                    if v == top {
+                        break;
+                    }
+                    v = parent;
+                }
+            }
+        }
+    }
+
     /// Make `want` blocks free for a LIVE context, in the paged backing's
     /// order: released pages, dead KV, the stalest checkpoint (whose path then
     /// turns dead and trims next round), and only then an LRU leaf. Unlike a
@@ -1802,6 +1850,35 @@ mod tests {
     fn cached_after_room(r: &mut PagedRadix, pool: &mut KvPool, seed: u32, n: usize) -> Vec<u32> {
         assert!(r.make_room(pool, n, 0), "room for the chain");
         cached(r, pool, seed, n)
+    }
+
+    #[test]
+    fn lone_pages_go_from_the_stalest_end_and_a_live_path_last() {
+        // the slot of `talk` is at work. Its first page is cached from the
+        // prompt before it, and it read those tokens into a copy of its own
+        let mut pool = KvPool::with_blocks(10);
+        let mut r = PagedRadix::new();
+        r.set_state_capacity(5);
+        cached(&mut r, &mut pool, 1, 1);
+        let live = prefill(&mut pool, 3);
+        let talk: Vec<u32> = (1000..1003).flat_map(block_toks).chain([7]).collect();
+        r.insert(&talk, live.blocks(), &mut pool);
+        let old = cached(&mut r, &mut pool, 2, 3);
+        let new = cached(&mut r, &mut pool, 3, 3);
+        for (chain, n) in [(&talk, 3), (&old, 1), (&old, 3), (&new, 1), (&new, 3)] {
+            assert!(r.attach_state(chain, n * BLOCK_TOKENS).is_some());
+        }
+        assert_eq!((pool.free_blocks(), pool.lone_cached()), (0, 7));
+        // the page each of them resumes after, once `want` are free
+        let mut resume = |want| {
+            r.evict_lone_pages(&mut pool, want);
+            assert_eq!(pool.free_blocks(), want);
+            [&talk, &old, &new].map(|t| r.match_full(t).ckpt.map_or(0, |c| c.0 / BLOCK_TOKENS))
+        };
+        assert_eq!(resume(1), [3, 1, 3]);
+        assert_eq!(resume(6), [3, 0, 0]);
+        assert_eq!(resume(7), [0, 0, 0]);
+        assert_eq!((r.cached_blocks(), r.state_free.len()), (0, 5));
     }
 
     #[test]
