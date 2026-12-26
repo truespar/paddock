@@ -70,6 +70,14 @@ too); the marks remain their owners' property:
   `studio/src/assets/convai.png`); full color, so no template.
   Source: https://convaiinnovations.com/Logo.png
 
+Mistral (2026-12-25, the Mistral 5 Nano maker; also the cloud models' mark)
+is the full-color pixel "M" from the official mistral.ai header, shared with
+`VendorLogo.vue`: its ten paths, fills and 21 x 15 viewBox unchanged. Full
+color, so it keeps its colors rather than an alpha template. It replaces the
+monochrome simple-icons mark used before.
+Source: https://mistral.ai/
+The mark remains Mistral AI's property.
+
 The following SVGs are copied from Studio's installed simple-icons 16.28.0.
 The package's full license and disclaimer are bundled as
 `SimpleIcons-LICENSE.md` and `SimpleIcons-DISCLAIMER.md`. Package CC0 is not a
@@ -78,7 +86,6 @@ blanket license for the brands; source and per-icon metadata follow.
 - Anthropic: https://www.anthropic.com
 - DeepSeek: https://www.deepseek.com
 - Meta: https://www.meta.com — guidelines: https://www.facebook.com/brand/resources/meta/company-brand
-- Mistral AI: https://chat.mistral.ai
 - NVIDIA: https://www.nvidia.com/en-us
 - Xiaomi: https://www.mi.com/global
 - Moonshot AI: https://www.moonshot.cn

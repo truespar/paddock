@@ -312,6 +312,8 @@ pub(crate) fn think_budget(
         // effort reasons) and the part's `<|end_message|>` closes it; the
         // first one a reply writes is that close
         Dialect::Inkling => "<|end_message|>",
+        // Mistral 5 opens its own `[THINK]` (its first token) and closes it
+        Dialect::Mistral => crate::mistral5::THINK_END,
         // Harmony and muse reason in channel structures whose exit is a
         // multi-token header interleaved with stop semantics - an injected
         // close needs its own recipe there, not this one. Honest refusal
@@ -324,7 +326,7 @@ pub(crate) fn think_budget(
         }
     };
     // the prompt opens the think block - or the model always opens its own
-    if !thinking_open && model.dialect != Dialect::Inkling {
+    if !thinking_open && !matches!(model.dialect, Dialect::Inkling | Dialect::Mistral) {
         return Err(format!(
             "{knob} was sent but thinking is not enabled on this request \
              (the rendered prompt does not open a think block)"
@@ -1530,7 +1532,17 @@ fn prepare(
     if let Some(effort) = req.reasoning_effort.as_deref() {
         kwargs = merge_reasoning_effort(&model.reasoning, effort, kwargs)?;
     }
-    let kwargs = model.template_defaults(kwargs);
+    let mut kwargs = model.template_defaults(kwargs);
+    // Mistral 5 carries the response format's schema in its model settings
+    if model.mistral5_chat
+        && let Some(schema) = chat_template::mistral5::schema_of(req.response_format.as_ref())
+    {
+        let mut obj = kwargs
+            .and_then(|k| k.as_object().cloned())
+            .unwrap_or_default();
+        obj.entry("json_schema").or_insert(schema);
+        kwargs = Some(serde_json::Value::Object(obj));
+    }
     // reasoning: {"max_tokens": N} - the OpenRouter-shaped thinking budget
     // (effort stays on reasoning_effort above). Resolved against the rendered
     // prompt further down, once thinking_open is known.

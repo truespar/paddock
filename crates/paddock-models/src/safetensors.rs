@@ -340,7 +340,14 @@ impl ShardedSafetensors {
         self.shards[*shard].reader(name)
     }
     pub fn open_dir(dir: &Path) -> Result<Self, StError> {
-        let idx_path = dir.join("model.safetensors.index.json");
+        Self::open_index(dir, "model.safetensors.index.json")
+    }
+
+    /// [`Self::open_dir`] over a named index file - Mistral's consolidated
+    /// checkpoints index `consolidated-*.safetensors` from
+    /// `consolidated.safetensors.index.json`.
+    pub fn open_index(dir: &Path, index: &str) -> Result<Self, StError> {
+        let idx_path = dir.join(index);
         if !idx_path.exists() {
             let single = dir.join("model.safetensors");
             let f = SafetensorsFile::open(&single)?;

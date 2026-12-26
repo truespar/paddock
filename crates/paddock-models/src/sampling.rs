@@ -202,6 +202,21 @@ pub fn elected(arch: &str) -> Option<Elected> {
             instruct: None,
             source: "thinkingmachines/Inkling-2-Mini generation_config.json (do_sample, temperature 1.0)",
         },
+        // Mistral 5 Nano: the model card's recommended sampling (temperature
+        // 1.0, top_p 1.0, min_p 0.005); the release ships no
+        // generation_config. Effort is graded in the prompt's model
+        // settings, so there is no separate instruct row.
+        "mistral5" => Elected {
+            thinking: Knobs {
+                temperature: 1.0,
+                top_k: 0,
+                top_p: 1.0,
+                min_p: 0.005,
+            },
+            instruct: None,
+            source: "mistralai/NemoChonk-Nano-95B-A7B-Preview model card (temperature 1.0, \
+                     top_p 1.0, min_p 0.005)",
+        },
         "kolibri1" => Elected {
             thinking: Knobs {
                 temperature: 1.0,

@@ -53,6 +53,7 @@ __global__ void pd_q8_0_to_f8w_pad_kernel(const int8_t* __restrict__ q8,
         int ex;
         float m = frexpf(a, &ex);
         e = ex - 9 + (m > 0.875f ? 1 : 0);
+        e = max(e, -127);  // E8M0 floor (a denormal block amax would wrap the byte)
     }
     data[blk * 32u + d] = __nv_fp8_e4m3(v * ldexpf(1.0f, -e)).__x;
     if (d == 0) scale[blk] = (unsigned char)(e + 127);

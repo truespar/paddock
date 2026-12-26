@@ -10708,6 +10708,72 @@ pub struct KernelTableV1 {
     /// v with rope factors kept: q as f16(value * qscale) from the f32 value
     /// the i16 launcher would write. `-2` off the v3 closed-form arm.
     pub qkv_norm_rope_batch_q16i: Option<QkvNormRopeBatchQ16iFn>,
+    /// Slot 1123: `pd_m5_embed` - Mistral 5: embedding rows into the 3 bf16 streams `(table, ids, streams, rows, width, stream)`.
+    pub m5_embed: Option<M5EmbedFn>,
+    /// Slot 1124: `pd_m5_wide_read` - Mistral 5: one or two wide-residual reads + RMSNorm into f32 rows of bf16 values `(streams, la, wa, oa, lb, wb, ob, rows, width, eps, values, stream)` - `values`: la / lb are f32 gate values (a GGUF export's), else bf16 read logits; `-2` past width 4096.
+    pub m5_wide_read: Option<M5WideReadFn>,
+    /// Slot 1125: `pd_m5_wide_write` - Mistral 5: wide-residual write of one or two f32 updates (bf16-rounded on read) `(streams, ua, ub, write_logit, retention_logit, rows, width, max_forget, values, stream)` - `values`: the two are f32 write gates and retention diagonal (a GGUF export's), else bf16 logits.
+    pub m5_wide_write: Option<M5WideWriteFn>,
+    /// Slot 1126: `pd_m5_act` - Mistral 5: the tanh-clamped squared ReLU over f32 planes `(x, y, n, clamp, round_clamp, stream)`.
+    pub m5_act: Option<M5ActFn>,
+    /// Slot 1127: `pd_m5_route` - Mistral 5: sigmoid + score-space bias top-k router `(logits, bias, ids, wts, rows, n_exp, k, scale, stream)`; `-2` past 1024 experts / k 16.
+    pub m5_route: Option<M5RouteFn>,
+    /// Slot 1128: `pd_m5_mxf8_fold` - Mistral 5: load-time bf16 + power-of-two qscale -> MXFP8 codes + E8M0 bytes `(w, qs, data, scale, n_blocks, bad, stream)`.
+    pub m5_mxf8_fold: Option<M5Mxf8FoldFn>,
+    /// Slot 1129: `pd_m5_layernorm` - Mistral 5: LayerNorm (weight + bias, bf16) over f32 rows, bf16 values out `(x, w, b, y, rows, width, eps, stream)`.
+    pub m5_layernorm: Option<M5LayernormFn>,
+    /// Slot 1130: `pd_m5_gdp_conv` - Mistral 5: GDP causal conv + SiLU over runs with the carried inputs `(x, x_stride, w, state, run_of, run_first, run_len, run_slot, out, rows, runs, ch, stash, run_stash, cap, run_cap, stream)` - a run with a stash base also lands its carried inputs after every row; a run with a capture its window at one row into a prefix checkpoint.
+    pub m5_gdp_conv: Option<M5GdpConvFn>,
+    /// Slot 1131: `pd_m5_gdp_prep` - Mistral 5: GDP q/k L2 norms in place + beta / log-decay `(qkv, pr, pr_stride, boff, doff, a_log, dt_bias, beta, g, rows, ch, a_direct, stream)` - `a_direct`: a_log holds A = -exp(A_log) itself.
+    pub m5_gdp_prep: Option<M5GdpPrepFn>,
+    /// Slot 1132: `pd_m5_gdp_gnorm` - Mistral 5: GDP gated RMSNorm per 64-group `(o, z, z_stride, zoff, w, y, rows, eps, stream)`.
+    pub m5_gdp_gnorm: Option<M5GdpGnormFn>,
+    /// Slot 1133: `pd_m5_rmsnorm` - Mistral 5: bf16-rounding RMSNorm over f32 rows (bf16 weight) `(x, w, y, rows, width, eps, stream)`.
+    pub m5_rmsnorm: Option<M5RmsnormFn>,
+    /// Slot 1134: `pd_m5_gdp_recur` - Mistral 5: Gated DeltaProduct recurrence over runs `(qkv, ch, beta, g, state, slot_stride, run_first, run_len, run_slot, o, runs, stash, run_stash, cap, run_cap, max_len, stream)` - a run with a stash base also lands the state after every row; a run with a capture the state after one row into a prefix checkpoint; max_len: the pass's longest run (<= 8 takes the 2-token ring).
+    pub m5_gdp_recur: Option<M5GdpRecurFn>,
+    /// Slot 1135: `pd_m5_kv_store` - Mistral 5: K / V rows into the paged fp8 store (528-byte rows) `(x, x_stride, koff, voff, row_sp, bt, bt_stride, pool, rows, stream)`.
+    pub m5_kv_store: Option<M5KvStoreFn>,
+    /// Slot 1136: `pd_m5_idx_store` - Mistral 5: indexer keys into the paged fp8 store `(k, row_sp, bt, bt_stride, codes, scales, rows, stream)`.
+    pub m5_idx_store: Option<M5IdxStoreFn>,
+    /// Slot 1137: `pd_m5_idx_query` - Mistral 5: indexer queries -> fp8 per head + folded head weights `(q, w, w_stride, q8, wq, rows, wscale, stream)`.
+    pub m5_idx_query: Option<M5IdxQueryFn>,
+    /// Slot 1138: `pd_m5_idx_scores` - Mistral 5: indexer scores over a slot's keys `(q8, wq, row_sp, bt, bt_stride, codes, scales, out, lmax, groups, gout, n_groups, stream)`.
+    pub m5_idx_scores: Option<M5IdxScoresFn>,
+    /// Slot 1139: `pd_m5_topk` - Mistral 5: top-k positions a row (ascending) `(scores, lmax, row_sp, rows_list, idx, count, rows, k, stream)`; `-2` past k 2048.
+    pub m5_topk: Option<M5TopkFn>,
+    /// Slot 1140: `pd_m5_mqa` - Mistral 5: sparse MQA attention, dense causal groups + per-row key lists `(q, q_stride, groups, n_groups, sparse_rows, n_sparse, row_sp, idx, idx_stride, count, bt, bt_stride, pool, out, scale, part, part_rows, stream)` - a pass of at most part_rows key-list rows splits each row's keys over 16 spans through `part` (part_rows x 16 x 4128 f32) and a merge.
+    pub m5_mqa: Option<M5MqaFn>,
+    /// Slot 1141: `pd_m5_moe_sort` - Mistral 5: group routed pairs by expert `(ids, pairs, n_exp, off, list, active, n_active, stream)`.
+    pub m5_moe_sort: Option<M5MoeSortFn>,
+    /// Slot 1142: `pd_m5_mxf8_rows` - Mistral 5: dynamic MXFP8 over f32 rows in place `(x, n_blocks, stream)`.
+    pub m5_mxf8_rows: Option<M5Mxf8RowsFn>,
+    /// Slot 1143: `pd_m5_moe_up` - Mistral 5: grouped expert w1 (MXFP4 x MXFP8) + clamped relu^2 `(x8, list, off, active, n_active, max_active, w1, s1, h, topk, clamp, stream)`.
+    pub m5_moe_up: Option<M5MoeUpFn>,
+    /// Slot 1144: `pd_m5_moe_down` - Mistral 5: grouped expert w2 (MXFP4 x MXFP8) `(h8, list, off, active, n_active, max_active, w2, s2, y, stream)`.
+    pub m5_moe_down: Option<M5MoeDownFn>,
+    /// Slot 1145: `pd_m5_moe_combine` - Mistral 5: weighted routed sum `(y, w, out, rows, topk, width, stream)`.
+    pub m5_moe_combine: Option<M5MoeCombineFn>,
+    /// Slot 1146: `pd_m5_fp4_split` - Mistral 5: repack MXFP4 codes from the interleaved to the split nibble order in place `(w, n_blocks, stream)`.
+    pub m5_fp4_split: Option<M5Fp4SplitFn>,
+    /// Slot 1147: `pd_m5_mxf8_quant` - Mistral 5: f32 rows to MXFP8 codes + E8M0 bytes `(x, q, s, n_blocks, stream)`.
+    pub m5_mxf8_quant: Option<M5Mxf8QuantFn>,
+    /// Slot 1148: `pd_m5_moe_tiles` - Mistral 5: the 64-pair expert tiles from slot 1141 `(off, active, n_active, tiles, n_tiles, cap, stream)`.
+    pub m5_moe_tiles: Option<M5MoeTilesFn>,
+    /// Slot 1149: `pd_m5_moe_tc` - Mistral 5: the grouped expert GEMM on the block-scale tensor cores, mode 0 w1 + relu^2 + MXFP8 / mode 1 w2 `(mode, wq, ws, xq, xs, list, off, tiles, n_tiles, max_tiles, hq, hs, y, topk, clamp, stream)`.
+    pub m5_moe_tc: Option<M5MoeTcFn>,
+    /// Slot 1150: `pd_m5_mtp_in` - Mistral 5: the MTP head's input rows `[rmsnorm(embed) | rmsnorm(h)]` `(embed, ids, h, norm_e, norm_h, out, rows, eps, stream)`.
+    pub m5_mtp_in: Option<M5MtpInFn>,
+    /// Slot 1151: `pd_m5_add3` - Mistral 5: `y = bf16((bf16(a) + bf16(b)) + bf16(c))`, b / c nullable `(a, b, c, y, n, stream)`.
+    pub m5_add3: Option<M5Add3Fn>,
+    /// Slot 1152: `pd_m5_img_prep` - Mistral 5: a picture's f16 patch rows through mistral_common's processor (cv2 INTER_AREA resize, CLIP mean / std) `(src, sw, sh, dw, dh, mean, std, out, row0, stream)`.
+    pub m5_img_prep: Option<M5ImgPrepFn>,
+    /// Slot 1153: `pd_m5_img_rows` - Mistral 5: picture rows over the embedded streams `(streams, rows, feats, n, width, stream)`.
+    pub m5_img_rows: Option<M5ImgRowsFn>,
+    /// Slot 1154: `pd_m5_top2` - Mistral 5: greedy pick + runner-up + log-probs of a few long rows (the draft head's), split over the row `(logits, out, alt, stats, part, rows, n, stream)` - part: rows x 32 x 24 bytes; stats {log p(top1), 0, log p(top2), H2}.
+    pub m5_top2: Option<M5Top2Fn>,
+    /// Slot 1155: `pd_m5_moe_plan` - Mistral 5: a small pass's routing plan in one block - slots 1127 + 1141 + 1148 `(logits, bias, ids, wts, rows, n_exp, k, scale, off, list, active, n_active, tiles, n_tiles, cap, stream)`; `-2` past 1024 pairs or 512 experts.
+    pub m5_moe_plan: Option<M5MoePlanFn>,
 }
 
 /// See [`KernelTableV1::qkv_norm_rope_batch_q16i`] (slot 1122).
@@ -15877,7 +15943,7 @@ pub type AddRmsnormQ8XnFn = unsafe extern "C" fn(
 /// the copy to the smaller of declared and expected, so an old pack against a
 /// new engine (or the reverse) reads missing entries as None rather than a
 /// shifted slot.
-pub const KERNEL_TABLE_SLOTS: usize = 1108;
+pub const KERNEL_TABLE_SLOTS: usize = 1141;
 
 const _: () = assert!(
     core::mem::size_of::<KernelTableV1>() == 8 + KERNEL_TABLE_SLOTS * 8,
@@ -19691,6 +19757,405 @@ pub type QuantizeE4m3Geglu2RowFn = unsafe extern "C" fn(
     n_ff: u32,
     rows: u32,
     stream: *mut core::ffi::c_void,
+) -> i32;
+
+/// See [`KernelTableV1::m5_embed`] (slot 1123).
+pub type M5EmbedFn =
+    unsafe extern "C" fn(*const CVoid, *const CVoid, *mut CVoid, u32, u32, *mut CVoid) -> i32;
+
+/// See [`KernelTableV1::m5_wide_read`] (slot 1124).
+pub type M5WideReadFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    u32,
+    u32,
+    f32,
+    u32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::m5_wide_write`] (slot 1125).
+pub type M5WideWriteFn = unsafe extern "C" fn(
+    *mut CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    u32,
+    u32,
+    f32,
+    u32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::m5_act`] (slot 1126).
+pub type M5ActFn = unsafe extern "C" fn(*const CVoid, *mut CVoid, u64, f32, i32, *mut CVoid) -> i32;
+
+/// See [`KernelTableV1::m5_route`] (slot 1127).
+pub type M5RouteFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    u32,
+    u32,
+    u32,
+    f32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::m5_mxf8_fold`] (slot 1128).
+pub type M5Mxf8FoldFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    u64,
+    *mut CVoid,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::m5_layernorm`] (slot 1129).
+pub type M5LayernormFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    u32,
+    u32,
+    f32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::m5_gdp_conv`] (slot 1130).
+pub type M5GdpConvFn = unsafe extern "C" fn(
+    *const CVoid,
+    u32,
+    *const CVoid,
+    *mut CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    u32,
+    u32,
+    u32,
+    *mut CVoid,
+    *const CVoid,
+    *mut CVoid,
+    *const CVoid,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::m5_gdp_prep`] (slot 1131).
+pub type M5GdpPrepFn = unsafe extern "C" fn(
+    *mut CVoid,
+    *const CVoid,
+    u32,
+    u32,
+    u32,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    u32,
+    u32,
+    u32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::m5_gdp_gnorm`] (slot 1132).
+pub type M5GdpGnormFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    u32,
+    u32,
+    *const CVoid,
+    *mut CVoid,
+    u32,
+    f32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::m5_rmsnorm`] (slot 1133).
+pub type M5RmsnormFn =
+    unsafe extern "C" fn(*const CVoid, *const CVoid, *mut CVoid, u32, u32, f32, *mut CVoid) -> i32;
+
+/// See [`KernelTableV1::m5_gdp_recur`] (slot 1134).
+pub type M5GdpRecurFn = unsafe extern "C" fn(
+    *const CVoid,
+    u32,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    u64,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    u32,
+    *mut CVoid,
+    *const CVoid,
+    *mut CVoid,
+    *const CVoid,
+    u32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::m5_kv_store`] (slot 1135).
+pub type M5KvStoreFn = unsafe extern "C" fn(
+    *const CVoid,
+    u32,
+    u32,
+    u32,
+    *const CVoid,
+    *const CVoid,
+    u32,
+    *mut CVoid,
+    u32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::m5_idx_store`] (slot 1136).
+pub type M5IdxStoreFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    u32,
+    *mut CVoid,
+    *mut CVoid,
+    u32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::m5_idx_query`] (slot 1137).
+pub type M5IdxQueryFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    u32,
+    *mut CVoid,
+    *mut CVoid,
+    u32,
+    f32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::m5_idx_scores`] (slot 1138).
+pub type M5IdxScoresFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    u32,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    u32,
+    *const CVoid,
+    *const CVoid,
+    u32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::m5_topk`] (slot 1139).
+pub type M5TopkFn = unsafe extern "C" fn(
+    *const CVoid,
+    u32,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    u32,
+    u32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::m5_mqa`] (slot 1140).
+pub type M5MqaFn = unsafe extern "C" fn(
+    *const CVoid,
+    u32,
+    *const CVoid,
+    u32,
+    *const CVoid,
+    u32,
+    *const CVoid,
+    *const CVoid,
+    u32,
+    *const CVoid,
+    *const CVoid,
+    u32,
+    *const CVoid,
+    *mut CVoid,
+    f32,
+    *mut CVoid,
+    u32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::m5_moe_sort`] (slot 1141).
+pub type M5MoeSortFn = unsafe extern "C" fn(
+    *const CVoid,
+    u32,
+    u32,
+    *mut CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::m5_mxf8_rows`] (slot 1142).
+pub type M5Mxf8RowsFn = unsafe extern "C" fn(*mut CVoid, u64, *mut CVoid) -> i32;
+
+/// See [`KernelTableV1::m5_moe_up`] (slot 1143).
+pub type M5MoeUpFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    u32,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    u32,
+    f32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::m5_moe_down`] (slot 1144).
+pub type M5MoeDownFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    u32,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::m5_moe_combine`] (slot 1145).
+pub type M5MoeCombineFn =
+    unsafe extern "C" fn(*const CVoid, *const CVoid, *mut CVoid, u32, u32, u32, *mut CVoid) -> i32;
+
+/// See [`KernelTableV1::m5_fp4_split`] (slot 1146).
+pub type M5Fp4SplitFn = unsafe extern "C" fn(*mut CVoid, u64, *mut CVoid) -> i32;
+
+/// See [`KernelTableV1::m5_mxf8_quant`] (slot 1147).
+pub type M5Mxf8QuantFn =
+    unsafe extern "C" fn(*const CVoid, *mut CVoid, *mut CVoid, u64, *mut CVoid) -> i32;
+
+/// See [`KernelTableV1::m5_moe_tiles`] (slot 1148).
+pub type M5MoeTilesFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    u32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::m5_moe_tc`] (slot 1149).
+pub type M5MoeTcFn = unsafe extern "C" fn(
+    i32,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    u32,
+    *mut CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    u32,
+    f32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::m5_mtp_in`] (slot 1150).
+pub type M5MtpInFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    u32,
+    f32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::m5_add3`] (slot 1151).
+pub type M5Add3Fn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    u64,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::m5_img_prep`] (slot 1152).
+pub type M5ImgPrepFn = unsafe extern "C" fn(
+    *const CVoid,
+    u32,
+    u32,
+    u32,
+    u32,
+    *const f32,
+    *const f32,
+    *mut CVoid,
+    u32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::m5_img_rows`] (slot 1153).
+pub type M5ImgRowsFn =
+    unsafe extern "C" fn(*mut CVoid, *const CVoid, *const CVoid, u32, u32, *mut CVoid) -> i32;
+
+/// See [`KernelTableV1::m5_moe_plan`] (slot 1155).
+pub type M5MoePlanFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    u32,
+    u32,
+    u32,
+    f32,
+    *mut CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    u32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::m5_top2`] (slot 1154).
+pub type M5Top2Fn = unsafe extern "C" fn(
+    *const CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    u32,
+    u32,
+    *mut CVoid,
 ) -> i32;
 
 #[cfg(test)]

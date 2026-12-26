@@ -15,6 +15,7 @@ mod pre_tokenizer;
 mod prompt;
 pub mod sam3;
 pub mod spm;
+mod tekken;
 
 pub use prompt::Shield;
 
@@ -49,7 +50,7 @@ pub enum TokenizerError {
 }
 
 // llama.cpp token-type ids (tokenizer.ggml.token_type)
-const TOKEN_TYPE_CONTROL: u64 = 3;
+pub(crate) const TOKEN_TYPE_CONTROL: u64 = 3;
 const TOKEN_TYPE_USER_DEFINED: u64 = 4;
 
 /// A ready-to-use tokenizer plus the special ids generation cares about.

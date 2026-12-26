@@ -356,7 +356,7 @@ impl GpuExecutor {
         let f = self.kernels.ne_attn.ok_or(GpuError::MissingOp("ne_attn"))?;
         if nkv == 0
             || !nh.is_multiple_of(nkv)
-            || !matches!((hd, nh / nkv), (128, 4) | (64, 1))
+            || !matches!((hd, nh / nkv), (128, 4) | (64, 1) | (128, 1))
             || qkv16.len() < rows * (nh + 2 * nkv) * hd
             || out16.len() < rows * nh * hd
             || tiles.len() < n_tiles

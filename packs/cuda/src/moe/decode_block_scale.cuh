@@ -158,6 +158,7 @@ pd_mxfp4_moe_gate_up_dec_kernel(
                 int ex;
                 float m = frexpf(a, &ex);
                 ee = ex - 9 + (m > 0.875f ? 1 : 0);
+                ee = max(ee, -127);  // E8M0 floor (a denormal block amax would wrap the byte)
             }
             const float inv = ldexpf(1.0f, -ee);
             const size_t row = (size_t)blk * 32u + s0 + warp;

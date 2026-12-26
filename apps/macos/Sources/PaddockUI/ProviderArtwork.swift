@@ -70,10 +70,12 @@ import Foundation
   // LightOn's emblem is the same case: its starburst is opaque white paint on
   // the disc, so a template would flatten it to a plain circle. So are the
   // square tiles - UniFace's and The Intelligence Company's glyphs are paint
-  // on an opaque tile - and ConvAI Innovations' full-color raster.
+  // on an opaque tile - ConvAI Innovations' full-color raster, and Mistral's
+  // pixel "M", whose meaning is its five brand colors.
   static func usesTemplate(for vendor: String?) -> Bool {
     vendor != "KBLab" && vendor != "LightOn" && vendor != "UniFace"
       && vendor != "The Intelligence Company" && vendor != "ConvAI Innovations"
+      && vendor != "Mistral"
   }
 
   // IBM has no square symbol. Preserve the 58:23 wordmark, with optical insets

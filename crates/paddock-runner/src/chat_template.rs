@@ -5,6 +5,7 @@
 
 use minijinja::{Environment, Error, ErrorKind, Value};
 
+pub(crate) mod mistral5;
 mod py_json;
 pub(crate) mod qwen4;
 

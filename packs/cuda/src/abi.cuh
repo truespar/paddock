@@ -5002,6 +5002,72 @@ struct KernelTableV1 {
                                     const void*, void*, void*, void*, const void*, const void*,
                                     uint32_t, uint32_t, uint32_t, float, float, float, float,
                                     float, float, float, uint32_t, float, void*);
+    // 1123 Mistral 5: embedding rows into the 3 bf16 streams `(table, ids, streams, rows, width, stream)`.
+    int (*m5_embed)(const void*, const void*, void*, uint32_t, uint32_t, void*);
+    // 1124 Mistral 5: one or two wide-residual reads + RMSNorm into f32 rows of bf16 values `(streams, la, wa, oa, lb, wb, ob, rows, width, eps, values, stream)` - `values`: la / lb are f32 gate values (a GGUF export's), else bf16 read logits; `-2` past width 4096.
+    int (*m5_wide_read)(const void*, const void*, const void*, void*, const void*, const void*, void*, uint32_t, uint32_t, float, uint32_t, void*);
+    // 1125 Mistral 5: wide-residual write of one or two f32 updates (bf16-rounded on read) `(streams, ua, ub, write_logit, retention_logit, rows, width, max_forget, values, stream)` - `values`: the two are f32 write gates and retention diagonal (a GGUF export's), else bf16 logits.
+    int (*m5_wide_write)(void*, const void*, const void*, const void*, const void*, uint32_t, uint32_t, float, uint32_t, void*);
+    // 1126 Mistral 5: the tanh-clamped squared ReLU over f32 planes `(x, y, n, clamp, round_clamp, stream)`.
+    int (*m5_act)(const void*, void*, uint64_t, float, int, void*);
+    // 1127 Mistral 5: sigmoid + score-space bias top-k router `(logits, bias, ids, wts, rows, n_exp, k, scale, stream)`; `-2` past 1024 experts / k 16.
+    int (*m5_route)(const void*, const void*, void*, void*, uint32_t, uint32_t, uint32_t, float, void*);
+    // 1128 Mistral 5: load-time bf16 + power-of-two qscale -> MXFP8 codes + E8M0 bytes `(w, qs, data, scale, n_blocks, bad, stream)`.
+    int (*m5_mxf8_fold)(const void*, const void*, void*, void*, uint64_t, void*, void*);
+    // 1129 Mistral 5: LayerNorm (weight + bias, bf16) over f32 rows, bf16 values out `(x, w, b, y, rows, width, eps, stream)`.
+    int (*m5_layernorm)(const void*, const void*, const void*, void*, uint32_t, uint32_t, float, void*);
+    // 1130 Mistral 5: GDP causal conv + SiLU over runs with the carried inputs `(x, x_stride, w, state, run_of, run_first, run_len, run_slot, out, rows, runs, ch, stream)`.
+    int (*m5_gdp_conv)(const void*, uint32_t, const void*, void*, const void*, const void*, const void*, const void*, void*, uint32_t, uint32_t, uint32_t, void*, const void*, void*, const void*, void*);
+    // 1131 Mistral 5: GDP q/k L2 norms in place + beta / log-decay `(qkv, pr, pr_stride, boff, doff, a_log, dt_bias, beta, g, rows, ch, a_direct, stream)` - `a_direct`: a_log holds A = -exp(A_log) itself.
+    int (*m5_gdp_prep)(void*, const void*, uint32_t, uint32_t, uint32_t, const void*, const void*, void*, void*, uint32_t, uint32_t, uint32_t, void*);
+    // 1132 Mistral 5: GDP gated RMSNorm per 64-group `(o, z, z_stride, zoff, w, y, rows, eps, stream)`.
+    int (*m5_gdp_gnorm)(const void*, const void*, uint32_t, uint32_t, const void*, void*, uint32_t, float, void*);
+    // 1133 Mistral 5: bf16-rounding RMSNorm over f32 rows (bf16 weight) `(x, w, y, rows, width, eps, stream)`.
+    int (*m5_rmsnorm)(const void*, const void*, void*, uint32_t, uint32_t, float, void*);
+    // 1134 Mistral 5: Gated DeltaProduct recurrence over runs `(qkv, ch, beta, g, state, slot_stride, run_first, run_len, run_slot, o, runs, stream)`.
+    int (*m5_gdp_recur)(const void*, uint32_t, const void*, const void*, void*, uint64_t, const void*, const void*, const void*, void*, uint32_t, void*, const void*, void*, const void*, uint32_t, void*);
+    // 1135 Mistral 5: K / V rows into the paged fp8 store (528-byte rows) `(x, x_stride, koff, voff, row_sp, bt, bt_stride, pool, rows, stream)`.
+    int (*m5_kv_store)(const void*, uint32_t, uint32_t, uint32_t, const void*, const void*, uint32_t, void*, uint32_t, void*);
+    // 1136 Mistral 5: indexer keys into the paged fp8 store `(k, row_sp, bt, bt_stride, codes, scales, rows, stream)`.
+    int (*m5_idx_store)(const void*, const void*, const void*, uint32_t, void*, void*, uint32_t, void*);
+    // 1137 Mistral 5: indexer queries -> fp8 per head + folded head weights `(q, w, w_stride, q8, wq, rows, wscale, stream)`.
+    int (*m5_idx_query)(const void*, const void*, uint32_t, void*, void*, uint32_t, float, void*);
+    // 1138 Mistral 5: indexer scores over a slot's keys `(q8, wq, row_sp, bt, bt_stride, codes, scales, out, lmax, groups, gout, n_groups, stream)`.
+    int (*m5_idx_scores)(const void*, const void*, const void*, const void*, uint32_t, const void*, const void*, void*, uint32_t, const void*, const void*, uint32_t, void*);
+    // 1139 Mistral 5: top-k positions a row (ascending) `(scores, lmax, row_sp, rows_list, idx, count, rows, k, stream)`; `-2` past k 2048.
+    int (*m5_topk)(const void*, uint32_t, const void*, const void*, void*, void*, uint32_t, uint32_t, void*);
+    // 1140 Mistral 5: sparse MQA attention, dense causal groups + per-row key lists `(q, q_stride, groups, n_groups, sparse_rows, n_sparse, row_sp, idx, idx_stride, count, bt, bt_stride, pool, out, scale, part, part_rows, stream)` - a pass of at most part_rows key-list rows splits each row's keys over 16 spans through `part` (part_rows x 16 x 4128 f32) and a merge.
+    int (*m5_mqa)(const void*, uint32_t, const void*, uint32_t, const void*, uint32_t, const void*, const void*, uint32_t, const void*, const void*, uint32_t, const void*, void*, float, void*, uint32_t, void*);
+    // 1141 Mistral 5: group routed pairs by expert `(ids, pairs, n_exp, off, list, active, n_active, stream)`.
+    int (*m5_moe_sort)(const void*, uint32_t, uint32_t, void*, void*, void*, void*, void*);
+    // 1142 Mistral 5: dynamic MXFP8 over f32 rows in place `(x, n_blocks, stream)`.
+    int (*m5_mxf8_rows)(void*, uint64_t, void*);
+    // 1143 Mistral 5: grouped expert w1 (MXFP4 x MXFP8) + clamped relu^2 `(x8, list, off, active, n_active, max_active, w1, s1, h, topk, clamp, stream)`.
+    int (*m5_moe_up)(const void*, const void*, const void*, const void*, const void*, uint32_t, const void*, const void*, void*, uint32_t, float, void*);
+    // 1144 Mistral 5: grouped expert w2 (MXFP4 x MXFP8) `(h8, list, off, active, n_active, max_active, w2, s2, y, stream)`.
+    int (*m5_moe_down)(const void*, const void*, const void*, const void*, const void*, uint32_t, const void*, const void*, void*, void*);
+    // 1145 Mistral 5: weighted routed sum `(y, w, out, rows, topk, width, stream)`.
+    int (*m5_moe_combine)(const void*, const void*, void*, uint32_t, uint32_t, uint32_t, void*);
+    // 1146 Mistral 5: repack MXFP4 codes from the interleaved to the split nibble order in place `(w, n_blocks, stream)`.
+    int (*m5_fp4_split)(void*, uint64_t, void*);
+    // 1147 Mistral 5: f32 rows to MXFP8 codes + E8M0 bytes `(x, q, s, n_blocks, stream)`.
+    int (*m5_mxf8_quant)(const void*, void*, void*, uint64_t, void*);
+    // 1148 Mistral 5: the 64-pair expert tiles from slot 1141 `(off, active, n_active, tiles, n_tiles, cap, stream)`.
+    int (*m5_moe_tiles)(const void*, const void*, const void*, void*, void*, uint32_t, void*);
+    // 1149 Mistral 5: the grouped expert GEMM on the block-scale tensor cores, mode 0 w1 + relu^2 + MXFP8 / mode 1 w2 `(mode, wq, ws, xq, xs, list, off, tiles, n_tiles, max_tiles, hq, hs, y, topk, clamp, stream)`.
+    int (*m5_moe_tc)(int, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, uint32_t, void*, void*, void*, uint32_t, float, void*);
+    // 1150 Mistral 5: the MTP head's input rows [rmsnorm(embed) | rmsnorm(h)] `(embed, ids, h, norm_e, norm_h, out, rows, eps, stream)`.
+    int (*m5_mtp_in)(const void*, const void*, const void*, const void*, const void*, void*, uint32_t, float, void*);
+    // 1151 Mistral 5: y = bf16((bf16(a) + bf16(b)) + bf16(c)), b / c nullable `(a, b, c, y, n, stream)`.
+    int (*m5_add3)(const void*, const void*, const void*, void*, uint64_t, void*);
+    // 1152 Mistral 5: a picture's f16 patch rows, mistral_common's processor (cv2 INTER_AREA, CLIP mean / std) `(src, sw, sh, dw, dh, mean[3], std[3], out, row0, stream)`.
+    int (*m5_img_prep)(const void*, uint32_t, uint32_t, uint32_t, uint32_t, const float*, const float*, void*, uint32_t, void*);
+    // 1153 Mistral 5: picture rows over the embedded streams `(streams, rows, feats, n, width, stream)`.
+    int (*m5_img_rows)(void*, const void*, const void*, uint32_t, uint32_t, void*);
+    // 1154 Mistral 5: greedy pick + runner-up + log-probs of a few long rows, split over the row `(logits, out, alt, stats, part, rows, n, stream)` - part: rows x 32 x 24 bytes.
+    int (*m5_top2)(const void*, void*, void*, void*, void*, uint32_t, uint32_t, void*);
+    // 1155 Mistral 5: a small pass's routing plan in one block - slots 1127 + 1141 + 1148 `(logits, bias, ids, wts, rows, n_exp, k, scale, off, list, active, n_active, tiles, n_tiles, cap, stream)`; -2 past 1024 pairs or 512 experts.
+    int (*m5_moe_plan)(const void*, const void*, void*, void*, uint32_t, uint32_t, uint32_t, float, void*, void*, void*, void*, void*, void*, uint32_t, void*);
 };
 
 } // extern "C"

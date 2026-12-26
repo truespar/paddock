@@ -26,6 +26,7 @@ pub mod kv_tier_geom;
 pub mod laya;
 pub mod mapped;
 pub mod meminfo;
+pub mod mistral5;
 pub mod mlx;
 pub mod modelopt;
 pub mod muse_view;

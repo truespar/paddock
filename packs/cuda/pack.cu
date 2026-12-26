@@ -175,4 +175,9 @@
 #include "src/nemotron_embed.cuh"  // Nemotron 3.5 Embed / Rerank 8B: Pixtral patch stem, RMSNorm into f16, token|picture row gather, in-place rope + q scale, packed GQA attention, mean pool + unit vector / score head (needs decode_spec's pd_fa_mma16, f32_qkv's pd_launch_status)
 #include "src/nemotron_vl.cuh"  // Nemotron 3.5 Super VL's picture lane: torch's float antialiased bicubic pass, the normalized (c, ky, kx) patch stem, RADIO's cropped bilinear position field, the projector's relu^2 (needs f32_qkv's pd_launch_status)
 #include "src/phonon.cuh"  // Gradium Phonon 31M: FlowLM's fused linears / RoPE / split attention and Mimi's streamed convs, F32 math over the BF16 / F32 checkpoint (needs f32_qkv's pd_launch_status)
+#include "src/mistral5.cuh"        // Mistral 5 Nano glue: 3-stream wide residual, embed, clamped relu^2, sigmoid router, MXFP8 fold, LayerNorm, GDP conv / prep / gated norm (slots 1123-1133; needs f32_qkv's pd_launch_status)
+#include "src/deltanet/gdp.cuh"     // Mistral 5's Gated DeltaProduct recurrence over carried f32 states (slot 1134; needs f32_qkv's pd_launch_status)
+#include "src/attn/m5_dsa.cuh"      // Mistral 5's DSA: fp8 MQA KV rows, lightning indexer keys / queries / scores / top-k, sparse MQA attention on bf16 mma (slots 1135-1140; needs mistral5.cuh's pd_m5_bf)
+#include "src/moe/m5_experts.cuh"   // Mistral 5's routed experts: MXFP4 x MXFP8 over the 768 latent, grouped by expert (slots 1141-1145; needs mistral5.cuh's pd_m5_bf)
+#include "src/moe/m5_experts_tc.cuh"  // Mistral 5's routed experts on the block-scale tensor cores: split-order repack, MXFP8 codes, expert tiles, the grouped GEMM with the relu^2 + MXFP8 epilogue (slots 1146-1149; needs block_scale_quant's pd_bs_mma)
 #include "src/exports.cuh"

@@ -95,6 +95,10 @@ pub enum Dialect {
     /// whose body is the whole `{"name", "args"}` object. Every marker is a
     /// single special token; see `crate::inkling`.
     Inkling,
+    /// Mistral 5: `[THINK]..[/THINK]` reasoning the model opens itself, then
+    /// the answer, then `[TOOL_CALLS]NAME[ARGS]{json}` calls back to back.
+    /// Every marker is a single special token; see `crate::mistral5`.
+    Mistral,
     /// No known structure: the whole text is content.
     Plain,
     /// Transcript text is not chat framing. Preserve generated whitespace
@@ -121,6 +125,7 @@ impl Dialect {
             // `<think>` block the model opens itself
             "kolibri1" | "ripple" => Dialect::JsonThinking,
             "inkling2" => Dialect::Inkling,
+            "mistral5" => Dialect::Mistral,
             _ => Dialect::Plain,
         }
     }
@@ -225,7 +230,9 @@ impl Dialect {
             // rather than leaning on a `<think>\n` probe that can't match;
             // Inkling's prompt ends at a closed message, the model opens its
             // own thinking part
-            Dialect::JsonToolCall | Dialect::Transcript | Dialect::Inkling => false,
+            Dialect::JsonToolCall | Dialect::Transcript | Dialect::Inkling | Dialect::Mistral => {
+                false
+            }
             // muse-glimmer's generation prompt is a bare `<|start|>assistant`
             // and the model types its own ` to=self<|message|>` - Unless the
             // render pre-opened it (crate::muse::PREOPEN, the g4_preopen
@@ -496,6 +503,7 @@ pub fn parse(
         Dialect::Laguna => laguna_parse(text, thinking_open, hints),
         Dialect::MuseChannel => crate::muse::parse(text, thinking_open, hints),
         Dialect::Inkling => crate::inkling::parse(text, hints),
+        Dialect::Mistral => crate::mistral5::parse(text, hints),
         Dialect::JsonToolCall => json_tool_parse(text, hints),
         Dialect::JsonThinking => {
             let split = qwen_parse(text, thinking_open, None);

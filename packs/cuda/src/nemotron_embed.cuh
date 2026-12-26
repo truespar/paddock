@@ -566,7 +566,7 @@ static int pd_ne_attn_go(const __half* qkv, const uint32_t* cu, const uint32_t* 
 // 900: bidirectional varlen GQA attention off the fused landing (see above),
 // out f16 [rows][nh][hd]. cu [n_seq + 1] row offsets; tiles [n_tiles] (seq <<
 // 12) | tile, one per 16 x 8 / G query rows (G = nh / nkv). (hd, G) in
-// {(128, 4), (64, 1)}. sm_80+.
+// {(128, 4), (64, 1), (128, 1)}. sm_80+.
 PD_EXPORT
 int pd_ne_attn(const void* qkv, const void* cu, const void* tiles, uint32_t n_tiles, void* out,
                uint32_t nh, uint32_t nkv, uint32_t hd, void* stream) {
@@ -584,6 +584,8 @@ int pd_ne_attn(const void* qkv, const void* cu, const void* tiles, uint32_t n_ti
     const uint32_t g = nh / nkv;
     if (hd == 128u && g == 4u) return pd_ne_attn_go<128u, 4u>(q, c, t, n_tiles, o, nh, nkv, st);
     if (hd == 64u && g == 1u) return pd_ne_attn_go<64u, 1u>(q, c, t, n_tiles, o, nh, nkv, st);
+    // Mistral 5's picture tower: 16 heads of 128, no grouping
+    if (hd == 128u && g == 1u) return pd_ne_attn_go<128u, 1u>(q, c, t, n_tiles, o, nh, nkv, st);
     return cudaErrorInvalidValue;
 }
 

@@ -7,6 +7,7 @@ import ticLogo from '../../../apps/macos/Sources/PaddockUI/Resources/Intelligenc
 import recursiveLogo from '../../../apps/macos/Sources/PaddockUI/Resources/Recursive.svg?raw'
 import ricursiveLogo from '../../../apps/macos/Sources/PaddockUI/Resources/Ricursive.svg?raw'
 import gradiumLogo from '../../../apps/macos/Sources/PaddockUI/Resources/Gradium.svg?raw'
+import mistralLogo from '../../../apps/macos/Sources/PaddockUI/Resources/Mistral.svg?raw'
 import catalog from '../../../crates/paddock-manager/models.toml?raw'
 import nativeArtwork from '../../../apps/macos/Sources/PaddockUI/ProviderArtwork.swift?raw'
 import kblabWeb from '../assets/kblab.svg?raw'
@@ -39,6 +40,8 @@ const SHARED = [
   { vendor: 'Gradium', file: 'Gradium', svg: gradiumLogo, paths: 2, viewBox: '-1.1 -5.04 30 30' },
   // two-tone in the Studio (a themed class + a fixed cyan), so no currentColor
   { vendor: 'OpenBMB', file: 'OpenBMB', svg: openbmbLogo, paths: 2, viewBox: '0 0 28 28', ink: false },
+  // the full-color pixel M: its brand colors on both sides
+  { vendor: 'Mistral', file: 'Mistral', svg: mistralLogo, paths: 10, viewBox: '0 0 21 15', ink: false },
 ]
 
 const paths = (svg: string) => [...svg.matchAll(/\sd="([^"]+)"/g)].map((match) => match[1])
@@ -109,6 +112,18 @@ for (const mark of COPIED) {
 describe('The Intelligence Company square tile', () => {
   it('keeps its colors natively', () => {
     expect(nativeArtwork).toMatch(/vendor != "The Intelligence Company"/)
+  })
+})
+
+// Mistral's pixel M is its five brand colors: same fills on both sides, kept natively.
+describe('Mistral full-color mark', () => {
+  it('keeps its brand colors in the Studio and natively', () => {
+    const fills = (svg: string) => [...svg.matchAll(/fill="(#[0-9A-F]{6})"/g)].map((m) => m[1])
+    const webMark = vendorLogo.match(/<svg\s+v-else-if="vendor === 'Mistral'"[\s\S]*?<\/svg>/)?.[0]
+    expect(webMark).toBeDefined()
+    expect(fills(webMark!)).toEqual(fills(mistralLogo))
+    expect(new Set(fills(mistralLogo))).toEqual(new Set(['#FFAF01', '#FF8204', '#FA500F', '#E61300', '#C4001D']))
+    expect(nativeArtwork).toMatch(/vendor != "Mistral"/)
   })
 })
 

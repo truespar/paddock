@@ -1,0 +1,115 @@
+[
+ {
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be brief."
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "text",
+      "text": "Look at this:"
+     },
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:x"
+      }
+     },
+     {
+      "type": "text",
+      "text": "What is it?"
+     }
+    ]
+   }
+  ],
+  "reasoning_effort": "low",
+  "ids": [
+   1,
+   17,
+   5123,
+   24966,
+   1046,
+   18,
+   36,
+   3745,
+   69242,
+   1322,
+   7435,
+   1719,
+   1449,
+   1557,
+   1418,
+   2358,
+   23665,
+   37,
+   3,
+   38078,
+   1722,
+   1769,
+   1058,
+   10,
+   14603,
+   1460,
+   1732,
+   1063,
+   4
+  ]
+ },
+ {
+  "messages": [
+   {
+    "role": "system",
+    "content": "Be brief."
+   },
+   {
+    "role": "user",
+    "content": [
+     {
+      "type": "image_url",
+      "image_url": {
+       "url": "data:x"
+      }
+     },
+     {
+      "type": "image",
+      "source": {}
+     },
+     {
+      "type": "text",
+      "text": "Compare."
+     }
+    ]
+   }
+  ],
+  "reasoning_effort": "low",
+  "ids": [
+   1,
+   17,
+   5123,
+   24966,
+   1046,
+   18,
+   36,
+   3745,
+   69242,
+   1322,
+   7435,
+   1719,
+   1449,
+   1557,
+   1418,
+   2358,
+   23665,
+   37,
+   3,
+   10,
+   10,
+   58705,
+   1046,
+   4
+  ]
+ }
+]

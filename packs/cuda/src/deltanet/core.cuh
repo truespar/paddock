@@ -2139,6 +2139,7 @@ __global__ void pd_gated_rmsnorm_e4m3_kernel(
         int ex;
         float m = frexpf(amax, &ex);         // amax = m * 2^ex, m in [0.5, 1)
         e = ex - 9 + (m > 0.875f ? 1 : 0);   // 448 = 0.875 * 2^9
+        e = max(e, -127);  // E8M0 floor (a denormal block amax would wrap the byte)
     }
     const float qinv = ldexpf(1.0f, -e);
     const size_t blk = (off + j) >> 5;
@@ -2206,6 +2207,7 @@ __global__ void pd_gated_rmsnorm_e4m3_w8r_kernel(
             int ex;
             float m = frexpf(amax, &ex);         // amax = m * 2^ex, m in [0.5, 1)
             e = ex - 9 + (m > 0.875f ? 1 : 0);   // 448 = 0.875 * 2^9
+            e = max(e, -127);  // E8M0 floor (a denormal block amax would wrap the byte)
         }
         const float qinv = ldexpf(1.0f, -e);
         const size_t blk = (off + j) >> 5;

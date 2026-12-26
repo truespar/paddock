@@ -14919,3 +14919,297 @@ revision = "2026-11-25"
     dest = "Inkling-2-Mini-GGUF/mmproj-BF16.gguf"
     sha256 = "2c165c78790e78a3f45a2d1e9e931083e52ee69d45ff2a0dc9c281fdf1a666e7"
     size = 641805760
+
+# Mistral 5 Nano sourcing: Mistral's own release (rev 001e8a39, Mistral's
+# consolidated format - MXFP4 experts, bf16 / MXFP8 planes, the MTP head and
+# the Pixtral tower inside) and unsloth's GGUF export of it (rev 230bd636 -
+# Mistral ships no GGUF; UD-Q4_K_XL keeps the release's MXFP4 experts byte
+# for byte and stores the dense planes Q8_0, with the export's Q8_0 MTP file
+# and BF16 mmproj). The Mistral 5 Ecosystem licence is MIT with conditions
+# (Model-as-a-Service operators and companies above $1B a year need Mistral's
+# commercial licence) and requires its notice in every copy, so LICENSE.md
+# rides inside both weights artifacts. All files mirrored on R2, every byte
+# checked against the pinned revisions' LFS ids.
+
+[[model]]
+id = "mistral-5-nano"
+# KV8 by default: the release's DSA keys are fp8 rows (528 bytes: K and V
+# e4m3 + their scales), the only class the lane stores
+kv_default = "fp8_e4m3"
+# false: on the default GGUF artifact the MTP head is its own file (the
+# `drafter` companion) and the only drafter. The release carries the head in
+# its checkpoint (mtp_layers.0) and the engine drafts with it there too - a
+# per-row flag cannot say both, and the default artifact's badge must not read
+# "MTP + MTP head"
+mtp_in_file = false
+vendor = "Mistral"
+display = "Mistral 5 Nano"
+family = "mistral-5"
+capability = ["chat", "vision", "tools", "reasoning", "speculative"]
+license = "mistral-5-ecosystem"
+revision = "2026-12-25"
+
+  [model.specs]
+  params = "95B total, 7B active"
+  context = "1M native; 256K default"
+  published_at = "2026-12-16"
+  published_source = "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/commit/001e8a39c5a0559a4da5683056bcc5547f0a2a18"
+  homepage = "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview"
+  about = "Mistral's hybrid mixture-of-experts preview: gated linear attention with a few sparse-attention layers, 512 experts of which 10 run a token, a picture tower, tool calling and a graded thinking effort - flagship-sized weights at the speed of a 7B."
+  strengths = [
+    "Agentic work: tool calls (several at once), structured JSON output, long multi-step tasks",
+    "Reads pictures and screenshots, up to 1540 pixels a side",
+    "Thinking effort low, high or max - pick how long it reasons",
+    "Its own MTP head drafts ahead - single chats decode faster than the model alone",
+    "Sparse attention keeps long context cheap: 256K for four chats in under 7 GB of cache",
+  ]
+  tradeoffs = [
+    "A preview release",
+    "Needs a Blackwell card (sm_120 or newer) and about 65 GB of memory",
+    "The licence: Model-as-a-Service operators and companies above $1B a year need Mistral's commercial licence",
+  ]
+
+  # The default lane: unsloth's export - the release's MXFP4 experts unchanged,
+  # the dense planes Q8_0 - is the faster one at the same measured quality
+  # (teacher-forced top-1 against vLLM on the release 96.8% vs the release's
+  # own 96.7%; same weights against llama.cpp b13710: step-0 18/18). GB10,
+  # 40K x 8: TTFT 2K 0.57 s, c1 49 / c8 175 tok/s. Mirrored under
+  # models/unsloth/<rev>/NemoChonk-Nano-95B-A7B-Preview-GGUF/ with Mistral's
+  # licence beside it (the repo ships none).
+  [[model.artifact]]
+  id = "ud-q4"
+  kind = "weights"
+  format = "gguf"
+  label = "Faster (GGUF: MXFP4 experts, Q8_0 planes)"
+  quant = "UD-Q4_K_XL"
+  default = true
+  # the routed experts' block-scale tensor-core GEMMs compile for sm_120a
+  min_cc = [12, 0]
+  # The engine's own report serving this file at 262144 x 4 (GB10,
+  # 2026-12-25): scratch 1,598,057,232 bytes at load (the 2048-row pass
+  # planes, the dense stage, the prefix checkpoint pool) plus the indexer's
+  # score rows at 262144 keys (256 rows x 4 bytes a key, 268,435,456).
+  workspace = 1866492688
+
+  [model.artifact.runtime]
+  backends = ["cuda"]
+  companions = ["vision", "drafter"]
+  # 256K for four sessions: retrieval checked at 107K / 214K prompt tokens
+  # (needles at 35% / 70% depth, both found; 214K TTFT 111 s), ~50 GB of the
+  # box free once warm
+  default_max_ctx = 262144
+  default_max_batch = 4
+
+  [model.artifact.source]
+  repo = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
+  revision = "230bd63684ec5070de38c6feecec8ce2767de429"
+  base_model = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+  license = "mistral-5-ecosystem"
+  license_url = "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/001e8a39c5a0559a4da5683056bcc5547f0a2a18/LICENSE.md"
+
+  # weight_bytes: the engine's own count serving this file at 262144 x 4 on
+  # GB10, without the drafter or the tower (device-resident). KV: the 8
+  # sparse-attention layers page one fp8 row a token - K and V (528 bytes)
+  # plus the indexer key (132) - published as 330 / 330 at the fp8 element
+  # size; the 32 Gated DeltaProduct layers hold f32 state (24 heads x 64 x
+  # 128) and a 3-row conv window over 16896 channels. The MTP layer's rows
+  # are the spec term's.
+  [model.artifact.shape]
+  weight_bytes = 54267272060
+  kind = "generative"
+  vocab = 262144
+  max_ctx = 1048576
+  nextn_bytes = 0
+  source = "measured"
+  kv_layers = [
+    { k_dim = 330, v_dim = 330, count = 8 },
+  ]
+
+    [model.artifact.shape.recurrent]
+    layers = 32
+    state_elems = 196608
+    conv_elems = 50688
+    conv_dim = 16896
+    elem_bytes = 4
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/unsloth/230bd63684ec5070de38c6feecec8ce2767de429/NemoChonk-Nano-95B-A7B-Preview-GGUF/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf"
+    dest = "NemoChonk-Nano-95B-A7B-Preview-GGUF/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00001-of-00002.gguf"
+    sha256 = "acaa1922b5c5ec587179a7781ae1d144a985b7929406e9a21c4d59dc0a594c8d"
+    size = 49524185280
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/unsloth/230bd63684ec5070de38c6feecec8ce2767de429/NemoChonk-Nano-95B-A7B-Preview-GGUF/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf"
+    dest = "NemoChonk-Nano-95B-A7B-Preview-GGUF/UD-Q4_K_XL/NemoChonk-Nano-95B-A7B-Preview-UD-Q4_K_XL-00002-of-00002.gguf"
+    sha256 = "c874ab8b2eac25887ac94889ef1bf966f91945e35f107f020d1f1b84b94ff5c4"
+    size = 3858659584
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/unsloth/230bd63684ec5070de38c6feecec8ce2767de429/NemoChonk-Nano-95B-A7B-Preview-GGUF/LICENSE.md"
+    dest = "NemoChonk-Nano-95B-A7B-Preview-GGUF/LICENSE.md"
+    sha256 = "6fe2ba6703c7530629e338d7e6cbb5e31a3bce8140872798fd75f21f2f70d38b"
+    size = 3010
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/unsloth/230bd63684ec5070de38c6feecec8ce2767de429/NemoChonk-Nano-95B-A7B-Preview-GGUF/README.md"
+    dest = "NemoChonk-Nano-95B-A7B-Preview-GGUF/README.md"
+    sha256 = "a40351d5d332178c615e02d19de08f0203945e2766550616a433c417a32125b6"
+    size = 10354
+
+  # The GGUF lane's picture tower: the export's BF16 mmproj, the release's
+  # tower planes bit for bit (q / k unpermuted), held as f16. workspace: the
+  # tower's pass planes at their largest (32768 patches - two 1540 x 1540
+  # pictures), 1,985,283,088 bytes, the picture store's 1 GiB of projected
+  # rows and 32 MiB for an arriving picture's RGB.
+  [[model.artifact]]
+  id = "vision"
+  kind = "vision"
+  format = "gguf"
+  label = "Vision (image input)"
+  default = true
+  workspace = 3092579344
+
+  [model.artifact.runtime]
+  backends = ["cuda"]
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/unsloth/230bd63684ec5070de38c6feecec8ce2767de429/NemoChonk-Nano-95B-A7B-Preview-GGUF/mmproj-BF16.gguf"
+    dest = "NemoChonk-Nano-95B-A7B-Preview-GGUF/mmproj-BF16.gguf"
+    sha256 = "6bbdcc3e5c69bc909d19fbd9f7eaaf35096018354398ec723198d932b0b1087b"
+    size = 3375479264
+
+  # The GGUF lane's MTP head: the export's own file (the block one past the
+  # trunk + the nextn planes). Its copies of the token table and head stay
+  # unread - the drafts read an NVFP4 copy of the trunk's head over its first
+  # 65536 ids - so the device holds 2.25 GB of it, the file 3.53.
+  [[model.artifact]]
+  id = "drafter"
+  kind = "drafter"
+  format = "gguf"
+  label = "Faster generation (3.5 GB MTP head)"
+  default = true
+
+  [model.artifact.runtime]
+  backends = ["cuda"]
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/unsloth/230bd63684ec5070de38c6feecec8ce2767de429/NemoChonk-Nano-95B-A7B-Preview-GGUF/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"
+    dest = "NemoChonk-Nano-95B-A7B-Preview-GGUF/mtp-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf"
+    sha256 = "634a6f417421b99bc16e02e1844e55b352406de3adbbd84e4df6fbb536ba69ce"
+    size = 3530492736
+
+  # Mistral's own release, as shipped: MXFP4 experts, bf16 / MXFP8 dense
+  # planes, the MTP head and the Pixtral tower in the checkpoint. Teacher-
+  # forced top-1 against vLLM 96.7%, reference parity 27/27. GB10, 40K x 8:
+  # TTFT 2K 0.60 s, c1 35 / c8 140 tok/s. Mirrored under
+  # models/mistralai/<rev>/.
+  [[model.artifact]]
+  id = "release"
+  kind = "weights"
+  format = "safetensors"
+  label = "Official release (MXFP4 experts, bf16 / MXFP8 planes)"
+  quant = "MXFP4"
+  default = false
+  min_cc = [12, 0]
+  # as the GGUF artifact: the release's own scratch at 262144 x 4 is the same
+  # 1,598,057,232 bytes, plus the indexer's score rows at 262144 keys
+  workspace = 1866492688
+
+  [model.artifact.runtime]
+  backends = ["cuda"]
+  checkpoint_dir = true
+  companions = []
+  # retrieval checked at a 214K-token prompt (needle at 50%, found; TTFT
+  # 115 s)
+  default_max_ctx = 262144
+  default_max_batch = 4
+
+  # The picture tower ships inside the checkpoint (vision_encoder.*, bf16,
+  # held as f16 planes) and loads unless `vision = false`: 3,339,513,856
+  # bytes of planes; workspace as the GGUF lane's tower.
+  [model.artifact.runtime.optional_towers.vision]
+  weight_bytes = 3339513856
+  workspace_bytes = 3092579344
+  default = true
+
+  [model.artifact.source]
+  repo = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+  revision = "001e8a39c5a0559a4da5683056bcc5547f0a2a18"
+  base_model = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+  license = "mistral-5-ecosystem"
+  license_url = "https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/001e8a39c5a0559a4da5683056bcc5547f0a2a18/LICENSE.md"
+
+  # weight_bytes: the engine's own count serving the release at 262144 x 4
+  # with the tower off (device-resident); nextn_bytes is its MTP layer, which
+  # spec "off" leaves unloaded. KV and recurrent state as the GGUF artifact.
+  [model.artifact.shape]
+  weight_bytes = 58669645267
+  kind = "generative"
+  vocab = 262144
+  max_ctx = 1048576
+  nextn_bytes = 1799335936
+  source = "measured"
+  kv_layers = [
+    { k_dim = 330, v_dim = 330, count = 8 },
+  ]
+
+    [model.artifact.shape.recurrent]
+    layers = 32
+    state_elems = 196608
+    conv_elems = 50688
+    conv_dim = 16896
+    elem_bytes = 4
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/mistralai/001e8a39c5a0559a4da5683056bcc5547f0a2a18/NemoChonk-Nano-95B-A7B-Preview/consolidated-00001-of-00004.safetensors"
+    dest = "NemoChonk-Nano-95B-A7B-Preview/consolidated-00001-of-00004.safetensors"
+    sha256 = "f7a6ffbcbe96242076b318ede8d13e9e38564722a32408d8518a8120ba25ba3e"
+    size = 19998636842
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/mistralai/001e8a39c5a0559a4da5683056bcc5547f0a2a18/NemoChonk-Nano-95B-A7B-Preview/consolidated-00002-of-00004.safetensors"
+    dest = "NemoChonk-Nano-95B-A7B-Preview/consolidated-00002-of-00004.safetensors"
+    sha256 = "6b7d762f3d42c0814af95b8072eeb80cf6fdf84bce5a11872cc76d8d7b5f156e"
+    size = 19978548978
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/mistralai/001e8a39c5a0559a4da5683056bcc5547f0a2a18/NemoChonk-Nano-95B-A7B-Preview/consolidated-00003-of-00004.safetensors"
+    dest = "NemoChonk-Nano-95B-A7B-Preview/consolidated-00003-of-00004.safetensors"
+    sha256 = "c223213ae9037270e62d21d140c9df7dea0811c7f7cd5586b2cb1eeb59e3e1c5"
+    size = 19998712196
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/mistralai/001e8a39c5a0559a4da5683056bcc5547f0a2a18/NemoChonk-Nano-95B-A7B-Preview/consolidated-00004-of-00004.safetensors"
+    dest = "NemoChonk-Nano-95B-A7B-Preview/consolidated-00004-of-00004.safetensors"
+    sha256 = "259048d286b6ba23b26c9664336be73976a7d9f296ac975420152c9a26b5bf54"
+    size = 3314684526
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/mistralai/001e8a39c5a0559a4da5683056bcc5547f0a2a18/NemoChonk-Nano-95B-A7B-Preview/consolidated.safetensors.index.json"
+    dest = "NemoChonk-Nano-95B-A7B-Preview/consolidated.safetensors.index.json"
+    sha256 = "9e0350894488e0523c593261ce9a952fb89ef2c8b086ad75cba7943c848bd36c"
+    size = 5169469
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/mistralai/001e8a39c5a0559a4da5683056bcc5547f0a2a18/NemoChonk-Nano-95B-A7B-Preview/params.json"
+    dest = "NemoChonk-Nano-95B-A7B-Preview/params.json"
+    sha256 = "71eac6d54e6636845b090254b840e7950992e0be5ff4a0fe0ef5e8fa03b4a297"
+    size = 3908
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/mistralai/001e8a39c5a0559a4da5683056bcc5547f0a2a18/NemoChonk-Nano-95B-A7B-Preview/tekken.json"
+    dest = "NemoChonk-Nano-95B-A7B-Preview/tekken.json"
+    sha256 = "27aeaa4a09f008272de4fb4636d39e11822ac0fe6b6c7431344a191d8f1bb70c"
+    size = 33528416
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/mistralai/001e8a39c5a0559a4da5683056bcc5547f0a2a18/NemoChonk-Nano-95B-A7B-Preview/LICENSE.md"
+    dest = "NemoChonk-Nano-95B-A7B-Preview/LICENSE.md"
+    sha256 = "6fe2ba6703c7530629e338d7e6cbb5e31a3bce8140872798fd75f21f2f70d38b"
+    size = 3010
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/mistralai/001e8a39c5a0559a4da5683056bcc5547f0a2a18/NemoChonk-Nano-95B-A7B-Preview/README.md"
+    dest = "NemoChonk-Nano-95B-A7B-Preview/README.md"
+    sha256 = "be54cc52f7d865b7ce6fe4f7aad3e2062e53c7f828327836404587cef1bed436"
+    size = 15310

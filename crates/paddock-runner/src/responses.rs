@@ -595,6 +595,25 @@ fn prepare(
             "invalid text.verbosity {v:?} (expected low, medium, or high)"
         ));
     }
+    // Mistral 5 carries the format's schema in its model settings, as the
+    // chat route does (text.format's schema sits flat under format)
+    if model.mistral5_chat {
+        let rf = req
+            .text
+            .as_ref()
+            .and_then(|t| t.get("format"))
+            .and_then(|f| match f.get("type").and_then(Value::as_str) {
+                Some("json_schema") => Some(serde_json::json!({
+                    "type": "json_schema",
+                    "json_schema": {"schema": f.get("schema").cloned().unwrap_or(Value::Null)},
+                })),
+                Some("json_object") => Some(serde_json::json!({"type": "json_object"})),
+                _ => None,
+            });
+        if let Some(schema) = crate::chat_template::mistral5::schema_of(rf.as_ref()) {
+            kwargs_obj.entry("json_schema").or_insert(schema);
+        }
+    }
     let kwargs = if kwargs_obj.is_empty() {
         None
     } else {

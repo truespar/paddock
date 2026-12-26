@@ -76,6 +76,11 @@
 //  - ConvAI Innovations (Laya): a raster logo only - convaiinnovations.com's
 //    own Logo.png, its caption cropped off and scaled to 128 px, as an <img>
 //    asset in full color. Source: https://convaiinnovations.com/Logo.png
+//  - Mistral (Mistral 5 Nano, and the cloud models): the full-color pixel
+//    "M" mistral.ai draws in its own header - ten blocks in the brand's
+//    oranges and reds on a 21 x 15 frame, paths and fills unchanged. Its
+//    colors read on both grounds, so no currentColor. Source:
+//    https://mistral.ai/ (the header's compact logo)
 //  - Everyone else (the cloud-model makers): official marks from
 //    simple-icons, drawn in currentColor so they read in both themes -
 //    same treatment as OpenAI/IBM. Brands simple-icons doesn't carry
@@ -91,7 +96,6 @@ import {
   siHuggingface,
   siMeta,
   siMinimax,
-  siMistralai,
   siMoonshotai,
   siNvidia,
   siOpenrouter,
@@ -115,7 +119,6 @@ const SI: Record<string, { path: string; title: string }> = {
   Anthropic: siAnthropic,
   DeepSeek: siDeepseek,
   Meta: siMeta,
-  Mistral: siMistralai,
   NVIDIA: siNvidia,
   Xiaomi: siXiaomi,
   Moonshot: siMoonshotai,
@@ -198,6 +201,25 @@ const SI: Record<string, { path: string; title: string }> = {
     <path class="vl__tic-ink" d="M5 33.8333H11.7288V40.5H18.4576V33.8333H25.1864V27.1667H18.4576V20.5H11.7288V27.1667H5V33.8333Z" />
     <path class="vl__tic-ink" d="M27.1864 27.1667H33.9152V20.5H27.1864V27.1667Z" />
     <path class="vl__tic-ink" fill-rule="evenodd" d="M42.5694 20.5H56.0001V27.1667H42.5694V20.5ZM35.8534 40.4991V27.1658H42.5687V33.8324H55.9994V40.4991H35.8534Z" />
+  </svg>
+  <svg
+    v-else-if="vendor === 'Mistral'"
+    :width="size"
+    :height="size"
+    viewBox="0 0 21 15"
+    role="img"
+    aria-label="Mistral"
+  >
+    <path fill="#FFAF01" d="M6 0H3V3H6V0Z" />
+    <path fill="#E61300" d="M6 9H3V12H6V9Z" />
+    <path fill="#C4001D" d="M9 12H0V15H9V12Z" />
+    <path fill="#FF8204" d="M9 3H3V6H9V3Z" />
+    <path fill="#E61300" d="M12 9H9V12H12V9Z" />
+    <path fill="#FA500F" d="M18 6H3V9H18V6Z" />
+    <path fill="#FF8204" d="M18 3H12V6H18V3Z" />
+    <path fill="#FFAF01" d="M18 0H15V3H18V0Z" />
+    <path fill="#E61300" d="M18 9H15V12H18V9Z" />
+    <path fill="#C4001D" d="M21 12H12V15H21V12Z" />
   </svg>
   <svg
     v-else-if="vendor === 'OpenBMB'"

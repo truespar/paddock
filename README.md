@@ -128,6 +128,10 @@ Every model below runs on the engine today. Sizes are the checkpoint's own, and
   tools and coding; reads pictures and screenshots, lets you pick how long it
   thinks, and drafts with its own draft model. On RTX 50-series and RTX PRO
   Blackwell cards and the DGX Spark; not yet on the B200
+- **Mistral 5 Nano** (Mistral) - 95B with 7B active, a preview; reads pictures and
+  drafts with its own MTP head. About 65 GB, on a DGX Spark or a 96 GB RTX PRO
+  Blackwell card; not yet on the B200. Model-as-a-service operators and
+  companies above $1B a year need Mistral's commercial licence
 
 **Images**
 

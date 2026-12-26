@@ -12,7 +12,9 @@ use paddock_models::mapped::MappedGguf;
 use paddock_tokenizer::GgufTokenizer;
 
 mod calib;
+mod mistral5;
 pub use calib::{CalibCache, calib_corpus, calib_rerank_corpus};
+use mistral5::{load_mistral5_dir, load_mistral5_gguf};
 
 /// Everything the completion routes need for one served model.
 /// What speculation the LOAD actually wired - self-reported over the admin
@@ -84,6 +86,9 @@ pub struct ServingModel {
     /// GGUF's `qwen4` pre-tokenizer, the HF config's `qwen4_moe` - because
     /// Qwen3.8's template writes the same effort line.
     pub qwen4_chat: bool,
+    /// Mistral 5's chat protocol, encoded natively
+    /// (`chat_template::mistral5`): the release ships no template.
+    pub mistral5_chat: bool,
     /// The template renders image parts inside tool replies (probed at load,
     /// `chat_template::renders_tool_images`) - with a vision tower, a picture a
     /// tool returned reaches the model; otherwise it becomes a text note.
@@ -207,7 +212,7 @@ impl ServingModel {
     /// through: a stray one still meets the media-count checks downstream.
     pub fn content_shield(&self) -> Option<paddock_tokenizer::Shield<'_>> {
         // the Qwen4 encoder encodes message data as plain text itself
-        if self.document_parser || self.qwen4_chat {
+        if self.document_parser || self.qwen4_chat || self.mistral5_chat {
             return None;
         }
         let pads: Vec<String> = [self.image_pad_id, self.audio_pad_id]
@@ -235,6 +240,11 @@ impl ServingModel {
         if self.qwen4_chat {
             let c = crate::chat_template::qwen4::controls(kwargs)?;
             let r = crate::chat_template::qwen4::encode(messages, tools, c)?;
+            return Ok((r.text, crate::chat::PromptEncoding::Segments(r.segments)));
+        }
+        if self.mistral5_chat {
+            let c = crate::chat_template::mistral5::controls(kwargs)?;
+            let r = crate::chat_template::mistral5::encode(messages, tools, &c)?;
             return Ok((r.text, crate::chat::PromptEncoding::Segments(r.segments)));
         }
         let (prompt, shielded) = crate::chat_template::render_shielded(
@@ -1988,6 +1998,13 @@ pub(crate) fn load_with_residency(
     // HF-native lane - no GGUF exists in it, so everything (arch, tokenizer,
     // template, weights) comes from the checkpoint's own files. First family:
     // nemotron_h_moe served straight from the NVFP4 export.
+    // Mistral's consolidated format (params.json + tekken.json): Mistral 5
+    if path.is_dir()
+        && !path.join("config.json").exists()
+        && paddock_models::mistral5::Mistral5Config::is_dir(path)
+    {
+        return load_mistral5_dir(id, path, device, gpu, pack, max_ctx, max_batch, vram_budget);
+    }
     if path.is_dir() && (path.join("config.json").exists() || path.join("manifest.json").is_file())
     {
         if device == "metal" && (mmproj.is_some() || fp8_native.is_some()) {
@@ -2029,6 +2046,24 @@ pub(crate) fn load_with_residency(
         .architecture()
         .ok_or(ServeError::NoArch)?
         .to_owned();
+    // Mistral 5 Nano's GGUF exports (`nemochonk`): the release's lane with
+    // its tekken vocabulary and native protocol, the export's MTP file and
+    // mmproj as companions
+    if arch == "nemochonk" {
+        return load_mistral5_gguf(
+            id,
+            path,
+            &map,
+            device,
+            gpu,
+            pack,
+            max_ctx,
+            max_batch,
+            vram_budget,
+            mmproj,
+            mtp,
+        );
+    }
     // Inkling 2's GGUF exports name their graph (`inkling2_loop`); the lane,
     // its dialect and its sampling row go by "inkling2", as the release's do
     let arch = if arch == "inkling2_loop" {
@@ -2286,6 +2321,7 @@ pub(crate) fn load_with_residency(
         task_tags,
         late_system_native,
         qwen4_chat,
+        mistral5_chat: false,
         tool_images,
         reasoning_close_nl,
         dialect,
@@ -2718,6 +2754,7 @@ fn load_hf_dir(
         task_tags,
         late_system_native,
         qwen4_chat,
+        mistral5_chat: false,
         tool_images,
         reasoning_close_nl,
         dialect,
@@ -3381,6 +3418,15 @@ fn build_generator(
                 }
                 Ok(Box::new(model) as Box<dyn Generator>)
             }
+            "mistral5" => {
+                // 2048-row passes: the routed experts' planes stream once a
+                // pass, so wider passes amortize them over more rows
+                let model = paddock_engine::gpu_model::mistral5::GpuMistral5::load(
+                    exec, path, max_ctx, 2048,
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(Box::new(model) as Box<dyn Generator>)
+            }
             "inkling2" => {
                 // fp8 e4m3 K / V unless the config asks for f16
                 let mut kv = paddock_engine::gpu::KvDtype::Fp8E4m3;
@@ -3496,6 +3542,21 @@ fn build_generator(
                 Ok(Box::new(model))
             }
             other => Err(format!("gpt-oss needs cuda (got {other:?})")),
+        },
+        // Mistral 5 Nano off a GGUF export (unsloth's UD-Q4_K_XL: the
+        // release's MXFP4 experts, Q8_0 dense planes), its MTP file and
+        // mmproj sideloaded
+        "mistral5" => match device {
+            "cuda" => {
+                let exec = make_exec(pack)?;
+                drop(map);
+                let model = paddock_engine::gpu_model::mistral5::GpuMistral5::load_gguf(
+                    exec, path, mtp, mmproj, max_ctx, 2048,
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(Box::new(model) as Box<dyn Generator>)
+            }
+            other => Err(format!("mistral5 needs cuda (got {other:?})")),
         },
         // Inkling 2 Mini off a GGUF export (unsloth's mainline-layout UD
         // files): the release's NVFP4 experts repacked to its own layout, the

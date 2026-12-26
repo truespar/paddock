@@ -49,6 +49,7 @@ pub mod messages;
 mod messages_blocks;
 pub mod messages_system;
 pub mod metrics;
+pub mod mistral5;
 pub mod muse;
 mod nemotron_embed;
 pub mod nemotron_parse;
