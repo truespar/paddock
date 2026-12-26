@@ -1107,6 +1107,11 @@ impl Qwen4ExpGpu {
             .iter()
             .map(|&t| t as u32)
             .collect();
+        // the radix's keys, as `reply_snapshot` hands its own on: the attach
+        // and `reply_filed` below walk the radix by these tokens, and a
+        // picture's rows stand under their keys there (`prefix_publish`
+        // keys what it is given; they do not)
+        let tokens = multimodal::keyed(self.mm[slot].as_deref(), &tokens).into_owned();
         let Some(pc) = self.prefix.as_mut() else {
             return Ok(());
         };

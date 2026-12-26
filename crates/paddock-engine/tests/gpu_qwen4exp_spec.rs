@@ -2,6 +2,8 @@
 //!
 //! `QWEN38FN_GGUF` = shard 1 of the model, `QWEN38FN_MTP` = the draft head
 //! (e.g. `mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf`); skipped without either.
+//! The picture test walks Qwen4's checkpoint, which ships its tower and its
+//! head: `QWEN4_FP8_DIR=<checkpoint dir>`.
 
 mod common;
 
@@ -284,5 +286,138 @@ fn gguf_spec_reply_checkpoint_matches_the_decode_ticks() {
     assert!(
         l_spec == l_dec,
         "a resume from the in-round checkpoint is not the decode ticks' resume"
+    );
+}
+
+/// A deterministic picture with a gradient, a checkerboard and noise.
+fn picture(w: usize, h: usize) -> Vec<u8> {
+    let mut s = 0x9e37_79b9u32;
+    let mut px = Vec::with_capacity(w * h * 3);
+    for y in 0..h {
+        for x in 0..w {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223);
+            let check = if (x / 24 + y / 24) % 2 == 0 { 40 } else { 0 };
+            px.push((x * 255 / w) as u8 ^ (s >> 27) as u8);
+            px.push(((y * 255 / h) as u8).wrapping_add(check));
+            px.push(((x + 2 * y) % 251) as u8);
+        }
+    }
+    px
+}
+
+/// The reply checkpoint of a speculating reply to a prompt with a picture.
+/// The radix holds such a prompt's picture rows under their keys, not under
+/// the image token, and the next turn asks for them so. The checkpoint a
+/// round leaves at a page it passed MID-round has to stand under those keys
+/// too, as the one a decode tick leaves does, or no later turn finds it. The
+/// rounds stop right after a round passes a page mid-round, so that is the
+/// rolling checkpoint, and the next turn, run after the slot is released as
+/// the scheduler does, must resume there. (What such a checkpoint holds is
+/// the test above's to check; this one is about where it is filed.)
+#[test]
+fn checkpoint_picture_reply_checkpoint_is_where_the_next_turn_resumes() {
+    use paddock_engine::service::MmChunk;
+    if !common::heavy() {
+        return;
+    }
+    let Some(dir) = std::env::var_os("QWEN4_FP8_DIR").map(std::path::PathBuf::from) else {
+        common::missing("QWEN4_FP8_DIR");
+        return;
+    };
+    let Some(exec) = common::gpu_arc() else {
+        return;
+    };
+    let tok = GgufTokenizer::from_hf_dir(&dir).expect("tokenizer");
+    let base = tok
+        .encode(
+            "The dispatcher's log lists each courier, the parcels they carried, the depot \
+             they left from and the time they signed the handover sheet. ",
+        )
+        .expect("encode");
+    let p: Vec<u32> = base.iter().copied().cycle().take(700).collect();
+    let msg = tok
+        .encode(" Now add the next courier to the log.")
+        .expect("encode");
+    // the picture stands inside the log, so the reply goes on with the log
+    // and the head's drafts are taken as they are in the test above
+    let (w, h) = (448usize, 336usize);
+    let turn = |tail: &[u32]| -> Vec<MmChunk> {
+        let mut after = p[350..].to_vec();
+        after.extend_from_slice(tail);
+        vec![
+            MmChunk::Text(p[..350].to_vec()),
+            MmChunk::Image {
+                rgb: picture(w, h),
+                w,
+                h,
+            },
+            MmChunk::Text(after),
+        ]
+    };
+    // the file's KV class, which the first load of the process settles
+    common::qwen4exp_exact_kv();
+    let mut m = Qwen4ExpGpu::load_with_slots(&exec, &dir, 4096, 1).expect("load checkpoint");
+    m.attach_vision_hf(&dir)
+        .expect("attach the checkpoint's tower");
+    m.attach_mtp_in_file().expect("attach the in-file MTP head");
+    let (l, rows) = m.prefill_multimodal(0, &turn(&[])).expect("prefill");
+    assert!(rows > p.len(), "the picture brought no rows");
+
+    // speculate until a round has passed a page mid-round (twice, the second
+    // one the last round)
+    let mut pend = argmax(&l) as u32;
+    let mut reply: Vec<u32> = Vec::new();
+    let (depth, mut mid, mut accepted) = (3usize, 0usize, 0usize);
+    for _ in 0..96 {
+        let pos0 = m.slot_position(0);
+        let d = m
+            .spec_draft_batch(&[(0, pend)], depth)
+            .expect("draft")
+            .map(|mut d| d.remove(0))
+            .unwrap_or_default();
+        let mut chunk = vec![pend];
+        chunk.extend(d.iter().copied().take(depth));
+        let picks = m
+            .forward_spec_batch(&[(0, pos0, chunk.clone())])
+            .expect("round")
+            .expect("the round declined");
+        let mut a = 0usize;
+        while a + 1 < chunk.len() && chunk[a + 1] == picks[a] {
+            a += 1;
+        }
+        reply.extend_from_slice(&chunk[..=a]);
+        pend = picks[a];
+        accepted += a;
+        let pos = m.slot_position(0);
+        if pos / 16 > pos0 / 16 && !pos.is_multiple_of(16) {
+            mid += 1;
+            if mid >= 2 {
+                break;
+            }
+        }
+    }
+    assert!(
+        mid >= 2,
+        "no round passed a page mid-round ({accepted} drafts accepted)"
+    );
+
+    // the next turn: the history (prompt + the tokens the reply fed) and a
+    // new message, in the released slot
+    m.release_inactive_slots(&[false]);
+    let mut tail = reply.clone();
+    tail.extend_from_slice(&msg);
+    let (_, rows2) = m.prefill_multimodal(0, &turn(&tail)).expect("turn 2");
+    let at = m.take_prefill_reused(0);
+    let end = rows + reply.len();
+    eprintln!(
+        "PICTURE REPLY CKPT: prompt of {rows} rows ({} beside its text), reply of {} tokens \
+         to {end}; next turn of {rows2} rows resumed at {at}",
+        rows - p.len(),
+        reply.len()
+    );
+    assert_eq!(
+        at,
+        end / 16 * 16,
+        "the next turn does not resume at the reply's last page"
     );
 }
