@@ -2158,6 +2158,9 @@ struct Slot {
     /// KV, and its completion must RESUME decode (feed the existing `pending`)
     /// rather than sample a fresh first token.
     recompute: bool,
+    /// The row at which a tick found the pool dry with this request the only one
+    /// left (`admission::preempt_or_end`).
+    dry_at: Option<u32>,
     /// live counters (telemetry) - bumped once per committed token.
     metrics: Arc<EngineMetrics>,
     /// Phase anchors + spec accounting for the Done-carried RunStats (§8.8).
@@ -2212,6 +2215,7 @@ impl Slot {
             logprobs: req.logprobs,
             mm: req.mm_chunks.take(),
             recompute: false,
+            dry_at: None,
             metrics,
             submitted: req.submitted,
             admitted: std::time::Instant::now(),
@@ -2437,7 +2441,10 @@ fn finish_prefill(
     // instead of growing the block table past its stripe (the paddleocr
     // battery spilled slot block tables into the neighbor's stripe and
     // panicked the flat upload on the last slot).
-    slot.max_tokens = slot.max_tokens.min(max_ctx.saturating_sub(rows as usize));
+    // (Not on a recompute: its rows are counted in `generated` already.)
+    if !slot.recompute {
+        slot.max_tokens = slot.max_tokens.min(max_ctx.saturating_sub(rows as usize));
+    }
     // first prefill only - a recompute must not restart the phase clock
     slot.prefill_done
         .get_or_insert_with(std::time::Instant::now);
@@ -3356,7 +3363,10 @@ fn run_batched(
                 .prompt
                 .len()
                 .div_ceil(crate::kv_pool::BLOCK_TOKENS);
-            let fits = admit_budget.is_none_or(|b| need + POOL_WATERMARK_BLOCKS <= b);
+            // With every slot empty it goes in whatever the count says, as a new
+            // request does below: there is nothing left to wait for.
+            let fits = admit_budget.is_none_or(|b| need + POOL_WATERMARK_BLOCKS <= b)
+                || slots.iter().all(Option::is_none);
             let free = slots.iter().position(Option::is_none);
             match (fits, free) {
                 (true, Some(k)) => {
@@ -3373,6 +3383,10 @@ fn run_batched(
                 _ => break,
             }
         }
+        // A resumed sequence is work in flight: the idle wait below would leave
+        // it in its slot until the next request came, and drop that one if the
+        // slot was the last.
+        let active = active.max(slots.iter().flatten().count());
         let mut admitted_now: u32 = 0;
         if active == 0
             && let Some(req) = mm_pending.take()
@@ -3580,6 +3594,11 @@ fn run_batched(
                     Err(TryRecvError::Disconnected) => break,
                 }
             }
+        }
+        // Beside others a dry tick does not say that one request fills the pool:
+        // their pages come back when they end (admission::preempt_or_end).
+        if slots.iter().flatten().count() > 1 {
+            slots.iter_mut().flatten().for_each(|s| s.dry_at = None);
         }
         ph_admit = tick_t0.elapsed();
         // Phase 1 - prefill newly admitted sequences. With live decode streams
@@ -6419,7 +6438,8 @@ fn run_batched(
                     let poll_min = if resync_hold {
                         rz
                     } else {
-                        adm_predict_k().max(1).min(slots.len() / 2)
+                        // (never 0: admit has nowhere to put a request then)
+                        adm_predict_k().min(slots.len() / 2).max(1)
                     };
                     if !host_row
                         && mm_pending.is_none()
@@ -6617,6 +6637,7 @@ fn run_batched(
                             }
                             prev_plans = next_plans;
                             if died
+                                && preempted.is_empty()
                                 && slots[..high_water]
                                     .iter()
                                     .any(|s| s.as_ref().is_some_and(|s| s.prefilled))
@@ -6631,6 +6652,8 @@ fn run_batched(
                                 // which was the bulk of the measured GPU
                                 // idle); batch re-shape now waits for a
                                 // natural boundary (arrival / host row).
+                                // Not while a request is queued for a slot:
+                                // the loop top gives it the one that freed.
                                 died = false;
                             }
                             if died {
@@ -6735,14 +6758,7 @@ fn run_batched(
                     // hit PoolExhausted did so in ensure_pool_rows before any KV
                     // write (growth precedes run_layers), so no row half-advanced.
                     if let Some(k) = admission::pressure_victim(&slots[..high_water], |_| true) {
-                        let need = slots[k].as_mut().expect("present").preempt_for_recompute();
-                        preempted.push(slots[k].take().expect("present"));
-                        if pool_stats {
-                            tracing::warn!(
-                                "pool: PREEMPTED slot {k} for recompute ({need} blocks), {} queued",
-                                preempted.len()
-                            );
-                        }
+                        admission::preempt_or_end(&mut slots, &mut preempted, k, pool_stats);
                     }
                 }
                 Err(e) => {
@@ -6773,14 +6789,7 @@ fn run_batched(
                 // Preempting the newest keeps recompute sequences (which re-admit
                 // into low slots) from being re-preempted - avoiding livelock.
                 if let Some(k) = admission::pressure_victim(&slots[..high_water], |_| true) {
-                    let need = slots[k].as_mut().expect("present").preempt_for_recompute();
-                    preempted.push(slots[k].take().expect("present"));
-                    if pool_stats {
-                        tracing::warn!(
-                            "pool: PREEMPTED slot {k} for recompute ({need} blocks), {} queued",
-                            preempted.len()
-                        );
-                    }
+                    admission::preempt_or_end(&mut slots, &mut preempted, k, pool_stats);
                 }
                 continue;
             }

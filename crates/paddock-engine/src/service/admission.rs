@@ -22,7 +22,9 @@ use std::collections::{HashSet, VecDeque};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::Duration;
 
-use super::{EngineError, GenRequest, Generator, Slot, TokenEvent, abort_backend_chunks};
+use super::{
+    EngineError, FinishReason, GenRequest, Generator, Slot, TokenEvent, abort_backend_chunks,
+};
 
 /// The scheduler's request queue: the engine channel drained into a live and
 /// a background queue. `try_recv` / `recv_timeout` mirror the channel's own
@@ -222,6 +224,43 @@ pub(super) fn pressure_victim(
         })
 }
 
+/// Slot `k`, the victim, gives up its place and its pages, and its request is
+/// queued for a recompute. The last one left stays: one that ended in this turn
+/// holds its pages until the next tick top. If the tick after that is dry at the
+/// same row, nobody is left to make room, and the reply ends there, as one does
+/// at the end of the window.
+pub(super) fn preempt_or_end(
+    slots: &mut [Option<Slot>],
+    preempted: &mut Vec<Slot>,
+    k: usize,
+    pool_stats: bool,
+) {
+    let alone = slots.iter().flatten().count() == 1;
+    let slot = slots[k].as_mut().expect("present");
+    if alone && slot.dry_at != Some(slot.pos) {
+        slot.dry_at = Some(slot.pos);
+        return;
+    }
+    let mut slot = slots[k].take().expect("present");
+    if alone {
+        tracing::warn!(
+            "pool: dry with slot {k} alone in it; its reply ends after {} tokens",
+            slot.generated
+        );
+        let done = TokenEvent::Done(FinishReason::Length, slot.run_stats());
+        let _ = slot.events.send(done);
+        return;
+    }
+    let need = slot.preempt_for_recompute();
+    preempted.push(slot);
+    if pool_stats {
+        tracing::warn!(
+            "pool: PREEMPTED slot {k} for recompute ({need} blocks), {} queued",
+            preempted.len()
+        );
+    }
+}
+
 /// G4b mixed-tick preemption: a mixed (chunked-prefill + decode) pass couldn't
 /// grow the budget pool. Preempt a DECODE slot (`pressure_victim`) - never a
 /// chunking slot, whose prefill is making progress - so the retried tick fits
@@ -239,16 +278,7 @@ pub(super) fn preempt_or_fail_mixed(
     pool_stats: bool,
 ) {
     match pressure_victim(slots, |k| !chunking.contains(&k)) {
-        Some(k) => {
-            let need = slots[k].as_mut().expect("present").preempt_for_recompute();
-            preempted.push(slots[k].take().expect("present"));
-            if pool_stats {
-                tracing::warn!(
-                    "pool: PREEMPTED slot {k} (mixed) for recompute ({need} blocks), {} queued",
-                    preempted.len()
-                );
-            }
-        }
+        Some(k) => preempt_or_end(slots, preempted, k, pool_stats),
         None => {
             let stuck: Vec<usize> = chunking.iter().copied().collect();
             tracing::warn!(
