@@ -99,7 +99,9 @@ pub(super) fn mixed_tick_budget(dec_rows: usize) -> usize {
 /// next chunk: a reasoning model's first token is usually its hidden opener
 /// (`<think>`, a channel marker), so its first VISIBLE token would otherwise
 /// wait out a whole chunk tick (~1 s at an 8192-row MoE chunk). One decode
-/// step per finished prompt. Kill: PADDOCK_NO_FIRST_TOKEN_TICK.
+/// step per finished prompt: a speculative round, or the plain tick where the
+/// backend leaves hole rows out (`steps_hole_rows`).
+/// Kill: PADDOCK_NO_FIRST_TOKEN_TICK.
 pub(super) fn first_token_tick() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_NO_FIRST_TOKEN_TICK").is_none())

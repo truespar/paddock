@@ -113,6 +113,10 @@ impl Generator for GpuNemotronParse {
         self.batch.is_some()
     }
 
+    fn steps_hole_rows(&self) -> bool {
+        true
+    }
+
     fn prefill_queue(&self) -> Vec<(usize, usize, usize)> {
         self.chunked
             .iter()

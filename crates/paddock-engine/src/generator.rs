@@ -909,7 +909,7 @@ pub trait Generator: Send {
     /// holds a live sequence. A paged backend returns idle slots' KV blocks to
     /// the shared pool so the freed memory is immediately available to new
     /// admissions, instead of being pinned until the slot is next reused. Called
-    /// once per batched tick; idempotent. Default no-op.
+    /// at least once per batched tick; idempotent. Default no-op.
     fn release_inactive_slots(&mut self, _occupied: &[bool]) {}
 
     /// Slot `slot` now serves background work (`GenRequest::background`, the
@@ -941,6 +941,15 @@ pub trait Generator: Send {
     /// the whole prompt. Capability probe - the scheduler checks this before
     /// taking the mixed path.
     fn supports_chunked_prefill(&self) -> bool {
+        false
+    }
+
+    /// True when a plain step runs hole rows like any other row: token 0 goes
+    /// into the slot's K/V at position 0 and through its recurrent state. The
+    /// scheduler then runs no plain step beside a half-read prompt, and has an
+    /// emptied slot let its pages go before the step and before it is taken
+    /// again. Default: hole rows are left out.
+    fn steps_hole_rows(&self) -> bool {
         false
     }
 
@@ -1808,6 +1817,9 @@ impl Generator for crate::gpu_model::qwen35::GpuQwen35 {
     fn supports_chunked_prefill(&self) -> bool {
         crate::gpu_model::qwen35::GpuQwen35::supports_chunked_prefill(self)
     }
+    fn steps_hole_rows(&self) -> bool {
+        true
+    }
     fn prefill_queue(&self) -> Vec<(usize, usize, usize)> {
         crate::gpu_model::qwen35::GpuQwen35::prefill_queue(self)
     }
@@ -2194,6 +2206,9 @@ impl Generator for crate::gpu_model::gpt_oss::GpuGptOss {
         crate::gpu_model::gpt_oss::GpuGptOss::pool_free_blocks(self)
     }
     fn supports_chunked_prefill(&self) -> bool {
+        true
+    }
+    fn steps_hole_rows(&self) -> bool {
         true
     }
     fn prefill_queue(&self) -> Vec<(usize, usize, usize)> {
