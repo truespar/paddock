@@ -82,7 +82,8 @@ fn q8_nc_multi_matches_single() {
         .q8_0_gemv_dp4a_nc
         .expect("pack provides q8_0_gemv_dp4a_nc");
     let quantize = k.quantize_q8.expect("pack provides quantize_q8");
-    let stream = ctx.default_stream();
+    // the engine's stream type: its reads land as gpu/landing.rs says
+    let stream = paddock_engine::gpu::Stream::new(ctx.default_stream()).expect("stream");
     let mut rng = Rng(0x5EED_0086_0806_2026);
 
     let in_dim: u32 = 2048;

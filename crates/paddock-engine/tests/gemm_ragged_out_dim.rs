@@ -64,7 +64,8 @@ fn q8_0_gemm_tensorcore_handles_ragged_out_dim() {
     };
     let pack = KernelPack::load(&path).expect("pack load");
     let k = pack.kernels_v1().expect("v1 kernel table");
-    let stream = ctx.default_stream();
+    // the engine's stream type: its reads land as gpu/landing.rs says
+    let stream = paddock_engine::gpu::Stream::new(ctx.default_stream()).expect("stream");
 
     let in_dim: u32 = 256;
     let out_dim: u32 = 72; // laguna S-2.1's g_proj SWA head count: 72 & 15 == 8, not 16-aligned

@@ -3290,10 +3290,19 @@ pub(crate) fn g4_moe_uniq_arm(exec: &GpuExecutor) -> Result<u64, LoadError> {
         if ctx.bind_to_thread().is_err() {
             return;
         }
-        let mut host = vec![0u32; words];
+        // pinned, not a Vec: see gpu/landing.rs
+        let p = match unsafe { cur::malloc_host(words * 4, 0) } {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(err = %e, "PADDOCK_MOE_UNIQ: no pinned memory to read the counts into");
+                return;
+            }
+        };
+        // SAFETY: `words` u32s of driver memory, this thread's own for good
+        let host = unsafe { std::slice::from_raw_parts_mut(p.cast::<u32>(), words) };
         loop {
             std::thread::sleep(std::time::Duration::from_secs(5));
-            if unsafe { cur::memcpy_dtoh_sync(&mut host, dev) }.is_err() {
+            if unsafe { cur::memcpy_dtoh_sync(host, dev) }.is_err() {
                 continue;
             }
             if path.is_empty() {

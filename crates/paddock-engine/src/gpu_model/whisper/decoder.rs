@@ -109,7 +109,7 @@ pub struct DecodeBatch {
     d_slots: CudaSlice<u32>,
     /// side stream the admission graph replays on, overlapping the decode
     /// tick (P38); eager/capture passes stay on the main stream
-    enc_stream: std::sync::Arc<cudarc::driver::CudaStream>,
+    enc_stream: crate::gpu::Stream,
     /// completion of the last admission pass - synced before its runs join
     enc_done: Option<cudarc::driver::CudaEvent>,
     /// one logits row on the host path (language detection only)
