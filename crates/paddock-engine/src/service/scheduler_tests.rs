@@ -1,5 +1,6 @@
 //! Scheduler tests through `run_batched` and its failure paths: admission
-//! against cache-only pool pages, and a failed tick's chunked prefills.
+//! against cache-only pool pages, and what a failed tick leaves of the
+//! prompts beside it.
 
 use super::*;
 
@@ -132,7 +133,15 @@ fn failing_stuck_chunks_drops_them_in_the_backend_too() {
     let mut chunking: std::collections::HashSet<usize> = [0, 1].into();
     let mut preempted = Vec::new();
     let mut g = Aborts(Vec::new());
-    preempt_or_fail_mixed(&mut g, &mut slots, &mut preempted, &mut chunking, false);
+    preempt_or_fail(
+        &mut g,
+        &mut slots,
+        &mut preempted,
+        &mut chunking,
+        &mut Vec::new(),
+        false,
+        &EngineMetrics::default(),
+    );
     g.0.sort_unstable();
     // the backend's queue must lose them too: left there, the next prompt
     // on either slot is refused as "already has a chunked prefill"
@@ -143,6 +152,365 @@ fn failing_stuck_chunks_drops_them_in_the_backend_too() {
     for rx in &mut receivers[..2] {
         assert!(matches!(rx.try_recv(), Ok(TokenEvent::Error(_))));
     }
+}
+
+/// Reads a row of every queued prompt in a mixed tick and answers each decode
+/// row with its own token; a picture prompt goes to an encoder that holds it
+/// for four steps. Its first plain tick fails, and the held request comes in
+/// then.
+#[derive(Default)]
+struct Failing {
+    /// slot, prompt, rows read
+    queue: Vec<(usize, Vec<u32>, usize)>,
+    /// every prompt it was asked to read, in order
+    begun: Vec<Vec<u32>>,
+    /// the slot whose picture the encoder holds, the steps it still takes, and
+    /// the rows it makes
+    encoder: Option<(usize, usize, usize)>,
+    /// the encoder drops nothing it holds: `prefill_abort`'s "not now"
+    encoder_keeps: bool,
+    /// it is through with a picture in one step
+    encoder_quick: bool,
+    /// the tick fails for want of pool pages, not for good
+    pool_short: bool,
+    held: Option<(std::sync::mpsc::Sender<GenRequest>, GenRequest)>,
+}
+
+/// Logits with `t` alone in them.
+fn only(t: u32) -> Vec<f32> {
+    let mut l = vec![0.; 4];
+    l[t as usize] = 1.;
+    l
+}
+
+impl Failing {
+    /// A row of every prompt; those then read, as (slot, prompt, rows).
+    fn read(&mut self) -> Vec<(usize, Vec<u32>, usize)> {
+        self.queue.iter_mut().for_each(|q| q.2 += 1);
+        let (done, left) = std::mem::take(&mut self.queue)
+            .into_iter()
+            .partition(|q| q.2 == q.1.len());
+        self.queue = left;
+        done
+    }
+}
+
+impl Generator for Failing {
+    fn reset(&mut self) {}
+    fn vocab(&self) -> usize {
+        4
+    }
+    fn forward(&mut self, _: u32) -> Result<Vec<f32>, GenError> {
+        panic!("one stream at a time")
+    }
+    fn forward_batch(&mut self, tokens: &[u32], _: &[u32]) -> Result<Vec<f32>, GenError> {
+        if let Some((tx, req)) = self.held.take() {
+            tx.send(req).unwrap();
+            return Err(if self.pool_short {
+                GenError::PoolExhausted
+            } else {
+                GenError::Backend("the tick that fails".into())
+            });
+        }
+        Ok(tokens.iter().flat_map(|&t| only(t)).collect())
+    }
+    fn supports_chunked_prefill(&self) -> bool {
+        true
+    }
+    fn supports_chunked_multimodal(&self) -> bool {
+        true
+    }
+    fn supports_mm_slots(&self) -> bool {
+        true
+    }
+    fn prefill_begin(&mut self, slot: usize, tokens: Vec<u32>) -> Result<(), GenError> {
+        self.begun.push(tokens.clone());
+        self.queue.push((slot, tokens, 0));
+        Ok(())
+    }
+    fn prefill_begin_multimodal(
+        &mut self,
+        items: Vec<(usize, Vec<MmChunk>)>,
+    ) -> Vec<(usize, crate::generator::MmAdmit)> {
+        let admit = |(k, chunks): (usize, Vec<MmChunk>)| {
+            let rows = match &chunks[..] {
+                [MmChunk::Text(rows)] => rows.len(),
+                _ => panic!("a picture is a run of rows here"),
+            };
+            self.encoder = Some((k, if self.encoder_quick { 1 } else { 4 }, rows));
+            (k, crate::generator::MmAdmit::Encoding)
+        };
+        items.into_iter().map(admit).collect()
+    }
+    fn encoding_pending(&self) -> bool {
+        self.encoder.is_some()
+    }
+    fn encode_step(&mut self) -> Vec<(usize, crate::generator::MmAdmit)> {
+        let Some((k, left, rows)) = self.encoder else {
+            return Vec::new();
+        };
+        self.encoder = (left > 1).then_some((k, left - 1, rows));
+        if left > 1 {
+            return Vec::new();
+        }
+        // a picture is answered with token 1
+        let logits = only(1);
+        vec![(k, crate::generator::MmAdmit::Prefilled { logits, rows })]
+    }
+    fn prefill_abort(&mut self, slot: usize) -> bool {
+        let n = self.queue.len();
+        self.queue.retain(|q| q.0 != slot);
+        let encoding = self.encoder.is_some_and(|e| e.0 == slot) && !self.encoder_keeps;
+        if encoding {
+            self.encoder = None;
+        }
+        self.queue.len() < n || encoding
+    }
+    fn forward_mixed(
+        &mut self,
+        decodes: &[(usize, u32, u32)],
+        _: usize,
+    ) -> Result<(Vec<f32>, Vec<(usize, Vec<f32>, usize)>), GenError> {
+        let fins = self.read().into_iter().map(|(k, p, n)| (k, only(p[0]), n));
+        Ok((
+            decodes.iter().flat_map(|d| only(d.1)).collect(),
+            fins.collect(),
+        ))
+    }
+}
+
+/// The tokens a request was sent, and whether it heard of an error.
+fn heard(rx: &mut tokio::sync::mpsc::UnboundedReceiver<TokenEvent>) -> (Vec<u32>, bool) {
+    let mut said = Vec::new();
+    let mut failed = false;
+    while let Ok(event) = rx.try_recv() {
+        match event {
+            TokenEvent::Token { id, .. } => said.push(id),
+            TokenEvent::Error(_) => failed = true,
+            _ => {}
+        }
+    }
+    (said, failed)
+}
+
+/// `g`'s first plain tick fails while the first slot's prompt is still being
+/// read - by the queue, or as a `picture` by the encoder: it is four rows long
+/// and the second slot's one. Both requests hear of it. The request that
+/// comes in as the tick fails is answered with its own prompt, whatever slot
+/// it gets, and the first one hears nothing after the error.
+fn fail_a_tick(mut g: Failing, picture: bool) {
+    let (send, requests) = std::sync::mpsc::channel();
+    let (mut beside, mut rx_beside) = request(vec![1; 4], 2, false);
+    if picture {
+        beside.mm_chunks = Some(vec![MmChunk::Text(vec![1; 4])]);
+    }
+    let (decoding, mut rx_decoding) = request(vec![2], 8, false);
+    let (next, mut rx_next) = request(vec![3; 2], 2, false);
+    send.send(beside).unwrap();
+    send.send(decoding).unwrap();
+    g.held = Some((send.clone(), next));
+    drop(send);
+    run_batched(
+        &mut g,
+        &requests,
+        2,
+        4,
+        &Arc::new(EngineMetrics::default()),
+        &ShutdownCtl::new(),
+        None,
+    );
+    let (said, failed) = heard(&mut rx_beside);
+    assert!(failed, "the request beside the failed tick went on");
+    assert!(said.is_empty(), "it was answered after the error: {said:?}");
+    assert!(
+        heard(&mut rx_decoding).1,
+        "the failed tick's request went on"
+    );
+    assert_eq!(
+        heard(&mut rx_next),
+        (vec![3, 3], false),
+        "an answer to another prompt"
+    );
+    assert!(g.queue.is_empty());
+    assert_eq!(g.encoder, None);
+}
+
+#[test]
+fn a_failed_tick_takes_the_prompts_beside_it_along() {
+    fail_a_tick(Failing::default(), false);
+}
+
+#[test]
+fn a_failed_tick_takes_the_encoders_picture_along() {
+    fail_a_tick(Failing::default(), true);
+}
+
+/// An encoder that will not drop its picture keeps the slot: the next request
+/// sits in the other one, and the picture's answer goes nowhere.
+#[test]
+fn a_failed_tick_leaves_a_slot_to_the_encoder_that_keeps_its_picture() {
+    let keeps = Failing {
+        encoder_keeps: true,
+        ..Failing::default()
+    };
+    fail_a_tick(keeps, true);
+}
+
+/// `g`'s first plain tick is short of pool pages. It gives up the slot that
+/// decodes text, and never the newer one beside it, which could not start over:
+/// a prompt with the queue, or a `picture` of so many rows, one of them text,
+/// with the encoder or being answered.
+fn run_short_of_pages(mut g: Failing, picture: Option<usize>) {
+    g.pool_short = true;
+    let (send, requests) = std::sync::mpsc::channel();
+    let (decoding, mut rx_decoding) = request(vec![2], 4, false);
+    let (mut beside, mut rx_beside) = request(vec![1; 4], 2, false);
+    if let Some(rows) = picture {
+        // the prompt knows a picture's text alone, not its rows
+        beside.prompt.truncate(1);
+        beside.mm_chunks = Some(vec![MmChunk::Text(vec![1; rows])]);
+    }
+    let (next, mut rx_next) = request(vec![3; 2], 2, false);
+    send.send(decoding).unwrap();
+    send.send(beside).unwrap();
+    g.held = Some((send.clone(), next));
+    drop(send);
+    run_batched(
+        &mut g,
+        &requests,
+        2,
+        4,
+        &Arc::new(EngineMetrics::default()),
+        &ShutdownCtl::new(),
+        None,
+    );
+    assert_eq!(heard(&mut rx_beside), (vec![1, 1], false));
+    assert_eq!(heard(&mut rx_decoding), (vec![2; 4], false));
+    assert_eq!(heard(&mut rx_next), (vec![3, 3], false));
+    // the slot given up is read again
+    let again = g.begun.iter().filter(|p| p[..] == [2]).count();
+    assert_eq!(again, 2, "{:?}", g.begun);
+}
+
+#[test]
+fn a_tick_short_of_pool_pages_spares_the_prompt_beside_it() {
+    run_short_of_pages(Failing::default(), None);
+}
+
+#[test]
+fn a_tick_short_of_pool_pages_spares_the_encoders_picture() {
+    run_short_of_pages(Failing::default(), Some(4));
+}
+
+/// However small it is: with one row, the picture's KV is as long as its history.
+#[test]
+fn a_tick_short_of_pool_pages_spares_the_picture_it_answers() {
+    for rows in [4, 2] {
+        let quick = Failing {
+            encoder_quick: true,
+            ..Failing::default()
+        };
+        run_short_of_pages(quick, Some(rows));
+    }
+}
+
+/// `n` requests of four tokens, each in its slot, and their streams.
+#[allow(clippy::type_complexity)]
+fn seated(
+    n: usize,
+) -> (
+    Vec<Option<Slot>>,
+    Vec<tokio::sync::mpsc::UnboundedReceiver<TokenEvent>>,
+) {
+    let seat = |_| {
+        let (req, rx) = request(vec![1; 4], 2, false);
+        let slot = Slot::new(req, Arc::new(EngineMetrics::default()));
+        (Some(slot), rx)
+    };
+    (0..n).map(seat).unzip()
+}
+
+/// The finish of slot `k`'s four rows, put off to the next round: token 1.
+fn put_off(k: usize) -> Vec<DeferredFinish> {
+    vec![(k, crate::generator::FinishSample::Logits(only(1)), 4, None)]
+}
+
+/// Two pictures being answered and a prompt being read: none can start over, so
+/// the newer picture is failed for its pages and the other two go on.
+#[test]
+fn pool_pressure_fails_a_picture_when_no_slot_can_start_over() {
+    let (mut slots, mut receivers) = seated(3);
+    for s in slots[..2].iter_mut().flatten() {
+        // being answered, over more rows than their history knows
+        (s.prefilled, s.pos) = (true, 9);
+    }
+    let mut chunking: std::collections::HashSet<usize> = [2].into();
+    let mut preempted = Vec::new();
+    let mut g = Aborts(Vec::new());
+    preempt_or_fail(
+        &mut g,
+        &mut slots,
+        &mut preempted,
+        &mut chunking,
+        &mut Vec::new(),
+        false,
+        &EngineMetrics::default(),
+    );
+    let left: Vec<bool> = slots.iter().map(Option::is_some).collect();
+    assert_eq!(left, [true, false, true]);
+    assert!(heard(&mut receivers[1]).1);
+    assert!(preempted.is_empty() && g.0.is_empty() && chunking.contains(&2));
+}
+
+/// A finish that was put off is no stuck prompt: its slot gets the token it
+/// waits for and decodes from there, so it can be given up for the prompt that
+/// is short of pages, and neither request fails.
+#[test]
+fn pool_pressure_hands_over_a_put_off_finish_first() {
+    let (mut slots, mut receivers) = seated(2);
+    let mut chunking: std::collections::HashSet<usize> = [0, 1].into();
+    let mut mix_deferred = put_off(0);
+    let mut preempted = Vec::new();
+    let mut g = Aborts(Vec::new());
+    preempt_or_fail(
+        &mut g,
+        &mut slots,
+        &mut preempted,
+        &mut chunking,
+        &mut mix_deferred,
+        false,
+        &EngineMetrics::default(),
+    );
+    assert_eq!(heard(&mut receivers[0]), (vec![1], false));
+    assert_eq!(heard(&mut receivers[1]), (vec![], false));
+    assert!(slots[0].is_none() && slots[1].is_some());
+    assert_eq!(preempted.len(), 1);
+    assert!(mix_deferred.is_empty() && g.0.is_empty());
+    assert_eq!(chunking, [1].into());
+}
+
+/// What a failed tick must leave behind: no request, no prompt in the
+/// backend's queue, and no finish put off for a slot that is gone.
+#[test]
+fn a_failed_tick_leaves_no_holder_of_a_prompt() {
+    let (mut slots, mut receivers) = seated(2);
+    let mut chunking: std::collections::HashSet<usize> = [0, 1].into();
+    let mut mm_encoding = std::collections::HashSet::new();
+    let mut mix_deferred = put_off(1);
+    let mut g = Aborts(Vec::new());
+    fail_all(
+        &mut g,
+        &mut slots,
+        &mut chunking,
+        &mut mm_encoding,
+        &mut mix_deferred,
+        &GenError::Backend("the tick that fails".into()),
+    );
+    // the prompt of the put-off finish has left the queue already
+    assert_eq!(g.0, [0]);
+    assert!(slots.iter().all(Option::is_none));
+    assert!(chunking.is_empty() && mix_deferred.is_empty());
+    assert!(receivers.iter_mut().all(|rx| heard(rx) == (vec![], true)));
 }
 
 /// Decodes token 1 forever and logs what the scheduler asked of it; on the
