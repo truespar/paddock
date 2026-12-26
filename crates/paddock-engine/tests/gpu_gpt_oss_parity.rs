@@ -1244,6 +1244,53 @@ fn paged_prefix_reuse_swa_checkpoint() {
     eprintln!("P5c paged prefix reuse + SWA checkpoint matches cold single-stream");
 }
 
+/// The places for window checkpoints are few, so a long conversation loses its
+/// early ones to other prompts. Its next turn resumes past them, and must not
+/// file them again from the slot's ring, which holds another prompt there: a
+/// prompt that shares only the beginning would resume on those rows.
+#[test]
+fn a_resumed_prompt_files_no_window_it_did_not_read() {
+    if !common::heavy() {
+        return;
+    }
+    let Some(model_path) = common::model("PADDOCK_MODEL", common::GPT_OSS_20B) else {
+        return;
+    };
+    let Some(exec) = common::gpu() else {
+        return;
+    };
+    let map = MappedGguf::open(&model_path).expect("open");
+    let mut m = GpuGptOss::load(std::sync::Arc::new(exec), &map, 4096).expect("load");
+    m.enable_batch(2).expect("enable_batch");
+    let text = |from: u32, n: u32| -> Vec<u32> { (from..from + n).collect() };
+    let mut read = |prompt: &[u32]| -> Vec<f32> {
+        m.prefill_begin(0, prompt.to_vec()).expect("prefill_begin");
+        let logits = loop {
+            let (_dec, fin) = m.forward_mixed(&[], 8192).expect("forward_mixed");
+            if let Some((_slot, logits, _rows)) = fin.into_iter().next() {
+                break logits;
+            }
+        };
+        let cached = m.take_prefill_reused(0);
+        eprintln!("{} tokens, {cached} cached", prompt.len());
+        m.release_inactive_slots(&[false, false]);
+        logits
+    };
+    let talk = text(1000, 1024);
+    let fork = [&talk[..512], &text(90_000, 16)].concat();
+    let cold = read(&fork);
+    read(&talk);
+    // 48 places, 8 checkpoints a prompt: the last prompt takes the talk's first 4
+    for i in 1..=5 {
+        read(&text(1000 + 2000 * i, 1024));
+    }
+    read(&text(20_000, 512));
+    read(&[&talk[..], &text(80_000, 64)].concat());
+    let again = read(&fork);
+    let worst = (again.iter().zip(&cold)).fold(0f32, |w, (a, b)| w.max((a - b).abs()));
+    assert!(again == cold, "the fork's logits are off by up to {worst}");
+}
+
 /// P5c reuse on the CHUNKED (forward_mixed) path - the DEFAULT serving path.
 /// prefill_begin + forward_mixed must resume a shared prefix (full-attn share +
 /// SWA-window restore) and match the cold single-stream greedy token.

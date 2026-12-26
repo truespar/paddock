@@ -4554,6 +4554,9 @@ impl GpuGptOss {
         // follow-up would snapshot per-tick as boundaries are crossed).
         let ring_positions = self.batch.as_ref().expect("batch enabled").swa_ring_blocks * 16;
         let min_pos = (tokens.len() + swa_window).saturating_sub(ring_positions);
+        // A resumed prompt has the window before the row it resumed at, and no
+        // earlier one: there the ring still holds the slot's prompt before it.
+        let min_pos = min_pos.max(self.last_reused[slot]);
         let cadence = swa_window.max(16);
         let mut pos = swa_window.max(min_pos.div_ceil(cadence) * cadence); // ≥ window, cadence-aligned
         let mut n_ckpt = 0;
