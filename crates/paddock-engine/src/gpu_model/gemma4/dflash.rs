@@ -982,6 +982,14 @@ impl GpuGemma4 {
         self.dflash.as_ref().is_some_and(|d| d.state.is_some())
     }
 
+    /// The widest tick with riders whose features reach the ring, their rows and
+    /// the prompts' together. `None`: no drafter is armed, or `spec_fuse_hint`
+    /// is off.
+    pub(crate) fn dflash_tap_rows(&self) -> Option<usize> {
+        let df = self.dflash.as_ref().filter(|_| self.dflash_fuse_wanted)?;
+        df.state.as_ref().map(|st| st.cap)
+    }
+
     /// Build the rings + row bands once the batch lane knows its slot count.
     pub(crate) fn dflash_ensure_state(&mut self) -> Result<(), GpuError> {
         if self.dflash.as_ref().is_none_or(|d| d.state.is_some()) {
