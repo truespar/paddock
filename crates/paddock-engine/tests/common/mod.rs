@@ -79,6 +79,14 @@ pub fn missing(what: &str) {
     let _: Option<()> = unavailable(what);
 }
 
+/// Report an arm this device cannot run, by a property of the device the gate
+/// has checked (its arch below a kernel's floor, say). That is not a missing
+/// input, so it stays a skip with a notice under strict mode too, as the v9q
+/// gate in `gpu_attn_parity` skips a die below sm_90.
+pub fn not_on_this_device(what: &str) {
+    notice(&format!("SKIP: {what} - not on this device"));
+}
+
 /// Packs built in the checkout, platform extension only. `pd-cuda-sm86-t.lib`
 /// and friends are link artifacts, not packs.
 fn built_packs() -> Vec<PathBuf> {

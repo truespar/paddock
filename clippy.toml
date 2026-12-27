@@ -15,3 +15,16 @@ too-many-arguments-threshold = 12
 # hundred of them. 500 covers the shape those honestly have; the two above it
 # were given type aliases.
 type-complexity-threshold = 500
+
+# A read from the device goes through gpu::Stream (crates/paddock-engine/src/
+# gpu/landing.rs), never through cudarc's own: on a die whose GPU works through
+# the host's page tables (GB10) that one can write beside its target, and no
+# other board shows it. The executor's streams are of the type, so
+# `exec.stream.clone_dtoh(..)` is right as written. This catches the read on a
+# stream reached some other way: a `&Arc<CudaStream>` parameter, a slice's own
+# `stream()`, a stream a gate opened itself (wrap that one: `Stream::new`).
+disallowed-methods = [
+    { path = "cudarc::driver::CudaStream::clone_dtoh", reason = "on GB10 this can write beside its target: read through gpu::Stream (gpu/landing.rs)" },
+    { path = "cudarc::driver::CudaStream::memcpy_dtoh", reason = "on GB10 this can write beside its target: read through gpu::Stream (gpu/landing.rs)" },
+    { path = "cudarc::driver::CudaStream::memcpy_dtov", reason = "on GB10 this can write beside its target: read through gpu::Stream (gpu/landing.rs)" },
+]

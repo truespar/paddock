@@ -15,11 +15,11 @@
 use std::ffi::{c_int, c_uint, c_ulong, c_void};
 use std::sync::{Arc, OnceLock};
 
-use cudarc::driver::{CudaSlice, CudaStream, DevicePtrMut};
+use cudarc::driver::{CudaSlice, DevicePtrMut};
 use paddock_kernels::abi::PdVideoColor;
 
-use super::GpuExecutor;
 use super::error::{GpuError, check, drv};
+use super::{GpuExecutor, Stream};
 
 /// The codecs served.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -378,7 +378,7 @@ pub struct StreamInfo {
 struct State {
     lib: &'static Nvcuvid,
     exec: Arc<GpuExecutor>,
-    stream: Arc<CudaStream>,
+    stream: Stream,
     /// a blocking-sync event: waiting on a picture yields the core instead of
     /// spinning on it (a box with many cameras has many decode threads)
     done: cudarc::driver::CudaEvent,
@@ -669,7 +669,7 @@ impl VideoDecoder {
         }
         let ctx = exec.stream.context().clone();
         ctx.bind_to_thread().map_err(drv)?;
-        let stream = ctx.new_stream().map_err(drv)?;
+        let stream = exec.stream.beside(ctx.new_stream().map_err(drv)?);
         let done = ctx
             .new_event(Some(
                 cudarc::driver::sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC,

@@ -39,7 +39,8 @@ fn cuda_pack_dequants_match_cpu_reference_bit_exactly() {
     let mut expected = vec![0f32; 96];
     reference::dequant_mxfp4(&input, &mut expected).expect("cpu reference");
 
-    let stream = ctx.default_stream();
+    // the engine's stream type: its reads land as gpu/landing.rs says
+    let stream = paddock_engine::gpu::Stream::new(ctx.default_stream()).expect("stream");
     let d_in = stream.clone_htod(&input).expect("htod");
     let mut d_out = stream.alloc_zeros::<f32>(96).expect("alloc");
 

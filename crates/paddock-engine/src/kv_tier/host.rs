@@ -700,9 +700,15 @@ impl PinnedExtent {
                     "cuMemHostAlloc failed for a staging-ring extent - heap \
                      fallback (DMA through it degrades to staged copies)"
                 );
-                let mut b = vec![0u8; len].into_boxed_slice();
+                // Slack to start the extent where the store's own extents
+                // start: ordinary memory takes a device's write rightly only
+                // from a page's first byte on (gpu/landing.rs).
+                let align = ALLOC_ALIGN as usize;
+                let mut b = vec![0u8; len + align].into_boxed_slice();
+                let at = b.as_ptr().align_offset(align);
                 Self {
-                    ptr: b.as_mut_ptr(),
+                    // SAFETY: at < align, so `len` bytes from there lie in `b`
+                    ptr: unsafe { b.as_mut_ptr().add(at) },
                     len,
                     fallback: Some(b),
                 }

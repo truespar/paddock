@@ -75,7 +75,9 @@ pub use moe_cache::{
 };
 mod kquant;
 mod kumo;
+mod landing;
 pub use kumo::{KumoEpi, KumoFuse, KumoHeads, KumoIn};
+pub use landing::Stream;
 mod diarization;
 mod face;
 pub mod video;
@@ -174,21 +176,22 @@ fn lane_prio() -> LanePrio {
 pub struct GpuExecutor {
     #[allow(dead_code)]
     ctx: Arc<CudaContext>,
-    pub stream: Arc<CudaStream>,
+    /// The compute stream; a read to the host lands as `gpu/landing.rs` says.
+    pub stream: Stream,
     /// Side stream for event-gated device->host reads: collecting one
     /// batch's pooled output must not queue behind the next batch's kernels
     /// on the compute stream (the encoder pipelines submits).
-    copy_stream: Arc<CudaStream>,
+    copy_stream: Stream,
     /// Second COMPUTE stream for decode-tick sub-DAG overlap (gemma4 A4B:
     /// the shared dense-FFN branch runs beside the routed MoE branch; both
     /// read post-attention x, and meet at the two-branch tail). Same
     /// greatest priority as `stream` - the short branch it carries must
     /// dispatch promptly, not queue behind a full routed wave.
-    side_stream: Arc<CudaStream>,
+    side_stream: Stream,
     /// Least-priority stream for L2 prefetches (slot 1095): a few warps
     /// staging the next GEMVs' weights while the compute stream runs
     /// latency-bound glue. Forked by `l2_prefetch`, joined by `pf_join`.
-    pf_stream: Arc<CudaStream>,
+    pf_stream: Stream,
     /// The prefetch stream's latest completion event, for `pf_join`.
     pf_pending: std::sync::Mutex<Option<cudarc::driver::CudaEvent>>,
     /// When set, `stream_ptr()` hands out `side_stream` - flipped by the
@@ -439,6 +442,9 @@ impl GpuExecutor {
             Err(_) => ctx.new_stream().map_err(drv)?,
         };
         let pf_stream = ctx.new_stream().map_err(drv)?;
+        let stream = Stream::new(stream)?;
+        let [copy_stream, side_stream, pf_stream] =
+            [copy_stream, side_stream, pf_stream].map(|raw| stream.beside(raw));
         // SAFETY: single compute stream - there is no concurrent cross-stream buffer use
         // for the event bookkeeping to guard, so dropping it is correctness-preserving.
         unsafe { ctx.disable_event_tracking() };
@@ -529,7 +535,9 @@ impl GpuExecutor {
     /// CTAs fill whatever the main stream leaves idle. A tower that encodes
     /// while decode ticks keep running uses one: everything it allocates is
     /// allocated and freed in its own stream's order. Nothing is shared but
-    /// the device; crossing between the two takes events.
+    /// the device and the pool of pinned buffers its reads land in (a read
+    /// has one to itself, `gpu/landing.rs`); crossing between the two takes
+    /// events.
     pub fn sibling(&self) -> Result<Self, GpuError> {
         let ctx = self.ctx.clone();
         ctx.bind_to_thread().map_err(drv)?;
@@ -538,10 +546,10 @@ impl GpuExecutor {
             Err(_) => ctx.new_stream().map_err(drv)?,
         };
         Ok(Self {
-            stream,
-            copy_stream: ctx.new_stream().map_err(drv)?,
-            side_stream: ctx.new_stream().map_err(drv)?,
-            pf_stream: ctx.new_stream().map_err(drv)?,
+            stream: self.stream.beside(stream),
+            copy_stream: self.new_side_stream()?,
+            side_stream: self.new_side_stream()?,
+            pf_stream: self.new_side_stream()?,
             ctx,
             pf_pending: std::sync::Mutex::new(None),
             side_armed: std::sync::atomic::AtomicBool::new(false),
@@ -1102,11 +1110,10 @@ impl GpuExecutor {
     /// everything already uploaded (weights, quantized planes) is visible to
     /// the new lane; later cross-lane mutations must synchronize explicitly
     /// A fresh independent stream on this context - the whisper admission
-    /// graph replays beside the decode tick from one (P38).
-    pub(crate) fn new_side_stream(
-        &self,
-    ) -> Result<std::sync::Arc<cudarc::driver::CudaStream>, GpuError> {
-        self.ctx.new_stream().map_err(drv)
+    /// graph replays beside the decode tick from one (P38). A read on it lands
+    /// as the executor's own do (`gpu/landing.rs`).
+    pub(crate) fn new_side_stream(&self) -> Result<Stream, GpuError> {
+        Ok(self.stream.beside(self.ctx.new_stream().map_err(drv)?))
     }
 
     /// Fork: position `side_stream` behind everything enqueued on the
@@ -1253,6 +1260,8 @@ impl GpuExecutor {
         let copy_stream = self.ctx.new_stream().map_err(drv)?;
         let side_stream = self.ctx.new_stream().map_err(drv)?;
         let pf_stream = self.ctx.new_stream().map_err(drv)?;
+        let [stream, copy_stream, side_stream, pf_stream] =
+            [stream, copy_stream, side_stream, pf_stream].map(|raw| self.stream.beside(raw));
         Ok(Self {
             ctx: self.ctx.clone(),
             stream,
