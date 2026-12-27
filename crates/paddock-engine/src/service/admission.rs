@@ -23,8 +23,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError, TryRecvError};
 use std::time::Duration;
 
 use super::{
-    DeferredFinish, EngineError, EngineMetrics, GenRequest, Generator, Slot, TokenEvent,
-    abort_backend_chunks, settle_deferred,
+    DeferredFinish, EngineError, EngineMetrics, FinishReason, GenRequest, Generator, Slot,
+    TokenEvent, abort_backend_chunks, settle_deferred,
 };
 
 /// The scheduler's request queue: the engine channel drained into a live and
@@ -231,6 +231,43 @@ pub(super) fn pressure_victim(
         })
 }
 
+/// Slot `k`, the victim, gives up its place and its pages, and its request is
+/// queued for a recompute. The last one left stays: one that ended in this turn
+/// holds its pages until the next tick top. If the tick after that is dry at the
+/// same row, nobody is left to make room, and the reply ends there, as one does
+/// at the end of the window.
+pub(super) fn preempt_or_end(
+    slots: &mut [Option<Slot>],
+    preempted: &mut Vec<Slot>,
+    k: usize,
+    pool_stats: bool,
+) {
+    let alone = slots.iter().flatten().count() == 1;
+    let slot = slots[k].as_mut().expect("present");
+    if alone && slot.dry_at != Some(slot.pos) {
+        slot.dry_at = Some(slot.pos);
+        return;
+    }
+    let mut slot = slots[k].take().expect("present");
+    if alone {
+        tracing::warn!(
+            "pool: dry with slot {k} alone in it; its reply ends after {} tokens",
+            slot.generated
+        );
+        let done = TokenEvent::Done(FinishReason::Length, slot.run_stats());
+        let _ = slot.events.send(done);
+        return;
+    }
+    let need = slot.preempt_for_recompute();
+    preempted.push(slot);
+    if pool_stats {
+        tracing::warn!(
+            "pool: PREEMPTED slot {k} for recompute ({need} blocks), {} queued",
+            preempted.len()
+        );
+    }
+}
+
 /// G4b pool-pressure preemption: a mixed (chunked-prefill + decode) pass, or a
 /// plain tick, couldn't grow the budget pool. Preempt a slot
 /// (`pressure_victim`) so the retried tick fits with its blocks freed - never
@@ -239,12 +276,14 @@ pub(super) fn pressure_victim(
 /// started frees none: the next tick is short too, and takes another.) A finish
 /// that a launched round put off is handed over first: its slot looks like a
 /// stuck chunk here, and decodes. `chunking` stays intact and the reconcile at
-/// the next tick top returns the victim's blocks. No KV half-advanced: a pass
-/// hits PoolExhausted inside ensure_pool_rows, before run_layers writes
-/// anything. If no slot can start over (a watermark-should-prevent pathological
-/// case), fail a picture that is being answered, or with every active slot
-/// mid-prefill the stuck chunking slots, so the server recovers instead of
-/// spinning.
+/// the next tick top returns the victim's blocks; the victim gives way as
+/// `preempt_or_end` says. No KV half-advanced: a pass hits PoolExhausted inside
+/// ensure_pool_rows, before run_layers writes anything. If no slot can start
+/// over (a watermark-should-prevent pathological case), fail a picture that is
+/// being answered, or with every active slot mid-prefill the stuck chunking
+/// slots, so the server recovers instead of spinning. A picture alone in the
+/// pool ends as a text reply alone there does: it cannot start over, and has
+/// nobody to make room for.
 pub(super) fn preempt_or_fail(
     generator: &mut dyn Generator,
     slots: &mut [Option<Slot>],
@@ -256,18 +295,15 @@ pub(super) fn preempt_or_fail(
 ) {
     settle_deferred(generator, slots, chunking, mix_deferred, metrics);
     match pressure_victim(slots, |k, s| can_start_over(s, k, chunking)) {
-        Some(k) => {
-            let need = slots[k].as_mut().expect("present").preempt_for_recompute();
-            preempted.push(slots[k].take().expect("present"));
-            if pool_stats {
-                tracing::warn!(
-                    "pool: PREEMPTED slot {k} for recompute ({need} blocks), {} queued",
-                    preempted.len()
-                );
-            }
-        }
+        Some(k) => preempt_or_end(slots, preempted, k, pool_stats),
         None => {
             let picture = pressure_victim(slots, |_, s| s.prefilled);
+            if let Some(k) = picture
+                && slots.iter().flatten().count() == 1
+            {
+                preempt_or_end(slots, preempted, k, pool_stats);
+                return;
+            }
             let stuck: Vec<usize> = match picture {
                 Some(k) => vec![k],
                 None => chunking.iter().copied().collect(),
