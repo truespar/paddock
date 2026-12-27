@@ -27,6 +27,8 @@ mod batch_ops;
 mod bf16;
 mod canvas;
 mod clef;
+mod cohere_asr;
+pub use cohere_asr::{CaAttn, CaGvOut, CaIn, CaW8Out};
 mod clef_vision;
 mod dash;
 mod deltanet;

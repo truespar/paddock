@@ -377,7 +377,7 @@ __global__ void __launch_bounds__(32u * PD_VL_QW) pd_enc_attn_kernel(
 //   bias   [3 * heads * hd] f32 (q | k | v) or null
 //   out    [rows][heads][hd] f16
 //   window 0 = full attention, else |i - j| <= window
-// head_dim in {32, 64, 96, 128}; sm_80+. The caller guarantees every position
+// head_dim in {32, 64, 96, 128, 160}; sm_80+. The caller guarantees every position
 // it asks rope for is inside the tables.
 PD_EXPORT
 int pd_enc_attn_h(const void* qkv, const void* cu, const void* tiles, uint32_t n_tiles,
@@ -386,7 +386,8 @@ int pd_enc_attn_h(const void* qkv, const void* cu, const void* tiles, uint32_t n
     if (n_tiles == 0 || n_heads == 0) return 0;
     const bool rope = cosb != nullptr;
     if (rope != (sinb != nullptr)) return cudaErrorInvalidValue;
-    if (head_dim != 32u && head_dim != 64u && head_dim != 96u && head_dim != 128u)
+    if (head_dim != 32u && head_dim != 64u && head_dim != 96u && head_dim != 128u &&
+        head_dim != 160u)
         return cudaErrorInvalidValue;
     int dev = 0, cc = 0;
     cudaGetDevice(&dev);
@@ -406,6 +407,7 @@ int pd_enc_attn_h(const void* qkv, const void* cu, const void* tiles, uint32_t n
         PD_VL_PREF(64u)
         PD_VL_PREF(96u)
         PD_VL_PREF(128u)
+        PD_VL_PREF(160u)
 #undef PD_VL_PREF
         attr = true;
     }
@@ -430,6 +432,7 @@ int pd_enc_attn_h(const void* qkv, const void* cu, const void* tiles, uint32_t n
         PD_VL_CASE(64u)
         PD_VL_CASE(96u)
         PD_VL_CASE(128u)
+        PD_VL_CASE(160u)
         default: return cudaErrorInvalidValue;
     }
 #undef PD_VL_CASE

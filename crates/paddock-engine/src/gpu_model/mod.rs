@@ -4,6 +4,7 @@
 //! (same-weights reference; no CPU references).
 
 pub mod clef;
+pub mod cohere_asr;
 pub mod deepseek_ocr;
 pub mod diarization;
 pub mod dinov3;

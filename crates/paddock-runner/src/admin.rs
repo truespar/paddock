@@ -58,7 +58,8 @@ async fn identify(State(s): State<Arc<AdminState>>) -> Response {
             .asr
             .as_ref()
             .map(|a| a.id.clone())
-            .or_else(|| s.app.rnnt_asr.as_ref().map(|m| m.id.clone())),
+            .or_else(|| s.app.rnnt_asr.as_ref().map(|m| m.id.clone()))
+            .or_else(|| s.app.cohere_asr.as_ref().map(|m| m.id.clone())),
         aligner: s.app.aligner.as_ref().map(|a| a.id.clone()),
         image: s.app.image.as_ref().map(|m| m.id.clone()),
         reader: s

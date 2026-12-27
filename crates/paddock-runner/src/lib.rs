@@ -16,6 +16,7 @@ pub use paddock_mcp::clock;
 mod asr_residency;
 pub mod audio_frontend;
 pub mod chat_template;
+pub mod cohere_asr;
 mod companions;
 pub mod completions;
 pub mod config;
@@ -409,6 +410,7 @@ pub async fn run(
     let mut diarization = None;
     let mut speech = None;
     let mut rnnt_asr = None;
+    let mut cohere_asr = None;
     let mut image = None;
     // the resolved off policy, surfaced on admin identify (SpecInfo.off)
     let mut spec_policy_off = false;
@@ -571,6 +573,32 @@ pub async fn run(
                 "Nemotron 3.5 ASR ready (cache-aware streaming RNN-T, 80 ms frames)"
             );
             rnnt_asr = Some(m);
+        } else if cohere_asr::is_model(path) {
+            if cfg.mmproj.is_some()
+                || cfg.kv_offload.enabled
+                || cfg.spec.as_deref().is_some_and(|s| s != "off")
+            {
+                return Err("Cohere Transcribe 2 is a speech recognizer; remove vision, KV-offload and speculative-decoding overrides".into());
+            }
+            let m = cohere_asr::load(
+                cfg.served_model_name.clone().unwrap_or(id),
+                path,
+                &cfg.device,
+                gpu_ordinal,
+                cfg.kernel_pack.as_deref(),
+                cfg.vram_budget.map(|mib| mib << 20),
+                (cfg.max_batch > 0).then_some(cfg.max_batch),
+            )
+            .map_err(serving::ServeError::Engine)?;
+            tracing::info!(
+                model = %m.id,
+                languages = m.recognizer.facts().languages.len(),
+                slots = m.recognizer.facts().slots,
+                weight_bytes = m.recognizer.facts().weight_bytes,
+                workspace_bytes = m.recognizer.facts().workspace_bytes,
+                "Cohere Transcribe 2 ready (offline, 35 s chunks, word times from its heads)"
+            );
+            cohere_asr = Some(m);
         } else if diarizations::is_model(path, &arch) {
             if cfg.mmproj.is_some()
                 || cfg.kv_offload.enabled
@@ -1218,6 +1246,7 @@ pub async fn run(
         .or_else(|| faces.as_ref().map(|m| m.metrics()))
         .or_else(|| diarization.as_ref().map(|m| m.service.metrics()))
         .or_else(|| rnnt_asr.as_ref().map(|m| m.recognizer.metrics()))
+        .or_else(|| cohere_asr.as_ref().map(|m| m.recognizer.metrics()))
         .or_else(|| image.as_ref().map(|m| Arc::clone(&m.metrics)));
     let stats = crate::stats::start(engine_metrics.clone());
     // Held for the graceful-shutdown path below: on SIGINT/SIGTERM the engine
@@ -1359,6 +1388,7 @@ pub async fn run(
         diarization,
         speech,
         rnnt_asr,
+        cohere_asr,
         image,
         max_ctx: cfg.max_ctx,
         vad_gate: cfg.vad_gate,

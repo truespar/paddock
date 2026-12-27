@@ -2433,6 +2433,17 @@ pub async fn handle(State(state): State<Arc<AppState>>, mp: Multipart) -> Respon
 /// (`translations.rs`): one form parser, one set of refusals, one decode -
 /// the task changes the instruction and what the answer is called.
 pub(crate) async fn serve(state: Arc<AppState>, mut mp: Multipart, translate: bool) -> Response {
+    // Cohere Transcribe 2 parses its own form (cohere_asr.rs)
+    if state.cohere_asr.is_some() {
+        if translate {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "Cohere Transcribe 2 transcribes; it does not translate",
+            );
+        }
+        return crate::cohere_asr::handle(State(state), mp).await;
+    }
     // the native streaming RNN-T lane parses its own form (rnnt_asr.rs)
     if state.rnnt_asr.is_some() {
         if translate {

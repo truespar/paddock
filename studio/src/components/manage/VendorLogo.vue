@@ -81,10 +81,15 @@
 //    oranges and reds on a 21 x 15 frame, paths and fills unchanged. Its
 //    colors read on both grounds, so no currentColor. Source:
 //    https://mistral.ai/ (the header's compact logo)
+//  - Cohere (Cohere Transcribe 2): the three-shape emblem of cohere.com's
+//    header logo (the wordmark beside it left off), paths and fills
+//    unchanged, framed square around the shapes. Its deep green is lifted
+//    on dark like Qwen's blue; the coral and the lilac read on both grounds
+//    as shipped. Source: https://cohere.com/logo.svg
 //  - Everyone else (the cloud-model makers): official marks from
 //    simple-icons, drawn in currentColor so they read in both themes -
 //    same treatment as OpenAI/IBM. Brands simple-icons doesn't carry
-//    (xAI, Tencent, Z.ai, Cohere...) fall to the letter badge below.
+//    (xAI, Tencent, Z.ai...) fall to the letter badge below.
 // Keyed by the catalog's `vendor` field (the maker, not the brand title).
 import { useId } from 'vue'
 import {
@@ -220,6 +225,18 @@ const SI: Record<string, { path: string; title: string }> = {
     <path fill="#FFAF01" d="M18 0H15V3H18V0Z" />
     <path fill="#E61300" d="M18 9H15V12H18V9Z" />
     <path fill="#C4001D" d="M21 12H12V15H21V12Z" />
+  </svg>
+  <svg
+    v-else-if="vendor === 'Cohere'"
+    :width="size"
+    :height="size"
+    viewBox="0.25 0 20 20"
+    role="img"
+    aria-label="Cohere"
+  >
+    <path class="vl__cohere" fill-rule="evenodd" clip-rule="evenodd" d="M6.81969 11.9081C7.34472 11.9081 8.3891 11.8785 9.8327 11.2692C11.5149 10.559 14.8619 9.2699 17.2762 7.94576C18.9648 7.01963 19.7049 5.79474 19.7049 4.14523C19.705 1.85589 17.8949 0 15.6621 0H6.30704C3.09989 0 0.5 2.66571 0.5 5.95406C0.5 9.2424 2.93427 11.9081 6.81969 11.9081Z" />
+    <path fill="#D18EE2" fill-rule="evenodd" clip-rule="evenodd" d="M8.40234 16.0108C8.40234 14.3989 9.34877 12.9456 10.8008 12.3277L13.7469 11.0741C16.7269 9.80599 20.0069 12.0514 20.0069 15.3595C20.0069 17.9226 17.9801 20.0001 15.4803 19.9994L12.2906 19.9985C10.143 19.998 8.40234 18.2128 8.40234 16.0108Z" />
+    <path fill="#FF7759" d="M3.8476 12.6914H3.84753C1.99874 12.6914 0.5 14.2281 0.5 16.1237V16.5683C0.5 18.4639 1.99874 20.0005 3.84753 20.0005H3.8476C5.69639 20.0005 7.19513 18.4639 7.19513 16.5683V16.1237C7.19513 14.2281 5.69639 12.6914 3.8476 12.6914Z" />
   </svg>
   <svg
     v-else-if="vendor === 'OpenBMB'"
@@ -484,6 +501,13 @@ const SI: Record<string, { path: string; title: string }> = {
 }
 [data-theme='dark'] .vl__nb {
   fill: #e6455f;
+}
+/* Cohere's deep green, the same story: lifted on dark, hue kept. */
+.vl__cohere {
+  fill: #355146;
+}
+[data-theme='dark'] .vl__cohere {
+  fill: #8db5a5;
 }
 /* OpenBMB's blue, same story again: lifted on dark so it holds at 14px. */
 .vl__obmb {

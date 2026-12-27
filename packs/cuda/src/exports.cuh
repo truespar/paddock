@@ -2317,6 +2317,22 @@ static const KernelTableV1 PD_KERNELS = {
     pd_m5_img_rows,
     pd_m5_top2,
     pd_m5_moe_plan,
+    pd_ca_mel_norm,
+    pd_ca_sub_stem,
+    pd_ca_sub_dw,
+    pd_ca_rms_h,
+    pd_ca_qk_rope,
+    pd_ca_dwconv,
+    pd_ca_gemm_glu,
+    pd_ca_kv_norm,
+    pd_ca_embed,
+    pd_ca_dec_attn,
+    pd_ca_pick,
+    pd_ca_ctc_lp,
+    pd_ca_bnd,
+    pd_ca_w8a8_gemm,
+    pd_ca_rms_q,
+    pd_ca_gemv,
 };
 
 PD_EXPORT const PackInfo* paddock_pack_info(void) {

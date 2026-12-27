@@ -11,6 +11,7 @@
 //! Ultimate correctness gate: the transformers parity oracle - one wrong token
 //! id shows up as a logit mismatch on the first forward pass.
 
+pub mod cohere_asr;
 mod pre_tokenizer;
 mod prompt;
 pub mod sam3;

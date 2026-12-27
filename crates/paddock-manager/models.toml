@@ -15213,3 +15213,331 @@ revision = "2026-12-25"
     dest = "NemoChonk-Nano-95B-A7B-Preview/README.md"
     sha256 = "be54cc52f7d865b7ce6fe4f7aad3e2062e53c7f828327836404587cef1bed436"
     size = 15310
+
+# Cohere's own release of Cohere Transcribe 2, served from its checkpoint
+# directory on CUDA: model.safetensors (bf16) with the two word-timing heads
+# inside; fp8_scales.safetensors, Cohere's calibrated FP8 input scales for
+# the encoder's linears, which the lane serves on sm_89 and newer (0.78%
+# word edits against the f32 reference over the card's 56 sample
+# transcripts, where the f16 class matches all 56); the decoder's and the CTC
+# head's tokenizers, the processor and generation configs and the model
+# card. A transcript is the same bits however the requests are batched or
+# packed. 12 files mirrored under models/CohereLabs/<rev>/cohere-transcribe-2.0/,
+# every byte checked against revision e7a14c47's LFS ids / blobs; the card's
+# assets/ pictures, tests/ clips and .gitattributes are left out.
+# Apache-2.0 (the card says so; the repository ships no LICENSE file).
+[[model]]
+id = "cohere-transcribe-2"
+vendor = "Cohere"
+display = "Cohere Transcribe 2"
+family = "cohere-asr"
+capability = ["transcription", "alignment"]
+license = "apache-2.0"
+revision = "2026-12-26"
+
+  [model.specs]
+  params = "2B"
+  context = "Recordings up to 4 hours, cut into chunks of at most 35 s"
+  published_at = "2026-12-07"
+  published_source = "https://cohere.com/blog/transcribe-2"
+  homepage = "https://huggingface.co/CohereLabs/cohere-transcribe-2.0"
+  about = "Cohere's speech recognizer: transcripts in 14 languages, verbatim or clean, with 10 ms word timestamps from the same pass and automatic language detection - and a forced aligner for transcripts you already have."
+  strengths = [
+    "Most accurate open model on the Open ASR Leaderboard at release (4.97% WER over 9 sets)",
+    "Word timestamps from its own heads, and standalone forced alignment",
+    "Verbatim (fillers kept) or clean transcripts, many recordings at once",
+  ]
+  tradeoffs = [
+    "14 languages; the language is detected but not named in the response",
+    "Whole recordings, not a live microphone stream",
+    "No prompt or context terms, and no speaker labels",
+  ]
+
+  [[model.artifact]]
+  id = "bf16"
+  kind = "weights"
+  format = "safetensors"
+  label = "Full quality"
+  quant = "BF16"
+  default = true
+  # Measured serving the registry pull at the defaults on GB10 (2026-12-26),
+  # the FP8 encoder class elected: the process's device bytes beyond the
+  # weights after warm-up - 64 slots' cross K / V, self-attention caches and
+  # kept CTC inputs, the 16-chunk pass planes, the heads' planes and the CUDA
+  # context - 4703 MiB resident in all, flat under c64 load.
+  workspace = 2271651092
+
+  [model.artifact.source]
+  repo = "CohereLabs/cohere-transcribe-2.0"
+  base_model = "CohereLabs/cohere-transcribe-2.0"
+  revision = "e7a14c47621a0b2f905fe22e42f601ac0e218201"
+  license = "apache-2.0"
+  license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+
+  [model.artifact.runtime]
+  backends = ["cuda"]
+  checkpoint_dir = true
+  companions = []
+  kv_cache_dtype = "auto"
+  default_spec = "off"
+  # max_ctx: the decoder's longest transcript of one chunk (the checkpoint's
+  # max_length, prompt included); max_batch: the chunks decoding side by
+  # side, each slot holding its cross K / V, self-attention cache and kept
+  # CTC input - priced in the workspace at this width
+  default_max_ctx = 512
+  default_max_batch = 64
+
+  [model.artifact.runtime.memory]
+  weight_bytes = 2416521704
+  source = "measured"
+  max_ctx = 512
+  max_batch = 64
+  full_paged_kv = false
+  kv_reserve_sequences = 0
+  workspace_bytes = 2271651092
+
+  [model.artifact.shape]
+  # resident at load: the decoder and heads in f16 / f32, the encoder's
+  # linears in e4m3 with their scales where the FP8 class is elected
+  weight_bytes = 2416521704
+  kind = "encoder"
+  vocab = 16384
+  max_ctx = 512
+  nextn_bytes = 0
+  source = "measured"
+  kv_layers = []
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/CohereLabs/e7a14c47621a0b2f905fe22e42f601ac0e218201/cohere-transcribe-2.0/model.safetensors"
+    dest = "cohere-transcribe-2.0/model.safetensors"
+    sha256 = "fa297096a0ca09110b7d21c89a8987ed5e8bfbd377809221dd45f0da11319e30"
+    size = 4294823566
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/CohereLabs/e7a14c47621a0b2f905fe22e42f601ac0e218201/cohere-transcribe-2.0/fp8_scales.safetensors"
+    dest = "cohere-transcribe-2.0/fp8_scales.safetensors"
+    sha256 = "26f02a1ba8e685b6323d0baeaa712b15e2ae6630ed3c3ede747b74d77f10aa26"
+    size = 37400
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/CohereLabs/e7a14c47621a0b2f905fe22e42f601ac0e218201/cohere-transcribe-2.0/config.json"
+    dest = "cohere-transcribe-2.0/config.json"
+    sha256 = "ef82fbeab78cb16d616784ca68a0b718c1fefde75bb22de1703fb7a9fa006a68"
+    size = 1938
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/CohereLabs/e7a14c47621a0b2f905fe22e42f601ac0e218201/cohere-transcribe-2.0/generation_config.json"
+    dest = "cohere-transcribe-2.0/generation_config.json"
+    sha256 = "66f1c7bee7c16a0ec29b660a9c178693aa3aebc527b5b49491eae5485f947bf4"
+    size = 250
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/CohereLabs/e7a14c47621a0b2f905fe22e42f601ac0e218201/cohere-transcribe-2.0/processor_config.json"
+    dest = "cohere-transcribe-2.0/processor_config.json"
+    sha256 = "c6b8badb39b4621af0348edf9c2fca088ff178d8b6e664933c5023ced493b773"
+    size = 1187
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/CohereLabs/e7a14c47621a0b2f905fe22e42f601ac0e218201/cohere-transcribe-2.0/tokenizer.json"
+    dest = "cohere-transcribe-2.0/tokenizer.json"
+    sha256 = "e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5"
+    size = 1816684
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/CohereLabs/e7a14c47621a0b2f905fe22e42f601ac0e218201/cohere-transcribe-2.0/tokenizer_config.json"
+    dest = "cohere-transcribe-2.0/tokenizer_config.json"
+    sha256 = "9acb489676f6933e83f121cb0974d1f055b283dca5b7bf7c99cc647c7942abc3"
+    size = 4238
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/CohereLabs/e7a14c47621a0b2f905fe22e42f601ac0e218201/cohere-transcribe-2.0/special_tokens_map.json"
+    dest = "cohere-transcribe-2.0/special_tokens_map.json"
+    sha256 = "d385b32b139031cd70ae6d5010b6ad47803e4e5e672418a8e2a10353eddb09bf"
+    size = 4086
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/CohereLabs/e7a14c47621a0b2f905fe22e42f601ac0e218201/cohere-transcribe-2.0/chat_template.jinja"
+    dest = "cohere-transcribe-2.0/chat_template.jinja"
+    sha256 = "54a355aeca36937a3152140f93316847497717c68bdcbd534ec0db154812746c"
+    size = 1921
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/CohereLabs/e7a14c47621a0b2f905fe22e42f601ac0e218201/cohere-transcribe-2.0/alignment_tokenizer/tokenizer.json"
+    dest = "cohere-transcribe-2.0/alignment_tokenizer/tokenizer.json"
+    sha256 = "f8cc0473d6eddf38289a2084c3a12bbf211911ff95819fe5f3ee43c113bb1587"
+    size = 1639617
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/CohereLabs/e7a14c47621a0b2f905fe22e42f601ac0e218201/cohere-transcribe-2.0/alignment_tokenizer/tokenizer_config.json"
+    dest = "cohere-transcribe-2.0/alignment_tokenizer/tokenizer_config.json"
+    sha256 = "0c661b8af99274bf302673793b8e85ae90050d330a8be42cf121f61c64c75f68"
+    size = 269
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/CohereLabs/e7a14c47621a0b2f905fe22e42f601ac0e218201/cohere-transcribe-2.0/README.md"
+    dest = "cohere-transcribe-2.0/README.md"
+    sha256 = "7767af78604a230f54d4743f21a3ec6b1ea5314ccbf5082b9a554877358b185a"
+    size = 38367
+
+# Cohere's own release of Cohere Transcribe 2 Nano, served from its checkpoint
+# directory on CUDA: model.safetensors (bf16) with the two word-timing heads
+# inside; fp8_scales.safetensors, Cohere's calibrated FP8 input scales for
+# the encoder's linears, which the lane serves on sm_89 and newer (0.58%
+# word edits against the f32 reference over the card's 56 sample
+# transcripts, where the f16 class misses one); the decoder's and the CTC
+# head's tokenizers, the processor and generation configs and the model
+# card. A transcript is the same bits however the requests are batched or
+# packed. 12 files mirrored under models/CohereLabs/<rev>/cohere-transcribe-2.0-nano/,
+# every byte checked against revision d99838e2's LFS ids / blobs; the card's
+# assets/ pictures, tests/ clips and .gitattributes are left out.
+# Apache-2.0 (the card says so; the repository ships no LICENSE file).
+[[model]]
+id = "cohere-transcribe-2-nano"
+vendor = "Cohere"
+display = "Cohere Transcribe 2 Nano"
+family = "cohere-asr"
+capability = ["transcription", "alignment"]
+license = "apache-2.0"
+revision = "2026-12-26"
+
+  [model.specs]
+  params = "450M"
+  context = "Recordings up to 4 hours, cut into chunks of at most 35 s"
+  published_at = "2026-12-07"
+  published_source = "https://cohere.com/blog/transcribe-2"
+  homepage = "https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano"
+  about = "The small Cohere Transcribe 2: the same 14 languages, transcript modes, word timestamps and forced alignment from a quarter of the parameters - for when throughput matters more than the last point of accuracy."
+  strengths = [
+    "A quarter of the 2B's size, ahead of Cohere Transcribe (03-2026) across its 14 languages",
+    "Word timestamps from its own heads, and standalone forced alignment",
+    "Close to twice the 2B's throughput on the same card",
+  ]
+  tradeoffs = [
+    "Less accurate than the 2B (5.77% vs 4.97% WER on the Open ASR Leaderboard)",
+    "14 languages; the language is detected but not named in the response",
+    "Whole recordings, not a live microphone stream",
+    "No prompt or context terms, and no speaker labels",
+  ]
+
+  [[model.artifact]]
+  id = "bf16"
+  kind = "weights"
+  format = "safetensors"
+  label = "Full quality"
+  quant = "BF16"
+  default = true
+  # measured as the 2B's (GB10, registry pull, defaults, FP8 class): 2111
+  # MiB resident in all, flat under c64 load
+  workspace = 1371972884
+
+  [model.artifact.source]
+  repo = "CohereLabs/cohere-transcribe-2.0-nano"
+  base_model = "CohereLabs/cohere-transcribe-2.0-nano"
+  revision = "d99838e261282b5198596c33d7a106ca66230ff0"
+  license = "apache-2.0"
+  license_url = "https://www.apache.org/licenses/LICENSE-2.0"
+
+  [model.artifact.runtime]
+  backends = ["cuda"]
+  checkpoint_dir = true
+  companions = []
+  kv_cache_dtype = "auto"
+  default_spec = "off"
+  # max_ctx: the decoder's longest transcript of one chunk (the checkpoint's
+  # max_length, prompt included); max_batch: the chunks decoding side by
+  # side, each slot holding its cross K / V, self-attention cache and kept
+  # CTC input - priced in the workspace at this width
+  default_max_ctx = 512
+  default_max_batch = 64
+
+  [model.artifact.runtime.memory]
+  weight_bytes = 575633896
+  source = "measured"
+  max_ctx = 512
+  max_batch = 64
+  full_paged_kv = false
+  kv_reserve_sequences = 0
+  workspace_bytes = 1371972884
+
+  [model.artifact.shape]
+  # resident at load: the decoder and heads in f16 / f32, the encoder's
+  # linears in e4m3 with their scales where the FP8 class is elected
+  weight_bytes = 575633896
+  kind = "encoder"
+  vocab = 16384
+  max_ctx = 512
+  nextn_bytes = 0
+  source = "measured"
+  kv_layers = []
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/CohereLabs/d99838e261282b5198596c33d7a106ca66230ff0/cohere-transcribe-2.0-nano/model.safetensors"
+    dest = "cohere-transcribe-2.0-nano/model.safetensors"
+    sha256 = "4b59b6cec716eb988ac7e2e519293d42c5ddd6c615f58914849508f6d2bedc14"
+    size = 912147414
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/CohereLabs/d99838e261282b5198596c33d7a106ca66230ff0/cohere-transcribe-2.0-nano/fp8_scales.safetensors"
+    dest = "cohere-transcribe-2.0-nano/fp8_scales.safetensors"
+    sha256 = "c9241910132bba4a35efcb6ec7e179f65612d5d4264157b91808810d5b32979e"
+    size = 18552
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/CohereLabs/d99838e261282b5198596c33d7a106ca66230ff0/cohere-transcribe-2.0-nano/config.json"
+    dest = "cohere-transcribe-2.0-nano/config.json"
+    sha256 = "257e3681520efc671c34dc065cb04efdb93cb0688ace7654ea2662e5ee506d95"
+    size = 1936
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/CohereLabs/d99838e261282b5198596c33d7a106ca66230ff0/cohere-transcribe-2.0-nano/generation_config.json"
+    dest = "cohere-transcribe-2.0-nano/generation_config.json"
+    sha256 = "66f1c7bee7c16a0ec29b660a9c178693aa3aebc527b5b49491eae5485f947bf4"
+    size = 250
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/CohereLabs/d99838e261282b5198596c33d7a106ca66230ff0/cohere-transcribe-2.0-nano/processor_config.json"
+    dest = "cohere-transcribe-2.0-nano/processor_config.json"
+    sha256 = "c6b8badb39b4621af0348edf9c2fca088ff178d8b6e664933c5023ced493b773"
+    size = 1187
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/CohereLabs/d99838e261282b5198596c33d7a106ca66230ff0/cohere-transcribe-2.0-nano/tokenizer.json"
+    dest = "cohere-transcribe-2.0-nano/tokenizer.json"
+    sha256 = "e1d0e811976d86979b8d4320d26b52c626b45588b1d9bb39846613bdb054fee5"
+    size = 1816684
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/CohereLabs/d99838e261282b5198596c33d7a106ca66230ff0/cohere-transcribe-2.0-nano/tokenizer_config.json"
+    dest = "cohere-transcribe-2.0-nano/tokenizer_config.json"
+    sha256 = "9acb489676f6933e83f121cb0974d1f055b283dca5b7bf7c99cc647c7942abc3"
+    size = 4238
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/CohereLabs/d99838e261282b5198596c33d7a106ca66230ff0/cohere-transcribe-2.0-nano/special_tokens_map.json"
+    dest = "cohere-transcribe-2.0-nano/special_tokens_map.json"
+    sha256 = "d385b32b139031cd70ae6d5010b6ad47803e4e5e672418a8e2a10353eddb09bf"
+    size = 4086
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/CohereLabs/d99838e261282b5198596c33d7a106ca66230ff0/cohere-transcribe-2.0-nano/chat_template.jinja"
+    dest = "cohere-transcribe-2.0-nano/chat_template.jinja"
+    sha256 = "54a355aeca36937a3152140f93316847497717c68bdcbd534ec0db154812746c"
+    size = 1921
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/CohereLabs/d99838e261282b5198596c33d7a106ca66230ff0/cohere-transcribe-2.0-nano/alignment_tokenizer/tokenizer.json"
+    dest = "cohere-transcribe-2.0-nano/alignment_tokenizer/tokenizer.json"
+    sha256 = "f8cc0473d6eddf38289a2084c3a12bbf211911ff95819fe5f3ee43c113bb1587"
+    size = 1639617
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/CohereLabs/d99838e261282b5198596c33d7a106ca66230ff0/cohere-transcribe-2.0-nano/alignment_tokenizer/tokenizer_config.json"
+    dest = "cohere-transcribe-2.0-nano/alignment_tokenizer/tokenizer_config.json"
+    sha256 = "0c661b8af99274bf302673793b8e85ae90050d330a8be42cf121f61c64c75f68"
+    size = 269
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/CohereLabs/d99838e261282b5198596c33d7a106ca66230ff0/cohere-transcribe-2.0-nano/README.md"
+    dest = "cohere-transcribe-2.0-nano/README.md"
+    sha256 = "a41de05914602fb0b45e473d1555f1f850216878957cb1979828f497073bfe9e"
+    size = 38599

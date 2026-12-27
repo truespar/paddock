@@ -270,6 +270,15 @@ pub async fn handle(
             ),
         );
     }
+    if state.cohere_asr.is_some() {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "Cohere Transcribe 2 is an offline recognizer (35 s chunks); a realtime session is \
+             not served on it - post the recording to /v1/audio/transcriptions (stream=true \
+             streams its text)",
+        );
+    }
     if state.rnnt_asr.is_some() {
         // the native streaming RNN-T lane: no agreement policy (rnnt_realtime.rs)
         return ws.on_upgrade(move |socket| crate::rnnt_realtime::run(socket, state));

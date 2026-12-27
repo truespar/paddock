@@ -10774,6 +10774,38 @@ pub struct KernelTableV1 {
     pub m5_top2: Option<M5Top2Fn>,
     /// Slot 1155: `pd_m5_moe_plan` - Mistral 5: a small pass's routing plan in one block - slots 1127 + 1141 + 1148 `(logits, bias, ids, wts, rows, n_exp, k, scale, off, list, active, n_active, tiles, n_tiles, cap, stream)`; `-2` past 1024 pairs or 512 experts.
     pub m5_moe_plan: Option<M5MoePlanFn>,
+    /// Slot 1156: `pd_ca_mel_norm` - Cohere Transcribe 2: per-bin mel normalization over each chunk's valid frames (mean, unbiased variance, 1e-5 on the deviation; f64 sums) `(mel, out, segs[n][3] = (row0, valid, frames), n, stream)`.
+    pub ca_mel_norm: Option<CaMelNormFn>,
+    /// Slot 1157: `pd_ca_sub_stem` - Cohere Transcribe 2: the subsampler's first conv (1 -> C, 3x3, stride 2, pad 1) + bias + SiLU into f16 `[t][64][C]` `(mel, w, b, out, segs[n][4] = (in_row0, in_len, out_row0, out_len), n, rows, channels, stream)`.
+    pub ca_sub_stem: Option<CaSubStemFn>,
+    /// Slot 1158: `pd_ca_sub_dw` - Cohere Transcribe 2: a depthwise 3x3 / stride 2 / pad 1 conv + bias over f16 `[t][f][C]` rows `(in, w, b, out, segs, n, rows, channels, fin, stream)`.
+    pub ca_sub_dw: Option<CaSubDwFn>,
+    /// Slot 1159: `pd_ca_rms_h` - Cohere Transcribe 2: RMSNorm of f32 rows into f16 `(x, w, y, rows, d, eps, stream)`.
+    pub ca_rms_h: Option<CaRmsHFn>,
+    /// Slot 1160: `pd_ca_qk_rope` - Cohere Transcribe 2: per-head q / k RMSNorm then the rotate-half rope, in place on a fused q|k|v f16 landing, optionally appending k / v to a `[slots][max_pos][hk][hd]` cache `(qkv, wq, wk, pos, slot, cos, sin, kc, vc, max_pos, rows, hq, hk, hd, eps, stream)`.
+    pub ca_qk_rope: Option<CaQkRopeFn>,
+    /// Slot 1161: `pd_ca_dwconv` - Cohere Transcribe 2: the conformer conv module's depthwise conv (BatchNorm folded) + SiLU within each chunk, f16 in / out `(x, w, b, y, cu, n, rows, d, k, stream)`.
+    pub ca_dwconv: Option<CaDwconvFn>,
+    /// Slot 1162: `pd_ca_gemm_glu` - Cohere Transcribe 2: the f16 ring with a gated landing - mode 0 SwiGLU with both biases, 1 GLU over a biased projection (weight + bias re-laid in 16-row blocks) `(w, x, y, bias, in_dim, out_dim, batch, mode, stream)`.
+    pub ca_gemm_glu: Option<CaGemmGluFn>,
+    /// Slot 1163: `pd_ca_kv_norm` - Cohere Transcribe 2: RMSNorm of each cross-attention K head in place in `[rows][L][2][d]` rows `(kv, wn, rows, layers, heads, hd, eps, stream)`.
+    pub ca_kv_norm: Option<CaKvNormFn>,
+    /// Slot 1164: `pd_ca_embed` - Cohere Transcribe 2: f16 token rows into the f32 residual `(ids, table, out, rows, d, stream)`.
+    pub ca_embed: Option<CaEmbedFn>,
+    /// Slot 1165: `pd_ca_dec_attn` - Cohere Transcribe 2: decode attention per (row, q head) - self over the GQA cache to the row's position, or cross over a chunk's K/V rows with q RMSNorm'd `(q, q_stride, kc, vc, slot, len, qn, out, rows, hq, hk, hd, max_pos, kv_stride, slot_stride, eps, stream)`.
+    pub ca_dec_attn: Option<CaDecAttnFn>,
+    /// Slot 1166: `pd_ca_pick` - Cohere Transcribe 2: greedy pick (first on a tie) + its log-probability per row `(logits, ids, lp, rows, v, stream)`.
+    pub ca_pick: Option<CaPickFn>,
+    /// Slot 1167: `pd_ca_ctc_lp` - Cohere Transcribe 2: the word timestamp head's log-softmax gathered at a text's classes `(logits, stride, v, cls, n_cls, out, rows, stream)`.
+    pub ca_ctc_lp: Option<CaCtcLpFn>,
+    /// Slot 1168: `pd_ca_bnd` - Cohere Transcribe 2: the word boundary head's glue over one chunk, mode 0 projector, 1 GroupNorm + im2col, 2 exact GELU, 3 classifier `(mode, x, enc, sub, mel, w, b, out, stats, frames, h, k, dil, stream)`.
+    pub ca_bnd: Option<CaBndFn>,
+    /// Slot 1169: `pd_ca_w8a8_gemm` - Cohere Transcribe 2: the encoder's FP8 class (Cohere's fp8_scales recipe), e4m3 x e4m3 into f32 with per-channel weight scales `(w, x, y, bias, sw, sx, s_next, in_dim, out_dim, batch, epi, stream)` - epi 0 f16, 1 bias + residual, 2 SwiGLU -> e4m3 at `s_next`, 3 GLU -> f16 (2 / 3 off the 16-row re-lay).
+    pub ca_w8a8_gemm: Option<CaW8a8GemmFn>,
+    /// Slot 1170: `pd_ca_rms_q` - Cohere Transcribe 2: RMSNorm of f32 rows into e4m3 at a static scale `(x, w, y, rows, d, eps, scale, stream)`.
+    pub ca_rms_q: Option<CaRmsQFn>,
+    /// Slot 1171: `pd_ca_gemv` - Cohere Transcribe 2: the decoder's linears at any step width on the tensor cores, one summation order whatever the width `(w, x, y, bias, in_dim, out_dim, batch, epi, stream)` - epi 0 f16, 1 bias + residual onto f32, 2 SwiGLU -> f16 off the 16-row re-lay (bias may be null), 3 f32.
+    pub ca_gemv: Option<CaGemvFn>,
 }
 
 /// See [`KernelTableV1::qkv_norm_rope_batch_q16i`] (slot 1122).
@@ -15943,7 +15975,7 @@ pub type AddRmsnormQ8XnFn = unsafe extern "C" fn(
 /// the copy to the smaller of declared and expected, so an old pack against a
 /// new engine (or the reverse) reads missing entries as None rather than a
 /// shifted slot.
-pub const KERNEL_TABLE_SLOTS: usize = 1141;
+pub const KERNEL_TABLE_SLOTS: usize = 1157;
 
 const _: () = assert!(
     core::mem::size_of::<KernelTableV1>() == 8 + KERNEL_TABLE_SLOTS * 8,
@@ -20125,6 +20157,192 @@ pub type M5ImgPrepFn = unsafe extern "C" fn(
 /// See [`KernelTableV1::m5_img_rows`] (slot 1153).
 pub type M5ImgRowsFn =
     unsafe extern "C" fn(*mut CVoid, *const CVoid, *const CVoid, u32, u32, *mut CVoid) -> i32;
+
+/// See [`KernelTableV1::ca_mel_norm`] (slot 1156).
+pub type CaMelNormFn =
+    unsafe extern "C" fn(*const CVoid, *mut CVoid, *const CVoid, u32, *mut CVoid) -> i32;
+
+/// See [`KernelTableV1::ca_sub_stem`] (slot 1157).
+pub type CaSubStemFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    *const CVoid,
+    u32,
+    u32,
+    u32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::ca_sub_dw`] (slot 1158).
+pub type CaSubDwFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    *const CVoid,
+    u32,
+    u32,
+    u32,
+    u32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::ca_rms_h`] (slot 1159).
+pub type CaRmsHFn =
+    unsafe extern "C" fn(*const CVoid, *const CVoid, *mut CVoid, u32, u32, f32, *mut CVoid) -> i32;
+
+/// See [`KernelTableV1::ca_qk_rope`] (slot 1160).
+pub type CaQkRopeFn = unsafe extern "C" fn(
+    *mut CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    f32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::ca_dwconv`] (slot 1161).
+pub type CaDwconvFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    *const CVoid,
+    u32,
+    u32,
+    u32,
+    u32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::ca_gemm_glu`] (slot 1162).
+pub type CaGemmGluFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    *const CVoid,
+    u32,
+    u32,
+    u32,
+    u32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::ca_kv_norm`] (slot 1163).
+pub type CaKvNormFn =
+    unsafe extern "C" fn(*mut CVoid, *const CVoid, u32, u32, u32, u32, f32, *mut CVoid) -> i32;
+
+/// See [`KernelTableV1::ca_embed`] (slot 1164).
+pub type CaEmbedFn =
+    unsafe extern "C" fn(*const CVoid, *const CVoid, *mut CVoid, u32, u32, *mut CVoid) -> i32;
+
+/// See [`KernelTableV1::ca_dec_attn`] (slot 1165).
+pub type CaDecAttnFn = unsafe extern "C" fn(
+    *const CVoid,
+    u32,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    u32,
+    u32,
+    u32,
+    u32,
+    u32,
+    u64,
+    u64,
+    f32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::ca_pick`] (slot 1166).
+pub type CaPickFn =
+    unsafe extern "C" fn(*const CVoid, *mut CVoid, *mut CVoid, u32, u32, *mut CVoid) -> i32;
+
+/// See [`KernelTableV1::ca_ctc_lp`] (slot 1167).
+pub type CaCtcLpFn = unsafe extern "C" fn(
+    *const CVoid,
+    u32,
+    u32,
+    *const CVoid,
+    u32,
+    *mut CVoid,
+    u32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::ca_w8a8_gemm`] (slot 1169).
+pub type CaW8a8GemmFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    *const CVoid,
+    *const CVoid,
+    f32,
+    f32,
+    u32,
+    u32,
+    u32,
+    u32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::ca_rms_q`] (slot 1170).
+pub type CaRmsQFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    u32,
+    u32,
+    f32,
+    f32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::ca_gemv`] (slot 1171).
+pub type CaGemvFn = unsafe extern "C" fn(
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    *const CVoid,
+    u32,
+    u32,
+    u32,
+    u32,
+    *mut CVoid,
+) -> i32;
+
+/// See [`KernelTableV1::ca_bnd`] (slot 1168).
+pub type CaBndFn = unsafe extern "C" fn(
+    u32,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *const CVoid,
+    *mut CVoid,
+    *mut CVoid,
+    u32,
+    u32,
+    u32,
+    u32,
+    *mut CVoid,
+) -> i32;
 
 /// See [`KernelTableV1::m5_moe_plan`] (slot 1155).
 pub type M5MoePlanFn = unsafe extern "C" fn(

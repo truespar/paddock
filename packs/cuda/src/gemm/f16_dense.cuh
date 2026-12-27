@@ -290,6 +290,16 @@ __device__ __forceinline__ void pd_f16_mma(float d[4], const uint32_t a[4],
 // exp(-x)) with the accurate exp, as torch spells it; the two [N][F] f32
 // planes never land.
 #define PD_F16_EPI_SWIGLU 11u
+// SWIGLU_B (H16): EPI_SWIGLU with the gate's and the up's biases - f16(silu(gate
+// + bg) * (up + bu)), bias re-laid with the weight (gate rows 0-7, up rows 8-15
+// of each 16-row block), so bias[r0] is the gate's and bias[r8] the up's: the
+// Cohere Transcribe 2 encoder's FFN (mlp_bias = true).
+#define PD_F16_EPI_SWIGLU_B 16u
+// GLU_B (H16): torch's glu over a biased projection - f16((a + ba) *
+// sigmoid(g + bg)), the value features in rows 0-7 and their gates in rows
+// 8-15 of each 16-row block (the same re-lay, bias with it): a conformer conv
+// module's pointwise_conv1 -> GLU, half the landing width.
+#define PD_F16_EPI_GLU_B 17u
 // QKV2D (H16 only, the blocked tile only): EPI_QKV's landing for a 2D-rope
 // tower - Muse Glimmer's: the q|k|v biases, the NORM-pair 2D rope on q and k
 // (dims 2i, 2i + 1 of a head rotate together; the head's first half by the
@@ -567,6 +577,28 @@ __device__ __forceinline__ void pd_f16_land(float (&acc)[RG][CG][4], float* __re
                         const uint32_t f = ((r0 >> 4) << 3) + (r0 & 7u);
                         if (c0 < N) o16[(size_t)c0 * F + f] = __float2half(pd_f16_swiglu(v00, v10));
                         if (c1 < N) o16[(size_t)c1 * F + f] = __float2half(pd_f16_swiglu(v01, v11));
+                    }
+                    continue;
+                }
+                if (EPI == PD_F16_EPI_SWIGLU_B || EPI == PD_F16_EPI_GLU_B) {
+                    // v0x = row r0's feature (gate / value), v1x = row r8's (up /
+                    // gate), each with its own re-laid bias
+                    if (r0 < M) {
+                        const uint32_t F = M >> 1;
+                        const uint32_t f = ((r0 >> 4) << 3) + (r0 & 7u);
+                        const float b0 = bias[r0], b8 = bias[r8];
+                        const float a0 = v00 + b0, a1 = v01 + b0;
+                        const float g0 = v10 + b8, g1 = v11 + b8;
+                        float y0, y1;
+                        if (EPI == PD_F16_EPI_SWIGLU_B) {
+                            y0 = pd_f16_swiglu(a0, g0);
+                            y1 = pd_f16_swiglu(a1, g1);
+                        } else {
+                            y0 = a0 * (1.0f / (1.0f + expf(-g0)));
+                            y1 = a1 * (1.0f / (1.0f + expf(-g1)));
+                        }
+                        if (c0 < N) o16[(size_t)c0 * F + f] = __float2half(y0);
+                        if (c1 < N) o16[(size_t)c1 * F + f] = __float2half(y1);
                     }
                     continue;
                 }

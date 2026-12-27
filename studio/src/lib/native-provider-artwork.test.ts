@@ -8,6 +8,7 @@ import recursiveLogo from '../../../apps/macos/Sources/PaddockUI/Resources/Recur
 import ricursiveLogo from '../../../apps/macos/Sources/PaddockUI/Resources/Ricursive.svg?raw'
 import gradiumLogo from '../../../apps/macos/Sources/PaddockUI/Resources/Gradium.svg?raw'
 import mistralLogo from '../../../apps/macos/Sources/PaddockUI/Resources/Mistral.svg?raw'
+import cohereLogo from '../../../apps/macos/Sources/PaddockUI/Resources/Cohere.svg?raw'
 import catalog from '../../../crates/paddock-manager/models.toml?raw'
 import nativeArtwork from '../../../apps/macos/Sources/PaddockUI/ProviderArtwork.swift?raw'
 import kblabWeb from '../assets/kblab.svg?raw'
@@ -42,6 +43,8 @@ const SHARED = [
   { vendor: 'OpenBMB', file: 'OpenBMB', svg: openbmbLogo, paths: 2, viewBox: '0 0 28 28', ink: false },
   // the full-color pixel M: its brand colors on both sides
   { vendor: 'Mistral', file: 'Mistral', svg: mistralLogo, paths: 10, viewBox: '0 0 21 15', ink: false },
+  // three colored shapes, the green themed in the Studio
+  { vendor: 'Cohere', file: 'Cohere', svg: cohereLogo, paths: 3, viewBox: '0.25 0 20 20', ink: false },
 ]
 
 const paths = (svg: string) => [...svg.matchAll(/\sd="([^"]+)"/g)].map((match) => match[1])

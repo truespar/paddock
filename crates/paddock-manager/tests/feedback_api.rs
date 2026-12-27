@@ -17,6 +17,13 @@ use axum::http::{Request, StatusCode};
 use paddock_manager::routes::{AppState, router};
 use tower::ServiceExt;
 
+/// One test at a time may own `PADDOCK_API_BASE`. Cargo runs this binary's
+/// tests on parallel threads, and the variable is the process's: a case that
+/// removed it while the other's submission was on its way sent that one to the
+/// real feedback service instead of the dead address. Held across the request,
+/// so a `tokio::sync::Mutex` (as in `feedback_payload.rs`).
+static ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn post(
     app: axum::Router,
     uri: &str,
@@ -85,6 +92,7 @@ async fn malformed_submissions_are_refused_here_not_upstream() {
 /// accented or CJK text at roughly a third of the length the server accepts.
 #[tokio::test]
 async fn the_length_cap_counts_characters_not_bytes() {
+    let _env = ENV.lock().await;
     unsafe { std::env::set_var("PADDOCK_API_BASE", "http://127.0.0.1:1") };
 
     let app = router(Arc::new(AppState::for_tests()));
@@ -108,6 +116,7 @@ async fn the_length_cap_counts_characters_not_bytes() {
 /// Nothing listening: the user must be told the report did not send.
 #[tokio::test]
 async fn an_unreachable_feedback_service_says_so() {
+    let _env = ENV.lock().await;
     // 127.0.0.1:1 - reserved, refuses immediately, no DNS wait.
     unsafe { std::env::set_var("PADDOCK_API_BASE", "http://127.0.0.1:1") };
 

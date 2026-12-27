@@ -5068,6 +5068,38 @@ struct KernelTableV1 {
     int (*m5_top2)(const void*, void*, void*, void*, void*, uint32_t, uint32_t, void*);
     // 1155 Mistral 5: a small pass's routing plan in one block - slots 1127 + 1141 + 1148 `(logits, bias, ids, wts, rows, n_exp, k, scale, off, list, active, n_active, tiles, n_tiles, cap, stream)`; -2 past 1024 pairs or 512 experts.
     int (*m5_moe_plan)(const void*, const void*, void*, void*, uint32_t, uint32_t, uint32_t, float, void*, void*, void*, void*, void*, void*, uint32_t, void*);
+    // 1156 Cohere Transcribe 2: per-bin mel normalization over each chunk's valid frames `(mel, out, segs[n][3] = (row0, valid, frames), n, stream)`.
+    int (*ca_mel_norm)(const void*, void*, const void*, uint32_t, void*);
+    // 1157 Cohere Transcribe 2: subsampler conv 1 -> C, 3x3 s2 p1 + bias + SiLU into f16 [t][64][C] `(mel, w, b, out, segs[n][4], n, rows, channels, stream)`.
+    int (*ca_sub_stem)(const void*, const void*, const void*, void*, const void*, uint32_t, uint32_t, uint32_t, void*);
+    // 1158 Cohere Transcribe 2: depthwise 3x3 s2 p1 + bias over f16 [t][f][C] `(in, w, b, out, segs[n][4], n, rows, channels, fin, stream)`.
+    int (*ca_sub_dw)(const void*, const void*, const void*, void*, const void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+    // 1159 Cohere Transcribe 2: RMSNorm f32 rows -> f16 `(x, w, y, rows, d, eps, stream)`.
+    int (*ca_rms_h)(const void*, const void*, void*, uint32_t, uint32_t, float, void*);
+    // 1160 Cohere Transcribe 2: per-head q/k RMSNorm + rotate-half rope in place, optional KV-cache append `(qkv, wq, wk, pos, slot, cos, sin, kc, vc, max_pos, rows, hq, hk, hd, eps, stream)`.
+    int (*ca_qk_rope)(void*, const void*, const void*, const void*, const void*, const void*, const void*, void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, void*);
+    // 1161 Cohere Transcribe 2: conv module depthwise (BN folded) + SiLU within each chunk `(x, w, b, y, cu, n, rows, d, k, stream)`.
+    int (*ca_dwconv)(const void*, const void*, const void*, void*, const void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+    // 1162 Cohere Transcribe 2: f16 ring with a gated landing, mode 0 SwiGLU + biases, 1 GLU + bias `(w, x, y, bias, in_dim, out_dim, batch, mode, stream)`.
+    int (*ca_gemm_glu)(const void*, const void*, void*, const void*, unsigned int, unsigned int, unsigned int, unsigned int, void*);
+    // 1163 Cohere Transcribe 2: RMSNorm of the cross K heads in place `(kv, wn, rows, layers, heads, hd, eps, stream)`.
+    int (*ca_kv_norm)(void*, const void*, uint32_t, uint32_t, uint32_t, uint32_t, float, void*);
+    // 1164 Cohere Transcribe 2: f16 token rows into f32 `(ids, table, out, rows, d, stream)`.
+    int (*ca_embed)(const void*, const void*, void*, uint32_t, uint32_t, void*);
+    // 1165 Cohere Transcribe 2: decode attention, self (GQA cache) or cross (q-normed) `(q, q_stride, kc, vc, slot, len, qn, out, rows, hq, hk, hd, max_pos, kv_stride, slot_stride, eps, stream)`.
+    int (*ca_dec_attn)(const void*, uint32_t, const void*, const void*, const void*, const void*, const void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, float, void*);
+    // 1166 Cohere Transcribe 2: greedy pick + log-probability per row `(logits, ids, lp, rows, v, stream)`.
+    int (*ca_pick)(const void*, void*, void*, uint32_t, uint32_t, void*);
+    // 1167 Cohere Transcribe 2: CTC log-softmax gathered at classes `(logits, stride, v, cls, n_cls, out, rows, stream)`.
+    int (*ca_ctc_lp)(const void*, uint32_t, uint32_t, const void*, uint32_t, void*, uint32_t, void*);
+    // 1168 Cohere Transcribe 2: word boundary head glue by mode `(mode, x, enc, sub, mel, w, b, out, stats, frames, h, k, dil, stream)`.
+    int (*ca_bnd)(uint32_t, const void*, const void*, const void*, const void*, const void*, const void*, void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+    // 1169 Cohere Transcribe 2: the encoder's FP8 class, e4m3 x e4m3 with per-channel weight scales `(w, x, y, bias, sw, sx, s_next, in_dim, out_dim, batch, epi, stream)` - epi 0 f16, 1 bias + residual, 2 SwiGLU -> e4m3, 3 GLU -> f16.
+    int (*ca_w8a8_gemm)(const void*, const void*, void*, const void*, const void*, float, float, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+    // 1170 Cohere Transcribe 2: RMSNorm of f32 rows into e4m3 at a static scale `(x, w, y, rows, d, eps, scale, stream)`.
+    int (*ca_rms_q)(const void*, const void*, void*, uint32_t, uint32_t, float, float, void*);
+    // 1171 Cohere Transcribe 2: the decoder's linears at any step width, one arithmetic `(w, x, y, bias, in_dim, out_dim, batch, epi, stream)` - epi 0 f16, 1 bias + residual, 2 SwiGLU -> f16 (16-row re-lay), 3 f32.
+    int (*ca_gemv)(const void*, const void*, void*, const void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
 };
 
 } // extern "C"

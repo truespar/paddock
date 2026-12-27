@@ -78,6 +78,15 @@ monochrome simple-icons mark used before.
 Source: https://mistral.ai/
 The mark remains Mistral AI's property.
 
+Cohere (2026-12-26, the Cohere Transcribe 2 maker) is the three-shape emblem
+from the official cohere.com header logo, shared with `VendorLogo.vue`: its
+three paths and fills unchanged, the wordmark beside it left off, framed in a
+square 20 x 20 viewBox around the shapes. The Studio lifts the deep green on
+its dark theme; this file keeps the source colors. Full color, so it keeps
+its colors rather than an alpha template.
+Source: https://cohere.com/logo.svg
+The mark remains Cohere's property.
+
 The following SVGs are copied from Studio's installed simple-icons 16.28.0.
 The package's full license and disclaimer are bundled as
 `SimpleIcons-LICENSE.md` and `SimpleIcons-DISCLAIMER.md`. Package CC0 is not a

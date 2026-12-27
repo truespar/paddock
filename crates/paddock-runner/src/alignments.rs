@@ -51,6 +51,10 @@ fn err(status: StatusCode, kind: &str, msg: impl Into<String>) -> Response {
 }
 
 pub async fn handle(State(state): State<Arc<AppState>>, mut mp: Multipart) -> Response {
+    // Cohere Transcribe 2 is its own forced aligner (cohere_asr.rs)
+    if state.cohere_asr.is_some() {
+        return crate::cohere_asr::align(State(state), mp).await;
+    }
     let Some(model) = state.aligner.as_ref() else {
         return err(
             StatusCode::SERVICE_UNAVAILABLE,

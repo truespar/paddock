@@ -300,6 +300,9 @@ pub struct AppState {
     /// Nemotron 3.5 ASR (the native streaming RNN-T lane): serves
     /// `/v1/audio/transcriptions` and the realtime transcription session.
     pub rnnt_asr: Option<crate::rnnt_asr::RnntAsrModel>,
+    /// Cohere Transcribe 2 (offline recognizer, word times from its heads):
+    /// serves `/v1/audio/transcriptions`.
+    pub cohere_asr: Option<crate::cohere_asr::CohereAsrModel>,
     /// The loaded image-generation model (Qwen-Image), if one was configured
     /// - serves `/v1/images/*` only.
     pub image: Option<crate::serving::ImageModel>,
@@ -441,6 +444,7 @@ impl AppState {
             diarization: None,
             speech: None,
             rnnt_asr: None,
+            cohere_asr: None,
             image: None,
             max_ctx: 8192,
             vad_gate: false,
@@ -1129,19 +1133,21 @@ async fn server_info(State(state): State<Arc<AppState>>) -> Response {
         // mmproj, or a dedicated whisper-family model with no generative
         // model loaded at all - so this is a plain bool, not the serving
         // model's own flag.
-        "audio": state.serving.as_ref().is_some_and(|s| s.supports_audio) || state.asr.is_some() || state.rnnt_asr.is_some(),
+        "audio": state.serving.as_ref().is_some_and(|s| s.supports_audio) || state.asr.is_some() || state.rnnt_asr.is_some() || state.cohere_asr.is_some(),
         "realtime_transcription": crate::realtime::capabilities(
             state.asr.is_some() || state.serving.as_ref().is_some_and(|s| s.supports_audio),
             state.asr.is_some() || state.serving.as_ref().is_some_and(|s| s.ctc_word_times()),
             state.serving.as_ref().filter(|s| s.supports_audio).and_then(|s| s.audio_frontend.max_clip_s(state.max_ctx.saturating_sub(512))),
         ),
         "asr": state.asr.as_ref().map(|a| a.id.clone())
-            .or_else(|| state.rnnt_asr.as_ref().map(|m| m.id.clone())),
+            .or_else(|| state.rnnt_asr.as_ref().map(|m| m.id.clone()))
+            .or_else(|| state.cohere_asr.as_ref().map(|m| m.id.clone())),
         // Forced-alignment model id: POST /v1/audio/alignments works iff this
         // is set. Same one-call model-card rule as `asr` - an aligner-only
         // runner has no `model`, no `embedder`, no `asr`, and without its own
         // key it reads as serving nothing (the whisper lanes taught this).
-        "aligner": state.aligner.as_ref().map(|a| a.id.clone()),
+        "aligner": state.aligner.as_ref().map(|a| a.id.clone())
+            .or_else(|| state.cohere_asr.as_ref().map(|m| m.id.clone())),
         // The longest clip one alignment call can address (the head's time-bin
         // budget) - surfaced so a client can split-or-skip before sending
         // bytes instead of learning the cap from a 400.
@@ -1287,7 +1293,7 @@ async fn server_info(State(state): State<Arc<AppState>>) -> Response {
         "translation": state
             .serving
             .as_ref()
-            .filter(|_| state.asr.is_none() && state.rnnt_asr.is_none())
+            .filter(|_| state.asr.is_none() && state.rnnt_asr.is_none() && state.cohere_asr.is_none())
             .and_then(crate::translations::caps_json),
         // What this runner can do about LANGUAGE: whether the lane
         // can name the spoken language at all, whether it returns a posterior
@@ -1799,6 +1805,28 @@ async fn list_models(State(state): State<Arc<AppState>>) -> Response {
                     "timestamp_granularities".to_owned(),
                     "stream".to_owned(),
                     "paddock_latency_ms".to_owned(),
+                ],
+                0,
+            ),
+        );
+    }
+    if let Some(m) = &state.cohere_asr {
+        data.push(
+            ModelObject::new(m.id.clone(), 0, "paddock").with_listing_meta(
+                serde_json::json!({
+                    "input_modalities": ["audio"],
+                    "output_modalities": ["text"],
+                    "modality": "audio->text",
+                }),
+                m.capabilities(),
+                vec![
+                    "language".to_owned(),
+                    "transcript_mode".to_owned(),
+                    "response_format".to_owned(),
+                    "timestamp_granularities".to_owned(),
+                    "stream".to_owned(),
+                    "include".to_owned(),
+                    "paddock_word_timing".to_owned(),
                 ],
                 0,
             ),

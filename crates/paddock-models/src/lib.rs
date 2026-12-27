@@ -10,6 +10,7 @@
 
 pub mod bonsai;
 pub mod clef;
+pub mod cohere_asr;
 pub mod diarization;
 pub mod dinov3;
 pub mod ggml_type;
