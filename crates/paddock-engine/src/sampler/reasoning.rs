@@ -310,10 +310,14 @@ impl Sampler {
     /// is nothing to mask and no stop to press with, so device picks are the
     /// block's picks as they are - it used to read as "no mask", which sent
     /// every such reply inside a thinking block to host picks and dense
-    /// ticks (no speculation for a fixed-length load generator at all).
+    /// ticks (no speculation for a fixed-length load generator at all). And
+    /// rows without a mask have none that stops holding where the block
+    /// closes: nothing cuts such a reply's verify run
+    /// ([`Self::walk_device_run`]).
     pub fn arm_stop_mask(&mut self, stops: &[u32]) {
         let leave = self.params.reasoning.as_ref().map_or(0, |p| p.leave.len());
         self.mask_device = stops.len() <= MASK_STOPS && leave <= MASK_LEAVE;
+        self.unmasked = stops.is_empty();
         if let Some(r) = self.reasoning.as_mut() {
             r.device = self.mask_device;
         }
@@ -480,13 +484,15 @@ impl Sampler {
     /// mask rode the row): returns the row the run must END at - the first
     /// pick after which the rows' mask no longer holds (the block closed, or
     /// its exit is forced from the next pick on). Later rows were drawn under
-    /// a mask that no longer applies, so the walk treats them as rejected.
+    /// a mask that no longer applies, so the walk treats them as rejected. A
+    /// run whose rows carried no mask is whole, as the families commit it.
     pub fn walk_device_run(&mut self, picks: &[u32], pressure: &[bool]) -> usize {
         let last = picks.len().saturating_sub(1);
-        if self.reasoning_open.is_some() {
-            // the run was drawn before the block opened - no row carried a
-            // mask, so nothing cuts it (the families' walks agree: their
-            // masks were all None); the picks still open, and run on in, the
+        if self.reasoning_open.is_some() || self.unmasked {
+            // no row carried a mask - the run was drawn before the block
+            // opened, or the reply has no stops to mask (`arm_stop_mask`) -
+            // so nothing cuts it (the families' walks agree: their masks
+            // were all None); the picks still open, run on in and close the
             // block for the policy's state
             for &t in picks {
                 self.note_pick(t, false);
@@ -956,10 +962,62 @@ mod tests {
         assert_eq!(s.forced_exit(), Some(5));
     }
 
+    /// A reply without stops rides no mask, so nothing ends its run early on
+    /// either side - not the block's close, where a masked run ends: the
+    /// families commit every row the drafts matched, and a walk that stopped
+    /// at the close left the service rows behind its backend.
+    #[test]
+    fn a_run_without_stops_is_whole() {
+        let mut s = policy(0.0, 1);
+        s.arm_stop_mask(&[]);
+        let picks = [1, 2, CLOSE, 1, 2];
+        let masks: Vec<_> = (0..picks.len() as u32)
+            .map(|j| s.stop_mask(&[], j))
+            .collect();
+        assert_eq!(run_cut(&masks, &picks, &[]), 4);
+        assert_eq!(s.walk_device_run(&picks, &[]), 4);
+        assert!(!s.in_reasoning(), "the close in the run ended the block");
+        assert_eq!(s.walk_device_run(&[1, 2], &[]), 1, "outside: all of it");
+    }
+
+    /// The same for a block the reply opens itself: the run that opens it,
+    /// runs on in and closes it is whole on both sides. And inside such a
+    /// block a bare leave piece, which closes nothing without its lead, does
+    /// not end a run without stops either.
+    #[test]
+    fn a_run_without_stops_through_a_block_the_reply_opens_is_whole() {
+        let mut s = opening_policy();
+        s.arm_stop_mask(&[]);
+        let picks = [7, 8, 1, 5, CLOSE, 1, 2];
+        let masks: Vec<_> = (0..picks.len() as u32)
+            .map(|j| s.stop_mask(&[], j))
+            .collect();
+        assert_eq!(run_cut(&masks, &picks, &[]), 6);
+        assert_eq!(s.walk_device_run(&picks, &[]), 6);
+        assert!(!s.watches_picks(), "opened and closed inside the run");
+
+        let mut s = opening_policy();
+        s.arm_stop_mask(&[]);
+        assert_eq!(s.walk_device_run(&[7, 8, 1], &[]), 2);
+        assert!(s.in_reasoning());
+        let picks = [1, CLOSE, 1, 2];
+        let masks: Vec<_> = (0..picks.len() as u32)
+            .map(|j| s.stop_mask(&[], j))
+            .collect();
+        assert_eq!(run_cut(&masks, &picks, &[]), 3);
+        assert_eq!(
+            s.walk_device_run(&picks, &[]),
+            3,
+            "the bare piece cuts nothing"
+        );
+        assert!(s.in_reasoning(), "a bare leave piece closes nothing");
+    }
+
     /// The families' cut ([`run_cut`], from the masks the rows carried) and
     /// the service's walk ([`Sampler::walk_device_run`], from the sampler's
     /// own state) end every run at the same row, rounds after rounds, with
-    /// pressure picks aging out of the window between them.
+    /// pressure picks aging out of the window between them - for a reply
+    /// with a stop to mask and for one with none.
     #[test]
     fn the_run_cut_agrees_with_the_walk() {
         let mut x = 0x9e3779b97f4a7c15u64;
@@ -969,18 +1027,22 @@ mod tests {
             x ^= x << 17;
             x
         };
-        for _ in 0..400 {
-            let mut s = policy(0.0, 1);
-            s.arm_stop_mask(&[EOS]);
-            while s.stop_mask(&[EOS], 0).is_some() {
-                let len = 1 + (next() % 6) as usize;
-                let masks: Vec<_> = (0..len as u32).map(|j| s.stop_mask(&[EOS], j)).collect();
-                let picks: Vec<u32> = (0..len)
-                    .map(|_| if next() % 97 == 0 { CLOSE } else { 1 })
-                    .collect();
-                let pressure: Vec<bool> = (0..len).map(|_| next() % 23 == 0).collect();
-                let cut = run_cut(&masks, &picks, &pressure);
-                assert_eq!(s.walk_device_run(&picks, &pressure), cut);
+        for stops in [&[EOS][..], &[]] {
+            for _ in 0..400 {
+                let mut s = policy(0.0, 1);
+                s.arm_stop_mask(stops);
+                // while the block is open on device picks
+                while s.in_reasoning() && !s.host_reasoning() {
+                    let len = 1 + (next() % 6) as usize;
+                    let masks: Vec<_> = (0..len as u32).map(|j| s.stop_mask(stops, j)).collect();
+                    assert_eq!(masks[0].is_some(), !stops.is_empty());
+                    let picks: Vec<u32> = (0..len)
+                        .map(|_| if next() % 97 == 0 { CLOSE } else { 1 })
+                        .collect();
+                    let pressure: Vec<bool> = (0..len).map(|_| next() % 23 == 0).collect();
+                    let cut = run_cut(&masks, &picks, &pressure);
+                    assert_eq!(s.walk_device_run(&picks, &pressure), cut);
+                }
             }
         }
     }
@@ -1129,6 +1191,22 @@ mod tests {
         }
         assert_eq!(s.forced_exit(), Some(5));
         // the second hit lands at pick 272 = inside run 55 (picks 271-275)
+        assert_eq!(runs, 55);
+    }
+
+    /// A reply without stops, whose runs ride no mask, is forced out by the
+    /// same loop after the same run.
+    #[test]
+    fn a_loop_in_a_run_without_stops_exits_after_the_run() {
+        let mut s = policy(0.0, 1);
+        s.arm_stop_mask(&[]);
+        let mut runs = 0;
+        while s.in_reasoning() && !s.host_reasoning() {
+            assert_eq!(s.walk_device_run(&[1, 1, 1, 1, 1], &[]), 4, "a whole run");
+            runs += 1;
+            assert!(runs <= 100, "never forced");
+        }
+        assert_eq!(s.forced_exit(), Some(5));
         assert_eq!(runs, 55);
     }
 
