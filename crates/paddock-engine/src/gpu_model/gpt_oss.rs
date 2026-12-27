@@ -3691,6 +3691,21 @@ impl GpuGptOss {
         Ok(())
     }
 
+    /// `Generator::prefill_abort`: drop `slot`'s chunked prompt, and its blocks
+    /// with it (a pass that still runs is ahead of all later work on the one
+    /// stream). They cannot wait for `release_inactive_slots`: a plain tick
+    /// before that steps an empty slot too (token 0 at position 0), and the
+    /// first block it still maps can be the prefix cache's.
+    pub fn prefill_abort(&mut self, slot: usize) -> bool {
+        let n = self.chunked.len();
+        self.chunked.retain(|c| c.slot != slot);
+        let dropped = self.chunked.len() != n;
+        if dropped {
+            self.pool_clear_slot(slot);
+        }
+        dropped
+    }
+
     /// `Generator::prefill_queue`: `forward_mixed_core` fills its budget FIFO
     /// over `chunked`, from each prompt's `done`.
     pub(crate) fn prefill_queue(&self) -> Vec<(usize, usize, usize)> {

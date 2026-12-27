@@ -1022,9 +1022,9 @@ pub trait Generator: Send {
     /// Abandon slot `slot`'s in-flight chunked prefill (client hung up).
     /// Returns true when the backend actually dropped it - false means "not
     /// now" (e.g. a fused span referencing the chunk is still in flight) and
-    /// the scheduler should retry next tick. Default: backends without abort
-    /// support just run the prefill to completion (the older status quo),
-    /// so returning false forever is safe, only wasteful.
+    /// the scheduler should retry next tick. Every backend with a chunked
+    /// prefill has one: a failed tick forgets the prompt whatever it returns,
+    /// and one left in the queue would hold its slot against the next.
     fn prefill_abort(&mut self, _slot: usize) -> bool {
         false
     }
@@ -2205,6 +2205,9 @@ impl Generator for crate::gpu_model::gpt_oss::GpuGptOss {
     fn prefill_begin(&mut self, slot: usize, tokens: Vec<u32>) -> Result<(), GenError> {
         crate::gpu_model::gpt_oss::GpuGptOss::prefill_begin(self, slot, tokens)
             .map_err(|e| GenError::Backend(e.to_string()))
+    }
+    fn prefill_abort(&mut self, slot: usize) -> bool {
+        crate::gpu_model::gpt_oss::GpuGptOss::prefill_abort(self, slot)
     }
     fn forward_mixed(
         &mut self,

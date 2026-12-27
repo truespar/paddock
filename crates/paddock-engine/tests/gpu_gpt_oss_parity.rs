@@ -1325,9 +1325,26 @@ fn paged_prefix_reuse_mixed_path() {
     };
     let got_a = mixed_last(&mut m, 0, &a); // cold fill via chunked path
     let got_b = mixed_last(&mut m, 1, &b); // resumes shared prefix via chunked path
+    let got_c = mixed_last(&mut m, 2, &b); // and once more, with all of it cached
+    m.release_inactive_slots(&[true, true, false, false]);
+    // A prompt dropped half read leaves its slot to the next one and the cache
+    // as it was, though a tick between them steps the empty slot too.
+    let dropped: Vec<u32> = b.iter().chain(&a).copied().collect();
+    m.prefill_begin(2, dropped).expect("prefill_begin");
+    let shared = m.take_prefill_reused(2);
+    assert!(shared >= 128, "the dropped prompt shares {shared} rows");
+    let (_dec, fin) = m.forward_mixed(&[], 32).expect("forward_mixed");
+    assert!(fin.is_empty(), "the prompt was read in one tick");
+    assert!(m.prefill_abort(2), "the queue did not hold the prompt");
+    let (next_a, next_b) = (amax(&got_a) as u32, amax(&got_b) as u32);
+    m.forward_batch(&[next_a, next_b, 0], &[a.len() as u32, b.len() as u32, 0])
+        .expect("forward_batch");
+    m.release_inactive_slots(&[true, true, false, false]);
+    let got_d = mixed_last(&mut m, 2, &b);
     unsafe { std::env::remove_var("PADDOCK_KV_POOL_BLOCKS") };
 
     let (ra, rb) = (rel(&got_a, &ref_a), rel(&got_b, &ref_b));
+    let rd = rel(&got_d, &got_c);
     eprintln!(
         "p5c-mixed: A {} cold {} rel {ra:.2e} | B {} cold {} rel {rb:.2e}",
         amax(&got_a),
@@ -1345,6 +1362,10 @@ fn paged_prefix_reuse_mixed_path() {
     assert!(
         rb < ra.max(F16_KV_REL) * 1.5,
         "B diverged (chunked P5c reuse): rb {rb} vs ra {ra}"
+    );
+    assert!(
+        got_d == got_c,
+        "B changed after a dropped prompt: rel {rd:.2e}"
     );
     eprintln!("P5c chunked-path prefix reuse matches cold single-stream");
 }
