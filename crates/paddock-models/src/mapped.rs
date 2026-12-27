@@ -446,10 +446,13 @@ impl MappedGguf {
                     .iter()
                     .filter_map(|n| {
                         let &(s, ti) = self.by_name.get(*n)?;
+                        if s != si {
+                            return None; // an index into another shard's tensors
+                        }
                         let info = &shard.gguf.tensors[ti];
                         let start = (shard.gguf.data_offset + info.offset) as usize;
                         let end = start + info.byte_size()? as usize;
-                        (s == si).then_some((start / page * page, end.div_ceil(page) * page))
+                        Some((start / page * page, end.div_ceil(page) * page))
                     })
                     .collect();
                 kept.sort_unstable();
