@@ -1316,8 +1316,8 @@ impl GpuQwen35 {
             d_slots_rows: e.alloc_u32(rmax)?,
             d_mrope_rows: e.alloc_u32(4 * rmax)?,
             max_pos_row: 0,
-            d_xq: e.alloc_i8(rmax * self.ff.max(2 * self.embd))?,
-            d_xs: e.alloc(rmax * self.ff.max(2 * self.embd) / 32)?,
+            d_xq: e.alloc_i8(rmax * self.q8_in_max())?,
+            d_xs: e.alloc(rmax * self.q8_in_max() / 32)?,
             // split-K partials for the verify walk's f8d/mmq GEMMs: nz (<= 8)
             // x verify rows x out_dim. Was a fixed 64 rows (the 32/64-row
             // budget envelope) - with the f8d launcher now taking any batch

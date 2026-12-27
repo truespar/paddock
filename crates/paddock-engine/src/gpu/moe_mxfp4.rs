@@ -981,7 +981,8 @@ impl GpuExecutor {
     }
 
     /// Quantize an f32 activation to symmetric int8 + per-32-block scale (Q8_1
-    /// style) for the dp4a integer-matmul path. `q` is [n] int8, `scale` [n/32].
+    /// style) for the dp4a integer-matmul path. `q` is [n] int8, `scale` [n/32];
+    /// a shorter buffer is an error (`q8_room`).
     pub fn quantize_q8(
         &self,
         x: &CudaSlice<f32>,
@@ -993,6 +994,7 @@ impl GpuExecutor {
             .kernels
             .quantize_q8
             .ok_or(GpuError::MissingOp("quantize_q8"))?;
+        q8_room("quantize_q8", x.len(), q.len(), scale.len(), n)?;
         let (xp, _g1) = x.device_ptr(&self.stream);
         let (qp, _g2) = q.device_ptr_mut(&self.stream);
         let (sp, _g3) = scale.device_ptr_mut(&self.stream);
@@ -1024,6 +1026,7 @@ impl GpuExecutor {
             .kernels
             .quantize_q8_relu2
             .ok_or(GpuError::MissingOp("quantize_q8_relu2"))?;
+        q8_room("quantize_q8_relu2", x.len(), q.len(), scale.len(), n)?;
         let (xp, _g1) = x.device_ptr(&self.stream);
         let (qp, _g2) = q.device_ptr_mut(&self.stream);
         let (sp, _g3) = scale.device_ptr_mut(&self.stream);
@@ -1660,5 +1663,44 @@ impl GpuExecutor {
                 self.stream_ptr(),
             )
         })
+    }
+}
+
+/// What `quantize_q8` and `quantize_q8_relu2` read and write for `n` values:
+/// `n` of `x` and of `q`, `n / 32` scales. A plane shorter than that is the
+/// caller's bug - an int8 scratch sized for another expert seat, as a fused
+/// BF16 draft head's once was - and an error here rather than a write past
+/// the plane.
+fn q8_room(what: &str, x: usize, q: usize, scale: usize, n: usize) -> Result<(), GpuError> {
+    if !n.is_multiple_of(32) {
+        return Err(GpuError::Unsupported(format!(
+            "{what}: {n} values are not whole blocks of 32"
+        )));
+    }
+    if x < n || q < n || scale < n / 32 {
+        return Err(GpuError::Unsupported(format!(
+            "{what}: {n} values over planes of x {x}, q {q}, scale {scale}"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::q8_room;
+
+    #[test]
+    fn a_short_q8_plane_is_an_error() {
+        assert!(q8_room("q8", 64, 64, 2, 64).is_ok());
+        assert!(
+            q8_room("q8", 128, 96, 3, 96).is_ok(),
+            "longer planes are fine"
+        );
+        // the one-element stub a seat without int8 planes leaves
+        assert!(q8_room("q8", 4096, 1, 1, 2048).is_err());
+        assert!(q8_room("q8", 2047, 2048, 64, 2048).is_err());
+        // a tail that is not a whole block of 32
+        assert!(q8_room("q8", 128, 128, 4, 100).is_err());
+        assert!(q8_room("q8", 2048, 2048, 63, 2048).is_err());
     }
 }

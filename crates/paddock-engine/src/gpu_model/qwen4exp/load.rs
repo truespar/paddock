@@ -653,6 +653,53 @@ fn f8g_pinned_off() -> bool {
     paddock_models::dev_var_os!("PADDOCK_Q4X_F8_AS_Q8").is_some()
 }
 
+/// The pack serves 128x128 FP8 experts as they ship (the F8g seat), and the
+/// A/B switch above does not pin them off.
+pub(super) fn f8g_elected(exec: &GpuExecutor) -> bool {
+    exec.has_f8g_moe() && !f8g_pinned_off()
+}
+
+/// The seat the routed experts of the layer at `pfx` take, as the checkpoint
+/// ships them and with the F8g seat elected or not (`f8g_elected`): the one
+/// election `load_layer` seats by and the scratch is sized by
+/// (`experts_take_q8_seat`).
+enum ShippedExperts<'a> {
+    /// 128x128 FP8, served as it ships
+    F8g,
+    /// fused BF16 (`gate_up_proj`, `down_proj`), transcoded to Q8_0
+    Q8FromBf16(&'a [u8], &'a [u8]),
+    /// 128x128 FP8 transcoded to Q8_0 (no F8g seat, or pinned off)
+    Q8FromF8,
+    /// NVFP4, a plane an expert (`moe_plane`)
+    Nvf4,
+}
+
+fn experts_seat<'a>(st: &'a ShardedSafetensors, f8g: bool, pfx: &str) -> ShippedExperts<'a> {
+    let f8 = st
+        .bytes(&format!("{pfx}.mlp.experts.0.gate_proj.weight"))
+        .is_some_and(|(t, _)| t.dtype == StDtype::F8E4m3);
+    if f8 && f8g {
+        ShippedExperts::F8g
+    } else if let Some((gu, dn)) = bf16_fused_experts(st, pfx) {
+        ShippedExperts::Q8FromBf16(gu, dn)
+    } else if f8 {
+        ShippedExperts::Q8FromF8
+    } else {
+        ShippedExperts::Nvf4
+    }
+}
+
+/// Whether the routed experts of the layer at `pfx` will be transcoded to the
+/// Q8_0 seat (`experts_seat`). That seat's walks quantize their activations
+/// into the scratch's int8 planes, and the scratch is sized before the MTP
+/// head is seated, so it asks this of the head.
+pub(super) fn experts_take_q8_seat(st: &ShardedSafetensors, f8g: bool, pfx: &str) -> bool {
+    matches!(
+        experts_seat(st, f8g, pfx),
+        ShippedExperts::Q8FromBf16(..) | ShippedExperts::Q8FromF8
+    )
+}
+
 fn f8bs_experts_to_q8(
     st: &ShardedSafetensors,
     pfx: &str,
@@ -925,10 +972,8 @@ pub fn load_layer_named(
     // `model-fp8-mtp-ple.safetensors`), so one layer loader has to seat both -
     // and probing beats a parameter, because a future checkpoint that moves
     // either way then needs no caller change.
-    let e0_dtype = st
-        .bytes(&format!("{p}.mlp.experts.0.gate_proj.weight"))
-        .map(|(t, _)| t.dtype);
-    let seats = if e0_dtype == Some(StDtype::F8E4m3) && exec.has_f8g_moe() && !f8g_pinned_off() {
+    let seat = experts_seat(st, f8g_elected(exec), p);
+    let seats = if matches!(seat, ShippedExperts::F8g) {
         // 128x128 block-scaled FP8 served as it ships (slots 1056-1058)
         let f8 = |role: &str, rows: usize, in_dim: usize| -> Result<_, GpuModelError> {
             let (data, scale) = f8bs_experts_raw(st, p, role, c.n_expert, rows, in_dim)?;
@@ -940,11 +985,10 @@ pub fn load_layer_named(
             up: f8("up_proj", c.moe_ff, h)?,
             down: f8("down_proj", h, c.moe_ff)?,
         }
-    } else if let Some(raw) = bf16_fused_experts(st, p) {
+    } else if let ShippedExperts::Q8FromBf16(gu, dn) = seat {
         // fused BF16 experts (`experts.gate_up_proj` / `down_proj`, the
         // transformers layout) - what the NVFP4 exports keep for the MTP
         // head's block - transcoded to the Q8_0 seat
-        let (gu, dn) = raw;
         let q8 = |v: Vec<u8>, rows: usize, in_dim: usize| {
             exec.repack_q8_blocks(&v, vec![in_dim, rows, c.n_expert])
                 .map_err(GpuModelError::from)
@@ -959,7 +1003,7 @@ pub fn load_layer_named(
                 c.moe_ff,
             )?,
         }
-    } else if e0_dtype == Some(StDtype::F8E4m3) {
+    } else if matches!(seat, ShippedExperts::Q8FromF8) {
         // 128x128 block-scaled FP8 -> the Q8_0 expert seat (see
         // `f8bs_experts_to_q8` for the transcode and why it is one)
         let q8 = |role: &str, rows: usize, in_dim: usize| {
@@ -1193,4 +1237,48 @@ pub fn load_ple_table(
     ple.table = Some(dev);
     ple.table_rows = rows;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use paddock_models::safetensors::SafetensorsFile;
+
+    /// Whether the MTP head's experts take the Q8_0 seat, in a checkpoint of these
+    /// tensors of one element: with the F8g seat elected, and without.
+    fn q8_seat(tensors: &[(&str, &str, usize)]) -> [bool; 2] {
+        let mut header = Vec::new();
+        let mut end = 0;
+        for (name, dtype, bytes) in tensors {
+            header.push(format!(
+                r#""mtp.layers.0.mlp.experts.{name}":{{"dtype":"{dtype}","shape":[1],"data_offsets":[{end},{}]}}"#,
+                end + bytes
+            ));
+            end += bytes;
+        }
+        let header = format!("{{{}}}", header.join(","));
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend(header.as_bytes());
+        file.resize(file.len() + end, 0);
+        let path = std::env::temp_dir().join(format!("pd-q4x-seat-{}", std::process::id()));
+        std::fs::write(&path, file).unwrap();
+        let st = ShardedSafetensors::from_file(SafetensorsFile::open(&path).unwrap());
+        let q8 = [true, false].map(|f8g| experts_take_q8_seat(&st, f8g, "mtp.layers.0"));
+        drop(st);
+        std::fs::remove_file(path).unwrap();
+        q8
+    }
+
+    /// What the scratch is sized by, before the head is seated. RadixArk's NVFP4
+    /// export ships the head's experts as fused BF16, the form that was not asked
+    /// for.
+    #[test]
+    fn the_scratch_knows_which_experts_take_the_q8_seat() {
+        let bf16 = [("gate_up_proj", "BF16", 2), ("down_proj", "BF16", 2)];
+        assert_eq!(q8_seat(&bf16), [true, true]);
+        let f8 = [("0.gate_proj.weight", "F8_E4M3", 1)];
+        assert_eq!(q8_seat(&f8), [false, true], "as it ships where it can be");
+        let nvf4 = [("0.gate_proj.weight", "U8", 1)];
+        assert_eq!(q8_seat(&nvf4), [false, false]);
+    }
 }

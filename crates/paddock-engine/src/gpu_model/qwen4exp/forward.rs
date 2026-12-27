@@ -42,7 +42,10 @@ use paddock_models::mapped::{MapAccess, MappedGguf};
 use paddock_models::qwen4exp::{Qwen4ExpBlock, Qwen4ExpConfig};
 use paddock_models::safetensors::ShardedSafetensors;
 
-use super::load::{dense_head, hc_weights, load_layer, load_ple_projections, load_ple_table};
+use super::load::{
+    dense_head, experts_take_q8_seat, f8g_elected, hc_weights, load_layer, load_ple_projections,
+    load_ple_table,
+};
 use super::{DensePlane, DenseStage, Embed, ExpertSeats, HcW, KqSeat, MixerW, PleW, Qwen4ExpLayer};
 use attn::attn_pass;
 use bi_q::{attn_gate_out, bi_matmul, bi_preq, gdn_norm_out, qg_split};
@@ -966,24 +969,22 @@ impl Qwen4ExpGpu {
         // only the GGUF lane seats k-quant DENSE planes (safetensors is bf16 /
         // MXFP8 there)
         let kq_lanes = matches!(st, PleSource::Gguf { .. });
-        // ...but expert seats follow the checkpoint: a 128x128 FP8 safetensors
-        // checkpoint lands its routed experts on the Q8_0 seat (trunk and / or
-        // the in-file MTP head - NVIDIA's NVFP4 export keeps its head's at
-        // FP8), and those walks quantize their activations into the int8
-        // scratch. Sized off the seats, not the container: a 1-element stub
-        // there was an out-of-bounds write on every such walk.
-        let mtp_f8 = match &st {
+        // ...but expert seats follow the checkpoint, and a Q8_0 seat's walks
+        // quantize their activations into the int8 scratch. The trunk's seats
+        // say so below; the in-file MTP head is seated after this scratch, if
+        // at all, so it answers as the loader would seat it - NVIDIA's NVFP4
+        // export keeps the head's experts at 128x128 FP8, RadixArk's as fused
+        // BF16, and either can land on the Q8_0 seat. Sized off the seats, not
+        // the container: a 1-element stub there fails every such walk
+        // (`q8_room`; before that check it was an out-of-bounds write).
+        let mtp_q8 = match &st {
             PleSource::St(s) => {
-                cfg.mtp_layers > 0
-                    && s.bytes("mtp.layers.0.mlp.experts.0.gate_proj.weight")
-                        .is_some_and(|(t, _)| {
-                            t.dtype == paddock_models::safetensors::StDtype::F8E4m3
-                        })
+                cfg.mtp_layers > 0 && experts_take_q8_seat(s, f8g_elected(exec), "mtp.layers.0")
             }
             _ => false,
         };
         let q8_experts = kq_lanes
-            || mtp_f8
+            || mtp_q8
             || layers
                 .iter()
                 .any(|l| matches!(l.moe.seats, ExpertSeats::Q8 { .. } | ExpertSeats::Kq { .. }));
