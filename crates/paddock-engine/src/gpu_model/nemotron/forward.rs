@@ -2156,6 +2156,10 @@ impl Generator for GpuNemotron {
         self.batch.is_some()
     }
 
+    fn steps_hole_rows(&self) -> bool {
+        true
+    }
+
     // the mixed tick's FIFO over the queue, row-exact from each cursor
     fn prefill_queue(&self) -> Vec<(usize, usize, usize)> {
         self.chunked
