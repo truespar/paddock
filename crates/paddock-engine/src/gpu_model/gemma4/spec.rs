@@ -144,6 +144,38 @@ pub(crate) fn spec_live_max() -> usize {
         .unwrap_or(usize::MAX)
 }
 
+/// The graph variants a verify walk elects by how deep its rows stand
+/// (`GpuGemma4::spec_long`, `spec_shallow`): both are for uniform chunks, and
+/// both ride the graph key.
+fn verify_bands(positions: &[u32], k1: Option<usize>) -> (bool, bool) {
+    let pmax = positions.iter().max().copied().unwrap_or(0) as usize;
+    // span band for the FIN route (door 3): position floor picks the
+    // graph variant - long-KV ticks capture/replay the one-split
+    // in-kernel-finalize walk, short ones keep splits+combine
+    let long = k1.is_some() && pmax >= super::batch::spec_fin_pos_floor();
+    // shallow-walk band elects LCO (its own graph-key bit -
+    // the elected kernel is frozen into the capture)
+    let lco_floor = super::batch::spec_lco_pos_floor();
+    let shallow = k1.is_some() && lco_floor > 0 && pmax < lco_floor;
+    if shallow {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::info!("[g4-lco] pos-election engaged (floor={lco_floor}, pmax={pmax})");
+        });
+    }
+    (long, shallow)
+}
+
+/// The open host-sampled round: its rows as they walked, and where each
+/// request's begin.
+pub(crate) struct HostRound {
+    /// per request: slot, start position, first row
+    layout: Vec<(usize, usize, usize)>,
+    tokens: Vec<u32>,
+    positions: Vec<u32>,
+    slots: Vec<u32>,
+}
+
 pub(crate) struct DrLayer {
     attn_norm: CudaSlice<f32>,
     wq: RepackedQ8,
@@ -1382,9 +1414,9 @@ impl GpuGemma4 {
     /// its raw logits returned in request order. Positions are service-owned
     /// and KV is position-keyed, so a rejected row needs no rollback;
     /// [`Self::spec_commit_impl`] only re-points the drafter's h at each
-    /// slot's last committed row. Declines with DFlash attached (its feature
-    /// ring commits from the round's picks, which only the service holds
-    /// here) and on the device round's own bounds.
+    /// slot's last committed row, or hands a DFlash drafter the committed
+    /// rows' features. Declines on the device round's own bounds, and when the
+    /// page pool is dry.
     pub(crate) fn forward_spec_verify_impl(
         &mut self,
         reqs: &[(usize, usize, Vec<u32>)],
@@ -1394,7 +1426,6 @@ impl GpuGemma4 {
             "unclosed sampled spec round"
         );
         if reqs.is_empty()
-            || self.dflash.is_some()
             || self.spec_async.is_some()
             || reqs.len() > spec_live_max().min(self.n_slots)
         {
@@ -1426,10 +1457,16 @@ impl GpuGemma4 {
             }
         }
         let plans = vec![crate::generator::RowSample::Host; r];
-        self.scratch.moe_verify = true;
-        let step = self.forward_batch_sampled_rows(&tokens, &positions, &slots, &plans);
-        self.scratch.moe_verify = false;
-        let step = step?;
+        // chunks of one length walk as blocks, as the device-sampled round's do
+        let k1 = reqs[0].2.len();
+        let blocks = self.dflash.is_some() && k1 > 1 && reqs.iter().all(|q| q.2.len() == k1);
+        let step = match self.verify_walk(&tokens, &positions, &slots, &plans, blocks.then_some(k1))
+        {
+            // nothing has walked. The scheduler preempts one request when a plain
+            // tick finds the pool dry, and would end them all if this round failed
+            Err(GpuError::PoolExhausted) => return Ok(None),
+            step => step?,
+        };
         if step.host_rows.len() != r {
             return Err(GpuError::Driver(format!(
                 "sampled spec verify: {} host rows for {r} rows",
@@ -1440,27 +1477,78 @@ impl GpuGemma4 {
         for (_, row) in step.host_rows {
             out.extend_from_slice(&row);
         }
-        self.spec_host_round = Some((layout, r));
+        self.spec_host_round = Some(HostRound {
+            layout,
+            tokens,
+            positions,
+            slots,
+        });
         Ok(Some(out))
     }
 
     /// Sampled-spec phase 2: request i of the open round committed
     /// `committed[i]` rows (its accepted drafts plus the pending token), so
     /// its last committed row's hidden is what the drafter chains from next.
-    pub(crate) fn spec_commit_impl(&mut self, committed: &[u32]) {
-        let (layout, rows) = self
+    /// A DFlash drafter reads the committed rows' features from its ring
+    /// instead: they are appended here, as `dflash_spec_commit` does once a
+    /// device-sampled round's picks are known.
+    pub(crate) fn spec_commit_impl(&mut self, committed: &[u32]) -> Result<(), GpuError> {
+        let round = self
             .spec_host_round
             .take()
             .expect("no open sampled spec round");
-        assert_eq!(committed.len(), layout.len());
+        assert_eq!(committed.len(), round.layout.len());
         let mut total = 0usize;
-        for (&(slot, start, base), &c) in layout.iter().zip(committed) {
+        let mut spans = Vec::with_capacity(committed.len());
+        for (&(slot, start, base), &c) in round.layout.iter().zip(committed) {
             let a = (c as usize).max(1) - 1;
             self.spec_rows[slot] = Some(((start + a) as u32, (base + a) as u32));
             self.spec_stats.bump_depth(a + 1);
+            spans.push((base, a + 1));
             total += c as usize;
         }
-        self.spec_stats.bump(layout.len(), rows, total);
+        self.spec_stats
+            .bump(committed.len(), round.tokens.len(), total);
+        if self.dflash.is_some() {
+            self.dflash_append_features(
+                &round.tokens,
+                &round.positions,
+                &round.slots,
+                Some(&spans),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// One verify walk: the sampled tick over a round's rows, with what holds
+    /// for a verify tick alone set around it. `k1`: every request brought a
+    /// chunk of that many rows. A DFlash drafter's features are taken here
+    /// whatever `spec_fuse_hint` says of a plain tick, and wait for the
+    /// round's commit: a rejected row's are not the sequence's.
+    fn verify_walk(
+        &mut self,
+        tokens: &[u32],
+        positions: &[u32],
+        slots: &[u32],
+        plans: &[crate::generator::RowSample],
+        k1: Option<usize>,
+    ) -> Result<crate::generator::SampledStep, GpuError> {
+        // k1-deep spec attention engages only for uniform wide rounds (the
+        // batch.rs width gate re-checks chunks ≥ threshold per layer); the
+        // graph key carries k1 so a 64-row 32×2 tick never replays as 8×8.
+        self.spec_k1 = k1;
+        (self.spec_long, self.spec_shallow) = verify_bands(positions, k1);
+        let fuse = std::mem::replace(&mut self.dflash_fuse_wanted, true);
+        self.dflash_defer = self.dflash.is_some();
+        self.scratch.moe_verify = true;
+        let step = self.forward_batch_sampled_rows(tokens, positions, slots, plans);
+        self.scratch.moe_verify = false;
+        self.dflash_defer = false;
+        self.dflash_fuse_wanted = fuse;
+        self.spec_k1 = None;
+        self.spec_long = false;
+        self.spec_shallow = false;
+        step
     }
 
     /// Spec verify through the standard sampled decode tick: rows = per-slot
@@ -1650,26 +1738,9 @@ impl GpuGemma4 {
             }
         }
         let rs_round = !rs_par.is_empty();
-        // k1-deep spec attention engages only for uniform wide rounds (the
-        // batch.rs width gate re-checks chunks ≥ threshold per layer); the
-        // graph key carries k1 so a 64-row 32×2 tick never replays as 8×8.
         let r = rows_total;
-        self.spec_k1 = uniform.then_some(k1);
-        // span band for the FIN route (door 3): position floor picks the
-        // graph variant - long-KV ticks capture/replay the one-split
-        // in-kernel-finalize walk, short ones keep splits+combine
-        let pmax = positions.iter().max().copied().unwrap_or(0) as usize;
-        self.spec_long = uniform && pmax >= super::batch::spec_fin_pos_floor();
-        // shallow-walk band elects LCO (its own graph-key bit -
-        // the elected kernel is frozen into the capture)
-        let lco_floor = super::batch::spec_lco_pos_floor();
-        self.spec_shallow = uniform && lco_floor > 0 && pmax < lco_floor;
-        if self.spec_shallow {
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| {
-                tracing::info!("[g4-lco] pos-election engaged (floor={lco_floor}, pmax={pmax})");
-            });
-        }
+        let walk_k1 = uniform.then_some(k1);
+        let (gkey_long, gkey_shallow) = verify_bands(&positions, walk_k1);
         let t_verify = std::time::Instant::now();
         // rung B1: strip rounds skip the sampled-ids dtoh - the
         // device accept below emits everything the round consumes.
@@ -1682,18 +1753,9 @@ impl GpuGemma4 {
         if (strip_mode && !strip_check) || rs_round {
             self.ids_skip = true;
         }
-        self.dflash_defer = self.dflash.is_some();
-        self.scratch.moe_verify = true;
-        let step = self.forward_batch_sampled_rows(&tokens, &positions, &slots, &padded_plans);
-        self.scratch.moe_verify = false;
+        let step = self.verify_walk(&tokens, &positions, &slots, &padded_plans, walk_k1);
         self.ids_skip = false;
-        self.dflash_defer = false;
         let verify_ms = t_verify.elapsed().as_secs_f64() * 1e3;
-        let gkey_long = self.spec_long;
-        let gkey_shallow = self.spec_shallow;
-        self.spec_k1 = None;
-        self.spec_long = false;
-        self.spec_shallow = false;
         let step = step?;
         // run the RS resolve before any accept path reads the ids
         // plane - accepted rows get their draft token, rejects the residual

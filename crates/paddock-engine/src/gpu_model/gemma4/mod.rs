@@ -1237,9 +1237,8 @@ pub struct GpuGemma4 {
     /// without recording (prefill/unified walks); see spec.rs header.
     pub(crate) spec_rows: Vec<Option<(u32, u32)>>,
     /// The open host-sampled spec round (`forward_spec_verify` ->
-    /// `spec_commit`): per request (slot, start position, first verify row),
-    /// and the round's row count.
-    pub(crate) spec_host_round: Option<(Vec<(usize, usize, usize)>, usize)>,
+    /// `spec_commit`).
+    pub(crate) spec_host_round: Option<spec::HostRound>,
     /// Issue-ahead: the mixed round in flight between
     /// forward_mixed_spec_launch and _wait (the service runs the previous
     /// round's deferred finish work between the two).
@@ -1277,13 +1276,16 @@ pub struct GpuGemma4 {
     pub(crate) want_strip: bool,
     /// One-shot flag around a spec VERIFY tick: the DFlash feature append
     /// must not run off the raw row set there, because rejected rows are
-    /// not what the sequence committed. The verify caller clears it and
-    /// calls `dflash_spec_commit` with the accepted spans instead. Same
-    /// shape as `ids_skip` above.
+    /// not what the sequence committed. `verify_walk` sets and clears it; the
+    /// round's commit appends the accepted spans instead (`dflash_spec_commit`,
+    /// or `spec_commit` for a host-sampled round). Same shape as `ids_skip`
+    /// above.
     pub(crate) dflash_defer: bool,
-    /// Per-tick gate on the DFlash tap: false at widths the scheduler will not
-    /// speculate at, where fusing feeds a ring nothing will read. Default true
-    /// so any path that never sets it keeps the old behaviour.
+    /// Per-tick gate on a plain tick's DFlash tap: false at widths the scheduler
+    /// will not speculate at, where fusing feeds a ring nothing will read. A
+    /// prompt's walk taps whatever it says, and so does a verify round
+    /// (`verify_walk`). Default true so any path that never sets it keeps the
+    /// old behaviour.
     pub(crate) dflash_fuse_wanted: bool,
     /// rung B2: candidate pipe shape captured by the last strip
     /// round (all slots kept, uniform k1, r/k1/long = the verify graph key).
@@ -1588,8 +1590,7 @@ impl Generator for GpuGemma4 {
     }
 
     fn spec_commit(&mut self, committed: &[u32]) -> Result<(), GenError> {
-        self.spec_commit_impl(committed);
-        Ok(())
+        self.spec_commit_impl(committed).map_err(gen_err)
     }
 
     fn spec_draft_batch(

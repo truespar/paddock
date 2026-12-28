@@ -976,7 +976,9 @@ impl GpuGemma4 {
     /// device table once - outside any captured graph, into the buffer the
     /// graph baked by pointer, so replays read the fresh mapping (gpt-oss
     /// G4a shape). On a dry pool, LRU prefix leaves are evicted before
-    /// giving up with `PoolExhausted` (the scheduler preempts on it).
+    /// giving up with `PoolExhausted` (the scheduler preempts on it); the rows
+    /// that got theirs before that are uploaded all the same, since the next
+    /// pass finds them backed and has nothing to grow.
     pub(crate) fn ensure_global_rows(
         &mut self,
         slots: &[u32],
@@ -987,6 +989,7 @@ impl GpuGemma4 {
         };
         let prefix = &mut self.prefix;
         let mut grew = false;
+        let mut dry = false;
         for (i, &s) in slots.iter().enumerate() {
             let s = s as usize;
             let pos = positions[i] as usize;
@@ -1055,7 +1058,8 @@ impl GpuGemma4 {
                                 "[pool-exh] want slot={s} pos={pos} tables_total={total} top={:?}",
                                 &sizes[..sizes.len().min(6)]
                             );
-                            return Err(GpuError::PoolExhausted);
+                            dry = true;
+                            break;
                         }
                     }
                 }
@@ -1068,12 +1072,18 @@ impl GpuGemma4 {
                     gp.bt_host[base + j] = gp.tables[s].blocks()[j];
                 }
             }
+            if dry {
+                break;
+            }
         }
         if grew {
             self.exec
                 .stream
                 .memcpy_htod(&gp.bt_host, &mut gp.d_bt)
                 .map_err(|e| GpuError::Driver(e.to_string()))?;
+        }
+        if dry {
+            return Err(GpuError::PoolExhausted);
         }
         Ok(())
     }
