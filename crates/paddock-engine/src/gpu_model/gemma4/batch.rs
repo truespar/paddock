@@ -5846,10 +5846,10 @@ impl GpuGemma4 {
                     .memcpy_htod(&slots_v, &mut sc.pf_slots)
                     .map_err(e)?;
             }
+            let toks: Vec<u32> = chunk.iter().map(|x| x.2).collect();
             {
                 // One-kernel embed gather (the per-row dequant+copy loop was
                 // 2 host launches/row - the c32 mixed-tick launch wall)
-                let toks: Vec<u32> = chunk.iter().map(|x| x.2).collect();
                 let sc = &mut self.scratch;
                 let mut v = sc
                     .pf_toks
@@ -5876,6 +5876,11 @@ impl GpuGemma4 {
                 )?;
             }
             self.prefill_layers(r, &runs, &spans, nd_here)?;
+            // DFlash: decode and prompt rows alike are their sequence's, and a
+            // row left out keeps its slot cold for a window's worth of tokens.
+            // With `spec_fuse_hint` off too: the walk taps all the same, and a
+            // `tap_off` it left standing would cut the next tick's rows
+            self.dflash_append_features(&toks, &positions, &slots_v, None)?;
             if nd_here > 0 {
                 step = Some(self.unified_decode_head(nd, plans)?);
             }
