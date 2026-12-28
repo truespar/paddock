@@ -38,8 +38,7 @@ active development and is not yet feature-complete.
 
 The `-cli.pkg` includes the built-in web Studio, which is currently more complete
 than the native app. It is shared between the NVIDIA Windows/Linux versions
-(including Linux arm64) and the Apple Silicon version of Paddock. We expect the
-native app to be more feature-complete by **late October 2026**.
+(including Linux arm64) and the Apple Silicon version of Paddock.
 
 | Download | What it provides |
 |---|---|
@@ -57,8 +56,6 @@ GPU, until we support tensor parallelism, meaning splitting model layers across 
 
 We currently beat llama.cpp, vLLM, SGLang on tested RTX PRO 6000, B200 with models such as
 Qwen 3.8 27B, Qwen 3.6 27B, Gemma 4 31B on FP8/Q8_0 and Q4_K_XL and in most cases on NVFP4.
-We recently added Qwen 3.8 Flash Next and results are promising for lower concurrency but still
-have a bit of work in the higher concurrency tests.
 
 Paddock is aimed at making it easier for organizations and companies to run open models
 in production, mainly on Blackwell GPUs such as the RTX 5090, RTX PRO 6000 and B200. Ampere
@@ -71,9 +68,10 @@ pack. We hope contributors will help close those gaps.
 
 ## Supported quants
 
-So far we support native FP8 and NVFP4, MXFP4, plus the Q8_0 and
-Q4_K_XL/Q4_K_L/Q4_K_M quantizations, the 3-bit UD-Q3_K_XL and UD-IQ3_XXS, and
-Bonsai's ternary PTQ1_0. On Apple Silicon the MLX affine and ternary packages
+So far we support native FP8 (block-scaled checkpoints included), NVFP4, MXFP4
+and MXFP8, plus the Q8_0 and Q4_K_XL/Q4_K_L/Q4_K_M quantizations, the 3-bit
+UD-Q3_K_XL and UD-IQ3_XXS, and Bonsai's ternary PTQ1_0. Qwen 4 can also keep
+its KV cache in NVFP4. On Apple Silicon the MLX affine and ternary packages
 load as well. Weights load from both GGUF and safetensors.
 
 ## Available GPUs for contributors - Free
@@ -227,27 +225,36 @@ host RAM and optionally to disk, MoE expert streaming from RAM for models larger
 than VRAM, and will-it-fit estimation (please note this is not accurate and we plan to fix this)
 that reports honestly instead of failing at load.
 
-**APIs.** OpenAI chat completions, completions, the Responses API, embeddings,
-image generations and edits, and audio transcriptions, live over the Realtime
-WebSocket too; Anthropic messages and token counting; plus reranking, forced
-alignment, speaker diarization, the `/v1/systemone` decision call,
-`/v1/tabular/predictions` for NVIDIA's Kumo Tabular (with fitted table contexts
-that later calls reuse), `/v1/masks` for SAM 3 (with sessions that track objects
-through video), `/v1/segmentations` for maps such as TIC Forestry's, and a Model
-Context Protocol surface. The runner publishes its own `/openapi.json`.
+**APIs.** OpenAI chat completions (pictures, audio and video in), completions,
+the Responses API, embeddings, image generations and edits, audio
+transcriptions (live over the Realtime WebSocket too), translations and text to
+speech, and the OpenAI and Anthropic batch APIs on the manager; Anthropic
+messages and token counting; plus reranking, forced alignment, speaker
+diarization, the `/v1/systemone` decision call, `/v1/tabular/predictions` for
+NVIDIA's Kumo Tabular (with fitted table contexts that later calls reuse),
+`/v1/masks` for SAM 3 (with sessions that track objects through video),
+`/v1/segmentations` for maps such as TIC Forestry's, InsightFace Server's `/v1`
+faces API (detection, recognition, galleries, a camera WebSocket and RTSP
+monitors) with `/v1/mrz` for passports and ID cards, and a Model Context
+Protocol surface. The runner publishes its own `/openapi.json`.
 
-**Beyond text.** Vision models, image generation and editing, speech
-transcription and speaker diarization, embeddings of text, pictures and audio,
-reranking, calibrated decisions, predictions on tables with NVIDIA's Kumo
-Tabular, object masks and tracking with Meta's SAM 3, land-cover maps, and
-document extraction from PDF and Office files.
+**Beyond text.** Vision models, some of which watch video too, image generation
+and editing, speech transcription, translation and speaker diarization, text to
+speech, embeddings of text, pictures and audio, reranking, calibrated decisions,
+predictions on tables with NVIDIA's Kumo Tabular, object masks and tracking with
+Meta's SAM 3, face detection and recognition with liveness and attributes,
+passport and ID card reading, land-cover maps, and document extraction from PDF
+and Office files.
 
 **Studio.** A built-in web UI for downloading and managing models, running them,
-comparing them side by side, and serving them. Beside the chat it has a Reads
-page, where a decision model answers fixed questions about a text, a Tables
-page, where Kumo Tabular fills in the missing column of a table you paste or
-open, a Masks page, where SAM 3 outlines what you name in a picture or a live
-camera feed, and an Embeddings page for trying an embedding model hands-on.
+comparing them side by side, and serving them. Beside the chat, which takes
+pictures, audio and video and has a Live mode for models that both chat and
+hear, it has a Reads page, where a decision model answers fixed questions about
+a text, a Tables page, where Kumo Tabular fills in the missing column of a table
+you paste or open, a Masks page, where SAM 3 outlines what you name in a picture
+or a live camera feed, a Faces page for galleries of people, live camera matches
+and reading passports and ID cards, an Embeddings page for trying an embedding
+model hands-on, and Manage > Batches for watching batch jobs.
 
 Side by side means across the boundary, not just within it: a model running on
 your own box against one behind OpenRouter or any other OpenAI-compatible
