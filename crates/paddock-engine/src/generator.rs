@@ -800,6 +800,27 @@ pub trait Generator: Send {
         Ok(None)
     }
 
+    /// [`Self::forward_spec_verify`] into `rows`, a buffer the caller keeps
+    /// from round to round: `Ok(true)` with the round's logits at the front
+    /// of `rows`, `Ok(false)` where the round declines. `rows` may be longer
+    /// than the round: what lies behind its logits is an earlier round's.
+    /// The default moves the backend's fresh Vec in. A backend that reads the
+    /// logits back from a device copies them into `rows` itself, into pages
+    /// the last round left mapped (see `GpuExecutor::to_host_len_into`).
+    fn forward_spec_verify_into(
+        &mut self,
+        reqs: &[(usize, usize, Vec<u32>)],
+        rows: &mut Vec<f32>,
+    ) -> Result<bool, GenError> {
+        Ok(match self.forward_spec_verify(reqs)? {
+            Some(v) => {
+                *rows = v;
+                true
+            }
+            None => false,
+        })
+    }
+
     /// SAMPLED speculative round, phase 2: commit `committed[i]` chunk rows
     /// for request i of the round opened by the last `forward_spec_verify`
     /// (state rollback + draft-head catchup). Must be called exactly once

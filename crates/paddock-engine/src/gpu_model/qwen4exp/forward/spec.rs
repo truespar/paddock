@@ -557,6 +557,7 @@ impl Qwen4ExpGpu {
 
     /// The HOST-SAMPLED verify round, phase 1 (`Generator::forward_spec_verify`):
     /// the same walk, then the raw row logits ([rows, vocab], request order)
+    /// at the front of `rows` (the service's buffer, kept from round to round)
     /// for the service to sample - each row through the slot's own sampler
     /// and, for a constrained slot, through its grammar machine. That is the
     /// round every tool-carrying request speculates through (a constraint
@@ -565,11 +566,13 @@ impl Qwen4ExpGpu {
     /// declined here into the service's cooldown and decoded dense - Claude
     /// Code's requests all carry tools (measured on its replayed requests:
     /// the MTP head bought 25.1 vs 25.0 tok/s). The round stays open until
-    /// [`Self::verify_close`] commits what the service accepted.
+    /// [`Self::verify_close`] commits what the service accepted. `Ok(false)`
+    /// declines, with `rows` untouched.
     pub(super) fn verify_open(
         &mut self,
         reqs: &[(usize, usize, Vec<u32>)],
-    ) -> Result<Option<Vec<f32>>, GpuModelError> {
+        rows: &mut Vec<f32>,
+    ) -> Result<bool, GpuModelError> {
         if self.spec_open.take().is_some() {
             // the service closes every round it opens; one left open means
             // its commit never came - refuse rather than walk on top of it
@@ -578,19 +581,20 @@ impl Qwen4ExpGpu {
             ));
         }
         let Some(runs) = self.verify_walk(reqs, None)? else {
-            return Ok(None);
+            return Ok(false);
         };
         let total: usize = runs.iter().map(|r| r.len).sum();
-        let logits = self.exec.to_host_len(
+        self.exec.to_host_len_into(
             &self.verify.as_ref().expect("built").logits,
             total * self.cfg.vocab,
+            rows,
         )?;
         self.spec_open = Some(runs);
         static ENGAGED: std::sync::Once = std::sync::Once::new();
         ENGAGED.call_once(|| {
             eprintln!("[q4x-spec-sampled] host-sampled verify engaged: {total} rows");
         });
-        Ok(Some(logits))
+        Ok(true)
     }
 
     /// The host-sampled round, phase 2 (`Generator::spec_commit`): commit

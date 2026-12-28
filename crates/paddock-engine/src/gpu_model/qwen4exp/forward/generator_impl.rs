@@ -486,7 +486,22 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         &mut self,
         reqs: &[(usize, usize, Vec<u32>)],
     ) -> Result<Option<Vec<f32>>, crate::generator::GenError> {
-        self.verify_open(reqs).map_err(q4x_gen_err)
+        // the round's rows exactly, in zeroed pages straight from the
+        // allocator: nothing is written to them before the logits land
+        let n: usize = reqs.iter().map(|r| r.2.len()).sum();
+        let mut rows = vec![0.0; n * self.cfg.vocab];
+        let open = self.verify_open(reqs, &mut rows).map_err(q4x_gen_err)?;
+        Ok(open.then_some(rows))
+    }
+
+    /// The same round into the service's own buffer, which it keeps from
+    /// round to round.
+    fn forward_spec_verify_into(
+        &mut self,
+        reqs: &[(usize, usize, Vec<u32>)],
+        rows: &mut Vec<f32>,
+    ) -> Result<bool, crate::generator::GenError> {
+        self.verify_open(reqs, rows).map_err(q4x_gen_err)
     }
 
     fn spec_commit(&mut self, committed: &[u32]) -> Result<(), crate::generator::GenError> {

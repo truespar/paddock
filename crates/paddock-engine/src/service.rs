@@ -2981,6 +2981,11 @@ fn run_batched(
     // cooldown window - one wasted probe call per 256 ticks.
     let mut spec_ticks = 0u64;
     let mut spec_retry_at = 0u64;
+    // The host-sampled round's row logits, one buffer for the scheduler's
+    // life (`forward_spec_verify_into`): a fresh Vec each round went back to
+    // the allocator after sampling, and a round that came after its pages
+    // had gone back to the OS faulted them all in again under the readback.
+    let mut spec_rows: Vec<f32> = Vec::new();
     // In-leg resync state (see adm_resync): armed at boot / re-armed on
     // near-drain; the hold engages when the cohort first fills and releases
     // (once) when R slots are free - the giant wave the outer refill admits.
@@ -6182,8 +6187,8 @@ fn run_batched(
                             chunk.extend(drafts[i].iter().copied().take(cap));
                             reqs.push((k, slot.pos as usize, chunk));
                         }
-                        match generator.forward_spec_verify(&reqs) {
-                            Ok(Some(mut rows)) => {
+                        match generator.forward_spec_verify_into(&reqs, &mut spec_rows) {
+                            Ok(true) => {
                                 let mut committed: Vec<u32> = Vec::with_capacity(reqs.len());
                                 let mut dead: Vec<usize> = Vec::new();
                                 let mut base_row = 0usize;
@@ -6194,7 +6199,7 @@ fn run_batched(
                                     // that row's sample is the replacement
                                     let mut picks: Vec<u32> = Vec::with_capacity(chunk.len());
                                     for j in 0..chunk.len() {
-                                        let row = &mut rows
+                                        let row = &mut spec_rows
                                             [(base_row + j) * vocab..(base_row + j + 1) * vocab];
                                         // Every pick goes through pick_next's semantics
                                         // at the verify position (sampler/reasoning.rs):
@@ -6279,7 +6284,7 @@ fn run_batched(
                                 }
                                 continue; // round done - next tick
                             }
-                            Ok(None) => {
+                            Ok(false) => {
                                 if paddock_models::dev_var_os!("PADDOCK_SPEC_DEBUG").is_some() {
                                     tracing::info!(
                                         "[spec-sampled] verify declined - 256-tick cooldown"
