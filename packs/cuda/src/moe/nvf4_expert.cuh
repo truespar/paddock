@@ -2793,7 +2793,7 @@ __global__ void __launch_bounds__(256) pd_q4x_moe_gu_swiglu_st_kernel(
     const uint8_t* __restrict__ uscale, const float* __restrict__ uscale2,
     const uint32_t* __restrict__ idx, const float* __restrict__ x,
     float* __restrict__ y, uint32_t ff, uint32_t k) {
-    PD_PDL_ARM();
+    PD_PDL_ARM_GB10();  // on GB10 a programmatic dependent, on the split arm (abi.cuh)
 #if PD_NV4_OK
     constexpr uint32_t IN = ST * 512u, CB = IN / 2u, SB = IN / 16u, R = 8u;
     extern __shared__ __align__(16) unsigned char pd_q4x_sm[];
@@ -2804,7 +2804,9 @@ __global__ void __launch_bounds__(256) pd_q4x_moe_gu_swiglu_st_kernel(
     float4* xs = reinterpret_cast<float4*>(ssu + R * SB);
     const uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
     const uint32_t slot = blockIdx.y;
-    const uint32_t e = idx[slot];
+    // the routing and the rows are the predecessors' planes: where the
+    // kernel is a dependent, read them only through laundered pointers
+    const uint32_t e = PD_PDL_AFTER_GB10(idx)[slot];
     const uint32_t rb = blockIdx.x * R;
     const size_t wo = ((size_t)e * ff + rb) * CB, so = ((size_t)e * ff + rb) * SB;
     for (uint32_t i = threadIdx.x; i < R * CB / 16u; i += 256u) {
@@ -2815,13 +2817,14 @@ __global__ void __launch_bounds__(256) pd_q4x_moe_gu_swiglu_st_kernel(
         pd_cp_async16(ssg + i * 16u, gscale + so + i * 16u, true);
         pd_cp_async16(ssu + i * 16u, uscale + so + i * 16u, true);
     }
-    const float* xrow = x + (size_t)(slot / k) * IN;
+    const float* xrow = PD_PDL_AFTER_GB10(x) + (size_t)(slot / k) * IN;
     for (uint32_t i = threadIdx.x; i < IN / 4u; i += 256u) {
         const uint32_t el = 4u * i, st = el / 512u, ln = (el % 512u) / 16u, j = (el % 16u) / 4u;
         xs[(st * 4u + j) * 32u + ln] = *reinterpret_cast<const float4*>(xrow + el);
     }
     asm volatile("cp.async.wait_all;" ::: "memory");
     __syncthreads();
+    PD_PDL_RELEASE_GB10();  // late release: the experts' rows and x are staged
     const uint8_t* grow = sg + warp * CB;
     const uint8_t* urow = su + warp * CB;
     const uint8_t* gsrow = ssg + warp * SB;
@@ -2898,10 +2901,14 @@ int pd_q4x_moe_gu_swiglu(const void* gdata, const void* gscale,
         auto kfn = st == 4u ? pd_q4x_moe_gu_swiglu_st_kernel<4u>
                  : st == 5u ? pd_q4x_moe_gu_swiglu_st_kernel<5u>
                             : pd_q4x_moe_gu_swiglu_st_kernel<6u>;
-        kfn<<<dim3(ff / 8u, batch * k), 256, sm, (cudaStream_t)stream>>>(
-            (const uint8_t*)gdata, (const uint8_t*)gscale, (const float*)gscale2,
-            (const uint8_t*)udata, (const uint8_t*)uscale, (const float*)uscale2,
-            (const uint32_t*)idx, (const float*)x, (float*)y, ff, k);
+        // on GB10 a programmatic dependent of its stream predecessor (its
+        // arm waits for it): plainly launched, the die idled ~2 us before
+        // every MoE layer's experts there. Other dies launch it plainly.
+        pd_pdl_go_gb10(kfn, dim3(ff / 8u, batch * k), dim3(256), (uint32_t)sm,
+                       (cudaStream_t)stream, (const uint8_t*)gdata, (const uint8_t*)gscale,
+                       (const float*)gscale2, (const uint8_t*)udata, (const uint8_t*)uscale,
+                       (const float*)uscale2, (const uint32_t*)idx, (const float*)x, (float*)y,
+                       ff, k);
         return pd_launch_status();
     }
     if (lut_env) {
@@ -2935,12 +2942,18 @@ int pd_q4x_moe_gu_swiglu(const void* gdata, const void* gscale,
 template <uint32_t RPW = 1u>
 __global__ void pd_nvf4_moe_down_acc_kernel(
     const uint8_t* __restrict__ data, const uint8_t* __restrict__ scale,
-    const float* __restrict__ scale2, const uint32_t* __restrict__ idx,
-    const float* __restrict__ topk_w, const float* __restrict__ xr,
+    const float* __restrict__ scale2, const uint32_t* __restrict__ idx_in,
+    const float* __restrict__ topk_w_in, const float* __restrict__ xr_in,
     float* __restrict__ y, float* __restrict__ part, uint32_t ff,
     uint32_t embd, uint32_t k, uint32_t accumulate) {
-    PD_PDL_ARM();  // consumer-safe for early PDL launches (2026-08-31)
+    PD_PDL_ARM_GB10();  // on GB10 a programmatic dependent, on the split arm (abi.cuh)
 #if PD_NV4_OK
+    // the routing, its weights and the rows are the predecessors' planes:
+    // where the kernel is a dependent, read them only through laundered
+    // pointers (the `_in` names keep the raw ones out of the body)
+    const uint32_t* idx = PD_PDL_AFTER_GB10(idx_in);
+    const float* topk_w = PD_PDL_AFTER_GB10(topk_w_in);
+    const float* xr = PD_PDL_AFTER_GB10(xr_in);
     const uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
     const uint32_t r0 = (blockIdx.x * (blockDim.x >> 5) + warp) * RPW;
     if (r0 >= embd) return;
@@ -3005,6 +3018,9 @@ __global__ void pd_nvf4_moe_down_acc_kernel(
             acc[i] += w * pp;
         }
     }
+    // late release: this warp's rows are summed (what it still reads is its own
+    // output, where it accumulates)
+    PD_PDL_RELEASE_GB10();
 #pragma unroll
     for (uint32_t i = 0; i < RPW; ++i) {
         const uint32_t r = r0 + i;
@@ -3020,7 +3036,7 @@ __global__ void pd_nvf4_moe_down_acc_kernel(
         }
     }
 #else
-    (void)data; (void)scale; (void)scale2; (void)idx; (void)topk_w; (void)xr;
+    (void)data; (void)scale; (void)scale2; (void)idx_in; (void)topk_w_in; (void)xr_in;
     (void)y; (void)ff; (void)embd; (void)k; (void)accumulate;
 #endif
 }
@@ -3129,11 +3145,17 @@ __global__ void pd_nvf4_moe_down_acc16_kernel(
 template <uint32_t FS>
 __global__ void __launch_bounds__(256) pd_nvf4_moe_down_acc_st_kernel(
     const uint8_t* __restrict__ data, const uint8_t* __restrict__ scale,
-    const float* __restrict__ scale2, const uint32_t* __restrict__ idx,
-    const float* __restrict__ topk_w, const float* __restrict__ xr,
+    const float* __restrict__ scale2, const uint32_t* __restrict__ idx_in,
+    const float* __restrict__ topk_w_in, const float* __restrict__ xr_in,
     float* __restrict__ part, uint32_t embd, uint32_t k) {
-    PD_PDL_ARM();
+    PD_PDL_ARM_GB10();  // on GB10 a programmatic dependent, on the split arm (abi.cuh)
 #if PD_NV4_OK
+    // the routing, its weights and the rows are the predecessors' planes:
+    // where the kernel is a dependent, read them only through laundered
+    // pointers (the `_in` names keep the raw ones out of the body)
+    const uint32_t* idx = PD_PDL_AFTER_GB10(idx_in);
+    const float* topk_w = PD_PDL_AFTER_GB10(topk_w_in);
+    const float* xr = PD_PDL_AFTER_GB10(xr_in);
     constexpr uint32_t FF = FS * 512u, CB = FF / 2u, SB = FF / 16u, RC = 32u, RPW = 4u;
     extern __shared__ __align__(16) unsigned char pd_nvdn_sm[];
     // [expert 2][rows 32][CB] codes | [2][32][SB] scales | [2][FF] x panel
@@ -3159,6 +3181,9 @@ __global__ void __launch_bounds__(256) pd_nvf4_moe_down_acc_st_kernel(
     }
     asm volatile("cp.async.wait_all;" ::: "memory");
     __syncthreads();
+    // late release: both experts' rows and x are staged (the routing words it
+    // still reads were finished before the wait let it start)
+    PD_PDL_RELEASE_GB10();
     // pd_nvf4_dot16 on staged row `lr` of expert q at step s
     auto dot = [&](uint32_t q, uint32_t lr, uint32_t s) {
         float xb[16];
@@ -3216,7 +3241,7 @@ __global__ void __launch_bounds__(256) pd_nvf4_moe_down_acc_st_kernel(
             part[((size_t)t * gridDim.z + blockIdx.z) * embd + rb + warp * RPW + i] = a;
     }
 #else
-    (void)data; (void)scale; (void)scale2; (void)idx; (void)topk_w; (void)xr;
+    (void)data; (void)scale; (void)scale2; (void)idx_in; (void)topk_w_in; (void)xr_in;
     (void)part; (void)embd; (void)k;
 #endif
 }
@@ -3301,20 +3326,25 @@ int pd_nvf4_moe_down_acc(const void* data, const void* scale,
         && embd % 32u == 0u) {
         const size_t sm = 2u * 32u * (ff / 2u + ff / 16u) + 2u * (size_t)ff * 4u;
         grid.x = embd / 32u;
-        pd_nvf4_moe_down_acc_st_kernel<1u><<<grid, 256, sm, (cudaStream_t)stream>>>(
-            (const uint8_t*)data, (const uint8_t*)scale, (const float*)scale2,
-            (const uint32_t*)idx, (const float*)topk_w, (const float*)xr, (float*)part, embd,
-            k);
+        // on GB10 programmatic dependents of their stream predecessor (their
+        // arms wait for it), as the warp-per-row form below: plainly
+        // launched, the die idled ~2 us before each there. Other dies launch
+        // them plainly, as before.
+        pd_pdl_go_gb10(pd_nvf4_moe_down_acc_st_kernel<1u>, grid, dim3(256), (uint32_t)sm,
+                       (cudaStream_t)stream, (const uint8_t*)data, (const uint8_t*)scale,
+                       (const float*)scale2, (const uint32_t*)idx, (const float*)topk_w,
+                       (const float*)xr, (float*)part, embd, k);
         return pd_launch_status();
     }
 #define PD_NVDN_GO(RPW)                                                              \
     do {                                                                             \
         grid.x = (embd + rows_per_cta * (RPW) - 1u) / (rows_per_cta * (RPW));        \
-        pd_nvf4_moe_down_acc_kernel<RPW><<<grid, rows_per_cta * 32u, 0,              \
-                                           (cudaStream_t)stream>>>(                  \
-            (const uint8_t*)data, (const uint8_t*)scale, (const float*)scale2,        \
-            (const uint32_t*)idx, (const float*)topk_w, (const float*)xr,            \
-            (float*)y, (float*)part, ff, embd, k, accumulate);                       \
+        pd_pdl_go_gb10(pd_nvf4_moe_down_acc_kernel<RPW>, grid,                       \
+                       dim3(rows_per_cta * 32u), 0u, (cudaStream_t)stream,           \
+                       (const uint8_t*)data, (const uint8_t*)scale,                  \
+                       (const float*)scale2, (const uint32_t*)idx,                   \
+                       (const float*)topk_w, (const float*)xr, (float*)y,            \
+                       (float*)part, ff, embd, k, accumulate);                       \
     } while (0)
     if (rpw == 8) PD_NVDN_GO(8u);
     else if (rpw == 4) PD_NVDN_GO(4u);

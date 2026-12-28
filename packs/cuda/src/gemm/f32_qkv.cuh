@@ -906,15 +906,21 @@ static int pd_moe_topk_batch_rs(const void* logits, const void* bias, uint32_t n
             (uint32_t*)out_idx, (float*)out_w);
         return pd_launch_status();
     }
+    // On GB10 a programmatic dependent of its stream predecessor (its arm
+    // waits for it; it reads the logits after the wait): a plain launch held
+    // the die idle ~2 us before every MoE layer's selection there. Other dies
+    // launch it plainly, as before.
     if (!warp_only && n_expert >= 128u) {
         const uint32_t nth = n_expert >= 512u ? 512u : 256u;
-        const size_t shm = (size_t)n_expert * sizeof(float);
+        const uint32_t shm = n_expert * (uint32_t)sizeof(float);
         if (n_expert > 256u)
-            pd_moe_topk_batch_shm_kernel_t<16u><<<batch, nth, shm, (cudaStream_t)stream>>>(
-                (const float*)logits, (const float*)bias, n_expert, rs, k, (uint32_t*)out_idx, (float*)out_w);
+            pd_pdl_go_gb10(pd_moe_topk_batch_shm_kernel_t<16u>, dim3(batch), dim3(nth), shm,
+                           (cudaStream_t)stream, (const float*)logits, (const float*)bias,
+                           n_expert, rs, k, (uint32_t*)out_idx, (float*)out_w);
         else
-            pd_moe_topk_batch_shm_kernel_t<8u><<<batch, nth, shm, (cudaStream_t)stream>>>(
-                (const float*)logits, (const float*)bias, n_expert, rs, k, (uint32_t*)out_idx, (float*)out_w);
+            pd_pdl_go_gb10(pd_moe_topk_batch_shm_kernel_t<8u>, dim3(batch), dim3(nth), shm,
+                           (cudaStream_t)stream, (const float*)logits, (const float*)bias,
+                           n_expert, rs, k, (uint32_t*)out_idx, (float*)out_w);
         return pd_launch_status();
     }
     if (n_expert > 256u) {

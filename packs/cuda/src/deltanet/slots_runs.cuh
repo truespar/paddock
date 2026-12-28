@@ -512,8 +512,13 @@ __global__ void pd_conv_runs_silu_kernel(float* __restrict__ wins, const float* 
                                          const unsigned int* __restrict__ run_len,
                                          const unsigned int* __restrict__ run_slot,
                                          uint32_t conv_dim) {
+    PD_PDL_WAIT_GB10();  // on GB10 a programmatic dependent: full predecessor completion (abi.cuh)
     const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y;
     if (c >= conv_dim) return;
+    // the projection's rows: where the kernel is a dependent, read only
+    // through the laundered pointer; the run tables are uploads that every
+    // kernel of the walk already waited behind
+    const float* xs = PD_PDL_AFTER_GB10(x);
     const uint32_t off = run_off[r], len = run_len[r];
     float* win = wins + (size_t)run_slot[r] * (K - 1u) * conv_dim + c;
     float hist[K - 1u];   // the k-1 inputs before the row, oldest first
@@ -524,7 +529,7 @@ __global__ void pd_conv_runs_silu_kernel(float* __restrict__ wins, const float* 
     for (uint32_t j = 0; j < K; ++j) wk[j] = w[(size_t)c * K + j];
     for (uint32_t t = 0; t < len; ++t) {
         const size_t at = (size_t)(off + t) * conv_dim + c;
-        const float xt = x[at];
+        const float xt = xs[at];
         float acc = 0.0f;
         #pragma unroll
         for (uint32_t j = 0; j < K; ++j) acc += wk[j] * (j + 1u < K ? hist[j] : xt);
@@ -545,10 +550,13 @@ int pd_conv_runs_silu(void* wins, const void* x, const void* w, void* out, const
     if (k != 4u) return -1;   // the GDN conv's width; others keep the runs walk
     const uint32_t threads = 256u;
     const dim3 grid((conv_dim + threads - 1u) / threads, n_runs);
-    pd_conv_runs_silu_kernel<4u><<<grid, threads, 0, (cudaStream_t)stream>>>(
-        (float*)wins, (const float*)x, (const float*)w, (float*)out,
-        (const unsigned int*)run_off, (const unsigned int*)run_len,
-        (const unsigned int*)run_slot, conv_dim);
+    // on GB10 a programmatic dependent of the qkv projection (plainly
+    // launched, the die idled ~2 us before it every GDN layer of a decode
+    // walk there); other dies launch it plainly, as before
+    pd_pdl_go_gb10(pd_conv_runs_silu_kernel<4u>, grid, dim3(threads), 0u, (cudaStream_t)stream,
+                   (float*)wins, (const float*)x, (const float*)w, (float*)out,
+                   (const unsigned int*)run_off, (const unsigned int*)run_len,
+                   (const unsigned int*)run_slot, conv_dim);
     return pd_launch_status();
 }
 
