@@ -891,7 +891,10 @@ impl GpuExecutor {
         self.kernels.batched_copy.is_some()
     }
 
-    pub fn batched_copy(&self, descs: &CudaSlice<u64>, n: usize) -> Result<(), GpuError> {
+    /// The first `n` descriptors of `descs` in one launch. `descs` is a list
+    /// of its own or a view into one: one launch's share of a list uploaded
+    /// once for several.
+    pub fn batched_copy<D: DevicePtr<u64>>(&self, descs: &D, n: usize) -> Result<(), GpuError> {
         let f = self
             .kernels
             .batched_copy
