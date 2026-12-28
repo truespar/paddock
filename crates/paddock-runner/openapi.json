@@ -29,7 +29,7 @@
         "tags": ["paddock"],
         "summary": "Kumo-Tabular one-shot or fitted-context predictions",
         "operationId": "tabularPredictions",
-        "description": "Three explicit contracts: prepared runs the neural core on caller-transformed numerical matrices; sdm_v1 fits the SDM numerical/categorical recipe on context only and ensembles predictions; context_id reuses a fitted GPU context. sdm_v1 includes constant-column removal, F64 standardization, four round-robin transforms, outlier clipping, categorical alignment/counts, seeded signs/Latin feature permutations/label shifts and target inversion. Its portable seed is not PyTorch RNG-compatible. Classification supports at most ten classes (no ECOC). Missing features are null; unknown raw categories map to -1. Raw numbers are bounded to ±1e30 and category strings to 4096 bytes. The optional model must match the served id. Total prepared context + query cells must not exceed 131072; body limit 8 MiB. No chat or JEV semantics.",
+        "description": "Three explicit contracts: prepared runs the neural core on caller-transformed numerical matrices; sdm_v1 fits the SDM numerical/categorical recipe on context only and ensembles predictions; context_id reuses a fitted GPU context. sdm_v1 includes constant-column removal, F64 standardization, four round-robin transforms, outlier clipping, categorical alignment/counts, seeded signs/Latin feature permutations/label shifts and target inversion. Its portable seed is not PyTorch RNG-compatible. Classification supports at most ten classes (no ECOC). Missing features are null; unknown raw categories map to -1. Raw numbers are bounded to ±1e30 and category strings to 4096 bytes. The optional model must match the served id. Total prepared context + query cells must not exceed 4194304; body limit 8 MiB. No chat or JEV semantics.",
         "requestBody": {
           "required": true,
           "content": { "application/json": { "schema": {
@@ -39,8 +39,8 @@
             "properties": {
               "model": { "type": "string" },
               "preprocessing": { "type": "string", "const": "prepared" },
-              "context": { "type": "array", "minItems": 1, "maxItems": 4096, "items": { "type": "array", "minItems": 1, "maxItems": 500, "items": { "type": ["number", "null"] } } },
-              "targets": { "type": "array", "minItems": 1, "maxItems": 4096, "items": { "type": "number" } },
+              "context": { "type": "array", "minItems": 1, "maxItems": 65536, "items": { "type": "array", "minItems": 1, "maxItems": 500, "items": { "type": ["number", "null"] } } },
+              "targets": { "type": "array", "minItems": 1, "maxItems": 65536, "items": { "type": "number" } },
               "query": { "type": "array", "minItems": 1, "maxItems": 1024, "items": { "type": "array", "minItems": 1, "maxItems": 500, "items": { "type": ["number", "null"] } } },
               "categorical": { "type": "array", "minItems": 1, "maxItems": 500, "items": { "type": "boolean" } }
             }
@@ -1328,13 +1328,13 @@
     },
     "schemas": {
       "TabularCell":{"type":["number","string","boolean","null"]},
-      "TabularRows":{"type":"array","minItems":1,"maxItems":4096,"items":{"type":"array","minItems":1,"maxItems":500,"items":{"$ref":"#/components/schemas/TabularCell"}}},
+      "TabularRows":{"type":"array","minItems":1,"maxItems":65536,"items":{"type":"array","minItems":1,"maxItems":500,"items":{"$ref":"#/components/schemas/TabularCell"}}},
       "TabularRecipe":{
         "type":"object","additionalProperties":false,"required":["preprocessing","context","targets","categorical"],
         "properties":{
           "model":{"type":"string"},"preprocessing":{"const":"sdm_v1"},
           "context":{"$ref":"#/components/schemas/TabularRows"},
-          "targets":{"type":"array","minItems":1,"maxItems":4096,"items":{"type":["number","string","boolean"]}},
+          "targets":{"type":"array","minItems":1,"maxItems":65536,"items":{"type":["number","string","boolean"]}},
           "query":{"type":"array","maxItems":1024,"items":{"type":"array","minItems":1,"maxItems":500,"items":{"$ref":"#/components/schemas/TabularCell"}}},
           "categorical":{"type":"array","minItems":1,"maxItems":500,"items":{"type":"boolean"}},
           "num_estimators":{"type":"integer","minimum":1,"maximum":16,"default":8},

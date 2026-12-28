@@ -38,7 +38,7 @@ use crate::tabular::{Info, Output, TabularBackend};
 pub use crate::gpu_model::gpt_oss::GpuModelError;
 
 /// The most a fitted-context cache may hold, whatever the budget leaves.
-const CACHE_CAP: u64 = 1 << 30;
+const CACHE_CAP: u64 = 8 << 30;
 
 /// One attention's replayable keys and values: `[rows][heads][hd]`, heads
 /// being the first `heads` of the block's (the Test-GQA heads for ICL).
@@ -74,9 +74,9 @@ impl KumoContext {
     }
 }
 
-/// The single-table request limits (`Table::validate`): a member pass never
-/// carries more rows, cells or columns than one table may, so it stays inside
-/// the arena ceiling one table is priced at.
+/// What one pass packs when it carries several members, or slices of a query:
+/// small enough that packing does not raise the workspace much. A single table
+/// may be larger, up to the limits of `Table::validate`; it then runs alone.
 const MAX_ROWS: usize = 4096 + 1024;
 const MAX_CELLS: usize = 131_072;
 const MAX_COLUMNS: usize = 500;
@@ -214,7 +214,7 @@ impl GpuKumo {
     }
 
     /// Members one pass may carry at `rows` rows and `cols` columns a member:
-    /// together they stay within one table's limits (see [`MAX_ROWS`]). A pack
+    /// together they stay within one pass (see [`MAX_ROWS`]). A pack
     /// without the member slots runs them one at a time.
     fn group(&self, rows: usize, cols: usize) -> usize {
         if !self.exec.has_kumo_members() {
@@ -383,7 +383,7 @@ impl GpuKumo {
         let cols = ctx.categorical.len() / members.max(1);
         if xs.len() != members
             || !(1..=1024).contains(&rows)
-            || (rows + ctx.rows) * cols > MAX_CELLS
+            || (rows + ctx.rows) * cols > paddock_models::kumo::MAX_CELLS
             || xs
                 .iter()
                 .any(|x| x.len() != rows * cols || x.iter().any(|v| v.is_infinite()))

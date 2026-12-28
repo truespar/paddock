@@ -1,8 +1,8 @@
 //! Fitted, leakage-free Kumo SDM recipe. Numerical operations follow the
 //! pinned NVIDIA processors (see packs/metal/kumo.NOTICE.md). Random choices
 //! use a versioned portable PRNG, not PyTorch's device-dependent RNG stream.
-use super::Task;
 use super::ecoc;
+use super::{MAX_CELLS, MAX_CONTEXT_ROWS, MAX_QUERY_ROWS, Task};
 use serde::{Deserialize, Serialize};
 
 pub const RECIPE: &str = "sdm_v1";
@@ -52,7 +52,7 @@ pub fn validate_rows(rows: &[Vec<Cell>], categorical: &[bool], max: usize) -> Re
     if rows.is_empty()
         || rows.len() > max
         || !(1..=500).contains(&categorical.len())
-        || rows.len() * categorical.len() > 131_072
+        || rows.len() * categorical.len() > MAX_CELLS
     {
         return Err("table exceeds row/column/cell limits".into());
     }
@@ -190,7 +190,7 @@ fn fit_power(v: &[f64]) -> (f64, f64, f64) {
 }
 
 // Invert the normal CDF using its convergent integral series. Our empirical
-// probabilities are in [1/(2*4096),1-1/(2*4096)], so |z| < 4: no tail
+// probabilities are in [1/(2n),1-1/(2n)] for n <= MAX_CONTEXT_ROWS, so |z| < 4.4: no tail
 // cancellation or unbounded iteration, and no new runtime math dependency.
 fn normal_quantile(p: f64) -> f64 {
     let cdf = |x: f64| {
@@ -465,7 +465,7 @@ impl Fitted {
         bytes as u64
     }
     pub fn fit(raw: &RawTable, task: &Task, estimators: usize, seed: u64) -> Result<Self, String> {
-        validate_rows(&raw.context, &raw.categorical, 4096)?;
+        validate_rows(&raw.context, &raw.categorical, MAX_CONTEXT_ROWS)?;
         if !(1..=MAX_ESTIMATORS).contains(&estimators)
             || raw.targets.len() != raw.context.len()
             || raw
@@ -675,9 +675,9 @@ impl Fitted {
         })
     }
     pub fn validate_query(&self, query: &[Vec<Cell>]) -> Result<(), String> {
-        validate_rows(query, &self.categorical, 1024)?;
-        if (self.context_rows + query.len()) * self.members[0].categorical.len() > 131_072 {
-            return Err("prepared table exceeds 131072 cells".into());
+        validate_rows(query, &self.categorical, MAX_QUERY_ROWS)?;
+        if (self.context_rows + query.len()) * self.members[0].categorical.len() > MAX_CELLS {
+            return Err(format!("prepared table exceeds {MAX_CELLS} cells"));
         }
         Ok(())
     }
@@ -866,6 +866,9 @@ mod tests {
         assert!(normal_quantile(0.5).abs() < 1e-12);
         assert!((normal_quantile(0.975) - 1.959963984540054).abs() < 1e-12);
         assert!((normal_quantile(0.0001220703125) + 3.668329285121323).abs() < 1e-8);
+        // the smallest probability of a full context
+        let p = 0.5 / MAX_CONTEXT_ROWS as f64;
+        assert!((normal_quantile(p) + 4.324919040826045).abs() < 1e-8);
         for branch in 0..4 {
             let t = Transform::fit(&[-2., -1., 0., 1., 5., f64::NAN], branch);
             assert!(t.apply(1e10).is_finite());

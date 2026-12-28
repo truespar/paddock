@@ -25,7 +25,7 @@ pub const MODEL_CLASSES: usize = 10;
 /// The merged-classes output of every task.
 pub const REST: u8 = (MODEL_CLASSES - 1) as u8;
 /// Largest class count served. Cost grows as tasks x estimators model passes
-/// (256 classes: 29 tasks a member); the context's 4096 rows bound it anyway.
+/// (256 classes: 29 tasks a member); the context's row limit bounds it anyway.
 pub const MAX_CLASSES: usize = 256;
 
 /// Seeds the codebook stream apart from the recipe's member draws (XOR

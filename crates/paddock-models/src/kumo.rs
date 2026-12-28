@@ -222,6 +222,15 @@ fn block_schema(s: &mut Vec<(String, Vec<usize>)>, p: &str, d: usize, heads: usi
     }
 }
 
+/// Most context rows one table may carry. NVIDIA states a pretraining scope of
+/// up to 60,000 rows for Kumo-Tabular.
+pub const MAX_CONTEXT_ROWS: usize = 65_536;
+/// Most query rows one table may carry; callers send more in batches.
+pub const MAX_QUERY_ROWS: usize = 1024;
+/// Most cells, context and query rows together. Memory is checked by the
+/// backends, against the budget of the device.
+pub const MAX_CELLS: usize = 4_194_304;
+
 /// A single prepared table. Numeric categorical codes and missing values are
 /// explicit; no fitting statistics may be learned from query rows.
 pub struct Table<'a> {
@@ -244,14 +253,14 @@ impl Table<'_> {
         let columns = self.categorical.len();
         let context = self.y.len();
         if context == 0
-            || context > 4096
+            || context > MAX_CONTEXT_ROWS
             || (!fitting && self.query_rows == 0)
-            || self.query_rows > 1024
+            || self.query_rows > MAX_QUERY_ROWS
             || !(1..=500).contains(&columns)
         {
-            return Err(
-                "Kumo requires 1–4096 context rows, 1–1024 query rows and 1–500 columns".into(),
-            );
+            return Err(format!(
+                "Kumo requires 1–{MAX_CONTEXT_ROWS} context rows, 1–{MAX_QUERY_ROWS} query rows and 1–500 columns"
+            ));
         }
         if self.x.len() != (context + self.query_rows) * columns
             || self.x.iter().any(|v| v.is_infinite())
@@ -269,8 +278,10 @@ impl Table<'_> {
         }
         // Limit total row/column work independently from each axis. The
         // service can reject before GPU allocations or command encoding.
-        if (context + self.query_rows) * columns > 131_072 {
-            return Err("Kumo table exceeds the 131072-cell execution limit".into());
+        if (context + self.query_rows) * columns > MAX_CELLS {
+            return Err(format!(
+                "Kumo table exceeds the {MAX_CELLS}-cell execution limit"
+            ));
         }
         Ok(())
     }
@@ -326,5 +337,22 @@ mod tests {
         assert!(t.validate(&Task::Regression).is_err());
         t.x = &[1.0];
         assert!(t.validate(&Task::Regression).is_err());
+    }
+    #[test]
+    fn large_tables_are_accepted_up_to_the_limits() {
+        let ok = |rows: usize, columns: usize| {
+            Table {
+                x: &vec![0.0; (rows + 1) * columns],
+                y: &vec![0.0; rows],
+                categorical: &vec![false; columns],
+                query_rows: 1,
+            }
+            .validate(&Task::Regression)
+        };
+        assert!(ok(20_000, 40).is_ok());
+        assert!(ok(MAX_CONTEXT_ROWS, 2).is_ok());
+        assert!(ok(MAX_CONTEXT_ROWS + 1, 2).is_err());
+        assert!(ok(MAX_CELLS / 500, 500).is_err()); // the query row is one too many
+        assert!(ok(MAX_CELLS / 500 - 1, 500).is_ok());
     }
 }
