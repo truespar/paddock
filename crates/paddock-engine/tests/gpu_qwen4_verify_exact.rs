@@ -228,6 +228,7 @@ fn text_gate(
             );
         }
         let (mut rows, mut exact) = (0usize, 0usize);
+        let (mut drafted, mut taken) = (0usize, 0usize);
         let mut first_off: Option<(usize, usize, usize, f32)> = None;
         let mut done = vec![1usize; slots];
         while done.iter().any(|&d| d < N) {
@@ -278,6 +279,8 @@ fn text_gate(
                     }
                 }
                 off += chunk.len();
+                drafted += chunk.len() - 1;
+                taken += a;
                 commits.push((a + 1) as u32);
                 done[i] += a + 1;
             }
@@ -286,11 +289,19 @@ fn text_gate(
         eprintln!(
             "  {slots} slot(s), depth {depth}: {exact} of {rows} verify rows bit-identical to \
              the decode tick; first deviating row {first_off:?} (stream index, chunk row, runs, \
-             max |d|)"
+             max |d|); {taken} of {drafted} drafts taken"
         );
         if exact != rows {
             fails.push((slots, depth, rows - exact));
         }
+        // A head that drafts nothing, or nothing the target takes, passes all
+        // of the above: every row is right and every round commits its one
+        // token. The serve would not say so either (a failed draft pass is
+        // no draft), so it is said here.
+        assert!(
+            taken > 0,
+            "{slots} slot(s), depth {depth}: the target took none of {drafted} drafts"
+        );
         // a plain decode tick on a slot the rounds just walked: its state is
         // whatever they committed (with the GDN fold, the last round's kept rows
         // land only when a reader settles them) - the tick must still be the

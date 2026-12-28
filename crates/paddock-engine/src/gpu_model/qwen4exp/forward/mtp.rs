@@ -49,6 +49,40 @@ const STASH_CAP: usize = 16;
 const FLUSH_AT: usize = 8;
 /// Widest head pass while seeding a prompt (sizes the sorted-MoE scratch).
 const SEED_CHUNK: usize = 256;
+/// The draft vocabulary: the head picks over ids `[0, DRAFT_VOCAB)` (plus the
+/// added-token tail where the lane reads one), an eighth of the 248320-row
+/// lm_head a draft step reads. BPE ids are merge-ordered, so the low ids are
+/// the frequent tokens; the verify's full-vocabulary pick decides every
+/// token, so the cut can cost acceptance, never correctness. Elected where it
+/// was measured, Qwen4 on the NVFP4 lane of a GB10; other lanes and boards
+/// draft over the whole vocabulary until measured.
+const DRAFT_VOCAB: usize = 32768;
+
+/// Where the draft vocabulary is cut, in ids (0: the whole vocabulary). `pin`
+/// is `PADDOCK_Q38FN_DRAFT_VOCAB`'s value where it is set, `elected` whether
+/// the lane takes [`DRAFT_VOCAB`] unpinned, `tail` the added ids a draft reads
+/// beside the prefix. A pin that is no count of ids, or a cut that leaves no id
+/// of the `vocab` out, is an error, never another cut.
+fn draft_cut(pin: Option<&str>, elected: bool, tail: usize, vocab: usize) -> Result<usize, String> {
+    let leaves_some = |p: usize| p.saturating_add(tail) < vocab;
+    let Some(v) = pin.filter(|v| !v.is_empty()) else {
+        return Ok(if elected && leaves_some(DRAFT_VOCAB) {
+            DRAFT_VOCAB
+        } else {
+            0
+        });
+    };
+    match v.parse::<usize>() {
+        Ok(p) if p == 0 || leaves_some(p) => Ok(p),
+        Ok(p) => Err(format!(
+            "PADDOCK_Q38FN_DRAFT_VOCAB={p}: with the {tail} added ids the draft vocabulary \
+             leaves none of the {vocab} out (0 drafts over all of them)"
+        )),
+        Err(_) => Err(format!(
+            "PADDOCK_Q38FN_DRAFT_VOCAB={v:?} is not a count of ids"
+        )),
+    }
+}
 
 pub(crate) struct Mtp {
     w: crate::gpu_model::qwen4exp::load_gguf::MtpWeights,
@@ -290,15 +324,24 @@ impl Qwen4ExpGpu {
                     _ => 0,
                 }
             }
+            // safetensors shards carry no token types: no tail, so on that
+            // lane a control token is never a draft
             PleSource::St(_) => 0,
         };
-        // PADDOCK_Q38FN_DRAFT_VOCAB=<prefix ids>: a development switch until
-        // the acceptance cost of a cut is measured; unset = whole vocabulary.
-        let draft_prefix = std::env::var("PADDOCK_Q38FN_DRAFT_VOCAB")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&p| p > 0 && p + draft_tail < c.vocab)
-            .unwrap_or(0);
+        // in a development build PADDOCK_Q38FN_DRAFT_VOCAB=<prefix ids> moves
+        // the cut (see `DRAFT_VOCAB`)
+        let pin = paddock_models::dev_var_os!("PADDOCK_Q38FN_DRAFT_VOCAB")
+            .map(|v| v.to_string_lossy().into_owned());
+        let elected = self.cfg.qwen4
+            && self.layers.iter().any(|l| {
+                matches!(
+                    l.moe.seats,
+                    crate::gpu_model::qwen4exp::ExpertSeats::Nvf4 { .. }
+                )
+            })
+            && e.compute_capability() == (12, 1);
+        let draft_prefix = draft_cut(pin.as_deref(), elected, draft_tail, c.vocab)
+            .map_err(GpuModelError::Unsupported)?;
         if draft_prefix > 0 {
             eprintln!(
                 "[q4x-mtp] draft vocabulary shortlist: ids [0, {draft_prefix}) + tail {draft_tail} of {}",
@@ -870,12 +913,14 @@ impl Qwen4ExpGpu {
             logits,
             pick,
             multi,
+            draft_prefix,
+            draft_tail,
             ..
         } = &mut **m;
         let (h, hc, lr) = (c.hidden, c.hc_count, c.hc_lowrank);
         // every slot's last row's normalized state -> d_pkn row i, then the
-        // head mixer and the full-vocabulary lm_head over the S rows; its
-        // block output -> the chain's carry row i
+        // head mixer and the lm_head over the S rows; its block output -> the
+        // chain's carry row i
         for (j, r) in runs.iter().enumerate() {
             let last = (r.off + r.len - 1) * hw;
             e.copy_region(&sc.d_xn, last, &mut sc.d_pkn, j * hw, hw)?;
@@ -891,15 +936,17 @@ impl Qwen4ExpGpu {
             .up
             .matmul(e, &sc.d_m, &mut sc.d_gate, s_n, stage)?;
         e.q4x_hc_mix(&sc.d_pkn, &sc.d_gate, &mut sc.d_bi, None, s_n, hc, h)?;
-        lm_head.matmul(e, &sc.d_bi, logits, s_n, stage)?;
-        e.argmax_rows(logits, pick, s_n, c.vocab)?;
-        let view = pick
-            .try_slice(0..s_n)
-            .ok_or_else(|| GpuError::Driver("MTP pick view".into()))?;
-        let ids = e
-            .stream
-            .clone_dtoh(&view)
-            .map_err(crate::gpu::from_driver)?;
+        let ids = draft_picks(
+            e,
+            c,
+            lm_head,
+            &sc.d_bi,
+            stage,
+            logits,
+            pick,
+            s_n,
+            (*draft_prefix, *draft_tail),
+        )?;
         // fed through the pending token's row: the head now holds every row
         // below the slot's position, as `mtp_draft` leaves it
         for (j, (i, slot, p0, toks)) in items.iter().enumerate() {
@@ -1003,6 +1050,8 @@ impl Qwen4ExpGpu {
                 logits,
                 pick,
                 multi,
+                draft_prefix,
+                draft_tail,
                 ..
             } = &mut **m;
             let (h, hc, lr) = (c.hidden, c.hc_count, c.hc_lowrank);
@@ -1016,15 +1065,17 @@ impl Qwen4ExpGpu {
                 .up
                 .matmul(e, &sc.d_m, &mut sc.d_gate, s_n, stage)?;
             e.q4x_hc_mix(&sc.d_pkn, &sc.d_gate, &mut sc.d_bi, None, s_n, hc, h)?;
-            lm_head.matmul(e, &sc.d_bi, logits, s_n, stage)?;
-            e.argmax_rows(logits, pick, s_n, c.vocab)?;
-            let view = pick
-                .try_slice(0..s_n)
-                .ok_or_else(|| GpuError::Driver("MTP pick view".into()))?;
-            let ids = e
-                .stream
-                .clone_dtoh(&view)
-                .map_err(crate::gpu::from_driver)?;
+            let ids = draft_picks(
+                e,
+                c,
+                lm_head,
+                &sc.d_bi,
+                stage,
+                logits,
+                pick,
+                s_n,
+                (*draft_prefix, *draft_tail),
+            )?;
             for (j, &(i, _)) in items.iter().enumerate() {
                 out[i].push(ids[j]);
             }
@@ -1127,99 +1178,18 @@ impl Qwen4ExpGpu {
         e.q4x_scale_silu(&mut sc.d_m, lr, 1.0 / hc as f32)?;
         w.head_mix.up.matmul(e, &sc.d_m, &mut sc.d_gate, 1, stage)?;
         e.q4x_hc_mix(&sc.d_pkn, &sc.d_gate, &mut sc.d_bi, None, 1, hc, h)?;
-        // The shortlisted head: the batch-1 W4A8 GEMV the full head runs
-        // (same quantize, same kernel, so every read row's logit is the full
-        // launch's bit for bit), over the two id ranges only.
-        let (prefix, tail) = (*draft_prefix, *draft_tail);
-        let short = match lm_head {
-            DensePlane::Kq {
-                w: crate::gpu::QuantW::Kq(k),
-                in_dim,
-                ..
-            } if prefix > 0 && !crate::gpu::kq_is_iq(k.ty) && e.has_kquant_gemv_w4a8() => {
-                e.quantize_q8_sums(
-                    &sc.d_bi,
-                    &mut stage.q,
-                    &mut stage.xs,
-                    &mut stage.ssums,
-                    *in_dim,
-                )?;
-                let sums = crate::gpu::kq_needs_sums(k.ty).then_some(&stage.ssums);
-                e.kquant_gemv_w4a8_rows(k, 0, prefix, &stage.q, &stage.xs, sums, logits, 0)?;
-                if tail > 0 {
-                    e.kquant_gemv_w4a8_rows(
-                        k,
-                        c.vocab - tail,
-                        tail,
-                        &stage.q,
-                        &stage.xs,
-                        sums,
-                        logits,
-                        prefix,
-                    )?;
-                }
-                e.argmax_rows(logits, pick, 1, prefix + tail)?;
-                true
-            }
-            // Every OTHER dense class (the safetensors lanes: bf16, its f16
-            // twin, f8row, MXFP8) takes the same shortlist through
-            // `matmul_rows`, which is a ROW PREFIX of the plane and therefore
-            // exactly the same bytes the k-quant arm above reads. Until this
-            // existed the shortlist fired on the GGUF lane only and every
-            // safetensors draft read the whole 248320-row head - 1.18 GB of
-            // bf16 a pass, three passes a round, 26% of the round's bytes on
-            // a lane whose drafts are otherwise cheap.
-            //
-            // Prefix only: `matmul_rows` lands its output at 0, so the added
-            // -token tail would need a second landing offset the k-quant arm
-            // gets for free. The prefix is the part that matters (BPE ids are
-            // merge-ordered, so the low ids ARE the frequent tokens) and a
-            // missing tail costs acceptance, never correctness.
-            // ...but only the classes whose `matmul_rows` IS a row prefix.
-            // F8Row holds a per-row-scaled plane with no row-offset entry and
-            // answers Unsupported, and a draft pass that errors does not fail
-            // the serve - the drafter just returns nothing and speculation
-            // silently dies. Measured: f8row + this shortlist ran 8800 rounds
-            // at 0.00 drafted, 1.00 tokens a round, 23.8 tok/s against 46.9,
-            // and the only sign was "no folded planes" in the serve log. So
-            // the class check is here rather than at the call, and an
-            // unsupported class keeps the FULL-vocab head.
-            _ if prefix > 0
-                && tail == 0
-                && matches!(
-                    lm_head,
-                    DensePlane::Bf16(_)
-                        | DensePlane::Dual { .. }
-                        | DensePlane::F16 { .. }
-                        | DensePlane::Mxf8 { .. }
-                ) =>
-            {
-                lm_head.matmul_rows(e, 0, prefix, &sc.d_bi, logits, 1, stage)?;
-                e.argmax_rows(logits, pick, 1, prefix)?;
-                true
-            }
-            _ => {
-                lm_head.matmul(e, &sc.d_bi, logits, 1, stage)?;
-                e.argmax_rows(logits, pick, 1, c.vocab)?;
-                false
-            }
-        };
-        let view = pick
-            .try_slice(0..1)
-            .ok_or_else(|| GpuError::Driver("MTP pick view".into()))?;
-        let ids = e
-            .stream
-            .clone_dtoh(&view)
-            .map_err(crate::gpu::from_driver)?;
-        // a shortlisted pick is a packed position: the prefix is the id, the
-        // tail sits behind it (packing prefix-first keeps id order, so the
-        // argmax's lowest-index tie rule still picks the lowest id)
-        let id = if short && ids[0] as usize >= prefix {
-            (c.vocab - tail + (ids[0] as usize - prefix)) as u32
-        } else {
-            ids[0]
-        };
-        Ok(Some(id))
+        let ids = draft_picks(
+            e,
+            c,
+            lm_head,
+            &sc.d_bi,
+            stage,
+            logits,
+            pick,
+            1,
+            (*draft_prefix, *draft_tail),
+        )?;
+        Ok(ids.first().copied())
     }
 }
 
@@ -1363,6 +1333,116 @@ fn head_block(
     Ok(())
 }
 
+/// The head's picks for `rows` rows of `x` (the head mixer's output): the
+/// target's lm_head over the draft vocabulary (`Mtp::draft_prefix` /
+/// `draft_tail`), its argmax, read back as token ids. Every draft step takes
+/// it - the one-slot pass and both steps of the multi-slot chain - so a bf16
+/// or f16 head reads the same rows whichever path drafts. A k-quant or MXFP8
+/// head takes the shortlist at one row and the whole head at more, an f8row
+/// head the whole head always (see the arms).
+fn draft_picks(
+    e: &GpuExecutor,
+    c: &Qwen4ExpConfig,
+    lm_head: &DensePlane,
+    x: &CudaSlice<f32>,
+    stage: &mut DenseStage,
+    logits: &mut CudaSlice<f32>,
+    pick: &mut CudaSlice<u32>,
+    rows: usize,
+    (prefix, tail): (usize, usize),
+) -> Result<Vec<u32>, GpuModelError> {
+    let short = match lm_head {
+        // The batch-1 W4A8 GEMV the full head runs (same quantize, same
+        // kernel, so every read row's logit is the full launch's bit for
+        // bit), over the two id ranges only. One row: the GEMV and its
+        // quantize stage a single activation row.
+        DensePlane::Kq {
+            w: crate::gpu::QuantW::Kq(k),
+            in_dim,
+            ..
+        } if prefix > 0 && rows == 1 && !crate::gpu::kq_is_iq(k.ty) && e.has_kquant_gemv_w4a8() => {
+            e.quantize_q8_sums(x, &mut stage.q, &mut stage.xs, &mut stage.ssums, *in_dim)?;
+            let sums = crate::gpu::kq_needs_sums(k.ty).then_some(&stage.ssums);
+            e.kquant_gemv_w4a8_rows(k, 0, prefix, &stage.q, &stage.xs, sums, logits, 0)?;
+            if tail > 0 {
+                e.kquant_gemv_w4a8_rows(
+                    k,
+                    c.vocab - tail,
+                    tail,
+                    &stage.q,
+                    &stage.xs,
+                    sums,
+                    logits,
+                    prefix,
+                )?;
+            }
+            e.argmax_rows(logits, pick, 1, prefix + tail)?;
+            true
+        }
+        // Every OTHER dense class (the safetensors lanes: bf16, its f16
+        // twin, f8row, MXFP8) takes the same shortlist through
+        // `matmul_rows`, which is a ROW PREFIX of the plane and therefore
+        // exactly the same bytes the k-quant arm above reads. Until this
+        // existed the shortlist fired on the GGUF lane only and every
+        // safetensors draft read the whole 248320-row head - 1.18 GB of
+        // bf16 a pass, three passes a round, 26% of the round's bytes on
+        // a lane whose drafts are otherwise cheap.
+        //
+        // Prefix only: `matmul_rows` lands its output at 0, so the added
+        // -token tail would need a second landing offset the k-quant arm
+        // gets for free. The prefix is the part that matters (BPE ids are
+        // merge-ordered, so the low ids ARE the frequent tokens) and a
+        // missing tail costs acceptance, never correctness.
+        // ...but only the classes whose `matmul_rows` IS a row prefix at
+        // this row count. F8Row holds a per-row-scaled plane with no
+        // row-offset entry and MXFP8's takes one row, and both answer
+        // Unsupported - and a draft pass that errors does not fail the
+        // serve: the drafter just returns nothing and speculation silently
+        // dies. Measured: f8row + this shortlist ran 8800 rounds at 0.00
+        // drafted, 1.00 tokens a round, 23.8 tok/s against 46.9, and the
+        // only sign was "no folded planes" in the serve log. So the class
+        // check is here rather than at the call, and an unsupported class
+        // keeps the FULL-vocab head.
+        _ if prefix > 0
+            && tail == 0
+            && match lm_head {
+                DensePlane::Bf16(_) | DensePlane::Dual { .. } | DensePlane::F16 { .. } => true,
+                DensePlane::Mxf8 { .. } => rows == 1,
+                _ => false,
+            } =>
+        {
+            lm_head.matmul_rows(e, 0, prefix, x, logits, rows, stage)?;
+            e.argmax_rows(logits, pick, rows, prefix)?;
+            true
+        }
+        _ => {
+            lm_head.matmul(e, x, logits, rows, stage)?;
+            e.argmax_rows(logits, pick, rows, c.vocab)?;
+            false
+        }
+    };
+    let view = pick
+        .try_slice(0..rows)
+        .ok_or_else(|| GpuError::Driver("MTP pick view".into()))?;
+    let ids = e
+        .stream
+        .clone_dtoh(&view)
+        .map_err(crate::gpu::from_driver)?;
+    // a shortlisted pick is a packed position: the prefix is the id, the tail
+    // sits behind it (packing prefix-first keeps id order, so the argmax's
+    // lowest-index tie rule still picks the lowest id)
+    Ok(ids
+        .into_iter()
+        .map(|id| {
+            if short && id as usize >= prefix {
+                (c.vocab - tail + (id as usize - prefix)) as u32
+            } else {
+                id
+            }
+        })
+        .collect())
+}
+
 /// `n` values of the last walk's hc state from `src_off` into an f32 plane:
 /// a prompt walk (`h16`, the walk's `Scratch::h16`) kept them in f16, which
 /// widens exactly.
@@ -1380,4 +1460,28 @@ fn h_rows_out(
         None => e.copy_region(&sc.d_h, src_off, dst, dst_off, n)?,
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The shortlist is the measured lane's alone, and a pin it cannot take
+    /// is an error rather than the default or the whole vocabulary.
+    #[test]
+    fn a_draft_vocabulary_is_a_count_that_leaves_ids_out() {
+        let v = 248_320;
+        assert_eq!(draft_cut(None, true, 0, v), Ok(DRAFT_VOCAB));
+        assert_eq!(draft_cut(Some(""), true, 0, v), Ok(DRAFT_VOCAB));
+        assert_eq!(draft_cut(None, false, 0, v), Ok(0));
+        assert_eq!(draft_cut(None, true, 0, 30_000), Ok(0));
+        assert_eq!(draft_cut(Some("0"), true, 0, v), Ok(0));
+        assert_eq!(draft_cut(Some("65536"), false, 26, v), Ok(65536));
+        for bad in ["32k", "-1", " 32768", "0x8000"] {
+            assert!(draft_cut(Some(bad), true, 0, v).is_err(), "{bad:?}");
+        }
+        assert!(draft_cut(Some("248320"), true, 0, v).is_err());
+        assert!(draft_cut(Some("248300"), true, 20, v).is_err());
+        assert!(draft_cut(Some("18446744073709551615"), true, 1, v).is_err());
+    }
 }
