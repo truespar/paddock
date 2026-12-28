@@ -170,8 +170,13 @@ impl super::GpuGemma4 {
     /// - A head prompt whose uncached rows exceed `budget` runs `cap` rows
     ///   from its cursor, alone in its tick, until it finishes. The test is
     ///   on the prompt's uncached length, not on what is left of it, so a
-    ///   prompt that started spanning keeps spanning: its last tick is no
-    ///   fatter than the others.
+    ///   prompt that started spanning keeps spanning while `budget` stands:
+    ///   its last tick is no fatter than the others.
+    /// - Rows ride the tick and a DFlash drafter is fed
+    ///   ([`Self::dflash_tap_rows`]): `budget` is at most what its taps hold
+    ///   beside them. They are sized for the mixed width ([`tick_row_cap`]),
+    ///   and nothing of a wider tick that streams ride reaches the ring: every
+    ///   slot in it went a window's worth of tokens without drafts.
     ///
     /// - Tile fill (`riders` = the rows riding the tick ahead of the prompt
     ///   rows, `None` = no fill): the tick's GEMMs walk 128-row token tiles,
@@ -192,6 +197,10 @@ impl super::GpuGemma4 {
         riders: Option<usize>,
     ) -> Result<Vec<PfShare>, GpuError> {
         let cap = cap.max(1);
+        let budget = match (riders, self.dflash_tap_rows()) {
+            (Some(r), Some(taps)) if r > 0 => budget.min(taps.saturating_sub(r)),
+            _ => budget,
+        };
         let riders = riders.filter(|_| tile_fill_on());
         let mut shares = Vec::new();
         let mut used = 0usize;
