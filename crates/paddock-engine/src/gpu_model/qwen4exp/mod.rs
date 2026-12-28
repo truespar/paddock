@@ -1056,9 +1056,9 @@ pub(crate) fn chunk_rows(qwen4: bool, walk_rows: usize) -> usize {
 /// It used to be the context (`max_ctx`), which made the lane cost ~1 MB of
 /// scratch per token of context (measured on GB10, UD-IQ3_XXS: 8K left 51 GB,
 /// 16K 43 GB, 32K 28 GB; 262K ran the box out of memory, 2026-09-24) - so a
-/// long context could not load at all. Now a walk longer than this splits at
-/// absolute multiples of it (the single-slot prefill and the chunked tick
-/// alike, so a resumed walk meets the boundaries the cold one did), and the
+/// long context could not load at all. Now a read longer than this walks in
+/// pieces of it (`forward::piece_bound`: the single-slot prefill and the
+/// chunked tick alike, each from the read's own first row), and the
 /// context costs only its KV, state and index caches. 4096 is the envelope
 /// the lane was built and measured in (the 4K x 32 serving config, whose
 /// scratch this equals). `PADDOCK_Q38FN_WALK_ROWS` overrides (sweeps);
