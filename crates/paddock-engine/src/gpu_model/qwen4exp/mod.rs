@@ -1948,8 +1948,22 @@ impl DensePlane {
             return Ok(());
         }
         match self {
-            DensePlane::Bf16(w) | DensePlane::Dual { w, .. } => {
+            // The family's decode-band election (`mr_band_enabled`), which
+            // `bf16_matmul` takes for whole planes, for a row segment too -
+            // on GB10, where that was measured; other boards keep segments
+            // on the multi-row GEMV until it is measured there. The GEMV's
+            // grid is one block per 8 output rows: the 4-row inject segment
+            // of the hyper-connection down, which an exact-band tick reads
+            // as two segments, ran as ONE block - 9 to 30 us a layer at 2 to
+            // 8 rows for its 64 KB, where the tile takes 7 to 8 (GB10, Qwen4's
+            // 8192-wide state).
+            DensePlane::Bf16(w) | DensePlane::Dual { w, .. }
+                if mr_band_enabled() || e.compute_capability() != (12, 1) =>
+            {
                 e.bf16_gemm_rows(w, first_row, out_dim, x, y, batch)
+            }
+            DensePlane::Bf16(w) | DensePlane::Dual { w, .. } => {
+                e.bf16_gemm_rows_tile(w, first_row, out_dim, x, y, batch)
             }
             // a row segment of an f16 plane is just the plane at a row offset
             DensePlane::F16 { w, in_dim, .. } => {
