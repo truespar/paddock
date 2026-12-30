@@ -30,11 +30,23 @@
 //! next feed rewrites them before anything reads them.
 //!
 //! `base` is where the head's cache starts: 0 for a fresh prompt, the resume
-//! point on a prefix-cache hit (the prefix cache does not carry the head's KV).
-//! The head indexes its cache and its RoPE by `p - base`; rotary attention sees
-//! distances only, so that is exact over the rows the head has - it just does
-//! not see the resumed prefix. That costs draft quality, never correctness:
-//! the verify judges every token.
+//! point on a prefix-cache hit the head holds no rows for (the prefix cache
+//! does not carry the head's KV). The head indexes its cache and its RoPE by
+//! `p - base`; rotary attention sees distances only, so that is exact over the
+//! rows the head has - it just does not see the resumed prefix. That costs
+//! draft quality, never correctness: the verify judges every token.
+//!
+//! Regions. What the prefix cache does not carry, the head keeps where it
+//! was: a slot's rows live in one of `slots` regions of the head's planes,
+//! reached through the head's own block table, and a released sequence's
+//! region keeps its rows and the tokens they were computed from. A resume
+//! that matches a kept sequence through its resume point takes those rows
+//! back - the region itself for a continued conversation (a table rewrite,
+//! nothing moves), a copy of the shared rows for a fork - and its head sees
+//! the whole conversation again, but for the few rows the sequence had not
+//! fed when it ended (`Regions::donor`). Rows are kept on GB10, where that
+//! was measured (`keep_on`); on another board a resume starts its head with
+//! no rows behind it, as it did.
 
 use std::path::Path;
 
@@ -50,6 +62,11 @@ const STASH_CAP: usize = 16;
 const FLUSH_AT: usize = 8;
 /// Widest head pass while seeding a prompt (sizes the sorted-MoE scratch).
 const SEED_CHUNK: usize = 256;
+/// Rows a kept sequence may hold past a resume point and still count as the
+/// conversation that resumes (its region is taken whole); past this the
+/// resume is a fork and the shared rows are copied, so the kept sequence
+/// stays for its own next turn.
+const FORK_SLACK: usize = 2 * crate::kv_pool::BLOCK_TOKENS;
 /// The draft vocabulary: the head picks over ids `[0, DRAFT_VOCAB)` (plus the
 /// added-token tail where the lane reads one), an eighth of the 248320-row
 /// lm_head a draft step reads. BPE ids are merge-ordered, so the low ids are
@@ -97,10 +114,23 @@ pub(crate) struct Mtp {
     /// without the QSA kernels and off GB10 (`head_qsa_on`): the head then
     /// attends densely at any depth.
     idx: Option<(CudaSlice<half::bf16>, CudaSlice<f32>)>,
-    /// the identity table the trunk's paged attention kernels read those
-    /// planes through: page `j` of slot `s` is block `s * bps + j`
+    /// the table the trunk's paged attention kernels read those planes
+    /// through: page `j` of slot `s` is block `region[s] * bps + j`
     tab: CudaSlice<u32>,
+    tab_host: Vec<u32>,
     bps: usize,
+    /// slot -> the region of the planes its rows live in, and back: a
+    /// permutation, so every slot always owns one region
+    region: Vec<usize>,
+    owner: Vec<usize>,
+    /// per region, what it holds while its slot is idle: the released
+    /// sequence's rows and tokens (see the module note on regions)
+    kept: Vec<Option<Kept>>,
+    /// slot holds a sequence (`mtp_begin` .. `mtp_clear`)
+    live: Vec<bool>,
+    /// release clock: the idle region a fresh sequence takes is the one
+    /// released longest ago
+    clock: u64,
     tracked: Vec<bool>,
     base: Vec<usize>,
     end: Vec<usize>,
@@ -149,6 +179,18 @@ pub(crate) struct Mtp {
     /// inv_t 0 and must take the argmax path.
     #[allow(dead_code)]
     pub(crate) rs_active: bool,
+}
+
+/// A released sequence's head rows: positions `[base, end)` of `tokens`, at
+/// rows `0..end - base` of its region. Row `p` read the token at `p + 1`, so
+/// a sequence that takes them back must match `tokens` through its resume
+/// point.
+struct Kept {
+    tokens: Vec<u32>,
+    base: usize,
+    end: usize,
+    /// `Mtp::clock` at release
+    at: u64,
 }
 
 /// Canonical-RS device state for the Flash-Next head.
@@ -200,6 +242,17 @@ pub(crate) fn spec_rs_on() -> bool {
     *V.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_SPEC_RS").is_some())
 }
 
+/// Whether a released sequence keeps its head rows and a resume looks for
+/// them. Elected where it was measured, on GB10: on another board every
+/// resume starts its head cold, as it did. In a development build
+/// `PADDOCK_Q4X_MTP_NO_KEEP=1` is the same on GB10 (the A/B arm of the
+/// regions).
+fn keep_on(e: &GpuExecutor) -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    e.compute_capability() == (12, 1)
+        && *V.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_Q4X_MTP_NO_KEEP").is_none())
+}
+
 /// Whether the head keeps an indexer of its own (`Mtp::idx`). Elected where
 /// it was measured, on GB10: another board's head attends to every row at any
 /// depth, as it did. In a development build `PADDOCK_Q4X_MTP_DENSE=1` is the
@@ -208,6 +261,191 @@ fn head_qsa_on(e: &GpuExecutor) -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     e.compute_capability() == (12, 1)
         && *V.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_Q4X_MTP_DENSE").is_none())
+}
+
+/// Head rows a resume can take back (`Regions::donor`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Donor {
+    region: usize,
+    base: usize,
+    end: usize,
+    /// kept by a released sequence, not live in another slot
+    idle: bool,
+}
+
+/// What the choice of a slot's region reads of the head (`Mtp`'s fields of
+/// the same names): the regions' bookkeeping without their planes.
+struct Regions<'a> {
+    region: &'a [usize],
+    owner: &'a [usize],
+    live: &'a [bool],
+    base: &'a [usize],
+    end: &'a [usize],
+    kept: &'a [Option<Kept>],
+}
+
+impl Mtp {
+    fn regions(&self) -> Regions<'_> {
+        Regions {
+            region: &self.region,
+            owner: &self.owner,
+            live: &self.live,
+            base: &self.base,
+            end: &self.end,
+            kept: &self.kept,
+        }
+    }
+}
+
+/// Where a sequence that begins at `start` puts its head rows, given the
+/// donor a resume found ([`Regions::donor`]) and the idle region it would
+/// take beside a region (`idle`, [`Regions::idle_region`]): the region, the
+/// donor whose shared rows it copies in, and the first row it then holds.
+fn place(
+    donor: Option<Donor>,
+    start: usize,
+    idle: impl Fn(Option<usize>) -> usize,
+) -> (usize, Option<Donor>, usize) {
+    match donor {
+        None => (idle(None), None, start),
+        // the conversation that resumes: its region, as it is
+        Some(d) if d.idle && d.end.saturating_sub(start) <= FORK_SLACK => (d.region, None, d.base),
+        // a fork, or a live sequence's rows: copy the shared rows into an
+        // idle region, so the sequence they came from keeps its own
+        Some(d) => match idle(Some(d.region)) {
+            r if r != d.region => (r, Some(d), d.base),
+            // no idle region beside the donor's: that one is then the slot's
+            // own, with a kept sequence in it, and is taken whole
+            r => {
+                debug_assert!(d.idle);
+                (r, None, d.base)
+            }
+        },
+    }
+}
+
+impl Regions<'_> {
+    /// The region whose rows a resume of `ids` at `start` can take: its
+    /// sequence matches `ids` through position `start` (row `start - 1`
+    /// read the token there) and its rows cover `[base, start)`, or all of it
+    /// but the stash the sequence ended with. Those last rows were never fed:
+    /// the region holds there what was written last, a chain's drafts or
+    /// another sequence's rows, and drafts that attend to them lose some aim;
+    /// without the region the whole reply would be drafted blind to the
+    /// conversation. The lowest `base` wins, then a kept sequence over a live
+    /// one, then the newest. `picture` says which live slots hold a picture
+    /// sequence: none of those is a donor, as no kept sequence is one
+    /// (`mtp_clear`).
+    fn donor(
+        &self,
+        stream: &[Vec<i64>],
+        picture: impl Fn(usize) -> bool,
+        start: usize,
+        ids: &[u32],
+    ) -> Option<Donor> {
+        let want = &ids[..=start];
+        let mut best: Option<(usize, bool, u64, Donor)> = None;
+        for (r, &s) in self.owner.iter().enumerate() {
+            let (d, at) = if self.live[s] {
+                // its rows read spliced embeddings, which the ids do not name
+                if picture(s) {
+                    continue;
+                }
+                let d = Donor {
+                    region: r,
+                    base: self.base[s],
+                    end: self.end[s],
+                    idle: false,
+                };
+                (d, 0)
+            } else if let Some(k) = &self.kept[r] {
+                let d = Donor {
+                    region: r,
+                    base: k.base,
+                    end: k.end,
+                    idle: true,
+                };
+                (d, k.at)
+            } else {
+                continue;
+            };
+            if d.base >= start || d.end + STASH_CAP < start {
+                continue;
+            }
+            let key = (start - d.base, d.idle, at);
+            if best.as_ref().is_some_and(|b| (b.0, b.1, b.2) >= key) {
+                continue;
+            }
+            let same = if self.live[s] {
+                let toks = stream[s].get(2..).unwrap_or(&[]);
+                toks.len() > start
+                    && toks[..=start]
+                        .iter()
+                        .zip(want)
+                        .all(|(&a, &b)| a == b as i64)
+            } else {
+                self.kept[r]
+                    .as_ref()
+                    .is_some_and(|k| k.tokens.len() > start && k.tokens[..=start] == *want)
+            };
+            if same {
+                best = Some((key.0, key.1, key.2, d));
+            }
+        }
+        best.map(|b| b.3)
+    }
+
+    /// The idle region `slot` should take when it takes no sequence's rows
+    /// whole: an empty one, else the one released longest ago - never
+    /// `not` (a donor being copied from). `slot`'s own region is idle here,
+    /// so this answers it when nothing else is.
+    fn idle_region(&self, slot: usize, not: Option<usize>) -> usize {
+        (0..self.owner.len())
+            .filter(|&r| !self.live[self.owner[r]] && Some(r) != not)
+            .min_by_key(|&r| self.kept[r].as_ref().map_or(0, |k| k.at))
+            .unwrap_or(self.region[slot])
+    }
+}
+
+/// The books of [`Mtp::bind`]: `slot` takes region `r` and the slot that
+/// owned `r` takes `slot`'s old one, in `region` (a slot's region), `owner`
+/// (a region's slot) and the two slots' `bps` rows of the table `tab` (a
+/// region's blocks, in order). False where `slot` has `r` already.
+fn swap_regions(
+    region: &mut [usize],
+    owner: &mut [usize],
+    tab: &mut [u32],
+    bps: usize,
+    slot: usize,
+    r: usize,
+) -> bool {
+    let (old, other) = (region[slot], owner[r]);
+    if old == r {
+        return false;
+    }
+    region[slot] = r;
+    owner[r] = slot;
+    region[other] = old;
+    owner[old] = other;
+    for s in [slot, other] {
+        let first = region[s] * bps;
+        for (j, b) in tab[s * bps..(s + 1) * bps].iter_mut().enumerate() {
+            *b = (first + j) as u32;
+        }
+    }
+    true
+}
+
+impl Mtp {
+    /// Give `slot` region `r`: the (idle) slot that owned `r` takes `slot`'s
+    /// old region, and both slots' rows of the head's table follow.
+    fn bind(&mut self, e: &GpuExecutor, slot: usize, r: usize) -> Result<(), GpuError> {
+        let (region, owner) = (&mut self.region, &mut self.owner);
+        if !swap_regions(region, owner, &mut self.tab_host, self.bps, slot, r) {
+            return Ok(());
+        }
+        e.upload_u32(&self.tab_host, &mut self.tab)
+    }
 }
 
 impl Qwen4ExpGpu {
@@ -301,8 +539,8 @@ impl Qwen4ExpGpu {
     ) -> Result<(), GpuModelError> {
         let (c, e) = (&self.cfg, &self.exec);
         let (slots, t) = (self.slots, self.max_tokens);
-        // whole pages per slot, so the identity table's block s * bps + j is
-        // exactly row s * bps * 16 + pos
+        // whole pages per region, so region r's block r * bps + j is exactly
+        // row r * bps * 16 + pos
         let bps = super::super::pages::blocks_per_slot(t);
         let kv_bytes =
             slots * bps * crate::kv_pool::BLOCK_TOKENS * c.n_kv_heads * c.head_dim * KV().bytes();
@@ -384,7 +622,13 @@ impl Qwen4ExpGpu {
             kv_v: e.alloc_u8(kv_bytes)?,
             idx,
             tab: super::super::pages::identity_table(e, slots, bps)?,
+            tab_host: (0..(slots * bps).max(1) as u32).collect(),
             bps,
+            region: (0..slots).collect(),
+            owner: (0..slots).collect(),
+            kept: (0..slots).map(|_| None).collect(),
+            live: vec![false; slots],
+            clock: 0,
             tracked: vec![false; slots],
             base: vec![0; slots],
             end: vec![0; slots],
@@ -446,20 +690,114 @@ impl Qwen4ExpGpu {
         Ok(())
     }
 
-    /// A prompt is about to walk into `slot` from `start` (0 = fresh).
-    pub(super) fn mtp_begin(&mut self, slot: usize, start: usize) {
-        if let Some(m) = self.mtp.as_mut() {
-            m.tracked[slot] = true;
-            m.base[slot] = start;
-            m.end[slot] = start;
-            m.stash_n[slot] = 0;
+    /// A prompt is about to walk into `slot` from `start` (0 = fresh); `ids`
+    /// is its text, None for a picture prompt (whose head rows read spliced
+    /// embeddings the ids do not name). The slot takes a region for its head
+    /// rows (see the module note on regions): on a resume, the one whose
+    /// sequence - kept, or live in another slot - matches `ids` through
+    /// `start` and reaches furthest back, so the head starts with that
+    /// sequence's rows instead of none; otherwise the idle region released
+    /// longest ago, so the kept sequences a resume is likeliest to want stay.
+    pub(super) fn mtp_begin(
+        &mut self,
+        slot: usize,
+        start: usize,
+        ids: Option<&[u32]>,
+    ) -> Result<(), GpuModelError> {
+        let (e, c) = (&self.exec, &self.cfg);
+        let Some(m) = self.mtp.as_mut() else {
+            return Ok(());
+        };
+        // a slot resumed without a release keeps nothing of its last sequence
+        // (a fresh prompt's `reset_slot` has let go of it by now)
+        if m.live[slot] {
+            m.kept[m.region[slot]] = None;
+            m.live[slot] = false;
         }
+        let regions = m.regions();
+        let donor = match ids {
+            Some(ids) if start > 0 && ids.len() > start && keep_on(e) => {
+                regions.donor(&self.stream, |s| self.mm[s].is_some(), start, ids)
+            }
+            _ => None,
+        };
+        let (target, copy, base) = place(donor, start, |not| regions.idle_region(slot, not));
+        // what the region kept is this slot's from here on, or nobody's if
+        // the copy below fails
+        m.kept[target] = None;
+        m.bind(e, slot, target)?;
+        if let Some(d) = copy {
+            let row = c.n_kv_heads * c.head_dim * KV().bytes();
+            let span = m.bps * crate::kv_pool::BLOCK_TOKENS * row;
+            let n = (start - d.base) * row;
+            e.copy_within(&mut m.kv_k, d.region * span, target * span, n)?;
+            e.copy_within(&mut m.kv_v, d.region * span, target * span, n)?;
+            // and the rows' compressed index keys, one a 4-row group on the
+            // same block ids. The raw-key ring stays the slot's: a resume
+            // starts on a page, so no group is open there
+            if let Some((cache, _)) = m.idx.as_mut() {
+                let span = m.bps * super::super::pages::IDX_ROWS_PER_PAGE * c.idx_head_dim;
+                let n = (start - d.base).div_ceil(QSA_BLOCK) * c.idx_head_dim;
+                e.copy_within(cache, d.region * span, target * span, n)?;
+            }
+        }
+        if paddock_models::dev_var_os!("PADDOCK_SPEC_DEBUG").is_some() && start > 0 {
+            eprintln!(
+                "[q4x-mtp] slot {slot} resumes at {start}: head rows [{base}, {start}) {}",
+                match (donor, copy) {
+                    (None, _) => "- none kept".to_string(),
+                    (Some(d), None) => format!("kept in region {}", d.region),
+                    (Some(d), Some(_)) => format!(
+                        "copied from region {} ({})",
+                        d.region,
+                        if d.idle { "a fork" } else { "live" }
+                    ),
+                }
+            );
+        }
+        m.live[slot] = true;
+        m.tracked[slot] = true;
+        m.base[slot] = base;
+        m.end[slot] = start;
+        m.stash_n[slot] = 0;
+        Ok(())
     }
 
+    /// `slot` let go of its sequence (released, aborted or reset): its region
+    /// keeps the head rows the sequence fed and the tokens they read, for a
+    /// later resume to take back. Call it before the slot's stream is
+    /// cleared.
     pub(super) fn mtp_clear(&mut self, slot: usize) {
+        let Some(m) = self.mtp.as_mut() else {
+            return;
+        };
+        if m.live[slot] {
+            let (base, end) = (m.base[slot], m.end[slot]);
+            let tokens = self.stream[slot].get(2..).unwrap_or(&[]);
+            let keep =
+                keep_on(&self.exec) && self.mm[slot].is_none() && end > base && tokens.len() >= end;
+            m.clock += 1;
+            let at = m.clock;
+            let r = m.region[slot];
+            m.kept[r] = keep.then(|| Kept {
+                tokens: tokens.iter().map(|&t| t as u32).collect(),
+                base,
+                end,
+                at,
+            });
+            m.live[slot] = false;
+        }
+        m.tracked[slot] = false;
+        m.stash_n[slot] = 0;
+    }
+
+    /// Every slot let go and nothing is kept (`reset`).
+    pub(super) fn mtp_reset(&mut self) {
         if let Some(m) = self.mtp.as_mut() {
-            m.tracked[slot] = false;
-            m.stash_n[slot] = 0;
+            m.kept.iter_mut().for_each(|k| *k = None);
+            m.live.iter_mut().for_each(|l| *l = false);
+            m.tracked.iter_mut().for_each(|t| *t = false);
+            m.stash_n.iter_mut().for_each(|n| *n = 0);
         }
     }
 
@@ -1567,5 +1905,179 @@ mod tests {
         assert!(draft_cut(Some("248320"), true, 0, v).is_err());
         assert!(draft_cut(Some("248300"), true, 20, v).is_err());
         assert!(draft_cut(Some("18446744073709551615"), true, 1, v).is_err());
+    }
+
+    fn held(tokens: &[u32], base: usize, end: usize, at: u64) -> Option<Kept> {
+        Some(Kept {
+            tokens: tokens.to_vec(),
+            base,
+            end,
+            at,
+        })
+    }
+
+    /// A resume takes the rows of the sequence that matches it through its
+    /// start and holds the most rows below it; at equal rows a kept sequence
+    /// before a live one, then the newest kept. None that starts at or past
+    /// the resume, ends more than a stash short of it, differs from it up to
+    /// its start, or is a live picture's.
+    #[test]
+    fn a_resume_takes_the_rows_that_match_it_most() {
+        let ids: Vec<u32> = (100..300).collect();
+        let other: Vec<u32> = (100..130).chain(7..100).collect();
+        let (region, owner) = ([0usize, 1, 2, 3, 4], [0usize, 1, 2, 3, 4]);
+        let live = [true, false, false, false, false];
+        let (base, end) = ([0usize; 5], [80usize, 0, 0, 0, 0]);
+        // a live slot's trunk stream: two words, then its tokens
+        let mut stream = vec![Vec::new(); 5];
+        stream[0] = [0i64, 0]
+            .into_iter()
+            .chain(ids[..90].iter().map(|&t| i64::from(t)))
+            .collect();
+        let rows = |kept: &[Option<Kept>], start: usize, picture: bool| {
+            Regions {
+                region: &region,
+                owner: &owner,
+                live: &live,
+                base: &base,
+                end: &end,
+                kept,
+            }
+            .donor(&stream, |s| picture && s == 0, start, &ids)
+            .map(|d| (d.region, d.base, d.end, d.idle))
+        };
+        let at = |kept: &[Option<Kept>], start: usize| rows(kept, start, false);
+        // the live sequence alone
+        let none = [None, None, None, None, None];
+        assert_eq!(at(&none, 60), Some((0, 0, 80, false)));
+        // the most rows below the start wins; at equal rows the kept one,
+        // the newest of them
+        let kept = [
+            None,
+            held(&ids[..100], 8, 90, 5),
+            held(&ids[..100], 0, 90, 2),
+            held(&ids[..100], 0, 90, 3),
+            held(&other, 0, 90, 9),
+        ];
+        assert_eq!(at(&kept, 60), Some((3, 0, 90, true)));
+        // one that differs from the resume before its start is no donor; one
+        // that matches it through the start is, whatever follows
+        assert_eq!(at(&kept, 40), Some((3, 0, 90, true)));
+        assert_eq!(at(&kept, 29), Some((4, 0, 90, true)));
+        // the token at the start itself counts: the row below it read it
+        let mut off = ids[..100].to_vec();
+        off[60] = 7;
+        let at_start = [None, held(&off, 0, 90, 1), None, None, None];
+        assert_eq!(at(&at_start, 60), Some((0, 0, 80, false)));
+        assert_eq!(at(&at_start, 59), Some((1, 0, 90, true)));
+        // a live picture sequence is no donor, whatever its ids say
+        assert_eq!(rows(&none, 60, true), None);
+        assert_eq!(rows(&kept, 60, true), Some((3, 0, 90, true)));
+        // none starting at or past the resume, none ending more than a stash
+        // short of it (the live sequence's tokens end at 90)
+        let far = [None, held(&ids, 100, 120, 1), None, None, None];
+        assert_eq!(at(&far, 100), None);
+        assert_eq!(at(&far, 101), Some((1, 100, 120, true)));
+        assert_eq!(at(&far, 120 + STASH_CAP), Some((1, 100, 120, true)));
+        assert_eq!(at(&far, 121 + STASH_CAP), None);
+    }
+
+    /// A slot that takes no sequence's rows takes an empty region first, then
+    /// the one released longest ago; never a live slot's, nor the donor's; its
+    /// own where nothing else is idle.
+    #[test]
+    fn a_fresh_sequence_takes_the_stalest_idle_region() {
+        fn rg<'a>(live: &'a [bool], kept: &'a [Option<Kept>]) -> Regions<'a> {
+            const ONE_EACH: [usize; 4] = [0, 1, 2, 3];
+            const NONE: [usize; 4] = [0; 4];
+            Regions {
+                region: &ONE_EACH,
+                owner: &ONE_EACH,
+                live,
+                base: &NONE,
+                end: &NONE,
+                kept,
+            }
+        }
+        let kept = [None, held(&[1], 0, 1, 7), held(&[1], 0, 1, 4), None];
+        let live = [false, false, false, true];
+        let pick = |not| rg(&live, &kept).idle_region(0, not);
+        assert_eq!(pick(None), 0);
+        assert_eq!(pick(Some(0)), 2);
+        let all_kept = [
+            held(&[1], 0, 1, 9),
+            held(&[1], 0, 1, 7),
+            held(&[1], 0, 1, 4),
+            None,
+        ];
+        assert_eq!(rg(&live, &all_kept).idle_region(0, None), 2);
+        assert_eq!(rg(&live, &all_kept).idle_region(0, Some(2)), 1);
+        // every other region live, or the donor: the slot's own
+        let busy = [false, true, true, true];
+        assert_eq!(rg(&busy, &all_kept).idle_region(0, None), 0);
+        assert_eq!(rg(&busy, &all_kept).idle_region(0, Some(0)), 0);
+    }
+
+    /// The conversation that resumes takes its region as it is; a fork past
+    /// the slack, or a live sequence, has its shared rows copied into an idle
+    /// region; a fork with no idle region beside it takes the donor's whole.
+    #[test]
+    fn a_resume_takes_its_region_and_a_fork_a_copy() {
+        let d = |idle: bool, end: usize| Donor {
+            region: 2,
+            base: 16,
+            end,
+            idle,
+        };
+        let spare = |not: Option<usize>| if not == Some(5) { 2 } else { 5 };
+        let alone = |_: Option<usize>| 2;
+        assert_eq!(place(None, 40, spare), (5, None, 40));
+        assert_eq!(place(Some(d(true, 50)), 40, spare), (2, None, 16));
+        assert_eq!(
+            place(Some(d(true, 40 + FORK_SLACK)), 40, spare),
+            (2, None, 16)
+        );
+        let fork = d(true, 41 + FORK_SLACK);
+        assert_eq!(place(Some(fork), 40, spare), (5, Some(fork), 16));
+        assert_eq!(place(Some(fork), 40, alone), (2, None, 16));
+        let live = d(false, 44);
+        assert_eq!(place(Some(live), 40, spare), (5, Some(live), 16));
+        // a resume up to a stash past where the sequence ended: as resumed
+        assert_eq!(place(Some(d(true, 30)), 40, spare), (2, None, 16));
+    }
+
+    /// Regions change hands a pair at a time: a slot's region and a region's
+    /// slot stay each other's inverse, and a slot's rows of the table name
+    /// its region's blocks in order.
+    #[test]
+    fn regions_change_hands_and_the_table_follows() {
+        const BPS: usize = 3;
+        let mut region: Vec<usize> = (0..4).collect();
+        let mut owner = region.clone();
+        let mut tab: Vec<u32> = (0..4 * BPS as u32).collect();
+        let holds = |region: &[usize], owner: &[usize], tab: &[u32]| {
+            for (s, &r) in region.iter().enumerate() {
+                assert_eq!(owner[r], s);
+                let blocks: Vec<u32> = (0..BPS).map(|j| (r * BPS + j) as u32).collect();
+                assert_eq!(tab[s * BPS..(s + 1) * BPS], blocks);
+            }
+        };
+        // a slot that has the region already: nothing to upload
+        assert!(!swap_regions(&mut region, &mut owner, &mut tab, BPS, 1, 1));
+        holds(&region, &owner, &tab);
+        for (slot, r) in [(0, 2), (1, 2), (3, 0), (2, 3), (0, 0), (1, 1)] {
+            let (old, other) = (region[slot], owner[r]);
+            let moved = swap_regions(&mut region, &mut owner, &mut tab, BPS, slot, r);
+            assert_eq!(moved, old != r);
+            assert_eq!((region[slot], region[other]), (r, old));
+            holds(&region, &owner, &tab);
+        }
+        // and home again, a slot at a time
+        for slot in 0..4 {
+            swap_regions(&mut region, &mut owner, &mut tab, BPS, slot, slot);
+        }
+        assert_eq!(region, [0, 1, 2, 3]);
+        assert_eq!(owner, [0, 1, 2, 3]);
+        assert_eq!(tab, (0..4 * BPS as u32).collect::<Vec<u32>>());
     }
 }

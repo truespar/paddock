@@ -41,6 +41,45 @@ impl GpuExecutor {
         self.stream.memcpy_dtod(&view, &mut dview).map_err(drv)
     }
 
+    /// Device-to-device copy of `len` elements of `buf` from `src_off..` to
+    /// `dst_off..`, within the one allocation - `copy_region` with source and
+    /// destination in the same buffer. The two ranges must not overlap.
+    pub fn copy_within<T: DeviceRepr>(
+        &self,
+        buf: &mut CudaSlice<T>,
+        src_off: usize,
+        dst_off: usize,
+        len: usize,
+    ) -> Result<(), GpuError> {
+        if len == 0 {
+            return Ok(());
+        }
+        if src_off < dst_off + len && dst_off < src_off + len {
+            return Err(oob("copy_within: the ranges overlap"));
+        }
+        // split between the two ranges: the lower one ends at or before `mid`
+        let mid = src_off.min(dst_off) + len;
+        let (mut lo, mut hi) = buf
+            .try_split_at_mut(mid)
+            .ok_or_else(|| oob("copy_within: range out of bounds"))?;
+        let at = src_off.max(dst_off) - mid;
+        let (src, mut dst) = if src_off < dst_off {
+            (
+                lo.try_slice(src_off..src_off + len),
+                hi.try_slice_mut(at..at + len),
+            )
+        } else {
+            (
+                hi.try_slice(at..at + len),
+                lo.try_slice_mut(dst_off..dst_off + len),
+            )
+        };
+        let (Some(src), Some(dst)) = (src, dst.as_mut()) else {
+            return Err(oob("copy_within: range out of bounds"));
+        };
+        self.stream.memcpy_dtod(&src, dst).map_err(drv)
+    }
+
     pub fn to_host(&self, buf: &CudaSlice<f32>) -> Result<Vec<f32>, GpuError> {
         self.stream.synchronize().map_err(drv)?;
         self.stream.clone_dtoh(buf).map_err(drv)

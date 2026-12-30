@@ -1265,10 +1265,10 @@ impl Qwen4ExpGpu {
             let pl = (self.cfg.ple_conv - 1) * PLE_DILATION * self.cfg.hc_width();
             self.exec.zero_region(w, slot * pl, pl)?;
         }
+        self.mtp_clear(slot); // reads the stream it is about to lose
         self.pos[slot] = 0;
         self.stream[slot].clear();
         self.mm[slot] = None;
-        self.mtp_clear(slot);
         Ok(())
     }
 
@@ -1528,10 +1528,12 @@ impl Qwen4ExpGpu {
             self.reply_track[slot] = false;
             self.reply_ckpt[slot] = None;
             self.reply_pinned[slot] = None;
+            // the head keeps the rows this sequence fed, for its next turn
+            // (it reads the stream that is cleared below)
+            self.mtp_clear(slot);
             self.pages.release(slot);
             self.pos[slot] = 0;
             self.stream[slot].clear();
-            self.mtp_clear(slot);
         }
     }
 
@@ -1634,7 +1636,8 @@ impl Qwen4ExpGpu {
             [0, 0, 0]
         };
         let mut pos = start;
-        self.mtp_begin(slot, start);
+        let text = self.mm[slot].is_none();
+        self.mtp_begin(slot, start, text.then_some(ids))?;
         // The checkpoints taken inside the one walk: a cut walk on this
         // routed-expert family costs rows, not a weight pass (~290 ms of a
         // 1024-token prompt as two 16-row walks), so the cut-walk fallback
@@ -2202,9 +2205,7 @@ impl Qwen4ExpGpu {
             st.clear();
         }
         self.mm.iter_mut().for_each(|m| *m = None);
-        for s in 0..self.slots {
-            self.mtp_clear(s);
-        }
+        self.mtp_reset();
         // the captured tick survives: it names buffers, not values, and every
         // one of them is address-stable for the life of this model
         Ok(())
