@@ -418,6 +418,12 @@ impl DenseStage {
     }
 }
 
+/// The decode band, in rows: the widest of the narrow walks beside the one-row
+/// tick - a batched tick, an MTP head's draft or feed of few rows. The bf16
+/// up + mix tile is elected up to it (`hc_mix_pass`), and a verify walk forks
+/// its MoE layers' shared expert up to it (forward.rs, `moe_fork_ok`).
+pub(crate) const DECODE_BAND_ROWS: usize = 32;
+
 /// The batched-runs prefill wave (`forward_prefill_batch`). DEFAULT-ON;
 /// `PADDOCK_Q38FN_PREFILL_WAVE=0` restores the trait default (one prompt at a
 /// time), which is the A/B arm.
@@ -1230,6 +1236,21 @@ pub(crate) fn mmaf_enabled() -> bool {
     })
 }
 
+/// Whether a verify walk forks its MoE layers' shared expert onto the side
+/// stream (forward.rs, `moe_fork_ok`) - the same kernels, so the same bits;
+/// default on; in a development build PADDOCK_Q38FN_VERIFY_FORK=0 keeps it on
+/// the walk's stream.
+pub(crate) fn verify_fork_on() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            paddock_models::dev_var!("PADDOCK_Q38FN_VERIFY_FORK").as_deref(),
+            Ok("0") | Ok("off")
+        )
+    })
+}
+
 pub(crate) fn gdn_fork_enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
@@ -1460,6 +1481,16 @@ fn bf16_matmul(
 }
 
 impl DensePlane {
+    /// Whether a row-exact walk serves this plane in one multi-row twin launch
+    /// (a bf16 plane on a pack with the twins) rather than by its one-row
+    /// entry, row by row through the stage's single-row staging. The staging
+    /// is one pair of buffers, and a row's copies into it and out of it go on
+    /// the walk's own stream whichever stream the launches are on: a pass puts
+    /// a branch on the side stream only where this holds for its planes.
+    pub fn exact_twin(&self, e: &GpuExecutor) -> bool {
+        matches!(self, DensePlane::Bf16(_) | DensePlane::Dual { .. }) && e.has_bf16_exact_twins()
+    }
+
     /// `y = W x` over `batch` rows. Same operand convention as the bf16 lane:
     /// `x` is `[batch, in_dim]`, `y` is `[batch, out_dim]`.
     #[track_caller]

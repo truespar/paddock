@@ -138,15 +138,29 @@ pub(super) fn moe_pass(
     }
     // The router projection on its own: [h -> ne] at prefill width. Split out
     // because "pre-route" bills whatever preceded it, and the fork block below
-    // is DECODE-ONLY (fork_ok gates on the phase), so at prefill that window
-    // is not the shared expert it looks like.
+    // is DECODE-ONLY (fork_ok gates on the phase; a verify walk is the one
+    // exception, forward.rs `moe_fork_ok`), so at prefill that window is not
+    // the shared expert it looks like.
     pm_lap(e, "router");
     let folded_wide = !fused_router && router_folded;
     // The shared expert reads `d_bi` and never touches the routed chain - the
     // two only meet at the gated add below. The routed chain is ~64 us/layer
     // (topk + gu_swiglu + down_acc) and the shared chain ~30 us, so running
     // the shared expert on the side stream hides it entirely.
-    let moe_forked = fork_ok && super::super::gdn_fork_enabled() && e.side_fork().is_ok();
+    //
+    // A row-exact walk does so only where the shared expert's planes run their
+    // multi-row twins (`DensePlane::exact_twin`). A checkpoint may hold them in
+    // MXFP8 beside bf16 hyper-connections, which `fork_ok` goes by.
+    let twins = !stage.row_exact
+        || [&w.sh_gate, &w.sh_up, &w.sh_down]
+            .iter()
+            .all(|p| p.exact_twin(e));
+    let moe_forked = fork_ok && twins && super::super::gdn_fork_enabled() && e.side_fork().is_ok();
+    // (its scalar gate with it on GB10, where that was measured: on another
+    // board the gate of a tick the router does not fold stays on the walk's
+    // stream, as it was)
+    let gate_forked =
+        moe_forked && !fused_router && !folded_wide && e.compute_capability() == (12, 1);
     if moe_forked {
         // shared expert: swiglu, then a per-token sigmoid scalar gate.
         // gate|up ride one 2-segment launch when the fused plane is loaded
@@ -184,6 +198,12 @@ pub(super) fn moe_pass(
             e.swiglu(&mut sc.d_shg, &sc.d_shu, n * sff)?;
         }
         w.sh_down.matmul(e, &sc.d_shg, &mut sc.d_shd, n, stage)?;
+        // its scalar gate too, where the router did not fold it (a verify
+        // walk, an unfolded batch) and the board is GB10: one more
+        // latency-bound launch the routed chain no longer waits behind
+        if gate_forked {
+            shared_gate(e, c, w, sc, n)?;
+        }
         e.side_end()?;
     }
     // The routed pair's laps used to open at whatever lapped last, so the
@@ -501,15 +521,9 @@ pub(super) fn moe_pass(
     {
         // gate came out of the folded router plane; nothing else to launch
     } else {
-        e.matvec_f32_rows(
-            &w.router.buf,
-            c.n_expert,
-            h,
-            1,
-            &sc.d_bi,
-            &mut sc.d_shgate,
-            n,
-        )?;
+        if !gate_forked {
+            shared_gate(e, c, w, sc, n)?;
+        }
         match wide.as_deref().filter(|_| tail16) {
             // the routed pair left f16 partials: one pass folds them and adds
             // the gated shared row (slot 1074)
@@ -527,4 +541,25 @@ pub(super) fn moe_pass(
         }
     }
     Ok(fused)
+}
+
+/// The shared expert's scalar gate on its own: the router plane's row
+/// `n_expert` over the block input, one value a row into `d_shgate`.
+fn shared_gate(
+    e: &GpuExecutor,
+    c: &Qwen4ExpConfig,
+    w: &super::super::MoeW,
+    sc: &mut Scratch,
+    n: usize,
+) -> Result<(), GpuModelError> {
+    e.matvec_f32_rows(
+        &w.router.buf,
+        c.n_expert,
+        c.hidden,
+        1,
+        &sc.d_bi,
+        &mut sc.d_shgate,
+        n,
+    )?;
+    Ok(())
 }
