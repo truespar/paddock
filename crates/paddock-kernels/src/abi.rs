@@ -10828,6 +10828,18 @@ pub struct KernelTableV1 {
     /// to the one-row narrow-K GEMV's). Serves 2 to 16 rows of the deep, wide
     /// planes that arm takes; 801 for anything else.
     pub b12_gemv_nk_mr_f32: Option<B12GemvNkMrFn>,
+    /// Slot 1175: `pd_bf16_gemv_mrow_exact_2seg_f32` - slot 1059 over two
+    /// row segments of one plane in one launch: (w, x, y, y2, in_dim,
+    /// out_dim, split, silu_inv, batch, stream). Rows `[0, split)` land in
+    /// `y` (`[batch, split]`), through `q4x_scale_silu`'s scale + silu when
+    /// `silu_inv != 0`; rows `[split, out_dim)` in `y2`. Every row slot
+    /// 1059's bit for bit; 801 on a K that is not a multiple of 16.
+    pub bf16_gemv_mrow_exact_2seg_f32: Option<Bf16GemvMrowExact2segFn>,
+    /// Slot 1176: `pd_matvec_f32_rows_exact` - out = W x over `batch` rows,
+    /// every row the f32 batch matvec's decode-row kernel's bits (its walk,
+    /// shuffle tree and cross-warp sum), any batch in one launch: (w, x, out,
+    /// in_dim, out_dim, batch, stream), `matvec_f32_batch`'s arguments.
+    pub matvec_f32_rows_exact: Option<MatvecF32BatchFn>,
 }
 
 /// See [`KernelTableV1::qkv_norm_rope_batch_q16i`] (slot 1122).
@@ -15332,6 +15344,21 @@ pub type Q4xQsaTopkFn = unsafe extern "C" fn(
     *mut core::ffi::c_void,
 ) -> i32;
 
+/// The exact two-segment GEMV (see
+/// `KernelTableV1::bf16_gemv_mrow_exact_2seg_f32`).
+pub type Bf16GemvMrowExact2segFn = unsafe extern "C" fn(
+    *const core::ffi::c_void,
+    *const core::ffi::c_void,
+    *mut core::ffi::c_void,
+    *mut core::ffi::c_void,
+    u32,
+    u32,
+    u32,
+    f32,
+    u32,
+    *mut core::ffi::c_void,
+) -> i32;
+
 /// The 12-bit plane packer (see `KernelTableV1::b12_pack`).
 pub type B12PackFn = unsafe extern "C" fn(
     *const core::ffi::c_void,
@@ -16046,7 +16073,7 @@ pub type AddRmsnormQ8XnFn = unsafe extern "C" fn(
 /// the copy to the smaller of declared and expected, so an old pack against a
 /// new engine (or the reverse) reads missing entries as None rather than a
 /// shifted slot.
-pub const KERNEL_TABLE_SLOTS: usize = 1160;
+pub const KERNEL_TABLE_SLOTS: usize = 1162;
 
 const _: () = assert!(
     core::mem::size_of::<KernelTableV1>() == 8 + KERNEL_TABLE_SLOTS * 8,

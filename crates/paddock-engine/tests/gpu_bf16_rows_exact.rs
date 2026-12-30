@@ -9,7 +9,9 @@
 //!
 //! Widths cover each launch shape: the narrow-K twin's staged groups over the
 //! deep, wide planes (16, 24 and 32 rows, full and ragged, and past 32 a
-//! second group), its WR groups over the plane one step deep and the 8-row
+//! second group), over a plane one step deep the transposed-tail warps from 9
+//! to 16 rows and the WR groups past them (with PADDOCK_NK_MRT=0 the WR groups
+//! from 9 rows on: their 16-row group runs nowhere else on GB10), and the 8-row
 //! groups everywhere else, the exact arm's batch tiers (two 8-row groups at
 //! 9..16), and the K walks - a last step that ends inside a stride (the staged
 //! groups' too), a K the exact arm's 16-wide step cannot take (its scalar
@@ -69,9 +71,9 @@ fn bf16_verify_twins_are_the_one_row_calls() {
     // out, GDN qkv, z, hc down (lowrank + inject over the 4-stream state),
     // hc up, then K walks: a last step inside a stride, K % 16 = 8, K % 8 = 4;
     // Flash-Next's hc up (two steps deep: the 8-row groups at every width) and
-    // its shared expert's down (those groups with fewer warps a block), and a
-    // plane shallower than one step (lanes past K idle) whose last warp is
-    // ragged
+    // its shared expert's down (those groups with fewer warps a block), and
+    // planes shallower than one step (lanes past K idle) whose last warp is
+    // ragged, of the sizes that give the transposed-tail arm its smaller blocks
     let shapes = [
         (2048usize, 512usize),
         (512, 2048),
@@ -87,6 +89,8 @@ fn bf16_verify_twins_are_the_one_row_calls() {
         (320, 10240),
         (640, 2560),
         (200, 1001),
+        (240, 2001),
+        (128, 301),
     ];
     for (in_dim, out) in shapes {
         let w = QuantTensor {
@@ -265,6 +269,86 @@ fn a_row_segment_on_the_tile_is_the_plane_it_would_be_alone() {
         eprintln!(
             "[{in_dim} -> {out}] rows {r0}..{}: the tile's segment is the plane alone",
             r0 + seg
+        );
+    }
+}
+
+/// Slot 1175: the exact twin's two row segments in one launch - the
+/// hyper-connection down's low-rank rows (through `q4x_scale_silu`'s scale +
+/// silu) and its inject rows - row for row the one-row segment calls, and
+/// the silu rows what `q4x_scale_silu` makes of them.
+#[test]
+fn bf16_exact_two_segments_are_the_one_row_segment_calls() {
+    let Some(e) = common::gpu() else { return };
+    // (in, out, split): the hc down (lowrank 256 + 4 inject rows), a split
+    // inside a block of 8 rows, a narrow tail, and a K the 16-wide walk ends
+    // inside a stride of
+    let shapes = [
+        (8192usize, 260usize, 256usize),
+        (2048, 700, 645),
+        (2048, 130, 2),
+        (2080, 300, 296),
+    ];
+    for (in_dim, out, split) in shapes {
+        let ob = out - split;
+        let w = QuantTensor {
+            bytes: e
+                .to_device_u8(
+                    &det(out * in_dim, 0x2b + out as u64)
+                        .iter()
+                        .flat_map(|v| half::bf16::from_f32(v * 0.05).to_le_bytes())
+                        .collect::<Vec<u8>>(),
+                )
+                .unwrap(),
+            ty: GgmlType::Bf16,
+            dims: vec![in_dim, out],
+        };
+        for batch in [1usize, 2, 3, 4, 5, 8, 9, 16, 17, 32, 40] {
+            let x = det(batch * in_dim, 0x91 + batch as u64 + in_dim as u64);
+            let d_x = e.to_device(&x).unwrap();
+            for silu in [None, Some(0.25f32)] {
+                let mut ya = e.to_device(&vec![f32::NAN; batch * split]).unwrap();
+                let mut yb = e.to_device(&vec![f32::NAN; batch * ob]).unwrap();
+                if !e
+                    .bf16_gemv_rows_exact_2seg(&w, split, ob, &d_x, &mut ya, &mut yb, batch, silu)
+                    .unwrap()
+                {
+                    common::missing("pack has no bf16_gemv_mrow_exact_2seg_f32 (slot 1175)");
+                    return;
+                }
+                // the one-row segment calls, row by row, then the silu
+                let mut wa = Vec::with_capacity(batch * split);
+                let mut wb = Vec::with_capacity(batch * ob);
+                for r in 0..batch {
+                    let xr = e.to_device(&x[r * in_dim..(r + 1) * in_dim]).unwrap();
+                    let mut a = e.to_device(&vec![f32::NAN; split]).unwrap();
+                    let mut b = e.to_device(&vec![f32::NAN; ob]).unwrap();
+                    e.bf16_gemv_rows(&w, 0, split, &xr, &mut a).unwrap();
+                    e.bf16_gemv_rows(&w, split, ob, &xr, &mut b).unwrap();
+                    wa.extend(e.to_host(&a).unwrap());
+                    wb.extend(e.to_host(&b).unwrap());
+                }
+                if let Some(inv) = silu {
+                    let mut d = e.to_device(&wa).unwrap();
+                    e.q4x_scale_silu(&mut d, batch * split, inv).unwrap();
+                    wa = e.to_host(&d).unwrap();
+                }
+                assert_eq!(
+                    bits(&e.to_host(&ya).unwrap()),
+                    bits(&wa),
+                    "[{in_dim} -> {out}] rows ..{split} x {batch} (silu {silu:?}): the two-segment \
+                     launch parted from the one-row calls"
+                );
+                assert_eq!(
+                    bits(&e.to_host(&yb).unwrap()),
+                    bits(&wb),
+                    "[{in_dim} -> {out}] rows {split}.. x {batch}: the two-segment launch's tail \
+                     parted from the one-row calls"
+                );
+            }
+        }
+        eprintln!(
+            "[{in_dim} -> {out}] split {split}: two segments bit-identical to the one-row calls"
         );
     }
 }

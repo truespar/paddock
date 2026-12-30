@@ -219,3 +219,133 @@ int pd_matvec_f32_batch(const void* w, const void* x, void* out, uint32_t in_dim
     }
     return pd_launch_status();
 }
+
+// The exact walk's twin of the decode-row kernel above (pd_matvec_f32_batch_kernel, which slot
+// 1176 below still runs to 8 rows): WR output rows a block, BT rows of x a launch group, so
+// each step's x loads serve WR rows and one launch carries a whole verify.
+// Every (row, token) keeps pd_matvec_f32_batch_body's walk - thread tid sums i = tid, tid +
+// 256, ... ascending, one FMA a step, U steps' loads issued ahead of their FMAs - its shuffle
+// tree and its serial cross-warp sum, so its value is the body's bit for bit at any WR, BT or
+// batch width (crates/paddock-engine/tests/gpu_f32_rows_exact.rs). Qwen4's router ([2048 ->
+// 256] f32) at a 16-row verify was two launches, for a 2 MB plane.
+//
+// grid = (ceil(out_dim / WR), ceil(batch / BT)), 256 threads.
+template <uint32_t WR, uint32_t BT>
+__global__ __launch_bounds__(256) void pd_matvec_f32_rows_x_kernel(
+    const float* __restrict__ w, const float* __restrict__ x, float* __restrict__ out,
+    uint32_t in_dim, uint32_t out_dim, uint32_t batch) {
+    constexpr uint32_t NTH = 256u, U = 2u;
+    PD_PDL_ARM();
+    const uint32_t tid = threadIdx.x;
+    const uint32_t o0 = blockIdx.x * WR, t0 = blockIdx.y * BT;
+    const uint32_t nb = batch - t0 < BT ? batch - t0 : BT;
+    const float* xt = pd_pdl_after(x) + (size_t)t0 * in_dim;
+    // a ragged last block walks the plane's last row again (in bounds,
+    // never stored): every thread reaches the barrier
+    const float* rows[WR];
+    #pragma unroll
+    for (uint32_t r = 0; r < WR; ++r)
+        rows[r] = w + (size_t)(o0 + r < out_dim ? o0 + r : out_dim - 1u) * in_dim;
+    float acc[WR][BT];
+    #pragma unroll
+    for (uint32_t r = 0; r < WR; ++r)
+        #pragma unroll
+        for (uint32_t b = 0; b < BT; ++b) acc[r][b] = 0.0f;
+    uint32_t i = tid;
+    for (; i + (U - 1u) * NTH < in_dim; i += U * NTH) {
+        float wv[U][WR], xv[U][BT];
+        #pragma unroll
+        for (uint32_t u = 0; u < U; ++u) {
+            #pragma unroll
+            for (uint32_t r = 0; r < WR; ++r) wv[u][r] = rows[r][i + u * NTH];
+            #pragma unroll
+            for (uint32_t b = 0; b < BT; ++b)
+                xv[u][b] = b < nb ? xt[(size_t)b * in_dim + i + u * NTH] : 0.0f;
+        }
+        #pragma unroll
+        for (uint32_t u = 0; u < U; ++u)
+            #pragma unroll
+            for (uint32_t b = 0; b < BT; ++b)
+                if (b < nb) {
+                    #pragma unroll
+                    for (uint32_t r = 0; r < WR; ++r) acc[r][b] += wv[u][r] * xv[u][b];
+                }
+    }
+    for (; i < in_dim; i += NTH) {
+        float wv[WR];
+        #pragma unroll
+        for (uint32_t r = 0; r < WR; ++r) wv[r] = rows[r][i];
+        #pragma unroll
+        for (uint32_t b = 0; b < BT; ++b)
+            if (b < nb) {
+                const float xb = xt[(size_t)b * in_dim + i];
+                #pragma unroll
+                for (uint32_t r = 0; r < WR; ++r) acc[r][b] += wv[r] * xb;
+            }
+    }
+    __shared__ float wsum[NTH / 32u][WR][BT];
+    const uint32_t warp = tid >> 5, lane = tid & 31u;
+    #pragma unroll
+    for (uint32_t r = 0; r < WR; ++r)
+        #pragma unroll
+        for (uint32_t b = 0; b < BT; ++b) {
+            float v = acc[r][b];
+            for (uint32_t s = 16; s > 0; s >>= 1) v += __shfl_down_sync(0xffffffffu, v, s);
+            if (lane == 0) wsum[warp][r][b] = v;
+        }
+    __syncthreads();
+    for (uint32_t j = tid; j < WR * BT; j += NTH) {
+        const uint32_t r = j / BT, b = j % BT, o = o0 + r;
+        if (b >= nb || o >= out_dim) continue;
+        float v = 0.0f;
+        #pragma unroll
+        for (uint32_t k = 0; k < NTH / 32u; ++k) v += wsum[k][r][b];
+        out[(size_t)(t0 + b) * out_dim + o] = v;
+    }
+}
+
+// Slot 1176: out = W x over `batch` rows, each row pd_matvec_f32_batch's decode-row kernel's
+// bits, any batch in one launch: past 8 rows the kernel above, to 8 rows the decode-row kernel
+// itself. That one is the sooner at 2 and 4 rows; at 8 the router loses 1.0 us by it and GDN's
+// plane gains 1.6 (GB10, us a launch at 2 / 4 / 8 rows, that kernel against the one above: the
+// router [2048 -> 256] 10.4 / 11.0 / 14.0 against 12.4 / 12.5 / 13.0, GDN's alpha||beta
+// [2048 -> 64] 4.0 / 3.9 / 4.3 against 4.3 / 4.3 / 5.9).
+PD_EXPORT
+int pd_matvec_f32_rows_exact(const void* w, const void* x, void* out, uint32_t in_dim,
+                             uint32_t out_dim, uint32_t batch, void* stream) {
+    if (out_dim == 0 || in_dim == 0 || batch == 0) return 0;
+    if (batch <= 8u) return pd_matvec_f32_batch(w, x, out, in_dim, out_dim, batch, stream);
+    static uint32_t sms = 0;
+    if (sms == 0) {
+        int dev = 0, c = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&c, cudaDevAttrMultiProcessorCount, dev);
+        sms = c > 0 ? (uint32_t)c : 48u;
+    }
+    static const int wr_pin = pd_env("PADDOCK_F32X_WR") ? atoi(pd_env("PADDOCK_F32X_WR")) : 0;
+    // Four output rows a block share each step's x loads, eight tokens a group:
+    // Qwen4's router at a 16-row verify is 64 x 2 blocks reading 4 MB of weight
+    // and 8 MB of x through L2, where the chunked decode kernel read 18 + 32 MB.
+    // A narrow plane (GDN's [2048 -> 64] alpha||beta) halves WR until the grid
+    // has a block an SM. PADDOCK_F32X_WR=1/2/4 pins it; every choice is the
+    // same bits.
+    constexpr uint32_t BT = 8u;
+    const uint32_t groups = (batch + BT - 1u) / BT;
+    uint32_t wr = 4u;
+    if (wr_pin == 1 || wr_pin == 2 || wr_pin == 4) wr = (uint32_t)wr_pin;
+    else
+        while (wr > 1u && (out_dim + wr - 1u) / wr * groups < sms) wr >>= 1;
+    const dim3 grid((out_dim + wr - 1u) / wr, groups);
+    const cudaStream_t st = (cudaStream_t)stream;
+    const float* wf = (const float*)w;
+    const float* xf = (const float*)x;
+    float* of = (float*)out;
+#define PD_F32X_GO(WR)                                                                           \
+    pd_pdl_go(pd_matvec_f32_rows_x_kernel<WR, BT>, grid, 256u, 0u, st, wf, xf, of, in_dim,      \
+              out_dim, batch)
+    if (wr == 4u) PD_F32X_GO(4u);
+    else if (wr == 2u) PD_F32X_GO(2u);
+    else PD_F32X_GO(1u);
+#undef PD_F32X_GO
+    return pd_launch_status();
+}

@@ -5113,6 +5113,15 @@ struct KernelTableV1 {
     // width and for planes that arm does not take
     int (*b12_gemv_nk_mr_f32)(const void*, const void*, const void*, const void*, const void*,
                               const void*, void*, uint32_t, uint32_t, uint32_t, void*);
+    // 1175 bf16_gemv_mrow_exact_2seg_f32: (w, x, y, y2, in_dim, out_dim, split, silu_inv, batch,
+    // stream) - slot 1059 over rows [0, split) -> y (scale + silu when silu_inv != 0) and
+    // [split, out_dim) -> y2, one launch, bit for bit
+    int (*bf16_gemv_mrow_exact_2seg_f32)(const void*, const void*, void*, void*, uint32_t, uint32_t,
+                                         uint32_t, float, uint32_t, void*);
+    // 1176 matvec_f32_rows_exact: (w, x, out, in_dim, out_dim, batch, stream) - every row the
+    // f32 batch matvec's decode-row kernel's bits (gemm/f32_mv_batch.cuh), any batch, one launch
+    int (*matvec_f32_rows_exact)(const void*, const void*, void*, uint32_t, uint32_t, uint32_t,
+                                 void*);
 };
 
 } // extern "C"

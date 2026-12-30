@@ -403,6 +403,19 @@ impl DenseStage {
             f16_max: usize::MAX,
         })
     }
+
+    /// Must these `n` rows each take the one-row decode kernel's class
+    /// (`exact_band`)? Every row of a row-exact (verify) walk, and the
+    /// one-row tick those rows are checked against. A plain multi-row walk
+    /// is bound by neither: its whole planes ride the tile, which is not the
+    /// one-row GEMV's class either.
+    /// A prompt's rows are never exact rows, a one-row prompt walk's
+    /// included: a prompt is one class at every width (`inv`), and a one-row
+    /// walk that took the tick's arms would leave the class its packed walks
+    /// keep.
+    pub fn exact_rows(&self, n: usize) -> bool {
+        self.exact_band && !self.inv && (n == 1 || self.row_exact)
+    }
 }
 
 /// The batched-runs prefill wave (`forward_prefill_batch`). DEFAULT-ON;
@@ -524,6 +537,22 @@ pub(crate) fn b12_wants(e: &GpuExecutor, in_dim: usize, out_dim: usize) -> bool 
         && in_dim.is_multiple_of(64)
         && in_dim <= nk_gemv_max_in()
         && out_dim >= nk_gemv_min_out().max(32 * e.sm_count())
+}
+
+/// Whether an exact walk runs the hyper-connection down's two segments (the
+/// low-rank rows and the inject rows) and the low-rank rows' scale + silu as
+/// one launch (slot 1175) instead of three; each row is the same bits either
+/// way. Default on; in a development build PADDOCK_Q38FN_HCDN_2SEG=0 is the
+/// A/B arm.
+pub(crate) fn hc_down_2seg_exact_on() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            paddock_models::dev_var!("PADDOCK_Q38FN_HCDN_2SEG").as_deref(),
+            Ok("0") | Ok("off")
+        )
+    })
 }
 
 pub(crate) fn exp_lt_on() -> bool {
@@ -1893,6 +1922,31 @@ impl DensePlane {
                 }
                 kq_matmul(e, w, x, y, batch, stage)
             }
+        }
+    }
+
+    /// [`Self::matmul_2seg`] for an exact walk (`stage.exact_rows`): rows
+    /// `[0, oq)` to `ya` - through `q4x_scale_silu(silu_inv)` when given -
+    /// and `[oq, oq + ob)` to `yb`, in one launch, every row the one-row
+    /// GEMV's bits (the two `matmul_rows` calls' and the silu's). `Ok(false)`
+    /// when the plane or the pack has no such launch: the caller runs those.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matmul_rows_exact_2seg(
+        &self,
+        e: &GpuExecutor,
+        oq: usize,
+        ob: usize,
+        x: &CudaSlice<f32>,
+        ya: &mut CudaSlice<f32>,
+        yb: &mut CudaSlice<f32>,
+        batch: usize,
+        silu_inv: Option<f32>,
+    ) -> Result<bool, GpuError> {
+        match self {
+            DensePlane::Bf16(w) | DensePlane::Dual { w, .. } => {
+                e.bf16_gemv_rows_exact_2seg(w, oq, ob, x, ya, yb, batch, silu_inv)
+            }
+            _ => Ok(false),
         }
     }
 
