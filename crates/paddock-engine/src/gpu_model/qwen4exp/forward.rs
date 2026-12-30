@@ -47,7 +47,7 @@ use super::load::{
     load_ple_table,
 };
 use super::{DensePlane, DenseStage, Embed, ExpertSeats, HcW, KqSeat, MixerW, PleW, Qwen4ExpLayer};
-use attn::attn_pass;
+use attn::{ChainSee, attn_pass};
 use bi_q::{attn_gate_out, bi_matmul, bi_preq, gdn_norm_out, qg_split};
 use gdn_state::alloc_recur;
 pub(super) use gdn_state::st_words;
@@ -2594,6 +2594,7 @@ impl Qwen4ExpGpu {
                         row0,
                         fork_ok,
                         false,
+                        None,
                     )?;
                     pm_lap(e, "attn");
                     pm.lap(e, "attn");
@@ -3929,7 +3930,7 @@ mod generator_impl;
 use moe_q8::{Q8Wide, f8g_moe_routed, q8_moe_routed};
 pub(crate) use probes::pm_lap;
 use probes::{Dump, PHASE_MS, PhaseMs, phase_ms_on};
-use qsa::{kv_append, qsa_attend, qsa_index, qsa_takes};
+use qsa::{kv_append, qsa_attend, qsa_attend_selected, qsa_index, qsa_takes};
 
 #[cfg(test)]
 mod tests;

@@ -141,6 +141,17 @@ pub(crate) struct Mtp {
     /// one a slot for the multi-slot chain (`mtp_chain_multi`), row 0 for the
     /// per-slot one
     multi: CudaSlice<f32>,
+    /// The round's view under index sharing (`ChainSee`), one a chain row in
+    /// the carry's order: step 0's last row's head position and, where step 0
+    /// attended through the indexer (`share_qsa`), its selection `[rows, k]`
+    /// and count. Every later step of the round attends to these in place of
+    /// its own. `share_slots` is whose rows they are: a chain over other
+    /// slots does not take them (`view_fits`).
+    share_sel: CudaSlice<u32>,
+    share_cnt: CudaSlice<u32>,
+    share_pos: Vec<u32>,
+    share_slots: Vec<u32>,
+    share_qsa: bool,
     logits: CudaSlice<f32>,
     pick: CudaSlice<u32>,
     /// all zeros: the inject that makes the hyper-connection combine a plain
@@ -251,6 +262,17 @@ fn keep_on(e: &GpuExecutor) -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     e.compute_capability() == (12, 1)
         && *V.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_Q4X_MTP_NO_KEEP").is_none())
+}
+
+/// Whether a chain's steps attend to what step 0 attended (`ChainSee`).
+/// Elected where it was measured, on GB10: on another board every step
+/// selects and attends on its own, its tail running up to its own row, as it
+/// did. In a development build `PADDOCK_Q4X_MTP_NO_SHARE=1` is the same on
+/// GB10 (the A/B arm).
+fn share_on(e: &GpuExecutor) -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    e.compute_capability() == (12, 1)
+        && *V.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_Q4X_MTP_NO_SHARE").is_none())
 }
 
 /// Whether the head keeps an indexer of its own (`Mtp::idx`). Elected where
@@ -616,6 +638,12 @@ impl Qwen4ExpGpu {
         } else {
             None
         };
+        // the chain's shared selections (`ChainSee`): one a slot
+        let idx_k = if idx.is_some() {
+            c.idx_budget / c.idx_compress
+        } else {
+            0
+        };
         let m = Mtp {
             w,
             kv_k: e.alloc_u8(kv_bytes)?,
@@ -635,6 +663,11 @@ impl Qwen4ExpGpu {
             stash_n: vec![0; slots],
             stash: e.alloc(slots * STASH_CAP * c.hc_width())?,
             multi: e.alloc(slots * c.hc_width())?,
+            share_sel: e.alloc_u32(if idx_k > 0 { slots * idx_k } else { 1 })?,
+            share_cnt: e.alloc_u32(slots.max(1))?,
+            share_pos: Vec::new(),
+            share_slots: Vec::new(),
+            share_qsa: false,
             // one row a slot: `mtp_draft_multi` picks for every slot at once
             logits: e.alloc(slots * c.vocab)?,
             pick: e.alloc_u32(slots)?,
@@ -896,6 +929,7 @@ impl Qwen4ExpGpu {
                 from + done,
                 &ids[from + done + 1..from + done + len + 1],
                 false,
+                false,
             )?;
             done += len;
         }
@@ -1032,7 +1066,7 @@ impl Qwen4ExpGpu {
             self.exec.copy_region(stash, at + f * hw, multi, 0, hw)?;
             self.exec.copy_region(multi, 0, stash, at, hw)?;
         }
-        self.mtp_pass(slot, end, &toks, false)?;
+        self.mtp_pass(slot, end, &toks, false, false)?;
         let m = self.mtp.as_mut().expect("flush checked");
         m.end[slot] = end + f;
         m.stash_n[slot] = 1;
@@ -1093,7 +1127,10 @@ impl Qwen4ExpGpu {
         let timing = std::env::var_os("PADDOCK_Q38FN_TIMING").is_some();
         let t0 = std::time::Instant::now();
         let mut drafts = Vec::with_capacity(k);
-        drafts.push(self.mtp_pass(slot, end, &toks, true)?.ok_or_else(none)?);
+        drafts.push(
+            self.mtp_pass(slot, end, &toks, true, false)?
+                .ok_or_else(none)?,
+        );
         let d_feed = t0.elapsed();
         {
             let m = self.mtp.as_mut().expect("warm");
@@ -1108,7 +1145,7 @@ impl Qwen4ExpGpu {
             }
             let prev = drafts[i - 1];
             drafts.push(
-                self.mtp_pass(slot, pos - 1 + i, &[prev], true)?
+                self.mtp_pass(slot, pos - 1 + i, &[prev], true, true)?
                     .ok_or_else(none)?,
             );
         }
@@ -1280,7 +1317,16 @@ impl Qwen4ExpGpu {
             true,
             qsa,
             trunk_wide.as_mut(),
+            None,
         )?;
+        // step 0: each slot's last row's view is its chain row's (`ChainSee`)
+        if k > 1 && share_on(e) {
+            let last: Vec<(usize, u32)> = runs
+                .iter()
+                .map(|r| (r.off + r.len - 1, (r.row0 + r.len - 1) as u32))
+                .collect();
+            note_shared(e, c, sc, m, &last, runs.iter().map(|r| r.slot), qsa)?;
+        }
         let Mtp {
             w,
             logits,
@@ -1404,8 +1450,25 @@ impl Qwen4ExpGpu {
             e.upload_u32(&block, &mut sc.d_idx_bpos)?;
             e.upload_u32(&slots, &mut sc.d_slots)?;
             e.copy_region(&m.multi, 0, &mut sc.d_gate, 0, s_n * hw)?;
-            let deepest = hpos.iter().copied().max().unwrap_or(0) as usize;
-            let qsa = qsa_takes(m.idx.is_some(), *qsa_mode, deepest);
+            // under index sharing every step attends to step 0's view and
+            // takes its choice of the indexer (`ChainSee`)
+            let its = items.iter().map(|&(_, slot)| slot);
+            let shared = share_on(e) && view_fits(&m.share_slots, its);
+            let qsa = if shared {
+                m.share_qsa
+            } else {
+                let deepest = hpos.iter().copied().max().unwrap_or(0) as usize;
+                qsa_takes(m.idx.is_some(), *qsa_mode, deepest)
+            };
+            let see_pos = if shared {
+                stage_shared(e, c, sc, m, s_n)?
+            } else {
+                Vec::new()
+            };
+            let see = shared.then(|| ChainSee {
+                pos: &see_pos,
+                staged: m.share_qsa,
+            });
             head_block(
                 e,
                 c,
@@ -1421,6 +1484,7 @@ impl Qwen4ExpGpu {
                 true,
                 qsa,
                 trunk_wide.as_mut(),
+                see.as_ref(),
             )?;
             let Mtp {
                 w,
@@ -1474,6 +1538,9 @@ impl Qwen4ExpGpu {
         p0: usize,
         toks: &[u32],
         draft: bool,
+        // a chain step past step 0 (its one row reads step 0's view under
+        // index sharing, `ChainSee`)
+        chain: bool,
     ) -> Result<Option<u32>, GpuModelError> {
         let n = toks.len();
         let Self {
@@ -1517,6 +1584,24 @@ impl Qwen4ExpGpu {
         } else {
             Phase::Prefill
         };
+        // a chain step under index sharing attends to step 0's view, so it
+        // takes step 0's choice of the indexer too; the slot's one chain row
+        // is the view's row 0
+        let shared = chain && share_on(e) && view_fits(&m.share_slots, std::iter::once(slot));
+        let qsa = if shared {
+            m.share_qsa
+        } else {
+            qsa_takes(m.idx.is_some(), *qsa_mode, hp0 + n - 1)
+        };
+        let see_pos = if shared {
+            stage_shared(e, c, sc, m, 1)?
+        } else {
+            Vec::new()
+        };
+        let see = shared.then(|| ChainSee {
+            pos: &see_pos,
+            staged: m.share_qsa,
+        });
         head_block(
             e,
             c,
@@ -1530,9 +1615,15 @@ impl Qwen4ExpGpu {
             &[],
             &splice,
             draft,
-            qsa_takes(m.idx.is_some(), *qsa_mode, hp0 + n - 1),
+            qsa,
             trunk_wide.as_mut(),
+            see.as_ref(),
         )?;
+        // step 0 of a draft: its last row's view is the round's
+        if draft && !chain && share_on(e) {
+            let last = [(n - 1, (hp0 + n - 1) as u32)];
+            note_shared(e, c, sc, m, &last, std::iter::once(slot), qsa)?;
+        }
         let Mtp {
             w,
             multi,
@@ -1572,6 +1663,59 @@ impl Qwen4ExpGpu {
     }
 }
 
+/// Step 0 of a draft round under index sharing (`ChainSee`): for each chain
+/// row, in the carry's order, the walk row whose view it keeps and that
+/// row's head position, and in `slots` whose row it is. Keeps the slots,
+/// the positions and whether the pass attended through the indexer, and
+/// copies the rows' selections and counts out of the walk's planes, which
+/// the next pass overwrites.
+fn note_shared(
+    e: &GpuExecutor,
+    c: &Qwen4ExpConfig,
+    sc: &Scratch,
+    m: &mut Mtp,
+    rows: &[(usize, u32)],
+    slots: impl Iterator<Item = usize>,
+    qsa: bool,
+) -> Result<(), GpuModelError> {
+    m.share_pos = rows.iter().map(|&(_, p)| p).collect();
+    m.share_slots = slots.map(|s| s as u32).collect();
+    m.share_qsa = qsa && m.idx.is_some();
+    if m.share_qsa {
+        let k = c.idx_budget / c.idx_compress;
+        for (j, &(r, _)) in rows.iter().enumerate() {
+            e.copy_region(&sc.d_qsa_sel, r * k, &mut m.share_sel, j * k, k)?;
+            e.copy_region(&sc.d_qsa_cnt, r, &mut m.share_cnt, j, 1)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether the view step 0 noted (`note_shared`) is the one for a chain over
+/// `slots`, in the carry's order: noted for the same slots in the same
+/// order. A chain that follows another pass's step 0 selects for itself.
+fn view_fits(noted: &[u32], slots: impl Iterator<Item = usize>) -> bool {
+    !noted.is_empty() && noted.iter().map(|&s| s as usize).eq(slots)
+}
+
+/// A chain step's side of index sharing: step 0's selections and counts for
+/// its `n` rows into the walk's planes, where the attention reads them
+/// (`ChainSee::staged`), and their positions for the view.
+fn stage_shared(
+    e: &GpuExecutor,
+    c: &Qwen4ExpConfig,
+    sc: &mut Scratch,
+    m: &Mtp,
+    n: usize,
+) -> Result<Vec<u32>, GpuModelError> {
+    if m.share_qsa {
+        let k = c.idx_budget / c.idx_compress;
+        e.copy_region(&m.share_sel, 0, &mut sc.d_qsa_sel, 0, n * k)?;
+        e.copy_region(&m.share_cnt, 0, &mut sc.d_qsa_cnt, 0, n)?;
+    }
+    Ok(m.share_pos[..n].to_vec())
+}
+
 /// The head block over `n` staged rows (`d_tok`, `d_pos`, `d_slots`, the rope
 /// planes and, for a runs walk, the run / tile tables are the caller's; the
 /// rows' trunk streams sit in `d_gate`): embedding glue, the block on the
@@ -1597,6 +1741,8 @@ fn head_block(
     // the trunk's sorted-MoE scratch: a pass wider than the head's own takes
     // it (the two never run at once; the attach checked its kinds)
     trunk_wide: Option<&mut Q8Wide>,
+    // a chain step's view under index sharing (`share_on`)
+    see: Option<&ChainSee>,
 ) -> Result<(), GpuModelError> {
     let (h, hw, hc, eps) = (c.hidden, c.hc_width(), c.hc_count, c.eps);
     let Mtp {
@@ -1699,6 +1845,7 @@ fn head_block(
         0,
         false,
         !draft,
+        see,
     )?;
     if !draft {
         return Ok(());
@@ -1870,6 +2017,20 @@ fn h_rows_out(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A chain takes step 0's view only where step 0 noted it for the same
+    /// slots in the same order: the same count over other slots, or the
+    /// same slots in another order, selects for itself.
+    #[test]
+    fn a_chain_takes_only_its_own_rounds_view() {
+        assert!(view_fits(&[3], std::iter::once(3)));
+        assert!(view_fits(&[0, 2, 5], [0, 2, 5].into_iter()));
+        assert!(!view_fits(&[0, 2, 5], [0, 2, 4].into_iter()));
+        assert!(!view_fits(&[0, 2, 5], [2, 0, 5].into_iter()));
+        assert!(!view_fits(&[0, 2, 5], [0, 2].into_iter()));
+        assert!(!view_fits(&[0, 2], std::iter::once(0)));
+        assert!(!view_fits(&[], std::iter::empty()));
+    }
 
     /// A head pass elects its attention by the trunk's rule (`qsa_for` is
     /// this over the model's own state): through the indexer once its

@@ -78,19 +78,37 @@ pub(super) fn qsa_attend(
     // came from the width
     inv: Option<usize>,
 ) -> Result<(), GpuModelError> {
+    let inv = inv.map(|first| first.min(n));
+    let rows = inv.unwrap_or(0)..n;
+    qsa_select(e, c, sc, cache, max_ctx, tab, bps, rows)?;
+    qsa_attend_selected(e, c, sc, kc, vc, tab, bps, n, scale, kv4, row_exact, inv)
+}
+
+/// The selection half of [`qsa_attend`]: the top k blocks and the count of
+/// every row of `rows` into `d_qsa_sel` / `d_qsa_cnt`, scored in batches of
+/// `qsa_rb` rows.
+#[allow(clippy::too_many_arguments)]
+fn qsa_select(
+    e: &GpuExecutor,
+    c: &Qwen4ExpConfig,
+    sc: &mut Scratch,
+    cache: &CudaSlice<half::bf16>,
+    max_ctx: usize,
+    tab: &CudaSlice<u32>,
+    bps: usize,
+    rows: std::ops::Range<usize>,
+) -> Result<(), GpuModelError> {
     let (ih, ihd) = (c.idx_heads, c.idx_head_dim);
-    let (nh, nkv, hd) = (c.n_heads, c.n_kv_heads, c.head_dim);
     let cap = max_ctx.div_ceil(QSA_BLOCK);
     let k = c.idx_budget / c.idx_compress;
-    let (score_route, attn_route) = qsa_routes(e, c);
+    let (score_route, _) = qsa_routes(e, c);
     // the one-read selection: the scorer writes each row's group maxima and
     // the select reads the scores once (slots 1088-1089) - prefill batches
     // on tensor cores; the same blocks as the pair below
     let gmax = gmax_on(e) && matches!(score_route, QsaRoute::Mma) && cap.is_multiple_of(4);
-    let first = inv.unwrap_or(0).min(n);
-    let mut row0 = first;
-    while row0 < n {
-        let rows = sc.qsa_rb.min(n - row0);
+    let (mut row0, end) = (rows.start, rows.end);
+    while row0 < end {
+        let rows = sc.qsa_rb.min(end - row0);
         if gmax && rows >= QSA_GMAX_MIN_ROWS {
             e.q4x_qsa_logits_gmax_paged(
                 &sc.d_idx_q,
@@ -154,13 +172,40 @@ pub(super) fn qsa_attend(
         )?;
         row0 += rows;
     }
+    Ok(())
+}
+
+/// The attention half of [`qsa_attend`]: each row over the selection in
+/// `d_qsa_sel` / `d_qsa_cnt` plus its tail up to its `d_pos` position, into
+/// `d_attn`. An MTP chain step under index sharing comes here with step 0's
+/// selection and position staged in its rows' place (`ChainSee`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn qsa_attend_selected(
+    e: &GpuExecutor,
+    c: &Qwen4ExpConfig,
+    sc: &mut Scratch,
+    kc: &CudaSlice<u8>,
+    vc: &CudaSlice<u8>,
+    tab: &CudaSlice<u32>,
+    bps: usize,
+    n: usize,
+    scale: f32,
+    kv4: bool,
+    row_exact: bool,
+    // `qsa_attend`'s: the first row of a batch-invariant prompt walk that
+    // attends here, on the pair kernel
+    inv: Option<usize>,
+) -> Result<(), GpuModelError> {
+    let (nh, nkv, hd) = (c.n_heads, c.n_kv_heads, c.head_dim);
+    let k = c.idx_budget / c.idx_compress;
+    let (_, attn_route) = qsa_routes(e, c);
     // enough CTAs to fill the die at decode width; one split once the rows
     // themselves do (the partials plane holds rows x splits <= its rows).
     // A row's split count regroups its partials' merge - the bits move - so a
     // row-exact walk gives every row the count a one-row tick takes: at 4
     // rows (12 splits against 16) the first layer's output moved in the 7th
     // digit and a later near-tie turned it into a 2.9 logit gap.
-    if inv.is_some()
+    if let Some(first) = inv
         && !kv4
         && !pair_pinned_off()
         && (first == n
