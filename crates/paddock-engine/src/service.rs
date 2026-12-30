@@ -21,7 +21,8 @@ use tokio::sync::mpsc::UnboundedSender;
 use crate::generator::{CanvasStatus, CanvasTickReq, FinishSample, GenError, Generator, RowSample};
 use crate::metrics::{EngineMetrics, PHASE_DECODE, PHASE_IDLE, PHASE_PREFILL};
 use crate::sampler::{
-    Sampler, SamplingParams, TokenConstraint, compute_logprobs, pick_next, pick_verify_row,
+    SPEC_HEAD_K, Sampler, SamplingParams, TokenConstraint, compute_logprobs, pick_next,
+    pick_verify_head, pick_verify_row,
 };
 use crate::spec::NgramDraft;
 use crate::spec_policy::{RoundTally, SpecController, SpecPolicy, synchronous_draft_budget};
@@ -65,6 +66,14 @@ use timing::trace_us;
 fn trunc_pipe_env() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_NO_TRUNC_PIPE").is_none())
+}
+
+/// The host-sampled spec round draws from each row's device head where the
+/// backend serves one (`Generator::forward_spec_verify_heads`); in a
+/// development build PADDOCK_SPEC_NO_HEADS keeps it on whole rows (A/B).
+fn spec_heads_env() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_SPEC_NO_HEADS").is_none())
 }
 
 fn static_env_u64(name: &'static str, default: u64) -> u64 {
@@ -2986,6 +2995,8 @@ fn run_batched(
     // the allocator after sampling, and a round that came after its pages
     // had gone back to the OS faulted them all in again under the readback.
     let mut spec_rows: Vec<f32> = Vec::new();
+    // ...and its rows' device heads, when it draws from those
+    let mut spec_heads: Vec<(u32, f32)> = Vec::new();
     // In-leg resync state (see adm_resync): armed at boot / re-armed on
     // near-drain; the hold engages when the cohort first fills and releases
     // (once) when R slots are free - the giant wave the outer refill admits.
@@ -6114,8 +6125,9 @@ fn run_batched(
                 // sampled rounds pay a [rows x vocab] logits readback + host
                 // sampling per row - measured NET LOSS at live=8 (pf8 -16%);
                 // cap the live count (greedy rounds keep the bigger cap, they
-                // read back nothing). Device top-k pre-truncation would lift
-                // this - the Phase-B-opt item.
+                // read back nothing). A backend with device heads
+                // (`supports_spec_heads`) lifts most of it: top-k samplers
+                // read each row's top 64 instead (see `by_head` below).
                 let sampled_live_max: usize =
                     paddock_models::dev_var!("PADDOCK_SPEC_SAMPLED_LIVE_MAX")
                         .ok()
@@ -6187,32 +6199,77 @@ fn run_batched(
                             chunk.extend(drafts[i].iter().copied().take(cap));
                             reqs.push((k, slot.pos as usize, chunk));
                         }
-                        match generator.forward_spec_verify_into(&reqs, &mut spec_rows) {
+                        // Each row's device head instead of the row where
+                        // every sampler draws from a head: the round then
+                        // reads 64 entries a row back instead of the
+                        // vocabulary, and draws from those - the row's picks
+                        // where the head is the row's best (`draw_head`);
+                        // a row whose draw the head cannot decide is read
+                        // whole below.
+                        let by_head = generator.supports_spec_heads()
+                            && spec_heads_env()
+                            && live
+                                .iter()
+                                .all(|&k| slots[k].as_ref().expect("live").sampler.head_ok());
+                        let opened = if by_head {
+                            generator.forward_spec_verify_heads(&reqs, &mut spec_heads)
+                        } else {
+                            generator.forward_spec_verify_into(&reqs, &mut spec_rows)
+                        };
+                        match opened {
                             Ok(true) => {
                                 let mut committed: Vec<u32> = Vec::with_capacity(reqs.len());
                                 let mut dead: Vec<usize> = Vec::new();
                                 let mut base_row = 0usize;
-                                for (ri, &k) in live.iter().enumerate() {
+                                let mut row_err: Option<GenError> = None;
+                                'walk: for (ri, &k) in live.iter().enumerate() {
                                     let chunk = &reqs[ri].2;
                                     let slot = slots[k].as_mut().expect("live");
                                     // sample rows until the first mismatch -
                                     // that row's sample is the replacement
                                     let mut picks: Vec<u32> = Vec::with_capacity(chunk.len());
                                     for j in 0..chunk.len() {
-                                        let row = &mut spec_rows
-                                            [(base_row + j) * vocab..(base_row + j + 1) * vocab];
+                                        let r = base_row + j;
                                         // Every pick goes through pick_next's semantics
                                         // at the verify position (sampler/reasoning.rs):
                                         // a constrained slot's machine, the
                                         // reasoning-stop policy, the draft row as free
                                         // acceleration - drafts that violate either
                                         // simply mismatch and cut the run.
-                                        let (t, deadlock) = pick_verify_row(
-                                            &mut slot.sampler,
-                                            row,
-                                            slot.constraint.as_deref(),
-                                            &slot.stop_tokens,
-                                        );
+                                        let by_row = if by_head {
+                                            pick_verify_head(
+                                                &mut slot.sampler,
+                                                &spec_heads[r * SPEC_HEAD_K..(r + 1) * SPEC_HEAD_K],
+                                                vocab,
+                                                slot.constraint.as_deref(),
+                                                &slot.stop_tokens,
+                                            )
+                                            .map(|t| (t, false))
+                                        } else {
+                                            None
+                                        };
+                                        let (t, deadlock) = match by_row {
+                                            Some(p) => p,
+                                            None => {
+                                                let row = if by_head {
+                                                    if let Err(e) =
+                                                        generator.spec_verify_row(r, &mut spec_rows)
+                                                    {
+                                                        row_err = Some(e);
+                                                        break 'walk;
+                                                    }
+                                                    &mut spec_rows[..vocab]
+                                                } else {
+                                                    &mut spec_rows[r * vocab..(r + 1) * vocab]
+                                                };
+                                                pick_verify_row(
+                                                    &mut slot.sampler,
+                                                    row,
+                                                    slot.constraint.as_deref(),
+                                                    &slot.stop_tokens,
+                                                )
+                                            }
+                                        };
                                         picks.push(t);
                                         if deadlock {
                                             break;
@@ -6265,6 +6322,17 @@ fn run_batched(
                                         dead.push(k);
                                     }
                                     base_row += chunk.len();
+                                }
+                                if let Some(e) = row_err {
+                                    fail_all(
+                                        generator,
+                                        &mut slots,
+                                        &mut chunking,
+                                        &mut mm_encoding,
+                                        &mut mix_deferred,
+                                        &e,
+                                    );
+                                    continue;
                                 }
                                 // before the commit snapshots past the call
                                 drain_reply_pins(generator, &mut slots);

@@ -125,6 +125,9 @@ pub(crate) struct Verify {
     /// allocates cannot be the hot path.
     samp_par: CudaSlice<u32>,
     samp_tpar: CudaSlice<u32>,
+    /// The head-sampled round's plane (`verify_open_heads`): a row's device
+    /// top-`SPEC_HEAD_K` as (id, raw logit bits) pairs, `[rows, 2K]`.
+    head: CudaSlice<u32>,
     // per GDN layer, [rows_cap, width]: what a rejecting commit replays
     cap_q: Vec<Option<CudaSlice<f32>>>,
     cap_k: Vec<Option<CudaSlice<f32>>>,
@@ -217,6 +220,7 @@ impl Verify {
             picks: e.alloc_u32(rows)?,
             samp_par: e.alloc_u32(rows * 4)?,
             samp_tpar: e.alloc_u32(rows * 4)?,
+            head: e.alloc_u32(rows * 2 * crate::sampler::SPEC_HEAD_K)?,
             cap_q: Vec::with_capacity(c.n_layer),
             cap_k: Vec::with_capacity(c.n_layer),
             cap_v: Vec::with_capacity(c.n_layer),
@@ -701,6 +705,91 @@ impl Qwen4ExpGpu {
             eprintln!("[q4x-spec-sampled] host-sampled verify engaged: {total} rows");
         });
         Ok(true)
+    }
+
+    /// [`Self::verify_open`] with each row's device head instead of the row
+    /// (`Generator::forward_spec_verify_heads`): the same walk, then pack
+    /// slot 434 selects every row's top `SPEC_HEAD_K` in place and only
+    /// those come back - (id, raw logit) pairs, `[rows, K]` in request
+    /// order, where the rows round reads 993 KB a row back and walks each on
+    /// one core with the GPU idle. The logits stay in the round's
+    /// plane for [`Self::verify_row`] until the commit.
+    pub(super) fn verify_open_heads(
+        &mut self,
+        reqs: &[(usize, usize, Vec<u32>)],
+        heads: &mut Vec<(u32, f32)>,
+    ) -> Result<bool, GpuModelError> {
+        const K: usize = crate::sampler::SPEC_HEAD_K;
+        if self.spec_open.take().is_some() {
+            return Err(GpuModelError::Unsupported(
+                "verify: the previous sampled round was never committed".into(),
+            ));
+        }
+        let Some(runs) = self.verify_walk(reqs, None)? else {
+            return Ok(false);
+        };
+        let total: usize = runs.iter().map(|r| r.len).sum();
+        let raw = {
+            let Self {
+                exec, verify, cfg, ..
+            } = self;
+            let vf: &mut Verify = verify.as_mut().expect("built");
+            // every row a head row (mode 4): the kernel reads the mode word only
+            let par: Vec<u32> = (0..total).flat_map(|_| [0, 0, 4, 0]).collect();
+            {
+                let mut v = vf
+                    .samp_par
+                    .try_slice_mut(0..total * 4)
+                    .ok_or_else(|| GpuError::Driver("verify samp_par slice".into()))?;
+                exec.stream
+                    .memcpy_htod(&par, &mut v)
+                    .map_err(crate::gpu::from_driver)?;
+            }
+            exec.topk_rows(&vf.logits, &vf.samp_par, &mut vf.head, total, cfg.vocab, K)?;
+            exec.to_host_u32_len(&vf.head, total * 2 * K)?
+        };
+        heads.clear();
+        heads.extend(
+            raw.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|p| (p[0], f32::from_bits(p[1]))),
+        );
+        self.spec_open = Some(runs);
+        static ENGAGED: std::sync::Once = std::sync::Once::new();
+        ENGAGED.call_once(|| {
+            eprintln!("[q4x-spec-sampled] head-sampled verify engaged: {total} rows");
+        });
+        Ok(true)
+    }
+
+    /// Row `row` of the open head-sampled round, whole, into `out`.
+    pub(super) fn verify_row(
+        &mut self,
+        row: usize,
+        out: &mut Vec<f32>,
+    ) -> Result<(), GpuModelError> {
+        let total: usize = match &self.spec_open {
+            Some(runs) => runs.iter().map(|r| r.len).sum(),
+            None => {
+                return Err(GpuModelError::Unsupported(
+                    "verify_row: no open sampled round".into(),
+                ));
+            }
+        };
+        if row >= total {
+            return Err(GpuModelError::Unsupported(format!(
+                "verify_row: row {row} of a {total}-row round"
+            )));
+        }
+        let v = self.cfg.vocab;
+        self.exec.to_host_range_into(
+            &self.verify.as_ref().expect("built").logits,
+            row * v,
+            v,
+            out,
+        )?;
+        Ok(())
     }
 
     /// The host-sampled round, phase 2 (`Generator::spec_commit`): commit

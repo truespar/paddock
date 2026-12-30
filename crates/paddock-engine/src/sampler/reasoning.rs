@@ -652,6 +652,87 @@ pub fn pick_verify_row(
     }
 }
 
+/// [`pick_verify_row`] from the row's device head (`head`: its best entries
+/// as (id, raw logit), any order; `vocab` the row's length): the same pick,
+/// policy steps and uniform as the row would give where the head is the
+/// row's best (`Sampler::draw_head` says how far a head's maker keeps
+/// that) - or None, with the sampler untouched, where the head cannot decide
+/// the draw and the caller reads the row and picks with [`pick_verify_row`].
+///
+/// What the row's draw reads, and where the head has it: the row's max (the
+/// head holds the argmax); the block's stop pressure, each stop's logit
+/// against that max - a stop outside the head sits at or under the head's
+/// least value, so it decides "no pressure" whenever that value does, and
+/// declines otherwise; the masked row's best top_k, which are the head's
+/// best outside the stops while the head keeps top_k of those. Declines too
+/// for a sampler [`Sampler::head_ok`] refuses, a head entry that is not a
+/// finite logit of the row (NaN orders differently in the head than in the
+/// row's max), and a constraint that leaves the nucleus empty.
+pub fn pick_verify_head(
+    sampler: &mut Sampler,
+    head: &[(u32, f32)],
+    vocab: usize,
+    constraint: Option<&dyn TokenConstraint>,
+    stops: &[u32],
+) -> Option<u32> {
+    if let Some(t) = sampler.forced_exit() {
+        sampler.note_forced();
+        return Some(t);
+    }
+    if !sampler.head_ok()
+        || sampler.params.top_k > vocab
+        || head
+            .iter()
+            .any(|e| e.0 as usize >= vocab || !e.1.is_finite())
+    {
+        return None;
+    }
+    let block = sampler.in_reasoning();
+    let mut press = false;
+    if block {
+        let inv_t = 1.0 / sampler.params.temperature;
+        let (m, least) = head
+            .iter()
+            .fold((f32::NEG_INFINITY, f32::INFINITY), |(m, l), e| {
+                (m.max(e.1), l.min(e.1))
+            });
+        let mut open = false;
+        for &s in stops.iter().filter(|&&s| (s as usize) < vocab) {
+            match head.iter().find(|e| e.0 == s) {
+                Some(e) => press |= (e.1 - m) * inv_t >= PRESSURE_GAP,
+                None => open |= (least - m) * inv_t >= PRESSURE_GAP,
+            }
+        }
+        if open && !press {
+            return None;
+        }
+        press &= constraint.is_none_or(|c| c.may_stop());
+    }
+    let struck = |id: u32| block && stops.contains(&id);
+    if head.iter().filter(|e| !struck(e.0)).count() < sampler.params.top_k {
+        return None;
+    }
+    let t = match constraint {
+        None => sampler.draw_head(head, &struck, None),
+        Some(c) => {
+            let may_stop = c.may_stop();
+            sampler.draw_head(
+                head,
+                &struck,
+                Some(&mut |id: u32| {
+                    if stops.contains(&id) {
+                        may_stop
+                    } else {
+                        c.allows(id)
+                    }
+                }),
+            )
+        }
+    }?;
+    sampler.note_drawn(t, press);
+    Some(t)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::SamplingParams;
@@ -1216,5 +1297,196 @@ mod tests {
         let mut s = Sampler::new(SamplingParams::default());
         assert!(!s.in_reasoning());
         assert_eq!(pick(&mut s, 9.0), EOS);
+    }
+
+    /// A grammar for the head tests: every id but multiples of `skip` (0 = all
+    /// of them), or only the vocabulary's last ten.
+    struct Toy {
+        skip: u32,
+        tail_only: Option<u32>,
+        may_stop: bool,
+    }
+
+    impl TokenConstraint for Toy {
+        fn allows(&self, id: u32) -> bool {
+            match self.tail_only {
+                Some(v) => id + 10 >= v,
+                None => self.skip == 0 || !id.is_multiple_of(self.skip),
+            }
+        }
+        fn accept(&mut self, _id: u32) {}
+        fn may_stop(&self) -> bool {
+            self.may_stop
+        }
+    }
+
+    /// The device head of `row` as pd_topk_rows writes it: its 64 best by
+    /// value, ties to the lower id, in no particular order (reversed here).
+    fn device_head(row: &[f32]) -> Vec<(u32, f32)> {
+        let mut all: Vec<(u32, f32)> = row
+            .iter()
+            .enumerate()
+            .map(|(i, &l)| (i as u32, l))
+            .collect();
+        all.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        all.truncate(crate::sampler::SPEC_HEAD_K);
+        all.reverse();
+        all
+    }
+
+    /// Two neighbouring logits that 1/T rounds to one value, the lower one
+    /// with the lower id: at the head's edge (ranks 64 and 65) the device
+    /// head holds the higher, and the row's draw ranks it first too, so a
+    /// draw that lands on the edge picks it on both paths; at a top-k's edge
+    /// (ranks 20 and 21) inside the head, likewise.
+    #[test]
+    fn a_tie_only_once_scaled_picks_as_its_row() {
+        const V: usize = 4096;
+        let temperature = 0.7f32;
+        let (lo, hi) = crate::sampler::scaled_tie(6.0, 1.0 / temperature);
+        for (top_k, above) in [(64usize, 63usize), (20, 19)] {
+            let mut row = vec![-20.0f32; V];
+            for i in 0..above {
+                row[1000 + i] = 6.05 + i as f32 * 1e-3;
+            }
+            (row[17], row[900]) = (lo, hi);
+            let head = device_head(&row);
+            assert!(head.iter().any(|e| e.0 == 900));
+            assert_eq!(head.iter().any(|e| e.0 == 17), top_k < 64);
+            let mut edge = 0usize;
+            for seed in 0..3000u64 {
+                let params = SamplingParams {
+                    temperature,
+                    top_k,
+                    top_p: 1.0,
+                    min_p: 0.0,
+                    seed,
+                    ..SamplingParams::default()
+                };
+                let (mut a, mut b) = (Sampler::new(params.clone()), Sampler::new(params));
+                let (ta, _) = pick_verify_row(&mut a, &mut row.clone(), None, &[]);
+                let tb = pick_verify_head(&mut b, &head, V, None, &[]).expect("the head decides");
+                assert_eq!(ta, tb, "top_k {top_k}, seed {seed}");
+                edge += usize::from(tb == 900);
+            }
+            assert!(edge > 0, "no draw landed on the edge at top_k {top_k}");
+        }
+    }
+
+    /// The head-sampled round's pick is the row's: runs of rows through two
+    /// twin samplers, one picking every row from the row, the other from its
+    /// device head (reading the row where the head declines, as the round
+    /// does) - temperatures, top-k up to the head, top-p, min-p, the
+    /// reasoning policy with stop pressure near and far from the head's
+    /// floor (forced exits included), grammars that allow most ids, and one
+    /// that leaves every nucleus empty, quantized rows full of ties. Same
+    /// picks everywhere, and the seeds' streams still agree at the end.
+    #[test]
+    fn a_head_picks_what_its_row_picks() {
+        const V: usize = 4096;
+        let mut next = xorshift(0x2545f4914f6cdd1d);
+        let mut unit = move || (next() >> 40) as f32 / (1u64 << 24) as f32;
+        let (mut rows, mut declined, mut forced) = (0usize, 0usize, 0usize);
+        for trial in 0..600u64 {
+            let temperature = [0.6f32, 1.0, 1.3][trial as usize % 3];
+            let top_k = [1usize, 5, 20, 40, 64][(trial / 3) as usize % 5];
+            let top_p = [1.0f32, 0.95, 0.8][(trial / 15) as usize % 3];
+            let min_p = [0.0f32, 0.05][(trial / 45) as usize % 2];
+            let reasoning = (trial / 90) % 3 != 0;
+            let params = SamplingParams {
+                temperature,
+                top_k,
+                top_p,
+                min_p,
+                seed: trial * 7919,
+                reasoning: reasoning.then(|| ReasoningStop {
+                    leave: vec![CLOSE, CALL],
+                    exit: vec![5, 6, CLOSE],
+                    open: Vec::new(),
+                    lead: Vec::new(),
+                }),
+                ..SamplingParams::default()
+            };
+            let (mut a, mut b) = (Sampler::new(params.clone()), Sampler::new(params));
+            let toy = match trial % 5 {
+                0 | 1 => None,
+                2 => Some(Toy {
+                    skip: 3,
+                    tail_only: None,
+                    may_stop: true,
+                }),
+                3 => Some(Toy {
+                    skip: 7,
+                    tail_only: None,
+                    may_stop: false,
+                }),
+                _ => Some(Toy {
+                    skip: 0,
+                    tail_only: Some(V as u32),
+                    may_stop: trial % 2 == 0,
+                }),
+            };
+            let c = toy.as_ref().map(|t| t as &dyn TokenConstraint);
+            let stops = [EOS, (V - 1) as u32];
+            for r in 0..8 {
+                let flat = (trial + r) % 4 == 0;
+                let mut row: Vec<f32> = (0..V)
+                    .map(|_| {
+                        let x = (unit() - 0.5) * 6.0;
+                        if trial % 4 == 1 {
+                            (x * 2.0).round() / 2.0
+                        } else {
+                            x
+                        }
+                    })
+                    .collect();
+                // a peak, or a flat top whose floor sits inside the gap
+                let peaks = if flat { 200 } else { 12 };
+                let mut top = f32::NEG_INFINITY;
+                for _ in 0..peaks {
+                    let i = 8 + (unit() * (V - 16) as f32) as usize;
+                    row[i] = if flat {
+                        9.0 + unit() * 0.3
+                    } else {
+                        6.0 + unit() * 6.0
+                    };
+                    top = top.max(row[i]);
+                }
+                // the stops: near the max, mid, or far under it
+                for (j, &s) in stops.iter().enumerate() {
+                    let gap =
+                        [0.2f32, 0.5, 0.45, 1.0, 3.0, 20.0][(trial as usize + r as usize + j) % 6];
+                    row[s as usize] = top - gap;
+                }
+                let head = device_head(&row);
+                let ta = pick_verify_row(&mut a, &mut row.clone(), c, &stops);
+                let was_forced = b.forced_exit().is_some();
+                let tb = match pick_verify_head(&mut b, &head, V, c, &stops) {
+                    Some(t) => (t, false),
+                    None => {
+                        declined += 1;
+                        pick_verify_row(&mut b, &mut row.clone(), c, &stops)
+                    }
+                };
+                forced += was_forced as usize;
+                assert_eq!(ta, tb, "trial {trial} row {r}");
+                assert_eq!(a.in_reasoning(), b.in_reasoning(), "trial {trial} row {r}");
+                assert_eq!(a.forced_exit(), b.forced_exit(), "trial {trial} row {r}");
+                rows += 1;
+            }
+            let mut probe: Vec<f32> = (0..V).map(|i| (i % 97) as f32 * 0.01).collect();
+            assert_eq!(
+                a.sample(&mut probe.clone(), &[]),
+                b.sample(&mut probe, &[]),
+                "trial {trial}: the streams parted"
+            );
+        }
+        // the head decides most rows; the empty-nucleus grammar and the
+        // flat tops with a stop outside the head read their rows
+        assert!(declined * 2 < rows, "{declined} of {rows} declined");
+        assert!(
+            declined > 0 && forced > 0,
+            "declined {declined}, forced {forced}"
+        );
     }
 }

@@ -129,6 +129,24 @@ impl GpuExecutor {
         self.stream.memcpy_dtoh(&view, &mut out[..n]).map_err(drv)
     }
 
+    /// [`Self::to_host_len_into`] for `n` elements at `offset`.
+    pub fn to_host_range_into(
+        &self,
+        buf: &CudaSlice<f32>,
+        offset: usize,
+        n: usize,
+        out: &mut Vec<f32>,
+    ) -> Result<(), GpuError> {
+        let view = buf
+            .try_slice(offset..offset + n)
+            .ok_or_else(|| oob("to_host_range_into: range out of bounds"))?;
+        if out.len() < n {
+            out.resize(n, 0.0);
+        }
+        self.stream.synchronize().map_err(drv)?;
+        self.stream.memcpy_dtoh(&view, &mut out[..n]).map_err(drv)
+    }
+
     /// Sync then copy `n` bytes at `offset` from a device byte buffer - for
     /// pulling a couple of weight rows out of a resident tensor without
     /// moving the whole plane.

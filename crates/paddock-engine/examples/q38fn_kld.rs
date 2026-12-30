@@ -308,9 +308,9 @@ const DRAW_K: usize = 20;
 const DRAW_P: f64 = 0.95;
 
 /// One draw at temperature 1 from the nucleus of `top` (sorted,
-/// log-probabilities) as the server cuts it (`sampler.rs`,
-/// `Sampler::build_nucleus`): the `DRAW_K` most likely tokens, their mass
-/// renormalised to one, cut where it first reaches `DRAW_P`.
+/// log-probabilities) as the server cuts it (`sampler.rs`, `nucleus`): the
+/// `DRAW_K` most likely tokens, their mass renormalised to one, cut where it
+/// first reaches `DRAW_P`.
 fn draw(top: &[(u32, f32)], state: &mut u64) -> u32 {
     let head = &top[..top.len().min(DRAW_K)];
     let head_mass: f64 = head.iter().map(|&(_, lp)| (lp as f64).exp()).sum();

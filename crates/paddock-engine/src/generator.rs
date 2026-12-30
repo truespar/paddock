@@ -821,6 +821,37 @@ pub trait Generator: Send {
         })
     }
 
+    /// The backend serves [`Self::forward_spec_verify_heads`].
+    fn supports_spec_heads(&self) -> bool {
+        false
+    }
+
+    /// The SAMPLED round with each row's device head in place of the row:
+    /// the same verify as [`Self::forward_spec_verify_into`], but `heads`
+    /// gets every row's [`crate::sampler::SPEC_HEAD_K`] best entries as (id,
+    /// raw logit) pairs - [rows, K] flat in request order, a row's in any
+    /// order - which is all `pick_verify_head` reads. The round stays open
+    /// as the rows round leaves it: [`Self::spec_verify_row`] reads a row
+    /// whole where a head cannot decide its draw, `spec_commit` closes it.
+    /// `Ok(false)` declines (the service falls back to the dense tick, as
+    /// for the rows round).
+    fn forward_spec_verify_heads(
+        &mut self,
+        _reqs: &[(usize, usize, Vec<u32>)],
+        _heads: &mut Vec<(u32, f32)>,
+    ) -> Result<bool, GenError> {
+        Ok(false)
+    }
+
+    /// Row `row` (request order) of the round [`Self::forward_spec_verify_heads`]
+    /// opened, whole, at the front of `out` (which may be longer, as `rows` of
+    /// [`Self::forward_spec_verify_into`]).
+    fn spec_verify_row(&mut self, _row: usize, _out: &mut Vec<f32>) -> Result<(), GenError> {
+        Err(GenError::Backend(
+            "spec_verify_row: no head-sampled round".into(),
+        ))
+    }
+
     /// SAMPLED speculative round, phase 2: commit `committed[i]` chunk rows
     /// for request i of the round opened by the last `forward_spec_verify`
     /// (state rollback + draft-head catchup). Must be called exactly once

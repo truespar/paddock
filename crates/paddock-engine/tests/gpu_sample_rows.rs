@@ -588,3 +588,121 @@ fn skip_and_degenerate_rows() {
     assert_eq!(got[2], 0, "all -inf row must argmax-fallback to index 0");
     eprintln!("sample_rows: skip + degenerate fallbacks match host");
 }
+
+/// The head-sampled spec round's plane (`forward_spec_verify_heads`): at
+/// Qwen4's vocabulary pd_topk_rows' (id, logit) pairs are row entries, their
+/// values the row's 64 best - a tie class across the boundary included -
+/// and a draw from them (`pick_verify_head`) picks what the whole row picks
+/// (`pick_verify_row`) for every seed, temperature, top-k up to the head,
+/// top-p and min-p tried, inside a reasoning block with its stop pressed,
+/// near and far, and outside one.
+#[test]
+fn topk_rows_heads_pick_what_their_rows_pick() {
+    use paddock_engine::sampler::{
+        ReasoningStop, SPEC_HEAD_K, Sampler, SamplingParams, pick_verify_head, pick_verify_row,
+    };
+    let Some((_scr_lock, exec)) = exec() else {
+        return;
+    };
+    if !exec.has_topk_rows() {
+        common::missing("pack has no topk_rows (rebuild packs/cuda)");
+        return;
+    }
+    let (rows, n) = (16usize, 248320usize);
+    let stops = [248044u32, 248046];
+    let mut logits = det(rows * n, 4242);
+    for r in 0..rows {
+        let row = &mut logits[r * n..(r + 1) * n];
+        for v in row.iter_mut() {
+            *v *= 8.0;
+        }
+        for i in 0..24 {
+            row[(i * 7919 + r * 104729) % n] = 6.0 + i as f32 * 0.25;
+        }
+        if r % 4 == 1 {
+            // 70 equal logits under the peaks: the head ends inside them
+            for i in 0..70 {
+                row[(i * 3571 + 17) % n] = 5.5;
+            }
+        }
+        let top = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        row[stops[0] as usize] = top - [0.3f32, 1.0, 5.0, 30.0][r % 4];
+    }
+    let d_l = exec.to_device(&logits).expect("logits");
+    let par: Vec<u32> = (0..rows).flat_map(|_| [0, 0, 4, 0]).collect();
+    let d_p = exec.to_device_u32(&par).expect("params");
+    let mut d_h = exec
+        .to_device_u32(&vec![0u32; rows * 2 * SPEC_HEAD_K])
+        .expect("head");
+    exec.topk_rows(&d_l, &d_p, &mut d_h, rows, n, SPEC_HEAD_K)
+        .expect("topk_rows");
+    let raw = exec.to_host_u32(&d_h).expect("dtoh");
+    let heads: Vec<(u32, f32)> = raw
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|p| (p[0], f32::from_bits(p[1])))
+        .collect();
+    let corners: [(f32, usize, f32, f32); 5] = [
+        (1.0, 20, 0.95, 0.0),
+        (0.7, 20, 0.8, 0.0),
+        (1.0, 64, 1.0, 0.0),
+        (1.3, 40, 0.95, 0.05),
+        (0.6, 1, 1.0, 0.0),
+    ];
+    let (mut picks, mut declined) = (0usize, 0usize);
+    for r in 0..rows {
+        let row = &logits[r * n..(r + 1) * n];
+        let head = &heads[r * SPEC_HEAD_K..(r + 1) * SPEC_HEAD_K];
+        for &(id, l) in head {
+            assert_eq!(row[id as usize].to_bits(), l.to_bits(), "row {r}: id {id}");
+        }
+        let mut got: Vec<u32> = head.iter().map(|e| e.1.to_bits()).collect();
+        let mut want: Vec<u32> = host_top64(row).iter().map(|e| e.1.to_bits()).collect();
+        got.sort_unstable();
+        want.sort_unstable();
+        assert_eq!(got, want, "row {r}: not the row's 64 best");
+        // ...and by id: a tie across the boundary goes to the lower ids, the
+        // order the host ranks a row in, or a head's nucleus is not its row's
+        let mut ranked: Vec<(u32, f32)> = (0u32..).zip(row.iter().copied()).collect();
+        ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let mut want_ids: Vec<u32> = ranked[..SPEC_HEAD_K].iter().map(|e| e.0).collect();
+        let mut got_ids: Vec<u32> = head.iter().map(|e| e.0).collect();
+        want_ids.sort_unstable();
+        got_ids.sort_unstable();
+        assert_eq!(got_ids, want_ids, "row {r}: not the row's 64 best by rank");
+        for (ci, &(temperature, top_k, top_p, min_p)) in corners.iter().enumerate() {
+            for seed in 0..4u64 {
+                for block in [false, true] {
+                    let params = SamplingParams {
+                        temperature,
+                        top_k,
+                        top_p,
+                        min_p,
+                        seed: seed * 977 + ci as u64 * 31 + r as u64,
+                        reasoning: block.then(|| ReasoningStop {
+                            leave: vec![3, 4],
+                            exit: vec![5, 6, 3],
+                            open: Vec::new(),
+                            lead: Vec::new(),
+                        }),
+                        ..SamplingParams::default()
+                    };
+                    let (mut a, mut b) = (Sampler::new(params.clone()), Sampler::new(params));
+                    let want = pick_verify_row(&mut a, &mut row.to_vec(), None, &stops);
+                    let got = match pick_verify_head(&mut b, head, n, None, &stops) {
+                        Some(t) => (t, false),
+                        None => {
+                            declined += 1;
+                            pick_verify_row(&mut b, &mut row.to_vec(), None, &stops)
+                        }
+                    };
+                    assert_eq!(got, want, "row {r} corner {ci} seed {seed} block {block}");
+                    picks += 1;
+                }
+            }
+        }
+    }
+    assert!(declined * 5 < picks, "{declined} of {picks} declined");
+    eprintln!("topk_rows heads: {picks} picks equal to the row's, {declined} read the row");
+}
