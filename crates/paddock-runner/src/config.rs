@@ -352,6 +352,10 @@ pub struct CatalogRef {
     /// can be known to be a model without the artifact being pinned down.
     #[serde(default)]
     pub artifact: Option<String>,
+    /// Drafter-artifact id, e.g. "drafter2", if the endpoint pins one; `None` =
+    /// the catalog's default. What is loaded is the file under `mtp`.
+    #[serde(default)]
+    pub drafter: Option<String>,
 }
 
 impl Default for Config {
@@ -964,6 +968,11 @@ mod tests {
         // the weights choice being pinned down
         let cfg: Config = toml::from_str("[catalog]\nmodel = \"tiny\"\n").expect("id alone");
         assert_eq!(cfg.catalog.expect("the block").artifact, None);
+        // so is the drafter: written where the endpoint pinned one
+        let pinned = "[catalog]\nmodel = \"tiny\"\nartifact = \"q8\"\ndrafter = \"drafter2\"\n";
+        let cfg: Config = toml::from_str(pinned).expect("a pinned drafter must load");
+        let c = cfg.catalog.expect("the block");
+        assert_eq!(c.drafter.as_deref(), Some("drafter2"));
         // and the block is closed too: a typo inside it is not silently kept
         toml::from_str::<Config>("[catalog]\nmodel = \"tiny\"\nartefact = \"q8\"\n")
             .expect_err("an unknown key inside the block must fail like any other");
