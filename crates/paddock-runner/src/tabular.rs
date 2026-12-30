@@ -9,7 +9,7 @@ use axum::{
 };
 use paddock_engine::tabular::{Input, Operation, RecipeOutput, Tabular};
 use paddock_models::kumo::recipe::{Cell, RawTable};
-use paddock_models::kumo::{KumoConfig, Task, ecoc};
+use paddock_models::kumo::{self, KumoConfig, Task, ecoc};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{path::Path, sync::Arc, time::Instant};
@@ -22,7 +22,7 @@ impl TabularModel {
     pub fn capabilities(&self) -> Value {
         let c = &self.service.info().config;
         json!({"tabular_prediction":true,"task":task_name(&c.task),"preprocessing":["prepared","sdm_v1"],
-            "max_context_rows":4096,"max_query_rows":1024,"max_columns":500,"max_cells":131072,
+            "max_context_rows":kumo::MAX_CONTEXT_ROWS,"max_query_rows":kumo::MAX_QUERY_ROWS,"max_columns":500,"max_cells":kumo::MAX_CELLS,
             "max_classes":ecoc::MAX_CLASSES,"model_classes":ecoc::MODEL_CLASSES,"quantiles":if c.task==Task::Regression {999} else {0},
             "context_cache":self.service.cache_budget_bytes()>0,"cache_budget_bytes":self.service.cache_budget_bytes(),"ensemble":true,"default_estimators":8,"max_estimators":16,
             "max_cached_contexts":4,"context_idle_ttl_seconds":600,"cache_eviction":"lru"})

@@ -66,7 +66,7 @@ enum Mode<'a> {
 impl paddock_engine::tabular::TabularBackend for Kumo {
     type Context = KumoContext;
     fn cache_budget(&self) -> u64 {
-        (self.device.budget_bytes().saturating_sub(self.weight_bytes) / 4).min(1 << 30)
+        (self.device.budget_bytes().saturating_sub(self.weight_bytes) / 2).min(8 << 30)
     }
     fn context_bytes(&self, rows: usize, columns: usize) -> u64 {
         Kumo::context_bytes(self, rows, columns)
@@ -603,9 +603,9 @@ impl Kumo {
         Ok((ctx, output))
     }
     pub fn query(&mut self, ctx: &KumoContext, x: &[f32], rows: usize) -> Result<KumoOutput> {
-        if !(1..=1024).contains(&rows)
+        if !(1..=paddock_models::kumo::MAX_QUERY_ROWS).contains(&rows)
             || x.len() != rows * ctx.categorical.len()
-            || (rows + ctx.rows) * ctx.categorical.len() > 131_072
+            || (rows + ctx.rows) * ctx.categorical.len() > paddock_models::kumo::MAX_CELLS
             || x.iter().any(|v| v.is_infinite())
         {
             return Err(error("invalid fitted-context query"));

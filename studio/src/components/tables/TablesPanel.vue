@@ -368,8 +368,8 @@ function selectRun(run: TableRun): void {
     if (source === undefined || !run.input.spec) throw new Error('Missing saved table inputs')
     const t = parseDelimited(source)
     const built = buildPlan(t, run.input.spec, {
-      task: run.task, maxContextRows: 4096, maxQueryRows: 1024, maxColumns: 500,
-      maxCells: 131072, maxClasses: 10, defaultEstimators: 8, maxEstimators: 16,
+      task: run.task, maxContextRows: 65536, maxQueryRows: 1024, maxColumns: 500,
+      maxCells: 4194304, maxClasses: 10, defaultEstimators: 8, maxEstimators: 16,
     }, run.input.estimators, run.input.seed)
     if ('error' in built) throw new Error(built.error)
     results.value = { rows: readResults(run.response, built.plan), classes: (run.response.classes ?? []).map(String),
