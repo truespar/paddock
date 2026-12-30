@@ -287,6 +287,14 @@ pub struct DenseStage {
     /// `bi_preq` to take instead of quantizing. Set by that launch, taken by
     /// the next `bi_preq`.
     pub bi_q_ready: bool,
+    /// A pass has a branch on the side stream (`gdn_pass`, `attn_pass`,
+    /// `moe_pass`): the single-row staging below is one pair of buffers, so no
+    /// plane may run its rows through it until the pass has joined. A pass
+    /// forks only where none of its planes would (`DensePlane::exact_twin`);
+    /// with this a plane that asks anyway is an error (`staging_free`), not
+    /// two streams at the same buffers. Set and cleared by the pass; one that
+    /// fails in between leaves it to `device_walk`, which ends the branch.
+    pub forked: bool,
     /// single-row staging for `row_exact` ([hc_width] in, [max(vocab,
     /// hc_width)] out), taken out of the stage while a row runs; None off the
     /// GGUF lane
@@ -369,6 +377,7 @@ impl DenseStage {
         let kq_or = |n: usize| if kq { n } else { 1 };
         Ok(Self {
             row_exact: false,
+            forked: false,
             exact_band: false,
             wide_decode: false,
             prefill: false,
@@ -402,6 +411,17 @@ impl DenseStage {
             lowm_ok: false,
             f16_max: usize::MAX,
         })
+    }
+
+    /// The single-row staging may be taken: no pass has a branch on the side
+    /// stream (`forked`).
+    fn staging_free(&self) -> Result<(), GpuError> {
+        if self.forked {
+            return Err(GpuError::Unsupported(
+                "row-exact matmul asked for its single-row staging inside a forked pass".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Must these `n` rows each take the one-row decode kernel's class
@@ -1251,6 +1271,23 @@ pub(crate) fn verify_fork_on() -> bool {
     })
 }
 
+/// Whether a verify walk forks its GDN and attention layers' side branches
+/// as a decode tick does (forward.rs, `mix_fork_ok`): GDN's z and alpha ||
+/// beta, the attention's k and v with their norm, rope and cache appends,
+/// beside the main projection - the same kernels on the same inputs, so the
+/// same bits. Default on; in a development build
+/// PADDOCK_Q38FN_VERIFY_MIX_FORK=0 keeps them on the walk's stream.
+pub(crate) fn verify_mix_fork_on() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            paddock_models::dev_var!("PADDOCK_Q38FN_VERIFY_MIX_FORK").as_deref(),
+            Ok("0") | Ok("off")
+        )
+    })
+}
+
 pub(crate) fn gdn_fork_enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
@@ -1487,6 +1524,7 @@ impl DensePlane {
     /// is one pair of buffers, and a row's copies into it and out of it go on
     /// the walk's own stream whichever stream the launches are on: a pass puts
     /// a branch on the side stream only where this holds for its planes.
+    /// The passes hold themselves to it: `DenseStage::forked`.
     pub fn exact_twin(&self, e: &GpuExecutor) -> bool {
         matches!(self, DensePlane::Bf16(_) | DensePlane::Dual { .. }) && e.has_bf16_exact_twins()
     }
@@ -1790,6 +1828,7 @@ impl DensePlane {
                 }
             }
             let (in_dim, out_dim) = self.in_out();
+            stage.staging_free()?;
             let (Some(mut xr), Some(mut yr)) = (stage.xrow.take(), stage.yrow.take()) else {
                 return Err(GpuError::Unsupported(
                     "row-exact matmul without its single-row staging".into(),
@@ -2096,6 +2135,7 @@ impl DensePlane {
                 return Ok(());
             }
             let (in_dim, _) = self.in_out();
+            stage.staging_free()?;
             let (Some(mut xr), Some(mut yr)) = (stage.xrow.take(), stage.yrow.take()) else {
                 return Err(GpuError::Unsupported(
                     "row-exact matmul_rows without its single-row staging".into(),
@@ -2634,6 +2674,7 @@ fn kq_matmul_rows_exact(
             _ => {}
         }
     }
+    stage.staging_free()?;
     let (Some(mut xr), Some(mut yr)) = (stage.xrow.take(), stage.yrow.take()) else {
         return Err(GpuError::Unsupported(
             "row-exact matmul without its single-row staging".into(),

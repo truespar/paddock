@@ -92,7 +92,12 @@ pub(super) fn attn_pass(
             }
             None => false,
         };
-    let attn_forked = fork_ok && super::super::gdn_fork_enabled() && e.side_fork().is_ok();
+    // a row-exact walk forks only where both branches' planes run their
+    // multi-row twins (a one-row fallback stages through `stage`)
+    let twins = !stage.row_exact || [&w.q, &w.k, &w.v].iter().all(|p| p.exact_twin(e));
+    let attn_forked = fork_ok && twins && super::super::gdn_fork_enabled() && e.side_fork().is_ok();
+    // until the join no plane may stage rows one at a time (`DenseStage::forked`)
+    stage.forked = attn_forked;
     if attn_forked {
         if !fused_qkv {
             w.k.matmul(e, &sc.d_bi, &mut sc.d_k, n, stage)?;
@@ -155,6 +160,7 @@ pub(super) fn attn_pass(
             )?;
         }
         e.side_join()?;
+        stage.forked = false;
     } else {
         // Close the window before the q matmul: attn-qmm opened at whatever
         // lap last closed before this function, so it billed the layer's
