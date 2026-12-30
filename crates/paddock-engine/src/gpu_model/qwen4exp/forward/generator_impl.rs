@@ -615,9 +615,65 @@ impl crate::generator::Generator for Qwen4ExpGpu {
     /// tokens, serving): 56.1 / 61.5 tok/s at depth 1 (80% accepted), 49.3 /
     /// 56.4 at 2, 47.5 / 53.0 at 3, against 54 with no drafting at all. Its
     /// head's second step is right about half the time it is reached.
+    ///
+    /// On the NVFP4 seat (RadixArk's checkpoint) a verify row costs less - the
+    /// routed experts are 4-bit, and the verify twins read each dense weight
+    /// once for all of a round's rows - and on GB10, where that was measured
+    /// (`nvf4_lane`), Qwen4 drafts deeper: up to three a round for one and two
+    /// live slots, two up to 5, one from 6 on (`spec_batch_draft_budget`). A
+    /// 16.7K-token agent prompt sampled at the model's own settings, tok/s a
+    /// stream at depth 1 / 2 (on each of two servers three replies of up to 512
+    /// tokens at 1 live, two a stream at the others): 1 live 67.4 / 81.3, 2
+    /// live 57.7 / 68.7, 3 live 50.5 / 57.5, 4 live 45.1 / 51.7, 5 live 40.2 /
+    /// 45.2, 6 live 37.5 / 38.5, 8 live 33.4 / 33.5; from 6 on the second draft
+    /// gives the median stream under 3% and takes 3 to 4% from all of them
+    /// together. One stream at depth 2 / 3: that prompt 81.1 / 88.0, one of 88K
+    /// tokens 69.3 / 71.8, code 78.0 / 83.3, a chat that thinks 62.7 / 65.4, a
+    /// rename over a given file 94.5 / 113.1. At 2 / 3 live the third draft
+    /// gives the median stream +3.4 / +1.7% on average over seven kinds of
+    /// request, +1.3 / -0.2% without the rename (the chat -1.7 / -4.8%).
     fn spec_depth_cap(&self) -> Option<usize> {
-        let elected = if self.cfg.qwen4 { 1 } else { 3 };
+        let elected = match (self.cfg.qwen4, self.nvf4_lane) {
+            (true, false) => 1,
+            _ => 3,
+        };
         Some(super::super::spec_depth_override().unwrap_or(elected))
+    }
+
+    /// The NVFP4 lane's drafts a round by the slots it decodes (a prompt read
+    /// beside them does not count), as measured (`spec_depth_cap`): three up
+    /// to 2, two up to 5, one from 6 on. An A/B depth
+    /// (`PADDOCK_Q38FN_SPEC_DEPTH`) holds at every width.
+    fn spec_batch_draft_budget(&self, live: usize) -> Option<usize> {
+        let by_width =
+            self.cfg.qwen4 && self.nvf4_lane && super::super::spec_depth_override().is_none();
+        by_width.then_some(match live {
+            0..=2 => 3,
+            3..=5 => 2,
+            _ => 1,
+        })
+    }
+
+    /// The host-sampled round, which every live slot rides when one of them has
+    /// tools, speculates on the NVFP4 lane up to 16 live slots, where the
+    /// service's default stops at 4 (it once lost at 8 on another lane). The
+    /// round reads each row's top 64 back (the whole rows if a slot draws
+    /// greedily or without a top-k) and draws on the host; at depth 1 it
+    /// verifies two rows a slot, which the verify twins read in one pass up to
+    /// 32. GB10, the same request sampled, tok/s a stream without / with drafts
+    /// (four replies of up to 512 tokens a stream): 8 live 20.9 / 33.4, 12 live
+    /// 17.5 / 23.2, 16 live 15.5 / 18.8. 16 is the widest round the routed
+    /// experts verify on the GEMV band, the tick's numerics (moe_layer.rs,
+    /// `VERIFY_BAND_ROWS`); past it a walk takes the W4A4 pair from
+    /// `PADDOCK_Q38FN_NVF4_BS_MIN` rows and stops reproducing the tick's
+    /// logits.
+    /// `PADDOCK_SPEC_SAMPLED_LIVE_MAX` overrides (the service's knob). An A/B
+    /// depth (`PADDOCK_Q38FN_SPEC_DEPTH`) narrows the cap to the rounds whose
+    /// rows stay on that band at the depth.
+    fn spec_sampled_live_cap(&self) -> Option<usize> {
+        // (the band's 32 rows over the rows a slot verifies)
+        let rows = 1 + super::super::spec_depth_override().unwrap_or(1);
+        (self.cfg.qwen4 && self.nvf4_lane).then(|| (32 / rows).min(self.spec_live_cap()))
     }
 
     /// Widths Qwen4 speculates at: every width its 64-row depth-1 round holds

@@ -279,10 +279,18 @@ pub(super) fn moe_pass(
             // (Flash-Next's MTP experts) ships none, and its activations stay
             // f32 on the GEMV at every width - 4-bit activations are a
             // precision class the weights were never calibrated against.
+            //
+            // Nor on a verify walk of up to VERIFY_BAND_ROWS rows: its rows
+            // must carry the decode tick's logits, which the pair's W4A4
+            // rows do not, and the grouped gate|up below reads each expert
+            // once a round there as the pair does (on GB10, over 256 picks at
+            // most: 32 rows of Qwen4's 8, 25 of Flash-Next's 10; past those,
+            // and on another board, each pick by itself).
             let wave_max = sc.d_nvf4_part.len() / ((k + 1) * h);
             // (a batch-invariant prompt walk takes the declared W4A4 pair
             // at every width: the GEMV below is another activation class)
             let bs = cal.is_some()
+                && !(stage.row_exact && n <= VERIFY_BAND_ROWS)
                 && (n >= super::super::nvf4_bs_min_rows() || stage.inv)
                 && e.has_nvf4_moe_gu_swiglu_bs()
                 && e.has_nvf4_moe_bs()
@@ -545,6 +553,12 @@ pub(super) fn moe_pass(
     }
     Ok(fused)
 }
+
+/// Widest verify walk the routed experts serve on the GEMV band rather than the
+/// W4A4 pair: a depth-1 round over 16 live slots. The pair is faster there, but
+/// its rows are not the tick's (GB10, greedy requests at 16 live, tok/s a
+/// stream: 20.1 on the pair, 17.6 here).
+const VERIFY_BAND_ROWS: usize = 32;
 
 /// The shared expert's scalar gate on its own: the router plane's row
 /// `n_expert` over the block input, one value a row into `d_shgate`.
