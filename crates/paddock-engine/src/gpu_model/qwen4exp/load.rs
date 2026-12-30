@@ -195,6 +195,7 @@ fn dense(
                     ty: GgmlType::Bf16,
                     dims: vec![k, n],
                 },
+                b12: None,
                 in_dim: k,
                 out_dim: n,
             })
@@ -216,6 +217,73 @@ fn dense(
             })
         }
     }
+}
+
+/// What the 12-bit copies leave free for what a load takes after them: the
+/// picture tower with its workspace (2 GiB), and the captured decode graphs.
+const B12_SPARE: u64 = 4 << 30;
+
+/// Gives `planes` the 12-bit copies the verify's multi-row GEMV reads
+/// ([`super::b12_wants`]), or none of them where memory is short. A copy saves
+/// time and nothing else, so it is made from what the KV pool left: ahead of
+/// the pool it would refuse a window that the weights and the KV fit in. One
+/// line on stderr says what the copies hold, or why there are none.
+pub(super) fn seat_b12<'a>(exec: &GpuExecutor, planes: impl Iterator<Item = &'a mut DensePlane>) {
+    let want: Vec<_> = planes
+        .filter_map(|p| match p {
+            DensePlane::Dual { w, b12, .. } => Some((&*w, b12)),
+            _ => None,
+        })
+        .filter(|(w, _)| super::b12_wants(exec, w.dims[0], w.dims[1]))
+        .collect();
+    if want.is_empty() {
+        return;
+    }
+    if !exec.has_b12() {
+        tracing::warn!(
+            "qwen4exp: the kernel pack has no 12-bit packer and GEMV (slots 1173 and 1174): the \
+             verify's walks read the bf16 planes"
+        );
+        return;
+    }
+    let mb = |bytes: u64| bytes as f64 / 1e6;
+    // (the copies come to about three quarters of the planes' own bytes)
+    let need = want.iter().map(|(w, _)| w.bytes.len() as u64).sum::<u64>() + B12_SPARE;
+    let left = exec.vram_headroom().unwrap_or(0);
+    if left < need {
+        eprintln!(
+            "[b12] no 12-bit copies of the dense planes: {:.1} MB of memory left, {:.1} wanted",
+            mb(left),
+            mb(need)
+        );
+        return;
+    }
+    let (mut n, mut held, mut raw, mut tiles) = (0u32, 0usize, 0usize, 0usize);
+    for (w, b12) in want {
+        match exec.b12_pack(w) {
+            Ok(Some(p)) => {
+                n += 1;
+                held += p.bytes();
+                raw += p.raw_tiles;
+                tiles += p.in_dim * p.out_dim / 64;
+                *b12 = Some(Box::new(p));
+            }
+            Ok(None) => {}
+            Err(e) => {
+                tracing::warn!("qwen4exp: {e}: the planes without a 12-bit copy are read in bf16");
+                break;
+            }
+        }
+    }
+    let of = tiles.max(1) as f64;
+    eprintln!(
+        "[b12] {n} planes: {:.1} MB bf16 -> +{:.1} MB 12-bit ({:.2} bits a weight), {raw} of \
+         {tiles} tiles raw ({:.2} %)",
+        mb(128 * tiles as u64),
+        mb(held as u64),
+        held as f64 / 8.0 / of,
+        100.0 * raw as f64 / of
+    );
 }
 
 /// The lm_head rides the same class election as every other dense plane -

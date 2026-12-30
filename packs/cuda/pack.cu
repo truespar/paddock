@@ -31,6 +31,7 @@
 #include "src/attn/qsa.cuh"        // QSA (Flash-Next sparse attention) part 1: indexer query norm, compressed-key pool/store + raw-key ring; plain CUDA, needs f32_qkv's pd_launch_status
 #include "src/attn/qsa_pair.cuh"   // QSA prefill attention over the selection on row pairs, raw e4m3 tiles (slot 1055); needs decode's cpa/ldm/mma helpers + qsa.cuh
 #include "src/gemm/bf16_dense.cuh"
+#include "src/gemm/bf16_b12.cuh"     // bf16 planes in 12 bits, losslessly: the packer and the decode GEMV over them (needs bf16_dense's staging helpers)
 #include "src/gemm/dense_w16.cuh"   // batch-invariant bf16/e4m3 x 16-bit dense GEMM over rows (the W16 decode class's dense half)
 #include "src/gemm/exp_lt.cuh"
 #include "src/gemm/lowm.cuh"  // bf16 weight planes (mixed UD files); abi.cuh helpers only

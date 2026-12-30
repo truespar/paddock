@@ -192,6 +192,10 @@ pub enum DensePlane {
     Dual {
         w: QuantTensor,
         w16: CudaSlice<half::f16>,
+        /// the bf16 plane again in 12 bits, losslessly, on the deep, wide
+        /// planes (`b12_wants`), once a draft head is attached; `None` on
+        /// every other plane
+        b12: Option<Box<crate::gpu::B12Plane>>,
         in_dim: usize,
         out_dim: usize,
     },
@@ -486,6 +490,40 @@ pub(crate) fn lowm_on() -> bool {
             Some("1") | Some("on")
         )
     })
+}
+
+/// Whether the deep, wide dense planes ([`b12_wants`]) that the speculative
+/// verify's multi-row narrow-K GEMV reads carry a lossless 12-bit copy
+/// (`gpu::B12Plane`) for it to read at 2..16 rows. The rows are bit-identical
+/// either way; the copy costs ~0.77x the plane's bf16 bytes in residency
+/// (~2.8 GB on Qwen4: the GDN qkv / z / out, attention q / o and the
+/// lm_head), out of what the KV pool left (`load::seat_b12`). Default on, on
+/// GB10 alone; in a development build PADDOCK_Q38FN_B12=0 is the A/B arm.
+pub(crate) fn b12_on() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            paddock_models::dev_var!("PADDOCK_Q38FN_B12").as_deref(),
+            Ok("0") | Ok("off")
+        )
+    })
+}
+
+/// Whether a `[in_dim -> out_dim]` bf16 plane takes the 12-bit copy: the
+/// verify's multi-row narrow-K arm serves it (the shape gate of
+/// `DensePlane::matmul`'s row-exact twin), and it is one of the deep, wide
+/// planes the GEMV over the copy takes (`pd_bf16_nk_staged` in
+/// packs/cuda/src/gemm/bf16_dense.cuh). Measured on GB10 only, where the
+/// copy's fewer bytes are the walk's time: other boards keep the older
+/// residency until measured.
+pub(crate) fn b12_wants(e: &GpuExecutor, in_dim: usize, out_dim: usize) -> bool {
+    b12_on()
+        && e.compute_capability() == (12, 1)
+        && in_dim >= 2048
+        && in_dim.is_multiple_of(64)
+        && in_dim <= nk_gemv_max_in()
+        && out_dim >= nk_gemv_min_out().max(32 * e.sm_count())
 }
 
 pub(crate) fn exp_lt_on() -> bool {
@@ -1653,6 +1691,15 @@ impl DensePlane {
             if let DensePlane::Bf16(w) | DensePlane::Dual { w, .. } = self {
                 let (wi, wo) = (w.dims[0], w.dims[1]);
                 let twin = if wi <= nk_gemv_max_in() && wo >= nk_gemv_min_out() {
+                    // the plane's 12-bit copy where it has one and the rows
+                    // are few enough for it to pay: the same rows off fewer
+                    // bytes (it declines past 16 and the bf16 plane serves)
+                    if let DensePlane::Dual { b12: Some(p), .. } = self
+                        && e.b12_gemv_nk_mr(p, x, y, batch)?
+                    {
+                        dense_site(site, wi, wo, batch, "b12 row-exact twin");
+                        return Ok(());
+                    }
                     e.bf16_gemv_nk_mr(w, x, y, batch)?
                 } else {
                     e.bf16_gemv_rows_exact(w, 0, wo, x, y, batch)?
@@ -1698,6 +1745,7 @@ impl DensePlane {
                 w16,
                 in_dim,
                 out_dim,
+                ..
             } => {
                 // low-M cluster arm (slot 543): decode-band widths on the f16
                 // twin; declines by shape and falls through to the ladder.
@@ -2037,8 +2085,11 @@ impl DensePlane {
         match self {
             DensePlane::Bf16(w) => w.dims.iter().product::<usize>() * 2,
             DensePlane::Dual {
-                in_dim, out_dim, ..
-            } => in_dim * out_dim * 4,
+                in_dim,
+                out_dim,
+                b12,
+                ..
+            } => in_dim * out_dim * 4 + b12.as_ref().map_or(0, |p| p.bytes()),
             DensePlane::F16 {
                 in_dim, out_dim, ..
             } => in_dim * out_dim * 2,
@@ -2987,4 +3038,29 @@ pub struct Qwen4ExpLayer {
     /// present only on PLE layers (decoder index 1); loaded separately from
     /// the 51 GB table via `load.rs` so partial loads stay cheap
     pub ple: Option<PleW>,
+}
+
+impl HcW {
+    /// The mix's two projections.
+    pub(crate) fn dense_mut(&mut self) -> [&mut DensePlane; 2] {
+        [&mut self.down, &mut self.up]
+    }
+}
+
+impl Qwen4ExpLayer {
+    /// Every dense plane of the layer.
+    pub(crate) fn dense_mut(&mut self) -> Vec<&mut DensePlane> {
+        let mut planes = match &mut self.mixer {
+            MixerW::Gdn(w) => vec![&mut w.qkv, &mut w.z, &mut w.out],
+            MixerW::Attn(w) => vec![&mut w.q, &mut w.k, &mut w.v, &mut w.o, &mut w.idx_qk],
+        };
+        let moe = &mut self.moe;
+        planes.extend([&mut moe.sh_gate, &mut moe.sh_up, &mut moe.sh_down]);
+        planes.extend(self.attn_hc.dense_mut());
+        planes.extend(self.mlp_hc.dense_mut());
+        if let Some(w) = &mut self.ple {
+            planes.extend([&mut w.key, &mut w.value]);
+        }
+        planes
+    }
 }

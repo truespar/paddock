@@ -36,7 +36,8 @@ use paddock_models::qwen4exp::{Qwen4ExpBlock, Qwen4ExpConfig};
 /// operator's `graph_scratch_mib` override applies here too. Everything
 /// else this lane allocates is either in the ledger before the grant is read
 /// (weights, per-slot state, walk scratch, the prefix side store) or sizes
-/// itself from what is left afterwards (the MTP head, the expert slot cache).
+/// itself from what is left afterwards (the MTP head, the 12-bit copies, the
+/// expert slot cache).
 const GRAPH_POOLS_HEADROOM_MIB: u64 = 768;
 
 /// Pool rows a page holds in the QSA index plane: one compressed key per

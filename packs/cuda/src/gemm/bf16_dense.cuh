@@ -646,11 +646,11 @@ __global__ __launch_bounds__(WPB * 32u) void pd_bf16_gemv_nk_mrs_f32_kernel(
     }
 }
 
-// The planes the staged launches take: at least eight steps deep, so that the
-// first step's staging is a small share of the walk (two steps lose, eight win;
-// nothing between was measured), and wide enough to give every SM a block of 8
-// warps (a block stages x for all its warps, so with fewer warps a block x is
-// staged more often).
+// The planes the staged launches take, here and in bf16_b12.cuh: at least
+// eight steps deep, so that the first step's staging is a small share of the
+// walk (two steps lose, eight win; nothing between was measured), and wide
+// enough to give every SM a block of 8 warps (a block stages x for all its
+// warps, so with fewer warps a block x is staged more often).
 static inline bool pd_bf16_nk_staged(uint32_t in_dim, uint32_t out_dim) {
     return in_dim >= 2048u && (in_dim & 7u) == 0u && out_dim >= 32u * pd_bf16_nk_sms();
 }

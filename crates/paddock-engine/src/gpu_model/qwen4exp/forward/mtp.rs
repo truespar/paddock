@@ -860,7 +860,20 @@ impl Qwen4ExpGpu {
             gib(2 * kv_bytes as u64)
         );
         self.mtp = Some(Box::new(m));
+        self.seat_b12();
         Ok(())
+    }
+
+    /// The 12-bit copies of the trunk's planes (`load::seat_b12`). They are
+    /// there for the verify, so they come with the head; `spec = "off"` (the
+    /// runner's `PADDOCK_NO_SPEC`) leaves them out.
+    fn seat_b12(&mut self) {
+        if std::env::var_os("PADDOCK_NO_SPEC").is_some() {
+            return;
+        }
+        let trunk = self.layers.iter_mut().flat_map(|l| l.dense_mut());
+        let out = self.final_mix.dense_mut().into_iter();
+        super::super::load::seat_b12(&self.exec, trunk.chain(out).chain([&mut self.lm_head]));
     }
 
     /// A prompt is about to walk into `slot` from `start` (0 = fresh); `ids`
