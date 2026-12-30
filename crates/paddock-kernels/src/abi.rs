@@ -10806,6 +10806,14 @@ pub struct KernelTableV1 {
     pub ca_rms_q: Option<CaRmsQFn>,
     /// Slot 1171: `pd_ca_gemv` - Cohere Transcribe 2: the decoder's linears at any step width on the tensor cores, one summation order whatever the width `(w, x, y, bias, in_dim, out_dim, batch, epi, stream)` - epi 0 f16, 1 bias + residual onto f32, 2 SwiGLU -> f16 off the 16-row re-lay (bias may be null), 3 f32.
     pub ca_gemv: Option<CaGemvFn>,
+    /// Slot 1172: `pd_bf16_draft_seen` - a speculative draft's pick among
+    /// the ids each row's slot has seen past the lm_head prefix it drafts
+    /// over: (w, x, logits, prefix, ids, cnt, cap, row_slot, ext, pick,
+    /// rows, n_max, in_dim, stream). Row r's logits over
+    /// `ids[row_slot[r] * cap..][..cnt]` land in `ext` (`[rows, cap]`); where
+    /// the best beats `logits` row r's at `pick[r]` strictly, `pick[r]`
+    /// becomes `prefix + j`.
+    pub bf16_draft_seen: Option<Bf16DraftSeenFn>,
 }
 
 /// See [`KernelTableV1::qkv_norm_rope_batch_q16i`] (slot 1122).
@@ -15310,6 +15318,24 @@ pub type Q4xQsaTopkFn = unsafe extern "C" fn(
     *mut core::ffi::c_void,
 ) -> i32;
 
+/// The draft's seen-id pick (see `KernelTableV1::bf16_draft_seen`).
+pub type Bf16DraftSeenFn = unsafe extern "C" fn(
+    *const core::ffi::c_void,
+    *const core::ffi::c_void,
+    *const core::ffi::c_void,
+    u32,
+    *const core::ffi::c_void,
+    *const core::ffi::c_void,
+    u32,
+    *const core::ffi::c_void,
+    *mut core::ffi::c_void,
+    *mut core::ffi::c_void,
+    u32,
+    u32,
+    u32,
+    *mut core::ffi::c_void,
+) -> i32;
+
 /// QSA indexer query norm (see `KernelTableV1::q4x_idx_q`).
 pub type Q4xIdxQFn = unsafe extern "C" fn(
     *const core::ffi::c_void,
@@ -15975,7 +16001,7 @@ pub type AddRmsnormQ8XnFn = unsafe extern "C" fn(
 /// the copy to the smaller of declared and expected, so an old pack against a
 /// new engine (or the reverse) reads missing entries as None rather than a
 /// shifted slot.
-pub const KERNEL_TABLE_SLOTS: usize = 1157;
+pub const KERNEL_TABLE_SLOTS: usize = 1158;
 
 const _: () = assert!(
     core::mem::size_of::<KernelTableV1>() == 8 + KERNEL_TABLE_SLOTS * 8,

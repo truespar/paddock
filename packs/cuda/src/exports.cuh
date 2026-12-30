@@ -2333,6 +2333,7 @@ static const KernelTableV1 PD_KERNELS = {
     pd_ca_w8a8_gemm,
     pd_ca_rms_q,
     pd_ca_gemv,
+    pd_bf16_draft_seen,
 };
 
 PD_EXPORT const PackInfo* paddock_pack_info(void) {

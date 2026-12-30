@@ -142,6 +142,89 @@ impl GpuExecutor {
         Ok(true)
     }
 
+    /// True when the pack carries the draft's seen-id pick (slot 1172).
+    pub fn has_bf16_draft_seen(&self) -> bool {
+        self.kernels.bf16_draft_seen.is_some()
+    }
+
+    /// A speculative draft's pick among the ids its rows' slots have seen
+    /// past the lm_head prefix it drafted over (slot 1172): row `r` takes
+    /// slot `row_slot[r]`'s ids `ids[slot * cap..][..cnt[slot]]` (ascending,
+    /// every one a row of `w`), their logits against x row `r` land in `ext`
+    /// (`[rows, cap]`), and where the best of them beats the prefix's pick
+    /// strictly (`pick[r]` into `logits`, `[rows, prefix]`), `pick[r]`
+    /// becomes `prefix + j`. `n_max` bounds every row's count. `Ok(false)`
+    /// when the pack predates the slot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bf16_draft_seen(
+        &self,
+        w: &QuantTensor,
+        x: &CudaSlice<f32>,
+        logits: &CudaSlice<f32>,
+        prefix: usize,
+        (ids, cnt, cap): (&CudaSlice<u32>, &CudaSlice<u32>, usize),
+        row_slot: &CudaSlice<u32>,
+        ext: &mut CudaSlice<f32>,
+        pick: &mut CudaSlice<u32>,
+        rows: usize,
+        n_max: usize,
+    ) -> Result<bool, GpuError> {
+        let Some(f) = self.kernels.bf16_draft_seen else {
+            return Ok(false);
+        };
+        let w = self.bf16_plane(w, "bf16_draft_seen")?;
+        let in_dim = w.dims[0];
+        if prefix == 0
+            || prefix > w.dims[1]
+            || x.len() < rows * in_dim
+            || logits.len() < rows * prefix
+            || ext.len() < rows * cap
+            || pick.len() < rows
+            || row_slot.len() < rows
+            || cnt.is_empty()
+            || ids.len() < cnt.len() * cap
+        {
+            return Err(GpuError::Unsupported(format!(
+                "bf16_draft_seen: prefix {prefix} of {} rows / x {} / logits {} / ext {} / \
+                 pick {} / {rows} rows at cap {cap}",
+                w.dims[1],
+                x.len(),
+                logits.len(),
+                ext.len(),
+                pick.len()
+            )));
+        }
+        let (wp, _g1) = w.bytes.device_ptr(&self.stream);
+        let (xp, _g2) = x.device_ptr(&self.stream);
+        let (lp, _g3) = logits.device_ptr(&self.stream);
+        let (ip, _g4) = ids.device_ptr(&self.stream);
+        let (cp, _g5) = cnt.device_ptr(&self.stream);
+        let (rp, _g6) = row_slot.device_ptr(&self.stream);
+        let (ep, _g7) = ext.device_ptr_mut(&self.stream);
+        let (pp, _g8) = pick.device_ptr_mut(&self.stream);
+        // SAFETY: ABI contract (slot 1172); sizes checked above, the ids'
+        // bound against the plane's rows is the caller's
+        check(unsafe {
+            f(
+                wp as *const _,
+                xp as *const _,
+                lp as *const _,
+                prefix as u32,
+                ip as *const _,
+                cp as *const _,
+                cap as u32,
+                rp as *const _,
+                ep as *mut _,
+                pp as *mut _,
+                rows as u32,
+                n_max as u32,
+                in_dim as u32,
+                self.stream_ptr(),
+            )
+        })?;
+        Ok(true)
+    }
+
     /// `bf16_gemv` over a row SEGMENT of a fused plane: rows
     /// `[first_row, first_row + out_dim)` of `w` (house dims `[in, out]`).
     /// The nemotron attn twins live as one load-time-concatenated `[q;k;v]`

@@ -299,6 +299,20 @@ impl GpuExecutor {
         self.stream.memcpy_htod(host, &mut view).map_err(drv)
     }
 
+    /// u32-at-offset twin of [`Self::upload_u32`]: fills
+    /// `dst[off..off + host.len()]`.
+    pub fn upload_u32_at(
+        &self,
+        host: &[u32],
+        dst: &mut CudaSlice<u32>,
+        off: usize,
+    ) -> Result<(), GpuError> {
+        let mut view = dst
+            .try_slice_mut(off..off + host.len())
+            .ok_or_else(|| oob("upload_u32_at: range out of bounds"))?;
+        self.stream.memcpy_htod(host, &mut view).map_err(drv)
+    }
+
     /// u8-at-offset twin: fills `dst[off..off + host.len()]`. Lets a loader
     /// stream a plane bigger than any single host buffer it is willing to
     /// allocate (see the PartitionAlloc note at the qwen35 head build).
