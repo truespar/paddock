@@ -359,6 +359,11 @@ pub struct DenseStage {
     /// `f16_fork_max_batch()` where it does, because a clamped split only beats
     /// the bf16 tile while the tile is on its weak `batch <= 16` tier.
     pub f16_max: usize,
+    /// An MTP head pass (`b12_draft_on`): a plane with a 12-bit copy reads
+    /// it at 2..=16 rows, where the pass's own election would take a bf16
+    /// GEMM, and `draft_picks` reads the lm_head's draft rows off its copy.
+    /// Set by each head pass, cleared by each trunk walk.
+    pub draft_b12: bool,
 }
 
 impl DenseStage {
@@ -410,6 +415,7 @@ impl DenseStage {
             f16_ok: false,
             lowm_ok: false,
             f16_max: usize::MAX,
+            draft_b12: false,
         })
     }
 
@@ -563,6 +569,24 @@ pub(crate) fn b12_wants(e: &GpuExecutor, in_dim: usize, out_dim: usize) -> bool 
         && in_dim.is_multiple_of(64)
         && in_dim <= nk_gemv_max_in()
         && out_dim >= nk_gemv_min_out().max(32 * e.sm_count())
+}
+
+/// Whether the MTP head's passes read the 12-bit copies the verify keeps
+/// (`DenseStage::draft_b12`, which `head_block` sets from this and the
+/// head's planes and `draft_picks` read): the same rows the verify's twin
+/// lands, off 0.77x the bf16 bytes. A draft only proposes, so its arm is
+/// free to elect by bytes.
+/// Default on; in a development build PADDOCK_Q4X_DRAFT_B12=0 is the A/B arm.
+pub(crate) fn b12_draft_on() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        b12_on()
+            && !matches!(
+                paddock_models::dev_var!("PADDOCK_Q4X_DRAFT_B12").as_deref(),
+                Ok("0") | Ok("off")
+            )
+    })
 }
 
 /// Whether a routed gate|up of three rows or more on the GEMV band - a
@@ -1855,6 +1879,16 @@ impl DensePlane {
             && e.bf16_gemm_inv(w, 0, w.dims[1], x, y, batch)?
         {
             dense_site(site, w.dims[0], w.dims[1], batch, "bf16_gemm_inv");
+            return Ok(());
+        }
+        // an MTP head pass: the plane's 12-bit copy, where it has one and the
+        // rows are few enough (it declines past 16 and the election below
+        // serves)
+        if stage.draft_b12
+            && let DensePlane::Dual { b12: Some(p), .. } = self
+            && e.b12_gemv_nk_mr(p, x, y, batch)?
+        {
+            dense_site(site, p.in_dim, p.out_dim, batch, "b12 draft");
             return Ok(());
         }
         match self {

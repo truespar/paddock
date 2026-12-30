@@ -195,11 +195,11 @@ static void pd_b12_gemv_nk_mrs_go(const PdB12Plane& w, const void* x, void* y, u
 // Slot 1174: y = W x over a b12 plane, x [batch, in_dim] f32, y [batch,
 // out_dim] f32, no bias. Serves 2 to 16 rows of the planes the staged
 // launches take (pd_bf16_nk_staged); anything else is 801 (declined) and the
-// caller reads the bf16 plane through slot 522. Every row is the one-row
-// kernel's either way, so a call here never changes which value a row gets -
-// only which bytes it was read from. (Over a plane two steps deep, the shared
-// expert's down, slot 522 is the sooner from 3 rows on: 11.2 us against 14.0
-// at 8.)
+// caller reads the bf16 plane: a verify walk through slot 522, whose rows are
+// the one-row kernel's as these are, so that a call here changes only which
+// bytes a row was read from, and a draft pass through whatever it elects. (Over
+// a plane two steps deep, the shared expert's down, slot 522 is the sooner from
+// 3 rows on: 11.2 us against 14.0 at 8.)
 PD_EXPORT
 int pd_b12_gemv_nk_mr_f32(const void* lo, const void* cd, const void* tb, const void* rx,
                           const void* exc, const void* x, void* y, uint32_t in_dim,
