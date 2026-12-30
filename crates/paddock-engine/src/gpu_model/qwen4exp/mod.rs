@@ -807,6 +807,25 @@ pub(crate) fn q4x_spec_live_max() -> usize {
     })
 }
 
+/// Tokens between two of a reply's rolling checkpoints (stage F in
+/// forward.rs): four 16-token pages on the lane they were measured on, Qwen4
+/// on the NVFP4 lane of a GB10 (`elected`, `Qwen4ExpGpu::reply_ckpt_every`);
+/// every page on the other lanes and boards until measured. In a development
+/// build `PADDOCK_Q4X_REPLY_CKPT_PAGES=<n>` sets the page count on every lane;
+/// 1 is the per-page cadence, for the A/B.
+pub fn reply_ckpt_tokens(elected: bool) -> usize {
+    use std::sync::OnceLock;
+    static V: OnceLock<Option<usize>> = OnceLock::new();
+    let pinned = *V.get_or_init(|| {
+        paddock_models::dev_var!("PADDOCK_Q4X_REPLY_CKPT_PAGES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&p| p >= 1)
+    });
+    let pages = pinned.unwrap_or(if elected { 4 } else { 1 });
+    pages * crate::gpu_model::prefix_cache::BLOCK_TOKENS
+}
+
 /// A/B override for the elected speculative depth cap (`spec_depth_cap`),
 /// `PADDOCK_Q38FN_SPEC_DEPTH=<n>`. Exists because that cap can only be elected
 /// in serving on this family - the bare draft+verify harness inverts the

@@ -65,8 +65,12 @@ const SEED_CHUNK: usize = 256;
 /// Rows a kept sequence may hold past a resume point and still count as the
 /// conversation that resumes (its region is taken whole); past this the
 /// resume is a fork and the shared rows are copied, so the kept sequence
-/// stays for its own next turn.
-const FORK_SLACK: usize = 2 * crate::kv_pool::BLOCK_TOKENS;
+/// stays for its own next turn. A conversation resumes at its reply's newest
+/// checkpoint, less than `every` rows behind its end (`reply_ckpt_every`),
+/// and has a page beside that: two pages where every page has a checkpoint.
+fn fork_slack(every: usize) -> usize {
+    every + crate::kv_pool::BLOCK_TOKENS
+}
 /// The draft vocabulary: the head picks over ids `[0, DRAFT_VOCAB)` (plus the
 /// added-token tail where the lane reads one), an eighth of the 248320-row
 /// lm_head a draft step reads. BPE ids are merge-ordered, so the low ids are
@@ -436,18 +440,21 @@ impl Mtp {
 }
 
 /// Where a sequence that begins at `start` puts its head rows, given the
-/// donor a resume found ([`Regions::donor`]) and the idle region it would
-/// take beside a region (`idle`, [`Regions::idle_region`]): the region, the
-/// donor whose shared rows it copies in, and the first row it then holds.
+/// donor a resume found ([`Regions::donor`]), the rows past `start` a kept
+/// one may hold and still be the conversation that resumes (`slack`,
+/// [`fork_slack`]) and the idle region it would take beside a region
+/// (`idle`, [`Regions::idle_region`]): the region, the donor whose shared
+/// rows it copies in, and the first row it then holds.
 fn place(
     donor: Option<Donor>,
     start: usize,
+    slack: usize,
     idle: impl Fn(Option<usize>) -> usize,
 ) -> (usize, Option<Donor>, usize) {
     match donor {
         None => (idle(None), None, start),
         // the conversation that resumes: its region, as it is
-        Some(d) if d.idle && d.end.saturating_sub(start) <= FORK_SLACK => (d.region, None, d.base),
+        Some(d) if d.idle && d.end.saturating_sub(start) <= slack => (d.region, None, d.base),
         // a fork, or a live sequence's rows: copy the shared rows into an
         // idle region, so the sequence they came from keeps its own
         Some(d) => match idle(Some(d.region)) {
@@ -870,6 +877,7 @@ impl Qwen4ExpGpu {
         start: usize,
         ids: Option<&[u32]>,
     ) -> Result<(), GpuModelError> {
+        let slack = fork_slack(self.reply_ckpt_every());
         let (e, c) = (&self.exec, &self.cfg);
         let Some(m) = self.mtp.as_mut() else {
             return Ok(());
@@ -887,7 +895,7 @@ impl Qwen4ExpGpu {
             }
             _ => None,
         };
-        let (target, copy, base) = place(donor, start, |not| regions.idle_region(slot, not));
+        let (target, copy, base) = place(donor, start, slack, |not| regions.idle_region(slot, not));
         // what the region kept is this slot's from here on, or nobody's if
         // the copy below fails
         m.kept[target] = None;
@@ -2416,19 +2424,28 @@ mod tests {
         };
         let spare = |not: Option<usize>| if not == Some(5) { 2 } else { 5 };
         let alone = |_: Option<usize>| 2;
-        assert_eq!(place(None, 40, spare), (5, None, 40));
-        assert_eq!(place(Some(d(true, 50)), 40, spare), (2, None, 16));
-        assert_eq!(
-            place(Some(d(true, 40 + FORK_SLACK)), 40, spare),
-            (2, None, 16)
-        );
-        let fork = d(true, 41 + FORK_SLACK);
-        assert_eq!(place(Some(fork), 40, spare), (5, Some(fork), 16));
-        assert_eq!(place(Some(fork), 40, alone), (2, None, 16));
+        // a checkpoint every page: two pages of slack
+        let page = crate::kv_pool::BLOCK_TOKENS;
+        let slack = fork_slack(page);
+        assert_eq!(slack, 2 * page);
+        assert_eq!(place(None, 40, slack, spare), (5, None, 40));
+        assert_eq!(place(Some(d(true, 50)), 40, slack, spare), (2, None, 16));
+        let last = d(true, 40 + slack);
+        assert_eq!(place(Some(last), 40, slack, spare), (2, None, 16));
+        let fork = d(true, 41 + slack);
+        assert_eq!(place(Some(fork), 40, slack, spare), (5, Some(fork), 16));
+        assert_eq!(place(Some(fork), 40, slack, alone), (2, None, 16));
         let live = d(false, 44);
-        assert_eq!(place(Some(live), 40, spare), (5, Some(live), 16));
+        assert_eq!(place(Some(live), 40, slack, spare), (5, Some(live), 16));
         // a resume up to a stash past where the sequence ended: as resumed
-        assert_eq!(place(Some(d(true, 30)), 40, spare), (2, None, 16));
+        assert_eq!(place(Some(d(true, 30)), 40, slack, spare), (2, None, 16));
+        // a checkpoint every fourth page: a reply's own next turn resumes up
+        // to 63 rows behind its end and is no fork, as it would be at two
+        // pages of slack
+        let four = fork_slack(4 * page);
+        let reply = d(true, 40 + 4 * page - 1);
+        assert_eq!(place(Some(reply), 40, four, spare), (2, None, 16));
+        assert_eq!(place(Some(reply), 40, slack, spare), (5, Some(reply), 16));
     }
 
     /// Regions change hands a pair at a time: a slot's region and a region's

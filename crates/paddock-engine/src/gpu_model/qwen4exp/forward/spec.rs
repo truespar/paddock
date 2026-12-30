@@ -27,11 +27,11 @@
 //! - attention KV: nothing - cells past the accept are rewritten before any
 //!   read, the argument every paged lane makes.
 //!
-//! A round that closes a page takes the reply checkpoint a decode tick takes
-//! there (`reply_after_spec`), at the exact closing row: when the round ends
-//! on the boundary the committed state is the checkpoint's, and when it runs
-//! past it the state at the boundary is rebuilt from the same planes a
-//! rollback reads (`reply_snapshot_mid`).
+//! A round that reaches a reply checkpoint boundary (`reply_cut`) takes the
+//! checkpoint a decode tick takes there (`reply_after_spec`), at the exact
+//! closing row: when the round ends on the boundary the committed state is
+//! the checkpoint's, and when it runs past it the state at the boundary is
+//! rebuilt from the same planes a rollback reads (`reply_snapshot_mid`).
 //!
 //! Rows are decode-exact on the GGUF lane (`verify_exact_on`): every
 //! row-count-sensitive op that lane runs - its `Kq` planes and attention -
@@ -58,15 +58,26 @@
 //! one read in the walk and one read + write in the commit, whatever the
 //! round accepted. At 8 slots x 2 rows that took the round's state traffic
 //! from ~12.5 ms (copies 7.1, walk 4.8, rollbacks 0.5) to the walk's reads
-//! and the commit's pass. A round that runs past a page boundary still
-//! copies the pre-round state of that slot first, for the reply checkpoint
-//! there (`reply_snapshot_mid`, once per 16 tokens of reply).
+//! and the commit's pass. A round that runs past a reply checkpoint boundary
+//! still copies the pre-round state of that slot first, for the checkpoint
+//! there (`reply_snapshot_mid`, at most once per `reply_ckpt_every` of
+//! reply).
 
 use super::*;
 use crate::gpu::GpuError;
 
 /// Widest chunk (pending token + drafts) a round verifies: the 9-row PLE ring.
 pub(crate) const VERIFY_MAX_CHUNK: usize = 9;
+
+/// The reply checkpoint boundary a round reaches when it commits `c` rows
+/// from position `row0`: the multiple of `every` (`reply_ckpt_every`, a whole
+/// number of pages) in `row0 + 1 ..= row0 + c`, if there is one. A round
+/// commits under a page (`VERIFY_MAX_CHUNK`), so there is one at most.
+fn reply_cut(row0: usize, c: usize, every: usize) -> Option<usize> {
+    const { assert!(VERIFY_MAX_CHUNK <= BLOCK_TOKENS) };
+    let cut = (row0 + c) / every * every;
+    (cut > row0).then_some(cut)
+}
 
 /// Verify rows agree with the decode tick bit for bit - the default.
 /// `PADDOCK_Q38FN_VERIFY_EXACT=0` keeps the batched kernel classes (A/B only).
@@ -133,8 +144,8 @@ pub(crate) struct Verify {
     cap_desc: CudaSlice<u64>,
     cap_at: Vec<Option<usize>>,
     cap_rows: Option<usize>,
-    /// one layer's recurrence re-advanced to a page boundary inside the
-    /// round, for the reply checkpoint there (`reply_snapshot_mid`)
+    /// one layer's recurrence re-advanced to a reply checkpoint boundary
+    /// inside the round, for the checkpoint there (`reply_snapshot_mid`)
     snap_state: CudaSlice<f32>,
     /// the held round's commit table: slot, first capture row, rows kept
     /// (with the fold: the walk's carry table, run by run)
@@ -836,9 +847,11 @@ impl Qwen4ExpGpu {
         if self.verify.as_ref().is_some_and(|v| v.rows.hold) {
             // a reply checkpoint inside the round is rebuilt from the
             // pre-round state, which the advance below moves on
+            let every = self.reply_ckpt_every();
             for (r, &c) in runs.iter().zip(counts) {
-                let cut = (r.row0 + c) / BLOCK_TOKENS * BLOCK_TOKENS;
-                if self.reply_track[r.slot] && cut > r.row0 && cut != r.row0 + c {
+                if self.reply_track[r.slot]
+                    && reply_cut(r.row0, c, every).is_some_and(|cut| cut != r.row0 + c)
+                {
                     self.save_gdn_state(r.slot)?;
                 }
             }
@@ -1028,24 +1041,22 @@ impl Qwen4ExpGpu {
     }
 
     /// A round committed `counts[i]` rows of run i: the reply checkpoint a
-    /// decode tick takes at every page it closes, for the page this round
-    /// closed (a round commits at most `VERIFY_MAX_CHUNK` rows, so one page
-    /// at most). When the round ends on the boundary the committed state is
-    /// the checkpoint's; when it runs past it, the state at the boundary is
-    /// rebuilt from the round's own planes. Without this a speculating reply
-    /// checkpointed only on its non-spec ticks - with MTP on, next to never -
-    /// and the next turn re-prefilled the whole reply.
+    /// decode tick takes at every boundary it reaches, for the boundary this
+    /// round reached (`reply_cut`). When the round ends on the boundary the
+    /// committed state is the checkpoint's; when it runs past it, the state
+    /// at the boundary is rebuilt from the round's own planes. Without this a
+    /// speculating reply checkpointed only on its non-spec ticks - with MTP
+    /// on, next to never - and the next turn re-prefilled the whole reply.
     fn reply_after_spec(&mut self, runs: &[Run], counts: &[usize]) -> Result<(), GpuModelError> {
-        const { assert!(VERIFY_MAX_CHUNK <= BLOCK_TOKENS) };
+        let every = self.reply_ckpt_every();
         for (r, &c) in runs.iter().zip(counts) {
             self.qsa_dense_guard(r.slot);
             if !self.reply_track[r.slot] {
                 continue;
             }
-            let cut = (r.row0 + c) / BLOCK_TOKENS * BLOCK_TOKENS;
-            if cut <= r.row0 {
+            let Some(cut) = reply_cut(r.row0, c, every) else {
                 continue;
-            }
+            };
             if cut == r.row0 + c {
                 self.reply_snapshot(r.slot)?;
             } else {
@@ -1055,7 +1066,7 @@ impl Qwen4ExpGpu {
         Ok(())
     }
 
-    /// The reply checkpoint at `cut`, a page boundary run `r` committed
+    /// The reply checkpoint at `cut`, a boundary run `r` committed
     /// `cut - r.row0` rows into and then passed. The state there is rebuilt
     /// in the prefix cache's staging blob from what the round keeps for a
     /// rollback, and committed into a reserved checkpoint's pages: each GDN
