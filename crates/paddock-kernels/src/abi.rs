@@ -10840,6 +10840,12 @@ pub struct KernelTableV1 {
     /// shuffle tree and cross-warp sum), any batch in one launch: (w, x, out,
     /// in_dim, out_dim, batch, stream), `matvec_f32_batch`'s arguments.
     pub matvec_f32_rows_exact: Option<MatvecF32BatchFn>,
+    /// Slot 1177: `pd_q4x_moe_gu_swiglu_grp` - `q4x_moe_gu_swiglu`'s output
+    /// with an expert's slots walked by one CTA column off its rows staged
+    /// once: every (slot, row) the staged pair kernel's bits. `cols` is
+    /// scratch for the routing's columns, `1 + batch * k` u32 pairs. 801
+    /// where that kernel does not serve or `batch * k > 256`.
+    pub q4x_moe_gu_swiglu_grp: Option<Q4xMoeGuSwigluGrpFn>,
 }
 
 /// See [`KernelTableV1::qkv_norm_rope_batch_q16i`] (slot 1122).
@@ -16073,7 +16079,7 @@ pub type AddRmsnormQ8XnFn = unsafe extern "C" fn(
 /// the copy to the smaller of declared and expected, so an old pack against a
 /// new engine (or the reverse) reads missing entries as None rather than a
 /// shifted slot.
-pub const KERNEL_TABLE_SLOTS: usize = 1162;
+pub const KERNEL_TABLE_SLOTS: usize = 1163;
 
 const _: () = assert!(
     core::mem::size_of::<KernelTableV1>() == 8 + KERNEL_TABLE_SLOTS * 8,
@@ -17963,6 +17969,26 @@ pub type Q4xMoeGuSwigluFn = unsafe extern "C" fn(
     idx: *const core::ffi::c_void,
     x: *const core::ffi::c_void,
     y: *mut core::ffi::c_void,
+    in_dim: u32,
+    ff: u32,
+    k: u32,
+    batch: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// The expert-grouped gate|up (see `KernelTableV1::q4x_moe_gu_swiglu_grp`):
+/// [`Q4xMoeGuSwigluFn`]'s arguments and a `cols` scratch plane after `y`.
+pub type Q4xMoeGuSwigluGrpFn = unsafe extern "C" fn(
+    gdata: *const core::ffi::c_void,
+    gscale: *const core::ffi::c_void,
+    gscale2: *const core::ffi::c_void,
+    udata: *const core::ffi::c_void,
+    uscale: *const core::ffi::c_void,
+    uscale2: *const core::ffi::c_void,
+    idx: *const core::ffi::c_void,
+    x: *const core::ffi::c_void,
+    y: *mut core::ffi::c_void,
+    cols: *mut core::ffi::c_void,
     in_dim: u32,
     ff: u32,
     k: u32,

@@ -738,6 +738,7 @@ extern "C" int pd_gated_delta_recurrent_runs_slots(const void*, const void*, con
 extern "C" int pd_gated_delta_recurrent_runs_slots_hold(const void*, const void*, const void*, const void*, const void*, void*, void*, const void*, const void*, const void*, const void*, const void*, float, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_bf16_hc_perm_pad(const void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_q4x_moe_gu_swiglu(const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+extern "C" int pd_q4x_moe_gu_swiglu_grp(const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_q4x_combine_norm(void*, const void*, const void*, const void*, void*, uint32_t, uint32_t, uint32_t, float, void*, void*);
 extern "C" int pd_bf16_gemv_nk_f32(const void*, const void*, const void*, void*, uint32_t, uint32_t, void*);
 extern "C" int pd_matvec_f32_sk(const void*, const void*, void*, void*, void*, uint32_t, uint32_t, uint32_t, void*);
@@ -2338,6 +2339,7 @@ static const KernelTableV1 PD_KERNELS = {
     pd_b12_gemv_nk_mr_f32,
     pd_bf16_gemv_mrow_exact_2seg_f32,
     pd_matvec_f32_rows_exact,
+    pd_q4x_moe_gu_swiglu_grp,
 };
 
 PD_EXPORT const PackInfo* paddock_pack_info(void) {

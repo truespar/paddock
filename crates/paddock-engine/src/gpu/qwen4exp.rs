@@ -862,6 +862,12 @@ impl GpuExecutor {
         self.kernels.q4x_moe_gu_swiglu.is_some() && self.kernels.nvf4_moe_down_acc.is_some()
     }
 
+    /// Whether the pack carries the expert-grouped gate|up (slot 1177,
+    /// [`Self::q4x_moe_gu_swiglu_grp`]).
+    pub fn has_q4x_moe_gu_swiglu_grp(&self) -> bool {
+        self.kernels.q4x_moe_gu_swiglu_grp.is_some()
+    }
+
     pub fn q4x_moe_gu_swiglu(
         &self,
         gate: &Nvf4MoePlane,
@@ -876,23 +882,7 @@ impl GpuExecutor {
             .kernels
             .q4x_moe_gu_swiglu
             .ok_or(GpuError::MissingOp("q4x_moe_gu_swiglu"))?;
-        // dual-resident layouts: a CutBlk plane still serves this Row-reader
-        // through its retained row_scale copy (the n=1 election).
-        for (w, who) in [(gate, "gate"), (up, "up")] {
-            if w.layout != Nvf4MoeLayout::Row
-                && !(w.layout == Nvf4MoeLayout::CutBlk && w.row_scale.is_some())
-            {
-                return Err(GpuError::Unsupported(format!(
-                    "q4x_moe_gu_swiglu: {who} plane is {:?}, this kernel reads Row",
-                    w.layout
-                )));
-            }
-        }
-        if (gate.ff, gate.in_dim) != (up.ff, up.in_dim) {
-            return Err(GpuError::Unsupported(
-                "q4x_moe_gu_swiglu: gate and up planes disagree on shape".into(),
-            ));
-        }
+        q4x_gu_planes_ok("q4x_moe_gu_swiglu", gate, up)?;
         let (gd, _a1) = gate.data.device_ptr(&self.stream);
         let gate_sc = gate.row_scale.as_ref().unwrap_or(&gate.scale);
         let (gs, _a2) = gate_sc.device_ptr(&self.stream);
@@ -923,6 +913,76 @@ impl GpuExecutor {
                 self.stream_ptr(),
             )
         })
+    }
+
+    /// [`Self::q4x_moe_gu_swiglu`] with an expert's slots walked by one CTA
+    /// column off its rows staged once (slot 1177): where several rows pick
+    /// one expert, its gate|up streams once instead of once a pick. Every
+    /// (slot, row) is the pair launcher's staged kernel's, bit for bit.
+    /// `cols` is the launch's scratch for the routing's columns, at least
+    /// `2 * (1 + batch * k)` long. `Ok(false)` where the pack lacks the slot
+    /// or the launcher declines (no staged walk for this shape, or `batch * k
+    /// > 256`): the caller runs the pair launcher.
+    pub fn q4x_moe_gu_swiglu_grp(
+        &self,
+        gate: &Nvf4MoePlane,
+        up: &Nvf4MoePlane,
+        idx: &CudaSlice<u32>,
+        x: &CudaSlice<f32>,
+        y: &mut CudaSlice<f32>,
+        cols: &mut CudaSlice<u32>,
+        k: usize,
+        batch: usize,
+    ) -> Result<bool, GpuError> {
+        let Some(f) = self.kernels.q4x_moe_gu_swiglu_grp else {
+            return Ok(false);
+        };
+        q4x_gu_planes_ok("q4x_moe_gu_swiglu_grp", gate, up)?;
+        if cols.len() < 2 * (1 + batch * k) {
+            return Err(GpuError::Unsupported(format!(
+                "q4x_moe_gu_swiglu_grp: {} column words for {batch} rows of {k}",
+                cols.len()
+            )));
+        }
+        let (gd, _a1) = gate.data.device_ptr(&self.stream);
+        let gate_sc = gate.row_scale.as_ref().unwrap_or(&gate.scale);
+        let (gs, _a2) = gate_sc.device_ptr(&self.stream);
+        let (g2, _a3) = gate.scale2.device_ptr(&self.stream);
+        let (ud, _a4) = up.data.device_ptr(&self.stream);
+        let up_sc = up.row_scale.as_ref().unwrap_or(&up.scale);
+        let (us, _a5) = up_sc.device_ptr(&self.stream);
+        let (u2, _a6) = up.scale2.device_ptr(&self.stream);
+        let (ip, _a7) = idx.device_ptr(&self.stream);
+        let (xp, _a8) = x.device_ptr(&self.stream);
+        let (yp, _a9) = y.device_ptr_mut(&self.stream);
+        let (cp, _a10) = cols.device_ptr_mut(&self.stream);
+        // SAFETY: ABI contract (slot 1177); shapes come from the planes
+        // themselves, and cols was checked against the routing above
+        let rc = unsafe {
+            f(
+                gd as *const _,
+                gs as *const _,
+                g2 as *const _,
+                ud as *const _,
+                us as *const _,
+                u2 as *const _,
+                ip as *const _,
+                xp as *const _,
+                yp as *mut _,
+                cp as *mut _,
+                gate.in_dim as u32,
+                gate.ff as u32,
+                k as u32,
+                batch as u32,
+                self.stream_ptr(),
+            )
+        };
+        // 801 = cudaErrorNotSupported: the launcher declined
+        if rc == 801 {
+            return Ok(false);
+        }
+        check(rc)?;
+        Ok(true)
     }
 
     /// Grouped Gemma RMSNorm with the (1+w) FMA affine: `rows` rows of
@@ -2108,4 +2168,26 @@ fn f32_rows_x_on() -> bool {
             Ok("0") | Ok("off")
         )
     })
+}
+
+/// The gate|up launchers' plane contract: both planes Row-readable - a
+/// CutBlk plane still serves through its retained row_scale copy (the n=1
+/// election's dual-resident layouts) - and of one shape.
+fn q4x_gu_planes_ok(who: &str, gate: &Nvf4MoePlane, up: &Nvf4MoePlane) -> Result<(), GpuError> {
+    for (w, plane) in [(gate, "gate"), (up, "up")] {
+        if w.layout != Nvf4MoeLayout::Row
+            && !(w.layout == Nvf4MoeLayout::CutBlk && w.row_scale.is_some())
+        {
+            return Err(GpuError::Unsupported(format!(
+                "{who}: {plane} plane is {:?}, this kernel reads Row",
+                w.layout
+            )));
+        }
+    }
+    if (gate.ff, gate.in_dim) != (up.ff, up.in_dim) {
+        return Err(GpuError::Unsupported(format!(
+            "{who}: gate and up planes disagree on shape"
+        )));
+    }
+    Ok(())
 }
