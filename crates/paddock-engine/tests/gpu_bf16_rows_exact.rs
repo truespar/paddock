@@ -7,10 +7,22 @@
 //! - `bf16_gemv_nk` (one warp a row, the wide-out planes) against
 //!   `bf16_gemv_nk_mr`.
 //!
+//! Widths cover each launch shape: the narrow-K twin's staged groups over the
+//! deep, wide planes (16, 24 and 32 rows, full and ragged, and past 32 a
+//! second group), its WR groups over the plane one step deep and the 8-row
+//! groups everywhere else, the exact arm's batch tiers (two 8-row groups at
+//! 9..16), and the K walks - a last step that ends inside a stride (the staged
+//! groups' too), a K the exact arm's 16-wide step cannot take (its scalar
+//! fallback), and one neither vector walk can.
+//!
 //! And a row segment on the tile (`bf16_gemm_rows_tile`), which is exact in
 //! another sense: the plane the segment would be alone, bit for bit.
 //!
-//! Gated on: CUDA device + a pack carrying slot 1059 (the twins).
+//! Gated on: CUDA device + a pack carrying slot 1059 (the twins). The wide
+//! launches are elected on GB10: on another die PADDOCK_BF16_MR_TWINS=1 puts
+//! them under this test, and without it the test holds the kernels that die
+//! keeps. The bits are the same whichever launch is elected, so a green run
+//! does not say which one ran.
 
 // Test code: a failed assumption stops the test where it happened.
 #![allow(clippy::unwrap_used)]
@@ -55,7 +67,11 @@ fn bf16_verify_twins_are_the_one_row_calls() {
     }
     // (in, out): shared expert gate|up, down, k / v, indexer q|k, q, o / GDN
     // out, GDN qkv, z, hc down (lowrank + inject over the 4-stream state),
-    // hc up, a ragged K
+    // hc up, then K walks: a last step inside a stride, K % 16 = 8, K % 8 = 4;
+    // Flash-Next's hc up (two steps deep: the 8-row groups at every width) and
+    // its shared expert's down (those groups with fewer warps a block), and a
+    // plane shallower than one step (lanes past K idle) whose last warp is
+    // ragged
     let shapes = [
         (2048usize, 512usize),
         (512, 2048),
@@ -65,7 +81,12 @@ fn bf16_verify_twins_are_the_one_row_calls() {
         (2048, 4096),
         (8192, 260),
         (256, 8192),
-        (2080, 700),
+        (2080, 1610),
+        (2056, 700),
+        (2052, 300),
+        (320, 10240),
+        (640, 2560),
+        (200, 1001),
     ];
     for (in_dim, out) in shapes {
         let w = QuantTensor {
@@ -80,7 +101,7 @@ fn bf16_verify_twins_are_the_one_row_calls() {
             ty: GgmlType::Bf16,
             dims: vec![in_dim, out],
         };
-        for batch in [2usize, 3, 5, 8, 9, 17] {
+        for batch in [2usize, 3, 4, 5, 8, 9, 12, 16, 17, 24, 30, 32, 40] {
             let x = det(batch * in_dim, 0x77 + batch as u64 + in_dim as u64);
             let d_x = e.to_device(&x).unwrap();
             // the one-row calls
@@ -121,37 +142,42 @@ fn bf16_verify_twins_are_the_one_row_calls() {
                 bits(&want),
                 "[{in_dim} -> {out}] x {batch}: the multi-row twin parted from bf16_gemv"
             );
-            // a row segment (the hc down's inject tail, its lowrank head)
-            let (r0, seg) = (out / 3, out - out / 3);
-            let want = one(
-                &|e, xr, yr| {
-                    e.bf16_gemv_rows(&w, r0, seg, xr, yr).unwrap();
-                    true
-                },
-                seg,
-            )
-            .unwrap();
-            let mut d_y = e.to_device(&vec![f32::NAN; batch * seg]).unwrap();
+            // row segments: a plane's tail, and its last 4 rows (the hc
+            // down's inject tail, too narrow to fill the die with row blocks)
+            for (r0, seg) in [(out / 3, out - out / 3), (out - 4, 4)] {
+                let want = one(
+                    &|e, xr, yr| {
+                        e.bf16_gemv_rows(&w, r0, seg, xr, yr).unwrap();
+                        true
+                    },
+                    seg,
+                )
+                .unwrap();
+                let mut d_y = e.to_device(&vec![f32::NAN; batch * seg]).unwrap();
+                assert!(
+                    e.bf16_gemv_rows_exact(&w, r0, seg, &d_x, &mut d_y, batch)
+                        .unwrap()
+                );
+                assert_eq!(
+                    bits(&e.to_host(&d_y).unwrap()),
+                    bits(&want),
+                    "[{in_dim} -> {out}] rows {r0}.. x {batch}: the twin parted from bf16_gemv_rows"
+                );
+            }
+            // the narrow-K arm and its multi-row twin (slots 518 and 522, both
+            // older than the exact twin this pack was asked for)
+            let want = one(&|e, xr, yr| e.bf16_gemv_nk(&w, None, xr, yr).unwrap(), out)
+                .expect("the pack has slot 518");
+            let mut d_y = e.to_device(&vec![f32::NAN; batch * out]).unwrap();
             assert!(
-                e.bf16_gemv_rows_exact(&w, r0, seg, &d_x, &mut d_y, batch)
-                    .unwrap()
+                e.bf16_gemv_nk_mr(&w, &d_x, &mut d_y, batch).unwrap(),
+                "the pack has slot 522"
             );
             assert_eq!(
                 bits(&e.to_host(&d_y).unwrap()),
                 bits(&want),
-                "[{in_dim} -> {out}] rows {r0}.. x {batch}: the twin parted from bf16_gemv_rows"
+                "[{in_dim} -> {out}] x {batch}: bf16_gemv_nk_mr parted from bf16_gemv_nk"
             );
-            // the narrow-K arm and its multi-row twin
-            if let Some(want) = one(&|e, xr, yr| e.bf16_gemv_nk(&w, None, xr, yr).unwrap(), out) {
-                let mut d_y = e.to_device(&vec![f32::NAN; batch * out]).unwrap();
-                if e.bf16_gemv_nk_mr(&w, &d_x, &mut d_y, batch).unwrap() {
-                    assert_eq!(
-                        bits(&e.to_host(&d_y).unwrap()),
-                        bits(&want),
-                        "[{in_dim} -> {out}] x {batch}: bf16_gemv_nk_mr parted from bf16_gemv_nk"
-                    );
-                }
-            }
         }
         eprintln!("[{in_dim} -> {out}]: twins bit-identical to the one-row calls");
     }

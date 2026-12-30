@@ -1152,6 +1152,9 @@ fn fuse_silu_enabled() -> bool {
 /// MEASURED CEILING, not a guess. The arm carries BT = 8 accumulators per warp,
 /// so a batch wider than 8 costs it one extra WEIGHT read per 8-row group,
 /// while the stock path above 8 is the tile GEMM, which reads the weight once.
+/// (On GB10 the deep, wide planes and Qwen4-35B-A3B's hyper-connection up go in
+/// groups of 16 to 32 rows past 8 now: gemm/bf16_dense.cuh. The figures here are
+/// from before that.)
 /// At batch 32: arm 321.9 tok/s against the tile GEMM's 479.7. Below the tile
 /// GEMM's window the stock fallback is `pd_bf16_gemv_mr_f32` and the arm wins
 /// (c4 150.9 -> 170.7, c8 172.5 -> 201.6). `PADDOCK_Q38FN_NKMR=0` disables it.
