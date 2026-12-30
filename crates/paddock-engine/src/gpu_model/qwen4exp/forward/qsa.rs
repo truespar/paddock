@@ -447,6 +447,18 @@ pub(super) fn kv_append(
     Ok(())
 }
 
+/// `Qwen4ExpGpu::qsa_for`'s rule over its parts, for the MTP head's passes,
+/// which run with the model borrowed apart: `ready` is whether the walk has
+/// index state to attend through at all.
+pub(super) fn qsa_takes(ready: bool, mode: QsaMode, max_pos: usize) -> bool {
+    ready
+        && match mode {
+            QsaMode::Auto => max_pos + 1 > QSA_DENSE_EXACT,
+            QsaMode::Sparse => true,
+            QsaMode::Dense => false,
+        }
+}
+
 /// The walk's attention-mode election and its guard.
 impl Qwen4ExpGpu {
     /// The dense attention walk is the model only while a row sees at most
@@ -478,12 +490,7 @@ impl Qwen4ExpGpu {
     /// Whether a walk whose deepest row sits at position `max_pos` takes QSA
     /// (see `QsaMode`): a row there sees `max_pos + 1` tokens.
     pub(super) fn qsa_for(&self, max_pos: usize) -> bool {
-        self.qsa_ready
-            && match self.qsa_mode {
-                QsaMode::Auto => max_pos + 1 > QSA_DENSE_EXACT,
-                QsaMode::Sparse => true,
-                QsaMode::Dense => false,
-            }
+        qsa_takes(self.qsa_ready, self.qsa_mode, max_pos)
     }
 
     /// `qsa_for` over a runs walk: its deepest row ends one of the runs.
