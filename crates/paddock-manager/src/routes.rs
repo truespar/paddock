@@ -2484,8 +2484,11 @@ struct ProjectReq {
 }
 
 /// The config file a spec would produce - the Start/Edit page's live preview.
-/// Rendered by the same serializer Save uses, so it is byte-identical to what
-/// lands in servers/<port>.toml; never a second implementation to drift.
+/// Rendered by the same serializer Save uses and laid over the endpoint's text by
+/// the same merge; never a second implementation to drift. A Simple-tab save
+/// brings the spec alone, so it is what lands in servers/<port>.toml as long as
+/// `merge_with` is what the file says (a restart may add a memory budget and an
+/// API key).
 ///
 /// Body = `SpawnSpec` plus two optional fields:
 ///
@@ -2495,9 +2498,10 @@ struct ProjectReq {
 ///   the Simple tab has no TOML of its own, so it asks for its own settings as
 ///   text before handing over to the Advanced/file tabs.
 /// - `for_edit` - this port already exists, so inherit the identity the editor
-///   never shows (API key, GPU pin, fp8 planes, runner-version pin) exactly as a
+///   never shows (bind address, API key, GPU pin, runner-version pin) exactly as a
 ///   takeover would. Without it the preview would omit the API key, and saving
-///   that text verbatim would revoke every client's credential.
+///   that text verbatim would revoke every client's credential. The render is laid
+///   over the endpoint's file where `merge_with` brings no text.
 async fn servers_preview(
     State(state): State<Arc<AppState>>,
     Json(mut body): Json<serde_json::Value>,
@@ -2549,24 +2553,21 @@ async fn servers_preview(
         let Some(port) = spec.port else {
             return relay_err(StatusCode::BAD_REQUEST, "for_edit needs a port".to_string());
         };
-        state.supervisor.render_spec_config(port, spec).await
-    } else {
         state
             .supervisor
-            .preview_config(spec)
+            .render_spec_config(port, spec, merge_with.as_deref())
             .await
-            .map_err(|e| e.to_string())
+    } else {
+        let rendered = state.supervisor.preview_config(spec).await;
+        let rendered = rendered.map_err(|e| e.to_string());
+        rendered.and_then(|toml| match &merge_with {
+            Some(text) => state.supervisor.laid_over(text, &toml),
+            None => Ok(toml),
+        })
     };
     let toml = match rendered {
         Ok(t) => t,
         Err(e) => return relay_err(StatusCode::BAD_REQUEST, e),
-    };
-    let toml = match merge_with {
-        Some(cur) => match crate::supervisor::merge_owned_keys(&cur, &toml) {
-            Ok(m) => m,
-            Err(e) => return relay_err(StatusCode::BAD_REQUEST, e),
-        },
-        None => toml,
     };
     if let Err(error) = state.supervisor.validate_backend_config(&toml) {
         return relay_err(StatusCode::BAD_REQUEST, error);

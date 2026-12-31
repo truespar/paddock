@@ -66,7 +66,7 @@ pub(super) async fn resolve(
     spec.fp8_native = false;
     let rendered = state
         .supervisor
-        .render_spec_config(port, spec)
+        .render_spec_config(port, spec, Some(content))
         .await
         .map_err(
             |_| "This model composition cannot run. Check its vision and drafter requirements.",

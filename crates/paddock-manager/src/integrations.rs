@@ -706,19 +706,19 @@ pub(crate) fn patch_search(
 pub(crate) fn atomic_config(path: &std::path::Path, content: &str) -> Result<(), String> {
     use std::io::Write;
     let parent = path.parent().ok_or("Invalid endpoint location.")?;
-    let mut file =
-        tempfile::NamedTempFile::new_in(parent).map_err(|_| "Cannot prepare endpoint settings.")?;
+    let mut file = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|e| format!("Cannot prepare endpoint settings: {e}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         file.as_file()
             .set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|_| "Cannot protect endpoint settings.")?;
+            .map_err(|e| format!("Cannot protect endpoint settings: {e}"))?;
     }
     file.write_all(content.as_bytes())
         .and_then(|_| file.as_file().sync_all())
-        .map_err(|_| "Cannot write endpoint settings.")?;
+        .map_err(|e| format!("Cannot write endpoint settings: {e}"))?;
     file.persist(path)
-        .map_err(|_| "Cannot publish endpoint settings.")?;
+        .map_err(|e| format!("Cannot publish endpoint settings: {}", e.error))?;
     Ok(())
 }
