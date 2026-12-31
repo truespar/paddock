@@ -278,7 +278,8 @@ pub(crate) const CONFIG_HEADER: &str = "# Written by the paddock manager (the St
 /// Every root key `render_server_config` is capable of emitting - the manager's
 /// half of the config file. Anything not in here reached the file some other way
 /// (a hand edit, a future runner flag the editor has no control for) and must
-/// survive a re-render untouched.
+/// survive a re-render untouched - but for `MODEL_CONFIG_KEYS` where the model
+/// changes, and the older spelling of a rendered key (`no_spec`).
 ///
 /// This is a set of OWNED keys, not "keys the render happened to emit", and the
 /// distinction is the whole point: the renderer omits a key to mean *off*
@@ -322,6 +323,26 @@ pub const OWNED_CONFIG_KEYS: &[&str] = &[
     "kv_offload",
 ];
 
+/// Keys the manager does not write that were chosen for the model a file names,
+/// not for its endpoint: a save that brings another model leaves them behind
+/// (`laid_over`). It would answer under the old one's name (one that is to stay
+/// is what `aliases` are for), sample by its numbers and plan its memory with a
+/// reserve that each family sizes for itself, and the runner refuses a `layout`
+/// beside a model that generates text but reads none.
+const MODEL_CONFIG_KEYS: &[&str] = &[
+    "graph_scratch_mib",
+    "layout",
+    "max_image_tokens",
+    "moe_offload",
+    "served_model_name",
+    "temp",
+    "top_k",
+    "top_p",
+    "min_p",
+    "repeat_penalty",
+    "repeat_last_n",
+];
+
 /// Lay a freshly rendered config over the file as it stands: owned keys come
 /// from `rendered` (absent there = removed), everything else survives from
 /// `current`, comments and layout included.
@@ -329,7 +350,8 @@ pub const OWNED_CONFIG_KEYS: &[&str] = &[
 /// Why not just hand back `rendered`: the Studio's Simple tab renders through
 /// this so its settings can appear in the Advanced/file tabs, and a file may
 /// hold keys Simple has no control for. Replacing the text wholesale would fix
-/// one silent loss by introducing another.
+/// one silent loss by introducing another. The saves of that tab write through
+/// it for the same reason (`laid_over`).
 ///
 /// `toml_edit` keeps the user's comments and key order, but inserting a new
 /// scalar into a document that already ends in an array-of-tables would place it
@@ -360,6 +382,12 @@ pub fn merge_owned_keys(current: &str, rendered: &str) -> Result<String, String>
             }
         }
     }
+    // `no_spec` is the older spelling of spec = "off", and the runner refuses a
+    // file where the two disagree: a rendered policy takes its place.
+    let respelled = new_tbl.contains_key("spec");
+    if respelled {
+        want.remove("no_spec");
+    }
     // A key the renderer emits but nobody declared: keep it (dropping it would
     // silently un-set a real setting) and let the test say so on the next build.
     for (k, v) in new_tbl {
@@ -381,6 +409,9 @@ pub fn merge_owned_keys(current: &str, rendered: &str) -> Result<String, String>
                 doc.remove(k);
             }
         }
+    }
+    if respelled {
+        doc.remove("no_spec");
     }
     for (k, _) in new_tbl {
         if !OWNED_CONFIG_KEYS.contains(&k.as_str())
@@ -1438,22 +1469,13 @@ impl Supervisor {
         {
             return Err(SpawnError::ConfigDrift.to_string());
         }
-        let text = self.render_spec_config(port, spec).await?;
-        let path = self.server_config_path(port);
-        if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
-        }
-        std::fs::write(&path, &text).map_err(|e| format!("write {}: {e}", path.display()))?;
-        tracing::info!(
-            port,
-            config = %path.display(),
-            "configuration saved without applying - the endpoint keeps running what it loaded"
-        );
-        Ok(path)
+        let text = self.render_spec_config(port, spec, None).await?;
+        self.write_config_file_deferred(port, &text, expect_config_hash.as_deref())?;
+        Ok(self.server_config_path(port))
     }
 
-    /// The config-file TEXT for a spec, resolved but not written - the one
-    /// serializer, reachable without side effects.
+    /// The config-file TEXT an edit writes, resolved but not written - the one
+    /// serializer, reachable without side effects, laid over the endpoint's text.
     ///
     /// `render_server_config`'s own comment always promised this ("Save writes
     /// exactly this, and the Start/Edit page's preview shows exactly this") and
@@ -1463,45 +1485,23 @@ impl Supervisor {
     ///
     /// Everything here mirrors `spawn_overwrite`'s resolution minus the spawn:
     /// same resolver, same companion refusal, same GPU-pin normalization, same
-    /// writer - so a preview, a deferred save and an applied one agree
-    /// byte-for-byte.
+    /// writer, same merge - so a preview, a deferred save and an applied one agree
+    /// byte-for-byte, but for the memory budget and the API key that an applied
+    /// one may add.
+    ///
+    /// `over`: the endpoint's text as the caller has it, saved or not; `None` =
+    /// its file, and the render alone where it has none.
     pub async fn render_spec_config(
         &self,
         port: u16,
         mut spec: SpawnSpec,
+        over: Option<&str>,
     ) -> Result<String, String> {
-        // Identity the editor does not surface must survive a save, exactly as
-        // it survives a takeover (see `switch`): the API key (clients keep
-        // working), the GPU pin, the fp8 planes, the runner-version pin. The
-        // live record knows it while the model runs; for a STOPPED endpoint the
-        // file is the only witness, so read it back.
-        let incumbent = {
-            let recs = self.records.lock().await;
-            recs.get(&port).and_then(|r| r.spec.as_ref()).cloned()
+        let text = match over {
+            Some(text) => Some(text.to_owned()),
+            None => self.saved_config(port)?,
         };
-        let prior = match incumbent {
-            Some(s) => Some(s),
-            None => self
-                .spec_from_config_file(&self.server_config_path(port))
-                .ok(),
-        };
-        if let Some(old) = prior {
-            if spec.host.is_none() {
-                spec.host = old.host;
-            }
-            if spec.api_key.is_none() {
-                spec.api_key = old.api_key.clone();
-            }
-            if spec.gpu.is_none() {
-                spec.gpu = old.gpu.clone();
-            }
-            if !spec.fp8_native {
-                spec.fp8_native = old.fp8_native;
-            }
-            if spec.runner_version.is_none() {
-                spec.runner_version = old.runner_version.clone();
-            }
-        }
+        self.keep_identity(port, &mut spec, text.as_deref()).await?;
         let (weights, mmproj, lane, mtp, fp8_dir, drafter_pick) = match self
             .resolve_model(
                 &spec.model,
@@ -1576,17 +1576,22 @@ impl Supervisor {
         };
         spec.port = Some(port);
         spec.gpu = self.resolve_gpu(spec.gpu.as_deref(), true).await;
-        self.render_server_config(
-            port,
-            &weights,
-            &mmproj,
-            &lane,
-            &mtp,
-            spec.gpu.as_deref(),
-            fp8.as_deref(),
-            &spec,
-        )
-        .map_err(|e| e.to_string())
+        let rendered = self
+            .render_server_config(
+                port,
+                &weights,
+                &mmproj,
+                &lane,
+                &mtp,
+                spec.gpu.as_deref(),
+                fp8.as_deref(),
+                &spec,
+            )
+            .map_err(|e| e.to_string())?;
+        match text {
+            Some(text) => self.laid_over(&text, &rendered),
+            None => Ok(rendered),
+        }
     }
 
     /// An image lane's planned companion paths for a spec - where the text
@@ -2445,11 +2450,44 @@ impl Supervisor {
         })
     }
 
+    /// The endpoint's config file as it stands; `None` where it has none.
+    fn saved_config(&self, port: u16) -> Result<Option<String>, String> {
+        let path = self.server_config_path(port);
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Ok(Some(text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("config file {} unreadable: {e}", path.display())),
+        }
+    }
+
+    /// `rendered` laid over an endpoint's text (`merge_owned_keys`), for a save
+    /// and for its preview. A `SpawnSpec` has no field for `trusted_proxy`, the
+    /// rate limits, `[moe_offload]` and more that the Advanced tab or a hand
+    /// writes, so the render alone would drop them. Where it brings another model,
+    /// what was chosen for the one before goes first (`MODEL_CONFIG_KEYS`).
+    pub fn laid_over(&self, text: &str, rendered: &str) -> Result<String, String> {
+        let model = |text: &str| self.spec_from_config_text(text).map(|spec| spec.model);
+        let (old, new) = (model(text)?, model(rendered)?);
+        if old == new {
+            return merge_owned_keys(text, rendered);
+        }
+        let mut doc: toml_edit::DocumentMut = text
+            .parse()
+            .map_err(|e| format!("current config is not valid TOML: {e}"))?;
+        let mut left = MODEL_CONFIG_KEYS.to_vec();
+        left.retain(|key| doc.remove(key).is_some());
+        if !left.is_empty() {
+            tracing::info!(%old, %new, keys = ?left, "another model: its config leaves out what was set for the one before");
+        }
+        merge_owned_keys(&doc.to_string(), rendered)
+    }
+
     /// Serialize an endpoint's full launch config to `<data>/servers/<port>.toml`
     /// - the file is the truth, readable/diffable/copyable, and runnable
     ///   standalone (`paddock-runner --config <file>`). The runner's
     ///   deny_unknown_fields is the drift guard: a key this writer gets wrong
-    ///   refuses at spawn with a clear parse error, never silently.
+    ///   refuses at spawn with a clear parse error, never silently. What the file
+    ///   holds beside the spec stays (`laid_over`).
     #[allow(clippy::too_many_arguments)]
     fn write_server_config(
         &self,
@@ -2466,26 +2504,26 @@ impl Supervisor {
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(format!("{port}.toml"));
         let text = self.render_server_config(port, weights, mmproj, lane, mtp, gpu, fp8, spec)?;
-        let mut options = std::fs::OpenOptions::new();
-        options.create(true).write(true).truncate(true);
-        // The file carries runner and connector credentials. New native
-        // endpoints must not inherit a permissive shell umask. Existing
-        // configs rewritten by an explicit edit are tightened as well.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-            options.mode(0o600);
-            if path.exists() {
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-            }
-        }
-        std::io::Write::write_all(&mut options.open(&path)?, text.as_bytes())?;
+        let text = match self.saved_config(port).map_err(SpawnError::Unsupported)? {
+            Some(saved) => self
+                .laid_over(&saved, &text)
+                .and_then(|text| self.validate_backend_config(&text).map(|()| text))
+                .map_err(SpawnError::Unsupported)?,
+            None => text,
+        };
+        // Whole or not at all: the file is the one copy of what was written by
+        // hand. It carries runner and connector credentials, so it is this
+        // user's alone whatever the shell's umask, also where an edit rewrites
+        // an older one.
+        crate::integrations::atomic_config(&path, &text)
+            .map_err(|e| SpawnError::Io(std::io::Error::other(e)))?;
         Ok(path)
     }
 
-    /// The config-file TEXT for a spec - Save writes exactly this, and the
-    /// Start/Edit page's preview shows exactly this (one serializer; a
-    /// preview that could drift from the file would be worse than none).
+    /// The config-file TEXT for a spec - what a save writes and the Start/Edit
+    /// page's preview shows, laid over the file where the endpoint has one (one
+    /// serializer; a preview that could drift from the file would be worse than
+    /// none).
     #[allow(clippy::too_many_arguments)]
     fn render_server_config(
         &self,
@@ -2861,6 +2899,53 @@ impl Supervisor {
         Ok(format!("{CONFIG_HEADER}{body}"))
     }
 
+    /// What an edit's spec leaves out of the endpoint's identity is taken from the
+    /// endpoint as it stands, whether the edit is applied (`switch`) or deferred:
+    /// the bind address (what listens on loopback is not opened by an edit), the
+    /// API key (clients keep working), the GPU pin, the runner-version pin (§11.5:
+    /// unpinning is an explicit act) and, for the same model, the fp8 planes: a
+    /// spec that names the build says itself whether it wants them. A new value
+    /// replaces the old one; a spec cannot say "none".
+    ///
+    /// `text` is the endpoint's config. It says them all but the version pin,
+    /// which the running model's record has; for an endpoint without a file the
+    /// record says the others too. A text that does not read back is an error, not
+    /// an endpoint without an address or a key.
+    async fn keep_identity(
+        &self,
+        port: u16,
+        spec: &mut SpawnSpec,
+        text: Option<&str>,
+    ) -> Result<(), String> {
+        let live = {
+            let recs = self.records.lock().await;
+            recs.get(&port).and_then(|r| r.spec.clone())
+        };
+        if spec.runner_version.is_none() {
+            spec.runner_version = live.as_ref().and_then(|s| s.runner_version.clone());
+        }
+        let old = match text {
+            Some(text) => {
+                let old = self.spec_from_config_text(text).and_then(|old| {
+                    let named = !old.model.is_empty();
+                    named.then_some(old).ok_or("it names no model".into())
+                });
+                Some(old.map_err(|e| {
+                    format!("port {port}'s configuration has to be put right before this edit: {e}")
+                })?)
+            }
+            None => live,
+        };
+        if let Some(old) = old {
+            spec.host = spec.host.or(old.host);
+            spec.api_key = spec.api_key.take().or(old.api_key);
+            spec.gpu = spec.gpu.take().or(old.gpu);
+            let unsaid = spec.artifact.is_none() && spec.model == old.model;
+            spec.fp8_native |= old.fp8_native && unsaid;
+        }
+        Ok(())
+    }
+
     /// Render the config file a spec would produce - no write, no spawn, no
     /// key generation (the preview shows what the user typed; Save issues a
     /// key when none was given). A not-installed catalog model previews with
@@ -2956,16 +3041,22 @@ impl Supervisor {
         {
             return Err(SpawnError::AlreadyConfigured(p));
         }
-        self.spawn_overwrite(spec).await
+        self.spawn_overwrite(spec, false).await
     }
 
     /// `spawn` without the existing-endpoint guard - the switch/takeover
-    /// path, where rewriting the port's file is the point.
-    async fn spawn_overwrite(&self, mut spec: SpawnSpec) -> Result<RunnerView, SpawnError> {
+    /// path, where rewriting the port's file is the point. `keyless`: a missing
+    /// API key is meant.
+    async fn spawn_overwrite(
+        &self,
+        mut spec: SpawnSpec,
+        keyless: bool,
+    ) -> Result<RunnerView, SpawnError> {
         // Runners bind all interfaces  - so every runner
         // gets a key unless the caller brought one. Network peers must send
         // it; loopback callers (this manager included) are exempt runner-side.
-        if spec.api_key.is_none() {
+        // (Not an endpoint that does without: nobody who calls it has the key.)
+        if spec.api_key.is_none() && !keyless {
             spec.api_key = Some(format!("pd-{}", uuid::Uuid::new_v4().simple()));
         }
         let r = self
@@ -3645,29 +3736,26 @@ impl Supervisor {
         {
             return Err(SpawnError::ConfigDrift.to_string());
         }
-        // Takeover-as-edit: the new spec starts from the incumbent's, so the
-        // endpoint keeps its identity - the same API key (clients keep
-        // working) and the launch facts the editor doesn't surface (GPU pin,
-        // fp8 planes). Passing a new value replaces the old one.
+        // Takeover-as-edit: the new spec starts from the incumbent's. What
+        // refuses it here refuses with the old model still serving.
+        let saved = self.saved_config(port)?;
+        self.keep_identity(port, &mut spec, saved.as_deref())
+            .await?;
+        // An address of its own is kept too, and there the start would wait for
+        // an answer that never comes: the manager asks its endpoints at 127.0.0.1.
+        if let Some(host) = spec.host
+            && !host.is_unspecified()
+            && host != std::net::Ipv4Addr::LOCALHOST
         {
-            let recs = self.records.lock().await;
-            if let Some(old) = recs.get(&port).and_then(|r| r.spec.as_ref()) {
-                if spec.api_key.is_none() {
-                    spec.api_key = old.api_key.clone();
-                }
-                if spec.gpu.is_none() {
-                    spec.gpu = old.gpu.clone();
-                }
-                if !spec.fp8_native {
-                    spec.fp8_native = old.fp8_native;
-                }
-                // the editor never surfaces the version pin - an edit must
-                // not silently unpin (§11.5: unpinning is an explicit act)
-                if spec.runner_version.is_none() {
-                    spec.runner_version = old.runner_version.clone();
-                }
-            }
+            return Err(format!(
+                "port {port} listens on {host} alone, where the manager cannot reach it - set host to 127.0.0.1 or 0.0.0.0 in its configuration first"
+            ));
         }
+        // Where the runner itself would ask for no key, none is issued.
+        let no_auth = saved
+            .and_then(|text| toml::from_str::<toml::Table>(&text).ok())
+            .and_then(|file| file.get("no_auth")?.as_bool());
+        let keyless = no_auth == Some(true) || spec.host.is_some_and(|host| host.is_loopback());
         // Only ports we can see; a takeover of a foreign runner is an explicit
         // operator action and goes through the same path.
         match self.stop(port, drain_timeout_ms).await {
@@ -3684,7 +3772,9 @@ impl Supervisor {
             Err(e) => return Err(e),
         }
         spec.port = Some(port);
-        self.spawn_overwrite(spec).await.map_err(|e| e.to_string())
+        self.spawn_overwrite(spec, keyless)
+            .await
+            .map_err(|e| e.to_string())
     }
 
     /// Remove a STOPPED endpoint's configuration: delete servers/<port>.toml

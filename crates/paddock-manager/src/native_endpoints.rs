@@ -241,6 +241,7 @@ async fn initial_config(state: &AppState, model: &str, artifact: &str) -> Result
                 pull: false,
                 ..Default::default()
             },
+            None,
         )
         .await
         .map_err(|_| {
@@ -657,7 +658,7 @@ async fn resolve_changes(
         .any(|c| matches!(c, Change::Spec(v) if v.as_deref() != Some("off")))
         && parse(&content, port)?.get("mtp").is_none()
     {
-        let rendered = state.supervisor.render_spec_config(port, spec).await
+        let rendered = state.supervisor.render_spec_config(port, spec, Some(&content)).await
             .map_err(|_| "The speculative composition is unavailable. Check that its compatible drafter is downloaded.")?;
         let rendered: toml::Value =
             toml::from_str(&rendered).map_err(|_| "Cannot resolve the speculative composition.")?;

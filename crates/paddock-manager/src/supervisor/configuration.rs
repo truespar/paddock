@@ -125,7 +125,11 @@ impl Supervisor {
             web_search_api_key: get_str("web_search_api_key"),
             mcp_servers,
             kv_cache_dtype: get_str("kv_cache_dtype"),
-            spec_policy: get_str("spec"),
+            // `no_spec` is the older spelling of spec = "off"
+            spec_policy: get_str("spec").or_else(|| {
+                (v.get("no_spec").and_then(toml::Value::as_bool) == Some(true))
+                    .then(|| "off".to_owned())
+            }),
             vram_budget: v
                 .get("vram_budget")
                 .and_then(toml::Value::as_integer)

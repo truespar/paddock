@@ -256,7 +256,7 @@ async fn installed_non_speculative_models_honor_catalog_off() {
         let config: toml::Value = toml::from_str(&preview).unwrap();
         assert_eq!(config["spec"].as_str(), Some("off"), "{model}");
         assert!(config.get("mtp").is_none(), "{model}");
-        sup.render_spec_config(18100, request).await.unwrap();
+        sup.render_spec_config(18100, request, None).await.unwrap();
         // Deliberately enabling an unsupported mechanism must still fail.
         for policy in ["adaptive", "4"] {
             assert!(matches!(
@@ -746,6 +746,241 @@ log_file = \"/tmp/mine.log\"
         out.contains("# my own note"),
         "the user's comment should survive"
     );
+}
+
+/// What was chosen for the model goes with it, and what was set for the endpoint
+/// stays. Another build is the same model, and so is that of a file from before
+/// the catalog block, known by its weights.
+#[tokio::test]
+async fn another_model_leaves_the_old_ones_keys_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let sup = installed_model_supervisor_on(dir.path(), "qwen3.5-9b", None, "cuda");
+    let mut builds = Vec::new();
+    for build in ["q8", "q4"] {
+        let spec = SpawnSpec {
+            model: "qwen3.5-9b".into(),
+            artifact: Some(build.into()),
+            ..Default::default()
+        };
+        builds.push(sup.render_spec_config(18100, spec, None).await.unwrap());
+    }
+    let set = MODEL_CONFIG_KEYS.join(" = 1\n");
+    let file = format!("trusted_proxy = true\n{set} = 1\n{}", builds[0]);
+    let older = file.split("[catalog]").next().unwrap();
+    let kept = |text: &str| {
+        let v: toml::Value = toml::from_str(text).unwrap();
+        assert_eq!(v["trusted_proxy"].as_bool(), Some(true));
+        let there = |key: &&&str| v.get(**key).is_some();
+        MODEL_CONFIG_KEYS.iter().filter(there).count()
+    };
+    let left = |file: &str, rendered: &str| kept(&sup.laid_over(file, rendered).unwrap());
+    let (another, all) = ("model = \"/another.gguf\"\n", MODEL_CONFIG_KEYS.len());
+    assert_eq!((left(&file, another), left(older, another)), (0, 0));
+    let q4 = (left(&file, &builds[1]), left(older, &builds[1]));
+    assert_eq!(q4, (all, all));
+
+    // so too in a save. There the FP8 planes stay for a spec of the same model that
+    // names no build (none are installed here), and go with one that names a build,
+    // the file's own as well, or another model: it would have asked for them
+    let path = sup.server_config_path(18100);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let weights = dir.path().join("another.gguf");
+    std::fs::write(&weights, b"x").unwrap();
+    for (model, build, left) in [
+        ("qwen3.5-9b", None, None),
+        ("qwen3.5-9b", Some("q8"), Some(all)),
+        ("qwen3.5-9b", Some("q4"), Some(all)),
+        (weights.to_str().unwrap(), None, Some(0)),
+    ] {
+        std::fs::write(&path, format!("fp8_native = \"/fp8\"\n{file}")).unwrap();
+        let spec = SpawnSpec {
+            model: model.into(),
+            artifact: build.map(str::to_owned),
+            ..Default::default()
+        };
+        let saved = sup.write_spec_config(18100, spec, None).await;
+        let Some(left) = left else {
+            let refused = saved.unwrap_err();
+            assert!(refused.contains("no FP8 snapshot"), "{refused}");
+            continue;
+        };
+        saved.unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("fp8_native"), "{text}");
+        assert_eq!(kept(&text), left, "{model}");
+    }
+}
+
+/// `no_spec` is the older spelling of spec = "off", and the runner refuses a
+/// file with no_spec = true beside a policy that is not off. So a rendered
+/// policy takes its place, and a render that names none leaves it.
+#[test]
+fn merge_lets_a_rendered_policy_replace_the_older_no_spec() {
+    let current = "model = \"/m.gguf\"\nno_spec = true\n";
+    let keys = |rendered: &str| {
+        let out = merge_owned_keys(current, rendered).unwrap();
+        let v: toml::Value = toml::from_str(&out).unwrap();
+        (
+            v.get("spec").and_then(|s| s.as_str().map(str::to_owned)),
+            v.get("no_spec").and_then(toml::Value::as_bool),
+        )
+    };
+    assert_eq!(
+        keys("model = \"/m.gguf\"\nspec = \"on\"\n"),
+        (Some("on".into()), None)
+    );
+    assert_eq!(keys("model = \"/m.gguf\"\n"), (None, Some(true)));
+    // and an edit starts from what it says: the form shows Off, and sends it
+    let dir = tempfile::tempdir().unwrap();
+    let sup = installed_model_supervisor_on(dir.path(), "qwen3.5-9b", None, "cuda");
+    let spec = sup.spec_from_config_text(current).unwrap();
+    assert_eq!(spec.spec_policy.as_deref(), Some("off"));
+}
+
+/// What an edit needs: a free port, a spec as the Simple tab sends it, and a
+/// supervisor on which `switch` writes the endpoint's file and then starts the
+/// test's own binary, which knows no --config and exits at once.
+fn editing(dir: &Path) -> (Supervisor, u16, impl Fn(usize) -> SpawnSpec + use<>) {
+    let mut sup = installed_model_supervisor_on(dir, "qwen3.5-9b", None, "cuda");
+    sup.defaults.runner_bin = Some(std::env::current_exe().unwrap());
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = port.local_addr().unwrap().port();
+    let spec = |max_ctx| SpawnSpec {
+        model: "qwen3.5-9b".into(),
+        artifact: Some("q8".into()),
+        max_ctx: Some(max_ctx),
+        vision: Some(false),
+        ..Default::default()
+    };
+    (sup, port, spec)
+}
+
+/// The record of a running model that was started with `spec`.
+fn running(spec: SpawnSpec) -> Record {
+    Record {
+        origin: Origin::Own,
+        child: None,
+        model: None,
+        spec_desc: None,
+        pid: 0,
+        pinned: false,
+        api_key: spec.api_key.clone(),
+        spec: Some(spec),
+    }
+}
+
+/// A save from the Simple tab brings a `SpawnSpec`, and the endpoint's file may
+/// say more: a bind address the form does not show, and keys that no spec has.
+/// They stay, in the deferred save and in the applied one, which write the text
+/// that the edit page's preview shows. What the spec does say changes with it.
+#[tokio::test]
+async fn a_save_keeps_what_the_file_says_beside_the_spec() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sup, port, spec) = editing(dir.path());
+    let render = |over| sup.render_spec_config(port, spec(8192), over);
+    let path = sup.write_spec_config(port, spec(4096), None).await.unwrap();
+    let first = std::fs::read_to_string(&path).unwrap();
+    let by_hand = first.replace(r#"host = "0.0.0.0""#, r#"host = "127.0.0.1""#);
+    assert_ne!(by_hand, first);
+    let by_hand = format!(
+        "# behind nginx\ntrusted_proxy = true\nratelimit_per_minute = 60\ntemp = 0.5\n\
+         api_key = \"pd-kept\"\n{by_hand}\n[moe_offload]\nenabled = true\n"
+    );
+    // the preview takes the page's text for the file, saved or not
+    let preview = render(Some(&by_hand)).await.unwrap();
+    let v: toml::Value = toml::from_str(&preview).unwrap();
+    assert_eq!(v["max_ctx"].as_integer(), Some(8192));
+    assert_eq!(v["host"].as_str(), Some("127.0.0.1"));
+    assert_eq!(v["api_key"].as_str(), Some("pd-kept"));
+    assert_eq!(v["trusted_proxy"].as_bool(), Some(true));
+    assert_eq!(v["ratelimit_per_minute"].as_integer(), Some(60));
+    assert_eq!(v["temp"].as_float(), Some(0.5));
+    assert_eq!(v["moe_offload"]["enabled"].as_bool(), Some(true));
+    assert!(preview.contains("# behind nginx"), "{preview}");
+
+    // the file goes before what the running model was started with: it may hold
+    // an edit that was saved without a restart
+    std::fs::write(&path, &by_hand).unwrap();
+    let older = SpawnSpec {
+        host: Some(std::net::Ipv4Addr::UNSPECIFIED.into()),
+        api_key: Some("pd-older".into()),
+        ..spec(4096)
+    };
+    sup.records.lock().await.insert(port, running(older));
+    assert_eq!(render(None).await.unwrap(), preview);
+    sup.records.lock().await.clear();
+
+    sup.write_spec_config(port, spec(8192), None).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), preview);
+
+    std::fs::write(&path, &by_hand).unwrap();
+    let started = sup.switch(port, spec(8192), 1000, None).await;
+    assert!(started.is_err(), "the stand-in runner cannot serve");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), preview);
+
+    // as Notepad saves it
+    let windows = format!("\u{feff}{}", by_hand.replace('\n', "\r\n"));
+    std::fs::write(&path, windows).unwrap();
+    sup.write_spec_config(port, spec(8192), None).await.unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(toml::from_str::<toml::Value>(&text).unwrap(), v);
+}
+
+/// A config that cannot say who the endpoint is refuses both saves: a slip in it
+/// is not an open address and no key. An address where the manager could not see
+/// the model come up refuses the applied one. Neither stops the running model,
+/// and the file stays as it is.
+#[tokio::test]
+async fn an_edit_that_cannot_be_made_leaves_the_model_serving() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sup, port, spec) = editing(dir.path());
+    let path = sup.write_spec_config(port, spec(4096), None).await.unwrap();
+    let file = std::fs::read_to_string(&path).unwrap();
+    let at = |host| file.replace("0.0.0.0", host);
+    for (text, why) in [
+        (at("localhost"), "invalid endpoint bind address"),
+        (file.replace("max_ctx = ", "max_ctx = ="), "does not parse"),
+        ("# to be filled in\n".to_owned(), "names no model"),
+        (at("192.0.2.7"), "listens on 192.0.2.7 alone"),
+    ] {
+        std::fs::write(&path, &text).unwrap();
+        sup.records.lock().await.insert(port, running(spec(4096)));
+        let refused = sup.switch(port, spec(8192), 1000, None).await.unwrap_err();
+        assert!(refused.contains(why), "{refused}");
+        assert!(sup.records.lock().await.contains_key(&port), "{why}");
+        if !why.contains("alone") {
+            let refused = sup.write_spec_config(port, spec(8192), None).await;
+            assert!(refused.unwrap_err().contains(why), "{why}");
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+}
+
+/// An applied edit issues an API key where the endpoint has none, but not where
+/// it does without: the runner takes a key before `no_auth`, and behind a proxy it
+/// asks every caller for it. Nobody would have it.
+#[tokio::test]
+async fn an_edit_issues_no_key_to_an_endpoint_that_does_without() {
+    let dir = tempfile::tempdir().unwrap();
+    let (sup, port, spec) = editing(dir.path());
+    let path = sup.write_spec_config(port, spec(4096), None).await.unwrap();
+    let file = std::fs::read_to_string(&path).unwrap();
+    assert!(!file.contains("api_key"), "{file}");
+    for (extra, host, issued) in [
+        ("", "0.0.0.0", true),
+        ("no_auth = false\n", "0.0.0.0", true),
+        ("no_auth = true\n", "0.0.0.0", false),
+        ("trusted_proxy = true\n", "127.0.0.1", false),
+    ] {
+        let text = format!("{extra}{}", file.replace("0.0.0.0", host));
+        std::fs::write(&path, text).unwrap();
+        let started = sup.switch(port, spec(8192), 1000, None).await;
+        assert!(started.is_err(), "the stand-in runner cannot serve");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let v: toml::Value = toml::from_str(&text).unwrap();
+        assert_eq!(v["max_ctx"].as_integer(), Some(8192));
+        assert_eq!(v.get("api_key").is_some(), issued, "{extra}{host}");
+    }
 }
 
 /// The positional trap: a new scalar appended to a document that ends in an

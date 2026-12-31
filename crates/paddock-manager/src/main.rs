@@ -506,9 +506,10 @@ fn main() -> std::process::ExitCode {
             // here: this verb changes which model a port serves and says
             // nothing about the rest, so sending only what was typed silently
             // removed the endpoint's kv_cache_dtype, spec policy, MCP
-            // connectors, forensics and web-search settings. (api_key, gpu and
-            // fp8_native survived only because supervisor::switch carries
-            // those four forward by hand.)
+            // connectors, forensics and web-search settings.
+            // (`supervisor::switch` keeps from the file what a spec has no field
+            // for, and takes the bind address, api_key and gpu from it where the
+            // spec leaves them out.)
             //
             // So fetch, overlay, resend whole. `hash` rides along as
             // expect_config_hash for the same optimistic-concurrency check the
