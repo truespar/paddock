@@ -6157,7 +6157,8 @@ fn run_batched(
                             && s.logprobs.is_none()
                     });
                 if spec_safe {
-                    let k_budget = backend_spec_k_budget(generator, live.len());
+                    let k_budget =
+                        spec_ctl.unbooked_k(backend_spec_k_budget(generator, live.len()));
                     let pendings: Vec<(usize, u32)> = live
                         .iter()
                         .map(|&k| (k, slots[k].as_ref().expect("live").pending))

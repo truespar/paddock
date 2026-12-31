@@ -604,6 +604,17 @@ impl SpecController {
         }
     }
 
+    /// The draft length of the host-sampled round, which requests with tools
+    /// take: what the policy says without the closed loop, which is not told
+    /// that round's time.
+    pub fn unbooked_k(&self, k_ladder: usize) -> usize {
+        match self.policy {
+            SpecPolicy::Off => 0,
+            SpecPolicy::Fixed(k) => k.min(k_ladder),
+            SpecPolicy::Ladder | SpecPolicy::Auto => k_ladder,
+        }
+    }
+
     fn pick_auto(&mut self, live: usize, k_cap: usize) -> usize {
         if k_cap == 0 || live == 0 {
             return 0;
@@ -971,6 +982,16 @@ mod tests {
         assert_eq!(c.pick_k(1, 7), 7);
         // the cap is a buffer-capacity invariant, so a pin cannot exceed it
         assert_eq!(c.pick_k(16, 2), 2);
+    }
+
+    #[test]
+    fn a_round_that_books_nothing_keeps_to_the_pin() {
+        let k = |policy, cap| SpecController::new(policy).unbooked_k(cap);
+        assert_eq!(k(SpecPolicy::Off, 7), 0);
+        assert_eq!(k(SpecPolicy::Fixed(2), 7), 2);
+        assert_eq!(k(SpecPolicy::Fixed(7), 2), 2);
+        assert_eq!(k(SpecPolicy::Ladder, 7), 7);
+        assert_eq!(k(SpecPolicy::Auto, 7), 7);
     }
 
     #[test]
