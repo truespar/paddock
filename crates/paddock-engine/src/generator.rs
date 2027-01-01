@@ -220,6 +220,29 @@ pub trait Generator: Send {
         false
     }
 
+    /// A decode lane beside the prompt span (Qwen4: qwen4exp/forward/lane.rs): the
+    /// service launches a span with `unified_span_launch`, keeps running its
+    /// ordinary decode path - host-sampled rows and speculative rounds
+    /// included - while the span walks, and calls `unified_span_finish` once
+    /// `unified_span_done` says so. Until then the backend serves the tick,
+    /// the round, prompt admission and slot release beside the span and
+    /// refuses `prefill_abort` for the span's slots; any other forward call -
+    /// or a round wider than the lane holds - finishes the span first, its
+    /// prompts held for the next finish. A span whose walk ends while the
+    /// backend waits for a round may make way for the next one there
+    /// (`unified_span_live`).
+    fn supports_span_lane(&self) -> bool {
+        false
+    }
+
+    /// Beside a decode lane, the decoding rows stand aside while a span walks,
+    /// a while at a time (`service::span_lane::Aside`): where the two lanes
+    /// share one bound, so that side by side one loses what the other gains.
+    /// False: a round runs beside every span, all the time.
+    fn span_stands_aside(&self) -> bool {
+        false
+    }
+
     /// `decode_pipe_begin` over an ARBITRARY slot set: row i drives
     /// `slots[i]` (the overlap scheduler's churn-phase decode set - never
     /// contiguous). Same contract otherwise.
@@ -238,7 +261,10 @@ pub trait Generator: Send {
     /// Launch a prefill-only unified span without waiting for it (overlap
     /// scheduler); returns false (launching nothing) when the chunk queue is
     /// empty. `unified_span_finish` must run before any other forward call
-    /// except decode-pipe ticks, which are the point of the split.
+    /// except decode-pipe ticks, which are the point of the split. That rule
+    /// is the overlap scheduler's: beside a decode lane
+    /// ([`Self::supports_span_lane`]) the backend serves what that method
+    /// lists while the span walks, and takes no `_fin_plans`.
     fn unified_span_launch(
         &mut self,
         _budget: usize,
@@ -253,6 +279,14 @@ pub trait Generator: Send {
     /// no span is in flight.
     fn unified_span_done(&self) -> bool {
         true
+    }
+
+    /// Beside a decode lane (`supports_span_lane`): a span is in flight. Asked
+    /// after `unified_span_finish`, which returns the prompts of a span that
+    /// is done: the backend may have launched the next one itself, for as many
+    /// rows, while it waited for a round beside the first.
+    fn unified_span_live(&self) -> bool {
+        false
     }
 
     /// Complete the in-flight span (drain, finisher ids, chunk-queue
@@ -707,6 +741,40 @@ pub trait Generator: Send {
     /// ever re-sync, every tick). usize::MAX = no backend limit.
     fn spec_live_cap(&self) -> usize {
         usize::MAX
+    }
+
+    /// The widest verify round, in rows, whose every row this backend
+    /// computes on the decode tick's own numerics - the logits a one-row tick
+    /// gives at that position, bit for bit. A wider round is still a correct
+    /// round (its rows carry the wide walk's numerics), so the row budget may
+    /// pass it; what the service drafts of its own accord - copy spans
+    /// ([`Self::spec_copy_drafts`]) - stays inside it, so that a copy never
+    /// moves a stream off the tick's numerics. None = no such band: the
+    /// backend promises no tick-exact rows, or every width is exact.
+    fn spec_exact_rows(&self) -> Option<usize> {
+        None
+    }
+
+    /// Whether the service may draft a slot from its own context - the tokens
+    /// that followed the slot's current suffix where it occurred before
+    /// (`NgramDraft::copy_span`) - past the model drafter's proposal, which a
+    /// copy only lengthens, when the slot is visibly copying: quoting a file
+    /// it read, repeating a tool's output. A copy chunk is longer than the
+    /// drafter's, so a backend turns this on once it has measured what the
+    /// extra rows cost it. In a development build `PADDOCK_SPEC_COPY=0|1`
+    /// overrides, for an A/B. False = model drafts only.
+    fn spec_copy_drafts(&self) -> bool {
+        false
+    }
+
+    /// The verify row count past which a round's rows get dearer: the next
+    /// row pays a step on top of its own cost (Qwen4's NVFP4 lane: its dense
+    /// planes' 12-bit copies serve 16 rows, and from the 17th every dense
+    /// plane reads bf16). A policy that lengthens rounds - copy drafts - stops
+    /// at it, unless the round is past it already or drafts it is sure of fill
+    /// several rows there. `None`: the cost has no such step.
+    fn spec_row_knee(&self) -> Option<usize> {
+        None
     }
 
     /// DEVICE-SAMPLED speculative round: verify the chunks, sample every row

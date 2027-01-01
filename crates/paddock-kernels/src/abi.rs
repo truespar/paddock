@@ -10844,8 +10844,78 @@ pub struct KernelTableV1 {
     /// with an expert's slots walked by one CTA column off its rows staged
     /// once: every (slot, row) the staged pair kernel's bits. `cols` is
     /// scratch for the routing's columns, `1 + batch * k` u32 pairs. 801
-    /// where that kernel does not serve or `batch * k > 256`.
+    /// where that kernel does not serve or `batch * k > 256`. A null `idx`
+    /// (a pack with slot 1179) takes `cols` as the routing front laid them
+    /// out.
     pub q4x_moe_gu_swiglu_grp: Option<Q4xMoeGuSwigluGrpFn>,
+    /// Slot 1178: `pd_bf16ks_lane` - (stream, on): give a stream that runs
+    /// beside another a bf16 K-split partial plane of its own (`on != 0`;
+    /// allocates, so never mid-capture; -1 where eight streams have one
+    /// already), or free it (`on == 0`; the stream
+    /// drained and every graph captured on it dropped, before the stream is
+    /// destroyed). Streams without one share the process plane, which two
+    /// concurrent launches would interleave their partials in.
+    pub bf16ks_lane: Option<Bf16ksLaneFn>,
+    /// Slot 1179: `pd_q4x_route_front` - a verify walk's MoE routing in one
+    /// launch: slot 1176's router logits (`w` the f32 plane, or with
+    /// `w_bf16 != 0` the bf16 plane it widens, so the same products), then
+    /// `moe_topk_batch`'s picks and weights, then slot 1177's columns into
+    /// `cols` (null: none) - each the unfused launch's bits. `tickets`:
+    /// `1 + ceil(batch / 4)` u32, zero at the first launch, one stream's.
+    /// 801 past 256 experts, k 16, batch 64, or `batch * k > 256` with
+    /// columns.
+    pub q4x_route_front: Option<Q4xRouteFrontFn>,
+    /// Slot 1180: `pd_lane_share` - what the launches on `stream` that ask for
+    /// it (lanes.cuh) leave to other streams' from here on: those the memory
+    /// paces have `sms` blocks, and the blocks of those the products pace, a
+    /// prompt walk's long ones, end after `stay` tasks. 0 and 0: the device to
+    /// itself, as a stream has of which nothing was said. A captured launch
+    /// keeps what held at its capture. No value depends on either. -1: sixteen
+    /// streams have a share already.
+    pub lane_share: Option<
+        unsafe extern "C" fn(stream: *const core::ffi::c_void, sms: u32, stay: u32) -> KernelStatus,
+    >,
+    /// Slot 1181: `pd_nvf4_hc_chain_size` - `(what, hc, hidden, lr, bits)`:
+    /// what slot 1183 wants, 0 the bytes of a mix's planes, 1 the u32 words of
+    /// its scratch, 2 the rows a launch takes at most, 3 the parts of a block's
+    /// output it sums. 0 where the device does not elect it or the shape is
+    /// not its own.
+    pub nvf4_hc_chain_size: Option<unsafe extern "C" fn(u32, u32, u32, u32, u32) -> u64>,
+    /// Slot 1182: `pd_nvf4_hc_chain_pack` - a mix's planes in the order slot
+    /// 1183 reads them, out of its images (`bits` as slot 1181's), its inject
+    /// rows in f16 (null: it injects nothing) and its grouped norm's weight.
+    /// Once, at load.
+    pub nvf4_hc_chain_pack: Option<Nvf4HcChainPackFn>,
+    /// Slot 1183: `pd_nvf4_hc_chain` - a decode walk's hyper-connection mix
+    /// in one launch over the f32 state: the block's output (null: none)
+    /// added by the logits `inj`, the grouped norm, the down with the mix's
+    /// own logits into `inj_out` (null: dropped), the silu, the up and the
+    /// gated mix into `bi`. With `more` the output is yet to be summed: `out`
+    /// `[rows, parts, hidden]` and `more` `[rows, hidden]` times the sigmoid
+    /// of `open[row * open_stride]` on top. A row's bits do not depend on the
+    /// rows beside it.
+    /// `ws` is slot 1181's words, zero between launches; `turn` counts the
+    /// launches over it, which may overlap by one. -1 where slot 1181 says 0,
+    /// or above its rows.
+    pub nvf4_hc_chain: Option<Nvf4HcChainFn>,
+    /// Slot 1184: `pd_nvf4_gemm_stream_takes` - `(in, out)`: the rows a
+    /// launch of slot 1185 takes at most over a plane of that shape. 0 where
+    /// the device does not elect it or the plane is not its own: too small
+    /// for a stream, K not 512, 1024, 2048 or 4096, or no whole tiles of 16
+    /// outputs.
+    pub nvf4_gemm_stream_takes: Option<unsafe extern "C" fn(u32, u32) -> u32>,
+    /// Slot 1185: `pd_nvf4_gemm_stream` - up to three row-major planes
+    /// `(data, scale, global scale, y, rows)`, all NVFP4 (`bits` 4) or all B8
+    /// (8: a byte code a weight, an exponent a 32), over the same f32 rows
+    /// `x [rows, in]`, each into its `y [rows, rows of the plane]`, which may
+    /// be a prefix of the plane's rows, a multiple of 16 (0: no such plane).
+    /// A row's bits do not depend on the rows beside it. `room`: slot 1186's
+    /// bytes, zero at first, then this stream's launches'; `turn`: one more
+    /// from launch to launch. -1 where slot 1184 says 0, or above its rows.
+    pub nvf4_gemm_stream: Option<Nvf4GemmStreamFn>,
+    /// Slot 1186: `pd_nvf4_gemm_stream_room` - the bytes of the room that slot
+    /// 1185's launches on one stream share.
+    pub nvf4_gemm_stream_room: Option<unsafe extern "C" fn() -> u64>,
 }
 
 /// See [`KernelTableV1::qkv_norm_rope_batch_q16i`] (slot 1122).
@@ -16079,7 +16149,7 @@ pub type AddRmsnormQ8XnFn = unsafe extern "C" fn(
 /// the copy to the smaller of declared and expected, so an old pack against a
 /// new engine (or the reverse) reads missing entries as None rather than a
 /// shifted slot.
-pub const KERNEL_TABLE_SLOTS: usize = 1163;
+pub const KERNEL_TABLE_SLOTS: usize = 1172;
 
 const _: () = assert!(
     core::mem::size_of::<KernelTableV1>() == 8 + KERNEL_TABLE_SLOTS * 8,
@@ -17973,6 +18043,96 @@ pub type Q4xMoeGuSwigluFn = unsafe extern "C" fn(
     ff: u32,
     k: u32,
     batch: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// A stream's own bf16 K-split plane (see `KernelTableV1::bf16ks_lane`).
+pub type Bf16ksLaneFn = unsafe extern "C" fn(stream: *mut core::ffi::c_void, on: i32) -> i32;
+
+/// The verify walk's MoE routing front (see `KernelTableV1::q4x_route_front`).
+pub type Q4xRouteFrontFn = unsafe extern "C" fn(
+    w: *const core::ffi::c_void,
+    w_bf16: i32,
+    x: *const core::ffi::c_void,
+    logits: *mut core::ffi::c_void,
+    bias: *const core::ffi::c_void,
+    in_dim: u32,
+    n_expert: u32,
+    k: u32,
+    batch: u32,
+    out_idx: *mut core::ffi::c_void,
+    out_w: *mut core::ffi::c_void,
+    cols: *mut core::ffi::c_void,
+    tickets: *mut core::ffi::c_void,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// A mix's planes for the decode walk's chain (see
+/// `KernelTableV1::nvf4_hc_chain_pack`).
+pub type Nvf4HcChainPackFn = unsafe extern "C" fn(
+    down: *const core::ffi::c_void,
+    down_scale: *const core::ffi::c_void,
+    inject: *const core::ffi::c_void,
+    up: *const core::ffi::c_void,
+    up_scale: *const core::ffi::c_void,
+    norm_w: *const core::ffi::c_void,
+    plane: *mut core::ffi::c_void,
+    hc: u32,
+    hidden: u32,
+    lr: u32,
+    bits: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// A decode walk's hyper-connection mix in one launch (see
+/// `KernelTableV1::nvf4_hc_chain`).
+pub type Nvf4HcChainFn = unsafe extern "C" fn(
+    h: *mut core::ffi::c_void,
+    out: *const core::ffi::c_void,
+    more: *const core::ffi::c_void,
+    open: *const core::ffi::c_void,
+    open_stride: u32,
+    inj: *const core::ffi::c_void,
+    plane: *const core::ffi::c_void,
+    scale_down: f32,
+    scale_up: f32,
+    ws: *mut core::ffi::c_void,
+    turn: u32,
+    inj_out: *mut core::ffi::c_void,
+    bi: *mut core::ffi::c_void,
+    eps: f32,
+    rows: u32,
+    hc: u32,
+    hidden: u32,
+    lr: u32,
+    bits: u32,
+    stream: *mut core::ffi::c_void,
+) -> KernelStatus;
+
+/// Up to three dense planes over the same rows, streamed (see
+/// `KernelTableV1::nvf4_gemm_stream`).
+pub type Nvf4GemmStreamFn = unsafe extern "C" fn(
+    data0: *const core::ffi::c_void,
+    scale0: *const core::ffi::c_void,
+    global0: f32,
+    y0: *mut core::ffi::c_void,
+    rows0: u32,
+    data1: *const core::ffi::c_void,
+    scale1: *const core::ffi::c_void,
+    global1: f32,
+    y1: *mut core::ffi::c_void,
+    rows1: u32,
+    data2: *const core::ffi::c_void,
+    scale2: *const core::ffi::c_void,
+    global2: f32,
+    y2: *mut core::ffi::c_void,
+    rows2: u32,
+    x: *const core::ffi::c_void,
+    in_dim: u32,
+    batch: u32,
+    bits: u32,
+    room: *mut core::ffi::c_void,
+    turn: u32,
     stream: *mut core::ffi::c_void,
 ) -> KernelStatus;
 

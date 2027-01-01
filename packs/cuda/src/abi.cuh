@@ -5126,10 +5126,73 @@ struct KernelTableV1 {
     // cols, in_dim, ff, k, batch, stream) - q4x_moe_gu_swiglu's output with an expert's slots
     // walked by one CTA column off rows staged once (moe/nvf4_expert.cuh), each (slot, row) the
     // staged twin's bits; cols is scratch, 1 + batch * k uint2. 801 where that twin does not
-    // serve or batch * k > 256
+    // serve or batch * k > 256. idx == nullptr (a pack with slot 1179): cols already holds the
+    // routing's columns, as the routing front lays them out
     int (*q4x_moe_gu_swiglu_grp)(const void*, const void*, const void*, const void*,
                                  const void*, const void*, const void*, const void*, void*,
                                  void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+    // 1178 bf16ks_lane: (stream, on) - give a stream that runs beside another a bf16 K-split
+    // partial plane of its own (on != 0, never mid-capture; -1: eight streams have one), or
+    // free it (on == 0; the stream drained, its graphs dropped). Streams without one share the
+    // process plane (gemm/bf16_dense.cuh, pd_bf16ks_lanes).
+    int (*bf16ks_lane)(void*, int);
+    // 1179 q4x_route_front: (w, w_bf16, x, logits, bias, in_dim, n_expert, k, batch, out_idx,
+    // out_w, cols, tickets, stream) - a verify walk's MoE routing in one launch: slot 1176's
+    // router logits (w the f32 plane, or with w_bf16 != 0 the bf16 plane it widens), then
+    // moe_topk_batch's picks and weights, then slot 1177's columns into cols (nullptr: none)
+    // - each the unfused launch's bits (moe/nvf4_expert.cuh). tickets: 1 + ceil(batch / 4)
+    // u32, zero at the first launch, one stream's. 801 past n_expert 256, k 16, batch 64, or
+    // batch * k 256 with cols
+    int (*q4x_route_front)(const void*, int, const void*, void*, const void*, uint32_t,
+                           uint32_t, uint32_t, uint32_t, void*, void*, void*, void*, void*);
+    // 1180 lane_share: (stream, sms, stay) - what the launches on `stream` that ask for it
+    // (lanes.cuh) leave to other streams' from here on: those the memory paces have `sms` blocks,
+    // and the blocks of those the products pace, a prompt walk's long ones, end after `stay`
+    // tasks. 0 and 0: the device to itself, as a stream has of which nothing was said. No value
+    // depends on either. -1: too many streams
+    int (*lane_share)(const void*, uint32_t, uint32_t);
+    // 1181 nvf4_hc_chain_size: (what, hc, hidden, lr, bits) - what slot 1183 wants: 0 the bytes of
+    // a mix's planes (slot 1182), 1 the 32-bit words of its scratch, 2 the rows a launch takes at
+    // most, 3 the parts of a block's output it sums. bits: the images' format, 4 NVFP4 or 8 B8
+    // (gemm/b8.cuh). 0 where the device does not elect it or the shape is not its own (hc 4,
+    // hidden 2048, lr 256)
+    unsigned long long (*nvf4_hc_chain_size)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+    // 1182 nvf4_hc_chain_pack: (down, down_scale, inject, up, up_scale, norm_w, plane, hc, hidden,
+    // lr, bits, stream) - a mix's planes in the order slot 1183 reads them, out of its images (the
+    // down [lr][hc * hidden], the up [hc * hidden][lr]; bits as slot 1181's), its inject rows in
+    // f16 (null: it injects nothing) and its grouped norm's f32 weight. Once, at load
+    int (*nvf4_hc_chain_pack)(const void*, const void*, const void*, const void*, const void*,
+                              const void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+    // 1183 nvf4_hc_chain: (h, out, more, open, open_stride, inj, plane, scale_down, scale_up, ws,
+    // turn, inj_out, bi, eps, rows, hc, hidden, lr, bits, stream) - a decode walk's
+    // hyper-connection mix in one launch (gemm/nvf4_hc_chain.cuh): the block's output `out` (null:
+    // none) added to the f32 state by the logits `inj`, the grouped norm, the down with the mix's
+    // own logits into inj_out (null: dropped), the silu, the up and the gated mix into bi. With
+    // `more` the output is yet to be summed: out [rows][slot 1181's parts][hidden] in order, and
+    // more [rows][hidden] times the sigmoid of open[row * open_stride] on top - slots 485's init
+    // twin and 595's bits. A row's bits do not depend on the rows beside it: one class for the
+    // tick, a verify row and a batch. ws: slot 1181's words, zero between launches; `turn` counts
+    // the launches over it, which may overlap by one. -1 as slot 1181's 0, or above its rows
+    int (*nvf4_hc_chain)(void*, const void*, const void*, const void*, uint32_t, const void*,
+                         const void*, float, float, void*, uint32_t, void*, void*, float, uint32_t,
+                         uint32_t, uint32_t, uint32_t, uint32_t, void*);
+    // 1184 nvf4_gemm_stream_takes: (in, out) - the rows a launch of slot 1185 takes at most over a
+    // plane of this shape, 0 where the device does not elect it or the plane is not its own: too
+    // small for a stream, K not 512, 1024, 2048 or 4096, or no whole tiles of 16 outputs
+    uint32_t (*nvf4_gemm_stream_takes)(uint32_t, uint32_t);
+    // 1185 nvf4_gemm_stream: (d0, s0, f0, y0, n0, d1, .. n1, d2, .. n2, x, in, rows, bits, room,
+    // turn, stream) - y_p[rows][n_p] = x[rows][in] * W_p^T for up to three row-major planes over
+    // the same f32 rows (gemm/nvf4_stream.cuh; n_p 0: none), all NVFP4 (bits 4) or all B8 (8,
+    // gemm/b8.cuh), n_p a whole plane's rows or its first ones, a multiple of 16. A row's bits do
+    // not depend on the rows beside it: one class for the tick, a verify row and a batch. `room`:
+    // slot 1186's bytes, zero at first, then this stream's launches'; `turn`: one more from launch
+    // to launch. -1: declined, nothing touched
+    int (*nvf4_gemm_stream)(const void*, const void*, float, void*, uint32_t, const void*,
+                            const void*, float, void*, uint32_t, const void*, const void*, float,
+                            void*, uint32_t, const void*, uint32_t, uint32_t, uint32_t, void*,
+                            uint32_t, void*);
+    // 1186 nvf4_gemm_stream_room: the bytes of the room slot 1185's launches on one stream share
+    unsigned long long (*nvf4_gemm_stream_room)(void);
 };
 
 } // extern "C"
@@ -5560,6 +5623,9 @@ static inline void pd_pdl_go(K kern, dim3 grid, dim3 block, uint32_t smem,
 // carries the cc 12.1 images (build.sh and build.ps1 define it with them),
 // and a 12.1 die then runs one of them (pd_dev_bs_sass's note). A pack
 // without them keeps GB10 on plain launches, as every other die.
+//
+// The same two halves keep a launch that GB10 alone elects out of the other
+// images: its body is in PD_GB10_OK, and its launcher asks pd_pdl_gb10.
 static inline bool pd_pdl_gb10() {
 #ifdef PD_BS_SM121
     static const bool v = [] {
@@ -5588,6 +5654,7 @@ static inline void pd_pdl_go_gb10(K kern, dim3 grid, dim3 block, uint32_t smem,
 #define PD_PDL_WAIT_GB10() PD_PDL_ARM_WAIT()
 #define PD_PDL_RELEASE_GB10() PD_PDL_RELEASE()
 #define PD_PDL_AFTER_GB10(p) pd_pdl_after(p)
+#define PD_GB10_OK 1
 #else
 // The pointer as written, not an identity function inlined over it: that
 // one already renumbered values in five kernel instances of the sm_89
@@ -5596,4 +5663,5 @@ static inline void pd_pdl_go_gb10(K kern, dim3 grid, dim3 block, uint32_t smem,
 #define PD_PDL_WAIT_GB10() do { } while (0)
 #define PD_PDL_RELEASE_GB10() do { } while (0)
 #define PD_PDL_AFTER_GB10(p) (p)
+#define PD_GB10_OK 0
 #endif

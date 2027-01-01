@@ -406,6 +406,7 @@ const AF_CARDS: { hd: string; fields: AfField[] }[] = [
       { key: 'max_output_ceiling', kind: 'num', int: true, hint: 'hard clamp on the output of any request' },
       { key: 'seed', kind: 'num', int: true, hint: 'fixed RNG seed · empty = per-request' },
       { key: 'kv_cache_dtype', kind: 'pills', choices: ['auto', 'f16', 'fp8_e4m3'], hint: 'fp8_e4m3 halves KV bytes, slightly lossy · auto = per-model default' },
+      { key: 'dense_dtype', kind: 'pills', choices: ['auto', 'b8', 'nvfp4'], hint: 'dense weights of a Qwen4-family checkpoint folder as decode steps read them · b8 = 8 bits, nvfp4 = 4 bits (lossier): faster, no smaller in memory, GB10 only · auto = as the checkpoint has them' },
       { key: 'spec', kind: 'pills', choices: ['on', 'off', 'adaptive'], hint: 'speculative decode · adaptive measures and adapts if performance increases · a number pins the draft depth (A/B only)' },
       { key: 'no_spec', kind: 'switch', hint: 'older spelling of spec = off; set one or the other, not both' },
       // The Simple tab's "How much of the card" writes this key, and Advanced

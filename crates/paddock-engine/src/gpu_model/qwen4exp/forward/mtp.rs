@@ -57,7 +57,7 @@ use crate::gpu::GpuError;
 /// must fit the 9-row PLE ring for the rollback in spec.rs to be exact.
 pub(crate) const MTP_MAX_DRAFT: usize = 7;
 /// Trunk rows a slot can hold before the head has consumed them.
-const STASH_CAP: usize = 16;
+pub(super) const STASH_CAP: usize = 16;
 /// Stash depth at which dense-tick rows are fed to the head.
 const FLUSH_AT: usize = 8;
 /// Widest head pass while seeding a prompt (sizes the sorted-MoE scratch).
@@ -619,7 +619,7 @@ impl Qwen4ExpGpu {
     /// model's own GGUF when it carries the head; a safetensors checkpoint
     /// that carries its own takes `attach_mtp_in_file` instead.
     pub fn attach_mtp(&mut self, path: &Path) -> Result<(), GpuModelError> {
-        if !matches!(self.st, PleSource::Gguf { .. }) {
+        if !matches!(*self.st, PleSource::Gguf { .. }) {
             return Err(GpuModelError::Unsupported(
                 "a sideloaded qwen4exp MTP head attaches to the GGUF lane only; the \
                  safetensors lane carries its own under mtp.*"
@@ -643,7 +643,7 @@ impl Qwen4ExpGpu {
     /// dense with a resident-but-unused drafter, which is exactly the silent
     /// class the load-time warning in `service::run_batched` now names.
     pub fn attach_mtp_in_file(&mut self) -> Result<(), GpuModelError> {
-        let PleSource::St(st) = &self.st else {
+        let PleSource::St(st) = &*self.st else {
             return Err(GpuModelError::Unsupported(
                 "the in-file qwen4exp MTP head is a safetensors-lane feature".into(),
             ));
@@ -713,7 +713,7 @@ impl Qwen4ExpGpu {
         let wide = Q8Wide::new(e, c, SEED_CHUNK.min(t), q8, f8)?;
         // The added-token tail: the trailing run of non-normal token types
         // (control / user-defined) above the BPE ids - 276 on this tokenizer.
-        let draft_tail = match &self.st {
+        let draft_tail = match &*self.st {
             PleSource::Gguf { map, .. } => {
                 match map.gguf().metadata.get("tokenizer.ggml.token_type") {
                     Some(paddock_models::gguf::Value::Array(tt)) => tt
@@ -748,7 +748,7 @@ impl Qwen4ExpGpu {
             && draft_tail == 0
             && seen_on()
             && e.has_bf16_draft_seen()
-            && matches!(self.lm_head, DensePlane::Bf16(_) | DensePlane::Dual { .. }))
+            && matches!(&self.lm_head, DensePlane::Bf16(_) | DensePlane::Dual { .. }))
         .then(|| Seen::new(e, slots))
         .transpose()?;
         if seen.is_some() {
@@ -1346,7 +1346,12 @@ impl Qwen4ExpGpu {
         // (pendings index, slot, head row p0 (= end), tokens)
         let mut items: Vec<(usize, usize, usize, Vec<u32>)> = Vec::new();
         let mut rows = 0usize;
-        let cap = self.mtp.as_ref().map_or(0, |m| m.seed_chunk);
+        // what this lane's planes hold: beside a span the decode lane's, not
+        // the ones that the head was attached over
+        let cap = self
+            .mtp
+            .as_ref()
+            .map_or(0, |m| m.seed_chunk.min(self.walk_rows));
         for (i, &(slot, pending)) in pendings.iter().enumerate() {
             let pos = self.pos[slot];
             if !self.mtp_warm(slot, pos) || self.max_tokens.saturating_sub(pos + 1) == 0 {
@@ -1469,7 +1474,7 @@ impl Qwen4ExpGpu {
         };
         let deepest = runs.iter().map(|r| r.row0 + r.len - 1).max().unwrap_or(0);
         let qsa = qsa_takes(m.idx.is_some(), *qsa_mode, deepest);
-        head_block(
+        let pre = head_block(
             e,
             c,
             embed,
@@ -1504,25 +1509,15 @@ impl Qwen4ExpGpu {
             seen,
             ..
         } = &mut **m;
-        let (h, hc, lr) = (c.hidden, c.hc_count, c.hc_lowrank);
-        // every slot's last row's normalized state -> d_pkn row i, then the
-        // head mixer and the lm_head over the S rows; its block output -> the
-        // chain's carry row i
-        for (j, r) in runs.iter().enumerate() {
-            let last = (r.off + r.len - 1) * hw;
-            e.copy_region(&sc.d_xn, last, &mut sc.d_pkn, j * hw, hw)?;
-            if k > 1 {
-                e.copy_region(&sc.d_h, last, multi, j * hw, hw)?;
+        // the head mixer and the lm_head over every slot's last row; its
+        // block output -> the chain's carry row i
+        let last: Vec<usize> = runs.iter().map(|r| r.off + r.len - 1).collect();
+        head_mix(e, c, &w.head_mix, sc, stage, pre, rows, &last)?;
+        if k > 1 {
+            for (j, &r) in last.iter().enumerate() {
+                e.copy_region(&sc.d_h, r * hw, multi, j * hw, hw)?;
             }
         }
-        w.head_mix
-            .down
-            .matmul(e, &sc.d_pkn, &mut sc.d_m, s_n, stage)?;
-        e.q4x_scale_silu(&mut sc.d_m, s_n * lr, 1.0 / hc as f32)?;
-        w.head_mix
-            .up
-            .matmul(e, &sc.d_m, &mut sc.d_gate, s_n, stage)?;
-        e.q4x_hc_mix(&sc.d_pkn, &sc.d_gate, &mut sc.d_bi, None, s_n, hc, h)?;
         let row_slots: Vec<usize> = items.iter().map(|it| it.1).collect();
         let ids = draft_picks(
             e,
@@ -1640,7 +1635,7 @@ impl Qwen4ExpGpu {
                 pos: &see_pos,
                 staged: m.share_qsa,
             });
-            head_block(
+            let pre = head_block(
                 e,
                 c,
                 embed,
@@ -1667,17 +1662,9 @@ impl Qwen4ExpGpu {
                 seen,
                 ..
             } = &mut **m;
-            let (h, hc, lr) = (c.hidden, c.hc_count, c.hc_lowrank);
+            let all: Vec<usize> = (0..s_n).collect();
+            head_mix(e, c, &w.head_mix, sc, stage, pre, s_n, &all)?;
             e.copy_region(&sc.d_h, 0, multi, 0, s_n * hw)?;
-            e.copy_region(&sc.d_xn, 0, &mut sc.d_pkn, 0, s_n * hw)?;
-            w.head_mix
-                .down
-                .matmul(e, &sc.d_pkn, &mut sc.d_m, s_n, stage)?;
-            e.q4x_scale_silu(&mut sc.d_m, s_n * lr, 1.0 / hc as f32)?;
-            w.head_mix
-                .up
-                .matmul(e, &sc.d_m, &mut sc.d_gate, s_n, stage)?;
-            e.q4x_hc_mix(&sc.d_pkn, &sc.d_gate, &mut sc.d_bi, None, s_n, hc, h)?;
             let row_slots: Vec<usize> = items.iter().map(|&(_, slot)| slot).collect();
             let ids = draft_picks(
                 e,
@@ -1777,7 +1764,7 @@ impl Qwen4ExpGpu {
             pos: &see_pos,
             staged: m.share_qsa,
         });
-        head_block(
+        let pre = head_block(
             e,
             c,
             embed,
@@ -1809,21 +1796,14 @@ impl Qwen4ExpGpu {
             seen,
             ..
         } = &mut **m;
-        let (h, hw, hc, lr) = (c.hidden, c.hc_width(), c.hc_count, c.hc_lowrank);
+        let hw = c.hc_width();
         if !draft {
             return Ok(None);
         }
 
-        // the chain carry, then the head mixer + lm_head over the last row
-        // only (its normalized state -> d_pkn, which the head never uses)
+        // the head mixer + lm_head over the last row only, and the chain carry
+        head_mix(e, c, &w.head_mix, sc, stage, pre, n, &[n - 1])?;
         e.copy_region(&sc.d_h, (n - 1) * hw, multi, 0, hw)?;
-        e.copy_region(&sc.d_xn, (n - 1) * hw, &mut sc.d_pkn, 0, hw)?;
-        w.head_mix
-            .down
-            .matmul(e, &sc.d_pkn, &mut sc.d_m, 1, stage)?;
-        e.q4x_scale_silu(&mut sc.d_m, lr, 1.0 / hc as f32)?;
-        w.head_mix.up.matmul(e, &sc.d_m, &mut sc.d_gate, 1, stage)?;
-        e.q4x_hc_mix(&sc.d_pkn, &sc.d_gate, &mut sc.d_bi, None, 1, hc, h)?;
         let ids = draft_picks(
             e,
             c,
@@ -1838,6 +1818,49 @@ impl Qwen4ExpGpu {
         )?;
         Ok(ids.first().copied())
     }
+}
+
+/// The head mixer over the rows `at` of a head pass of `rows`, row `j` of
+/// `d_bi` that of `at[j]`: low-rank down -> scale + silu -> up -> gated
+/// reduce (it injects nothing). `pre` is what the pass's last combine left:
+/// where that was the combine itself, the mix takes every row of the pass in
+/// one launch with it ([`tick_chain`]), and the state in `d_h` is complete
+/// only behind it.
+#[allow(clippy::too_many_arguments)]
+fn head_mix(
+    e: &GpuExecutor,
+    c: &Qwen4ExpConfig,
+    w: &HcW,
+    sc: &mut Scratch,
+    stage: &mut DenseStage,
+    pre: Combined,
+    rows: usize,
+    at: &[usize],
+) -> Result<(), GpuModelError> {
+    let (h, hw, hc, lr, n) = (c.hidden, c.hc_width(), c.hc_count, c.hc_lowrank, at.len());
+    let in_place = at.iter().enumerate().all(|(j, &r)| j == r);
+    if pre.left == Left::Tick {
+        tick_chain(e, c, w, sc, stage, rows, pre)?;
+        if !in_place {
+            for (j, &r) in at.iter().enumerate() {
+                e.copy_region(&sc.d_bi, r * h, &mut sc.d_pkn, j * h, h)?;
+            }
+            e.copy_region(&sc.d_pkn, 0, &mut sc.d_bi, 0, n * h)?;
+        }
+        return Ok(());
+    }
+    if in_place {
+        e.copy_region(&sc.d_xn, 0, &mut sc.d_pkn, 0, n * hw)?;
+    } else {
+        for (j, &r) in at.iter().enumerate() {
+            e.copy_region(&sc.d_xn, r * hw, &mut sc.d_pkn, j * hw, hw)?;
+        }
+    }
+    w.down.matmul(e, &sc.d_pkn, &mut sc.d_m, n, stage)?;
+    e.q4x_scale_silu(&mut sc.d_m, n * lr, 1.0 / hc as f32)?;
+    w.up.matmul(e, &sc.d_m, &mut sc.d_gate, n, stage)?;
+    e.q4x_hc_mix(&sc.d_pkn, &sc.d_gate, &mut sc.d_bi, None, n, hc, h)?;
+    Ok(())
 }
 
 /// Step 0 of a draft round under index sharing (`ChainSee`): for each chain
@@ -1897,7 +1920,8 @@ fn stage_shared(
 /// planes and, for a runs walk, the run / tile tables are the caller's; the
 /// rows' trunk streams sit in `d_gate`): embedding glue, the block on the
 /// head's weights and KV, and its final combine - with `draft`, normalized
-/// for the head mixer into `d_xn`, the block output itself in `d_h`.
+/// for the head mixer (`head_mix`) into `d_xn`, the block output itself in
+/// `d_h`.
 #[allow(clippy::too_many_arguments)]
 fn head_block(
     e: &GpuExecutor,
@@ -1920,7 +1944,7 @@ fn head_block(
     trunk_wide: Option<&mut Q8Wide>,
     // a chain step's view under index sharing (`share_on`)
     see: Option<&ChainSee>,
-) -> Result<(), GpuModelError> {
+) -> Result<Combined, GpuModelError> {
     let (h, hw, hc, eps) = (c.hidden, c.hc_width(), c.hc_count, c.eps);
     let Mtp {
         w,
@@ -1995,7 +2019,7 @@ fn head_block(
             "MTP head block is not an attention block".into(),
         ));
     };
-    let attn_inj = hc_mix_pass(e, c, &l.attn_hc, sc, stage, n, false, false, None)?;
+    let attn_inj = hc_mix_pass(e, c, &l.attn_hc, sc, stage, n, Combined::default())?;
     // Fed rows (a prompt's seed, a stash drain) are written for their K / V
     // and index keys alone: one block, so a row's cache entry is its own
     // input's projection and nothing past the appends reads it. A 28K
@@ -2026,41 +2050,18 @@ fn head_block(
         see,
     )?;
     if !draft {
-        return Ok(());
+        return Ok(Combined::default());
     }
-    let (mlp_pre, _, _) = combine(
-        e,
-        sc,
-        attn_inj,
-        Some(&l.mlp_hc.norm),
-        None,
-        None,
-        n,
-        hc,
-        h,
-        eps,
-        stage,
-    )?;
-    let mlp_inj = hc_mix_pass(e, c, &l.mlp_hc, sc, stage, n, mlp_pre, false, None)?;
+    let next = NextMix::mixer(&l.mlp_hc);
+    let mlp_pre = combine(e, sc, attn_inj, next, n, hc, h, eps, stage)?;
+    let mlp_inj = hc_mix_pass(e, c, &l.mlp_hc, sc, stage, n, mlp_pre)?;
     let wide = match trunk_wide {
         Some(tw) if n > wide.max_rows && n <= tw.max_rows => tw,
         _ => wide,
     };
+    let next = NextMix::mixer(&w.head_mix);
     moe_pass(e, c, &l.moe, sc, stage, n, false, n == 1, Some(wide))?;
-    let (_normed, _, _) = combine(
-        e,
-        sc,
-        mlp_inj,
-        draft.then_some(&w.head_mix.norm),
-        None,
-        None,
-        n,
-        hc,
-        h,
-        eps,
-        stage,
-    )?;
-    Ok(())
+    combine(e, sc, mlp_inj, next, n, hc, h, eps, stage)
 }
 
 /// The head's picks for `rows` rows of `x` (the head mixer's output): the
@@ -2148,13 +2149,37 @@ fn draft_picks(
         {
             // the lm_head's 12-bit copy where the verify keeps one: the
             // prefix is its leading rows, read by the verify's own kernel
-            let b12 = match lm_head {
+            let read = match lm_head {
+                // the head's image where the class seats one: its leading
+                // rows too, read by the decode band's kernel where it takes
+                // that many (a prefix of whole tiles), else by the arms below
+                DensePlane::Dual { nv4: Some(p), .. }
+                    if super::super::nv4_stream_plane(e, p)
+                        && e.gemm_stream_takes(p.in_dim, prefix) =>
+                {
+                    let planes = &mut [super::super::stream_plane(p, prefix, logits)?];
+                    e.nvf4_gemm_stream(planes, x, rows, &mut stage.rooms)?;
+                    true
+                }
+                DensePlane::Dual { b8: Some(p), .. } if e.gemm_stream_takes(p.in_dim, prefix) => {
+                    let planes = &mut [crate::gpu::StreamPlane {
+                        plane: p.words(),
+                        rows: prefix,
+                        y: logits,
+                    }];
+                    e.nvf4_gemm_stream(planes, x, rows, &mut stage.rooms)?;
+                    true
+                }
+                DensePlane::Dual { nv4: Some(p), .. } => {
+                    e.nvf4_gemv_batch_rows(p, prefix, x, logits, None, rows)?;
+                    true
+                }
                 DensePlane::Dual { b12: Some(p), .. } if stage.draft_b12 => {
                     e.b12_gemv_nk_mr_rows(p, prefix, x, logits, rows)?
                 }
                 _ => false,
             };
-            if !b12 {
+            if !read {
                 lm_head.matmul_rows(e, 0, prefix, x, logits, rows, stage)?;
             }
             e.argmax_rows(logits, pick, rows, prefix)?;

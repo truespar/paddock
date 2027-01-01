@@ -2786,8 +2786,9 @@ fn load_hf_dir(
 /// (`paddock_engine::tick_calibration`): `<data root>/calibration`, keyed by
 /// every input a step time depends on - this build, the GPU, the model and
 /// its companions (`[mmproj, drafter, fp8 planes]`), the kernel pack, batch
-/// width, context and KV format. CUDA only: the key names the GPU by its own
-/// tag. Elsewhere the scheduler learns from cold, as it always did.
+/// width, context, KV format and the format of the dense weights. CUDA only:
+/// the key names the GPU by its own tag. Elsewhere the scheduler learns from
+/// cold, as it always did.
 #[allow(clippy::too_many_arguments)]
 fn step_calibration(
     arch: &str,
@@ -2838,11 +2839,15 @@ fn step_calibration(
             format!("{} {mtime}", id(p))
         },
     );
-    let kv = std::env::var("PADDOCK_KV_CACHE_DTYPE").unwrap_or_else(|_| "auto".to_owned());
+    let asked = |name| std::env::var(name).unwrap_or_else(|_| "auto".to_owned());
+    let (kv, dense) = (
+        asked("PADDOCK_KV_CACHE_DTYPE"),
+        asked("PADDOCK_Q38FN_DENSE"),
+    );
     let key = format!(
         "runner {}\ndevice {gpu_tag}\narch {arch}\nmodel {}\nmmproj {mmproj}\n\
          drafter {drafter}\nfp8 {fp8}\npack {pack}\nmax_batch {max_batch}\n\
-         max_ctx {max_ctx}\nkv {kv}",
+         max_ctx {max_ctx}\nkv {kv}\ndense {dense}",
         paddock_admin::version::LONG,
         id(path),
     );

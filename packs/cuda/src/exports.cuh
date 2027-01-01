@@ -739,6 +739,15 @@ extern "C" int pd_gated_delta_recurrent_runs_slots_hold(const void*, const void*
 extern "C" int pd_bf16_hc_perm_pad(const void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_q4x_moe_gu_swiglu(const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
 extern "C" int pd_q4x_moe_gu_swiglu_grp(const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+extern "C" int pd_bf16ks_lane(void*, int);
+extern "C" int pd_q4x_route_front(const void*, int, const void*, void*, const void*, uint32_t, uint32_t, uint32_t, uint32_t, void*, void*, void*, void*, void*);
+extern "C" unsigned long long pd_nvf4_hc_chain_size(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
+extern "C" int pd_nvf4_hc_chain_pack(const void*, const void*, const void*, const void*, const void*, const void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+extern "C" int pd_nvf4_hc_chain(void*, const void*, const void*, const void*, uint32_t, const void*, const void*, float, float, void*, uint32_t, void*, void*, float, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+extern "C" uint32_t pd_nvf4_gemm_stream_takes(uint32_t, uint32_t);
+extern "C" int pd_nvf4_gemm_stream(const void*, const void*, float, void*, uint32_t, const void*, const void*, float, void*, uint32_t, const void*, const void*, float, void*, uint32_t, const void*, uint32_t, uint32_t, uint32_t, void*, uint32_t, void*);
+extern "C" unsigned long long pd_nvf4_gemm_stream_room(void);
+extern "C" int pd_lane_share(const void*, uint32_t, uint32_t);
 extern "C" int pd_q4x_combine_norm(void*, const void*, const void*, const void*, void*, uint32_t, uint32_t, uint32_t, float, void*, void*);
 extern "C" int pd_bf16_gemv_nk_f32(const void*, const void*, const void*, void*, uint32_t, uint32_t, void*);
 extern "C" int pd_matvec_f32_sk(const void*, const void*, void*, void*, void*, uint32_t, uint32_t, uint32_t, void*);
@@ -2340,6 +2349,15 @@ static const KernelTableV1 PD_KERNELS = {
     pd_bf16_gemv_mrow_exact_2seg_f32,
     pd_matvec_f32_rows_exact,
     pd_q4x_moe_gu_swiglu_grp,
+    pd_bf16ks_lane,
+    pd_q4x_route_front,
+    pd_lane_share,
+    pd_nvf4_hc_chain_size,
+    pd_nvf4_hc_chain_pack,
+    pd_nvf4_hc_chain,
+    pd_nvf4_gemm_stream_takes,
+    pd_nvf4_gemm_stream,
+    pd_nvf4_gemm_stream_room,
 };
 
 PD_EXPORT const PackInfo* paddock_pack_info(void) {

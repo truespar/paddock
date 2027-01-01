@@ -500,9 +500,10 @@ __global__ void pd_nvf4_gemm_mr3_kernel(const PdNvMr3 p, const float* __restrict
                                               b - p.start[pl], blockIdx.y);
 }
 
-// Ring twin of pd_nvf4_mr_body for row planes at 2..4 rows. The body above
-// stages x per K-span behind a barrier and only then issues that span's
-// weight loads, so every span pays an L2 trip and a DRAM trip back to back;
+// Ring twin of pd_nvf4_mr_body for row planes at 2..4 rows, on GB10 at 2..32
+// (pd_nvf4_mrs_rows). The body above stages x per K-span behind a barrier and
+// only then issues that span's weight loads, so every span pays an L2 trip and
+// a DRAM trip back to back;
 // at 4 rows Flint's q|k|v ran 140 GB/s on it. Here the CTA's weight rows
 // (codes + scales) and x stream through an NST-deep cp.async ring, NST - 1
 // spans ahead, one barrier a span. Each lane reads its u16 / scale byte out
@@ -666,17 +667,161 @@ __global__ void __launch_bounds__(256) pd_nvf4_gemm_mrs3_kernel(
 }
 
 #ifdef PD_BS_HOST
-// The ring twin's election: row planes at 2..4 rows whose K walks whole
-// 512-element spans and is at least four of them (a 1024-wide K is all
-// prologue). Kill: PADDOCK_NO_NV4_MRS.
+// The ring twin's election: row planes at 2..32 rows on GB10 (cc 12.1, where
+// the tiles below were measured; 2..4 rows at a tile of 4 on every other die,
+// the election before them) whose K walks whole 512-element spans and is at
+// least four of them (a 1024-wide K is all prologue). Kill:
+// PADDOCK_NO_NV4_MRS. PADDOCK_NV4_MRS_ROWS = the last row count it takes
+// (4..32; 4 is the election before the exact tiles, on any die); another
+// value is said and the election stands.
+static inline uint32_t pd_nvf4_mrs_rows() {
+    static const uint32_t r = [] {
+        const uint32_t elected = pd_f16_blk_gb10() ? 32u : 4u;
+        const char* v = pd_env("PADDOCK_NV4_MRS_ROWS");
+        if (v == nullptr) return elected;
+        char* end = nullptr;
+        const long n = strtol(v, &end, 10);
+        if (end == v || *end != '\0' || n < 4 || n > 32) {
+            fprintf(stderr,
+                    "[nv4-mrs] PADDOCK_NV4_MRS_ROWS=%s is no row count in 4..32: %u stands\n", v,
+                    elected);
+            return elected;
+        }
+        return (uint32_t)n;
+    }();
+    return r;
+}
 static inline bool pd_nvf4_mrs_ok(uint32_t in_dim, uint32_t batch) {
     static const bool off = pd_env("PADDOCK_NO_NV4_MRS") != nullptr;
-    return !off && batch >= 2u && batch <= 4u && in_dim % 512u == 0u && in_dim >= 2048u;
+    return !off && batch >= 2u && batch <= pd_nvf4_mrs_rows() && in_dim % 512u == 0u &&
+           in_dim >= 2048u;
 }
-#define PD_NV4_MRS_BR 4u
 #define PD_NV4_MRS_BN 2u
-#define PD_NV4_MRS_KS 4u
-#define PD_NV4_MRS_NST 3u
+// The ring twin's tile at a row count: exactly the rows to 16, two tiles of
+// half the rows each to 32 (the image streamed twice). The FMA loop walks
+// every resident row of its tile whether the batch has it or not, so a tile of
+// 8 under five rows issued eight rows' arithmetic - and the staged body that
+// took 5 rows and up before this also waits on a barrier a span. That was the
+// walk's step at 5, 9 and 17 rows: GB10, us a launch over cold planes, the
+// staged tiles of 8 / 16 / two passes against these (q|k|v [2048 -> 8192], 9.4
+// MB, 39 us at 240 GB/s; then the lm_head, 286 MB, 1192 us):
+//   rows        2     3     4     5     8     9    12    16    17    24    32
+//   before   46.3  47.2  49.4  68.1  70.1 115.2 121.3 129.0 219.0 223.6 231.1
+//   tiles    43.9  47.1  46.6  48.2  55.0  56.0  74.2  87.3 105.2 136.7 171.8
+//   head     1242  1225  1226  1755  1885  3357  3418  3503  6530  6678  6984
+//   tiles    1164  1187  1246  1325  1430  1526  1890  2355  3084  3886  4908
+// Past ~6 rows a plane is no longer the bus's but the FMA issue rate's (~4 us
+// a row a 9 MB plane); every row count the same bits (the row gate walks them
+// all). A tile of 2 or 3 needs K in whole 1024-element spans.
+static inline uint32_t pd_nvf4_mrs_tile(uint32_t batch, uint32_t in_dim) {
+    if (pd_nvf4_mrs_rows() <= 4u) return 4u;
+    if (batch <= 3u && in_dim % 1024u == 0u) return batch;
+    return batch <= 4u ? 4u : (batch <= 16u ? batch : (batch + 1u) / 2u);
+}
+// The ring's span (KS * 128 elements) and depth at a tile. A span's x is BR
+// rows of f32, so a tall tile stages mostly x, and what decides is whether two
+// blocks still fit an SM: GB10 gives a block 99 KiB of shared memory and an SM
+// as much, and in a sweep every shape fell off where its ring came to half of
+// that (512-element spans three deep at 6 rows, two deep at 11; 256-element
+// ones three deep at 15). Under that line the most bytes in flight win:
+// 1024-element spans at 2 and 3 rows (215 GB/s on q|k|v at 2, 246 on the
+// lm_head), 512 at 4, 5, 9 and 10, 256 elsewhere. None of it moves a bit: a
+// span is how much is staged at a time, the FMA chain a row is the same walk
+// along K.
+template <uint32_t BR>
+struct PdNvMrsPick {
+    static constexpr uint32_t KS =
+        BR <= 3u ? 8u : (BR <= 5u ? 4u : (BR <= 8u ? 2u : (BR <= 10u ? 4u : 2u)));
+    static constexpr uint32_t NST =
+        BR <= 3u ? 2u : (BR <= 8u ? 3u : (BR <= 10u ? 2u : (BR <= 14u ? 3u : 2u)));
+    using C = PdNvMrsCfg<BR, PD_NV4_MRS_BN, KS, NST>;
+    static_assert(2u * C::SMEM <= 99u * 1024u, "two blocks an SM where a block has 99 KiB");
+};
+
+// A ring-twin instance's launch-time setup: tiles of 10 and of 14 stage more
+// than the 48 KB a kernel has unasked. A refused set is this launch's failure:
+// its status says so.
+#define PD_MRS_SMEM(KERNEL, BYTES)                                                         \
+    do {                                                                                   \
+        if ((BYTES) > 48u * 1024u) {                                                       \
+            static bool set = false;                                                       \
+            if (!set) {                                                                    \
+                cudaFuncSetAttribute(KERNEL, cudaFuncAttributeMaxDynamicSharedMemorySize,  \
+                                     (int)(BYTES));                                        \
+                set = true;                                                                \
+            }                                                                              \
+        }                                                                                  \
+    } while (0)
+
+template <uint32_t BR>
+static void pd_nvf4_mrs_go(const void* data, const void* scale, const void* bias,
+                           const void* x, void* y, float scale2, uint32_t in_dim,
+                           uint32_t out_dim, uint32_t batch, cudaStream_t st) {
+    using P = PdNvMrsPick<BR>;
+    using C = typename P::C;
+    PD_MRS_SMEM((pd_nvf4_gemm_mrs_kernel<BR, PD_NV4_MRS_BN, P::KS, P::NST>), C::SMEM);
+    pd_nvf4_gemm_mrs_kernel<BR, PD_NV4_MRS_BN, P::KS, P::NST>
+        <<<dim3((out_dim + C::R - 1u) / C::R, (batch + BR - 1u) / BR), 256, C::SMEM, st>>>(
+            (const uint8_t*)data, (const uint8_t*)scale, (const float*)bias, (const float*)x,
+            (float*)y, scale2, in_dim, out_dim, batch);
+}
+
+// slot 927's fused planes at tile BR (its batches end at 8 rows)
+template <uint32_t BR>
+static void pd_nvf4_mrs3_go(const PdNvMr3& p, const void* x, uint32_t in_dim, uint32_t batch,
+                            cudaStream_t st) {
+    using P = PdNvMrsPick<BR>;
+    using C = typename P::C;
+    PD_MRS_SMEM((pd_nvf4_gemm_mrs3_kernel<BR, PD_NV4_MRS_BN, P::KS, P::NST>), C::SMEM);
+    pd_nvf4_gemm_mrs3_kernel<BR, PD_NV4_MRS_BN, P::KS, P::NST>
+        <<<dim3(p.start[3], (batch + BR - 1u) / BR), 256, C::SMEM, st>>>(p, (const float*)x,
+                                                                         in_dim, batch);
+}
+#undef PD_MRS_SMEM
+
+// A tile the launchers below have no instance of. Their callers elected the
+// rows (pd_nvf4_mrs_ok; slot 927 takes 8 at most), so this is no caller's
+// argument but pd_nvf4_mrs_tile's mistake, and it is said as one.
+static int pd_nvf4_mrs_no_tile(uint32_t batch, uint32_t in_dim) {
+    fprintf(stderr, "[nv4-mrs] no instance of the tile of %u for %u rows over %u\n",
+            pd_nvf4_mrs_tile(batch, in_dim), batch, in_dim);
+    return (int)cudaErrorInvalidValue;
+}
+
+// The ring twin at `batch` rows (pd_nvf4_mrs_ok said yes): its tile's
+// instance. Every tile is the same FMA chain a row and the same reduction,
+// so a row's bits do not move with the tile.
+static int pd_nvf4_mrs_launch(const void* data, const void* scale, const void* bias,
+                              const void* x, void* y, float scale2, uint32_t in_dim,
+                              uint32_t out_dim, uint32_t batch, cudaStream_t st) {
+    switch (pd_nvf4_mrs_tile(batch, in_dim)) {
+#define PD_MRS_TILE(BR)                                                                  \
+    case BR:                                                                             \
+        pd_nvf4_mrs_go<BR>(data, scale, bias, x, y, scale2, in_dim, out_dim, batch, st); \
+        break;
+        PD_MRS_TILE(2u) PD_MRS_TILE(3u) PD_MRS_TILE(4u) PD_MRS_TILE(5u) PD_MRS_TILE(6u)
+        PD_MRS_TILE(7u) PD_MRS_TILE(8u) PD_MRS_TILE(9u) PD_MRS_TILE(10u) PD_MRS_TILE(11u)
+        PD_MRS_TILE(12u) PD_MRS_TILE(13u) PD_MRS_TILE(14u) PD_MRS_TILE(15u) PD_MRS_TILE(16u)
+#undef PD_MRS_TILE
+        default: return pd_nvf4_mrs_no_tile(batch, in_dim);
+    }
+    return pd_launch_status();
+}
+
+static int pd_nvf4_mrs3_launch(const PdNvMr3& p, const void* x, uint32_t in_dim,
+                               uint32_t batch, cudaStream_t st) {
+    switch (pd_nvf4_mrs_tile(batch, in_dim)) {
+#define PD_MRS_TILE(BR)                                    \
+    case BR:                                               \
+        pd_nvf4_mrs3_go<BR>(p, x, in_dim, batch, st);      \
+        break;
+        PD_MRS_TILE(2u) PD_MRS_TILE(3u) PD_MRS_TILE(4u) PD_MRS_TILE(5u) PD_MRS_TILE(6u)
+        PD_MRS_TILE(7u) PD_MRS_TILE(8u)
+#undef PD_MRS_TILE
+        default: return pd_nvf4_mrs_no_tile(batch, in_dim);
+    }
+    return pd_launch_status();
+}
 
 // Launch election shared by the three layout launchers (row / _tm / _tf -
 // the arms differ only in where the weight word and scale byte come from).
@@ -724,18 +869,12 @@ static int pd_nvf4_mr_launch(const void* data, const void* scale,
 #define PD_MR_GO(BR, BN, KS)                                                  \
     pd_nvf4_mr_go<BR, BN, KS, TM, FRAG>(data, scale, bias, x, y, scale2,      \
                                         in_dim, out_dim, batch, st)
+    if constexpr (!TM && !FRAG) {
+        if (pd_nvf4_mrs_ok(in_dim, batch))
+            return pd_nvf4_mrs_launch(data, scale, bias, x, y, scale2, in_dim, out_dim, batch,
+                                      st);
+    }
     if (batch <= 8u) {
-        if constexpr (!TM && !FRAG) {
-            if (pd_nvf4_mrs_ok(in_dim, batch)) {
-                using C = PdNvMrsCfg<PD_NV4_MRS_BR, PD_NV4_MRS_BN, PD_NV4_MRS_KS, PD_NV4_MRS_NST>;
-                pd_nvf4_gemm_mrs_kernel<PD_NV4_MRS_BR, PD_NV4_MRS_BN, PD_NV4_MRS_KS, PD_NV4_MRS_NST>
-                    <<<dim3((out_dim + C::R - 1u) / C::R, (batch + PD_NV4_MRS_BR - 1u) / PD_NV4_MRS_BR),
-                       256, C::SMEM, st>>>(
-                        (const uint8_t*)data, (const uint8_t*)scale, (const float*)bias,
-                        (const float*)x, (float*)y, scale2, in_dim, out_dim, batch);
-                return pd_launch_status();
-            }
-        }
         const bool bn2 = (out_dim + 15u) / 16u >= 2u * (uint32_t)nsm;
         // four rows on the wide planes: KS 4 (Flint's o 28.1 -> 26.5 us, its
         // head 833 -> 805 us on GB10, bench/flint_dec_gemv_gb10_bench.cu)
@@ -806,7 +945,7 @@ int pd_nvf4_gemm_mr3(const void* d0, const void* s0, float f0, void* y0, uint32_
     for (int i = 0; i < 3; ++i) total += ns[i];
     cudaStream_t st = (cudaStream_t)stream;
     if (pd_nvf4_mrs_ok(in_dim, batch)) {
-        using C = PdNvMrsCfg<PD_NV4_MRS_BR, PD_NV4_MRS_BN, PD_NV4_MRS_KS, PD_NV4_MRS_NST>;
+        constexpr uint32_t R = 8u * PD_NV4_MRS_BN;   // PdNvMrsCfg's rows a block, at every tile
         p.start[0] = 0;
         for (int i = 0; i < 3; ++i) {
             p.data[i] = (const uint8_t*)ds[i];
@@ -814,12 +953,9 @@ int pd_nvf4_gemm_mr3(const void* d0, const void* s0, float f0, void* y0, uint32_
             p.y[i] = (float*)ys[i];
             p.scale2[i] = fs[i];
             p.out_dim[i] = ns[i];
-            p.start[i + 1] = p.start[i] + (ns[i] + C::R - 1u) / C::R;
+            p.start[i + 1] = p.start[i] + (ns[i] + R - 1u) / R;
         }
-        pd_nvf4_gemm_mrs3_kernel<PD_NV4_MRS_BR, PD_NV4_MRS_BN, PD_NV4_MRS_KS, PD_NV4_MRS_NST>
-            <<<dim3(p.start[3], (batch + PD_NV4_MRS_BR - 1u) / PD_NV4_MRS_BR), 256, C::SMEM,
-               st>>>(p, (const float*)x, in_dim, batch);
-        return pd_launch_status();
+        return pd_nvf4_mrs3_launch(p, x, in_dim, batch, st);
     }
     // BN 2 while the fused grid still covers the die twice (the per-plane
     // width gate, over the whole launch; BN never moves a row's bits)
@@ -2899,18 +3035,18 @@ __global__ void __launch_bounds__(256) pd_q4x_moe_gu_swiglu_st_kernel(
 // the low byte), columns numbered in their leaders' slot order. One CTA, a
 // thread a slot (nk <= 256); the routing is the router's device plane, so
 // nothing waits on the host and the launch is fixed under graph capture.
+//
+// The body below runs on the slots staged in `se` (se[t] = slot t's expert,
+// all ones past nk; every thread of the 256-thread block has stored its own
+// and passed a barrier): the kernel stages the router's plane, the routing
+// front (slot 1179) the picks its own blocks wrote.
 template <uint32_t CAP>
-__global__ void __launch_bounds__(256) pd_moe_slot_columns_kernel(
-    const uint32_t* __restrict__ idx_in, uint32_t nk, uint2* __restrict__ cols) {
-    PD_PDL_ARM();
+__device__ __forceinline__ void pd_moe_slot_columns_staged(const uint32_t* se, uint32_t nk,
+                                                           uint2* __restrict__ cols,
+                                                           uint32_t* leads) {
     static_assert(CAP >= 1u && CAP <= 4u, "a column's slots are four bytes");
-    __shared__ uint32_t se[256];
-    __shared__ uint32_t leads[8];
     const uint32_t t = threadIdx.x, lane = t & 31u, warp = t >> 5;
-    const uint32_t* idx = pd_pdl_after(idx_in);
-    const uint32_t e = t < nk ? idx[t] : 0xFFFFFFFFu;
-    se[t] = e;
-    __syncthreads();
+    const uint32_t e = se[t];
     uint32_t rank = 0;
     for (uint32_t s = 0; s < t; ++s) rank += se[s] == e ? 1u : 0u;
     const bool lead = t < nk && rank % CAP == 0u;
@@ -2930,6 +3066,19 @@ __global__ void __launch_bounds__(256) pd_moe_slot_columns_kernel(
         for (uint32_t i = 0; i < 8u; ++i) nd += leads[i];
         cols[0] = make_uint2(nd, 0u);
     }
+}
+
+template <uint32_t CAP>
+__global__ void __launch_bounds__(256) pd_moe_slot_columns_kernel(
+    const uint32_t* __restrict__ idx_in, uint32_t nk, uint2* __restrict__ cols) {
+    PD_PDL_ARM();
+    __shared__ uint32_t se[256];
+    __shared__ uint32_t leads[8];
+    const uint32_t t = threadIdx.x;
+    const uint32_t* idx = pd_pdl_after(idx_in);
+    se[t] = t < nk ? idx[t] : 0xFFFFFFFFu;
+    __syncthreads();
+    pd_moe_slot_columns_staged<CAP>(se, nk, cols, leads);
 }
 
 // Expert-grouped twin of the staged kernel, for a verify walk's rows. The
@@ -3103,9 +3252,12 @@ int pd_q4x_moe_gu_swiglu_grp(const void* gdata, const void* gscale,
     // CAP 4: a hot expert's column walks 4 slots and not every row's. One
     // expert under all 128 slots of 16 rows would be one CTA's serial walk
     // of 128 at every row block; 4 slots a column already share the read.
-    pd_pdl_go(pd_moe_slot_columns_kernel<4u>, dim3(1), dim3(256), 0u, (cudaStream_t)stream,
-              (const uint32_t*)idx, nk, (uint2*)cols);
-    if (const int rc = pd_launch_status()) return rc;
+    // idx == nullptr: `cols` already holds them (the routing front, slot 1179)
+    if (idx != nullptr) {
+        pd_pdl_go(pd_moe_slot_columns_kernel<4u>, dim3(1), dim3(256), 0u, (cudaStream_t)stream,
+                  (const uint32_t*)idx, nk, (uint2*)cols);
+        if (const int rc = pd_launch_status()) return rc;
+    }
     auto kfn = st == 4u ? pd_q4x_moe_gu_swiglu_grp_kernel<4u>
              : st == 5u ? pd_q4x_moe_gu_swiglu_grp_kernel<5u>
                         : pd_q4x_moe_gu_swiglu_grp_kernel<6u>;
@@ -3115,6 +3267,122 @@ int pd_q4x_moe_gu_swiglu_grp(const void* gdata, const void* gscale,
               (const float*)uscale2, (const uint2*)cols, (const float*)x, (float*)y, ff, k);
     return pd_launch_status();
 #endif
+}
+
+// Slot 1179: a verify walk's MoE routing front in one launch - what were three
+// ahead of the grouped gate|up (slot 1177): the router matvec (slot 1176's
+// walk, pd_rows_x_body: every logit its bits), the top-k (pd_moe_topk_batch's
+// shared-memory kernel: the same selection routine over the same staged
+// values, so the same picks and weights) and the slot columns
+// (pd_moe_slot_columns_staged, CAP 4). Each boundary was a drain and a
+// dependent's start on the critical branch of every MoE layer: on GB10, in the
+// rounds of a recorded agent request at 4 streams (nsys), the three take 1.13
+// ms a round and this one 0.94.
+//
+// Two tickets hand the work on, PD_LAST_BLOCK_FOLD's reader discipline at each
+// (release fence, ticket, acquire fence, the other blocks' stores read through
+// L2): the last block of a token group out selects the group's rows, a warp a
+// row, off the logits staged in shared memory; the last group out lays out
+// every row's picks as columns. Each resets its ticket, so the next launch
+// finds them zero. The tickets are one stream's (its launches never overlap), 1
+// + ceil(batch / 4) u32 zeroed once at allocation.
+template <typename W, uint32_t WR, uint32_t BT, uint32_t U>
+__global__ __launch_bounds__(256) void pd_q4x_route_front_kernel(
+    const W* __restrict__ w, const float* __restrict__ x, float* __restrict__ logits,
+    const float* __restrict__ bias, uint32_t in_dim, uint32_t n_expert, uint32_t k,
+    uint32_t batch, uint32_t* __restrict__ out_idx, float* __restrict__ out_w,
+    uint2* __restrict__ cols, uint32_t* __restrict__ tickets) {
+    PD_PDL_ARM();
+    const uint32_t o0 = blockIdx.x * WR, t0 = blockIdx.y * BT;
+    const uint32_t nb = batch - t0 < BT ? batch - t0 : BT;
+    pd_rows_x_body<W, WR, BT, U>(w, pd_pdl_after(x) + (size_t)t0 * in_dim, logits, in_dim,
+                                 n_expert, o0, t0, nb);
+    __shared__ uint32_t s_last;
+    // the group's last block out: its rows' top-k
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0u)
+        s_last = atomicAdd(&tickets[1u + blockIdx.y], 1u) == gridDim.x - 1u;
+    __syncthreads();
+    if (!s_last) return;
+    __threadfence();
+    extern __shared__ float sel[];
+    const uint32_t warp = threadIdx.x >> 5, lane = threadIdx.x & 31u;
+    float* row = sel + (size_t)warp * n_expert;
+    for (uint32_t t = t0 + warp; t < t0 + nb; t += blockDim.x >> 5) {
+        // pd_moe_topk_batch_shm_kernel_t's staging: the bias folded here, none
+        // in the walk
+        for (uint32_t i = lane; i < n_expert; i += 32u)
+            row[i] = __ldcg(logits + (size_t)t * n_expert + i) + (bias ? bias[i] : 0.0f);
+        __syncwarp();
+        pd_moe_topk_warp_t<8u>(row, nullptr, n_expert, k, out_idx + (size_t)t * k,
+                               out_w + (size_t)t * k);
+        __syncwarp();
+    }
+    if (threadIdx.x == 0u) tickets[1u + blockIdx.y] = 0u;
+    if (cols == nullptr) return;
+    // the last group out: every row's picks as the grouped gate|up's columns
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0u) s_last = atomicAdd(&tickets[0], 1u) == gridDim.y - 1u;
+    __syncthreads();
+    if (!s_last) return;
+    __threadfence();
+    __shared__ uint32_t se[256];
+    __shared__ uint32_t leads[8];
+    const uint32_t nk = batch * k;
+    se[threadIdx.x] = threadIdx.x < nk ? __ldcg(out_idx + threadIdx.x) : 0xFFFFFFFFu;
+    __syncthreads();
+    pd_moe_slot_columns_staged<4u>(se, nk, cols, leads);
+    if (threadIdx.x == 0u) tickets[0] = 0u;
+}
+
+// Slot 1179's launcher. w_bf16 != 0: `w` is the bf16 plane the f32 one widens
+// (pd_rows_x_body). cols == nullptr: no columns (a walk that runs the pair
+// launcher). 801 past its laws - more than 256 experts (the 8-register
+// selection), k > 16, batch > PD_ROUTE_FRONT_ROWS, or batch * k > 256 with
+// columns - where the caller runs the three launches. The engine has the
+// row bound too (ROUTE_FRONT_ROWS, which sizes a stream's tickets):
+// tests/gpu_qwen4exp_ops.rs holds the two together at 64 and 65 rows.
+#define PD_ROUTE_FRONT_ROWS 64u
+PD_EXPORT
+int pd_q4x_route_front(const void* w, int w_bf16, const void* x, void* logits, const void* bias,
+                       uint32_t in_dim, uint32_t n_expert, uint32_t k, uint32_t batch,
+                       void* out_idx, void* out_w, void* cols, void* tickets, void* stream) {
+    if (batch == 0) return 0;
+    if (n_expert == 0 || n_expert > 256u || k == 0 || k > 16u || k > n_expert ||
+        batch > PD_ROUTE_FRONT_ROWS || (cols != nullptr && batch * k > 256u) ||
+        tickets == nullptr)
+        return cudaErrorNotSupported;
+    // The walk's shape (every shape the same bits). To 12 rows two experts a
+    // block over 4-row groups with all of a thread's loads in flight at once
+    // (WR 2, BT 4, U 8); past them four over 8-row groups (WR 4, BT 8, U 2).
+    // GB10, the bf16 router [2048 -> 256] over cold planes, us a launch at 1 /
+    // 4 / 8 / 12 / 16 / 32 rows: 9.9 / 14.3 / 16.4 / 19.8 / 20.5 / 32.5. In a
+    // decode round (nsys) at 9 to 12 / 16 / 32 rows: 22.5 / 26.2 / 36.0, where
+    // the matvec over an f32 router, the top-k and the columns took 27.3 /
+    // 31.5 / 41.2 together. One 16-row group reads the plane once, and was the
+    // slower when it was tried: a second group's read of a 1 MB plane is L2's,
+    // and 64 accumulators a thread cost more. Each group's tickets are 1 +
+    // ceil(batch / 4) at most, as allocated.
+    const uint32_t smem = 8u * n_expert * (uint32_t)sizeof(float);
+    const cudaStream_t st = (cudaStream_t)stream;
+#define PD_FRONT_GO(T, WR, BT, U)                                                              \
+    pd_pdl_go(pd_q4x_route_front_kernel<T, WR, BT, U>,                                        \
+              dim3((n_expert + WR - 1u) / WR, (batch + BT - 1u) / BT), dim3(256), smem, st,    \
+              (const T*)w, (const float*)x, (float*)logits, (const float*)bias, in_dim,        \
+              n_expert, k, batch, (uint32_t*)out_idx, (float*)out_w, (uint2*)cols,             \
+              (uint32_t*)tickets)
+    const bool narrow = batch <= 12u;
+    if (w_bf16) {
+        if (narrow) PD_FRONT_GO(__nv_bfloat16, 2u, 4u, 8u);
+        else PD_FRONT_GO(__nv_bfloat16, 4u, 8u, 2u);
+    } else {
+        if (narrow) PD_FRONT_GO(float, 2u, 4u, 8u);
+        else PD_FRONT_GO(float, 4u, 8u, 2u);
+    }
+#undef PD_FRONT_GO
+    return pd_launch_status();
 }
 
 // Token-batched expert down GEMV + weighted combine. One warp per (token,

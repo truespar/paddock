@@ -155,6 +155,27 @@ __device__ __forceinline__ void pd_f16_cpa16(void* smem, const void* gmem, bool 
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(sm),
                  "l"(gmem), "r"(ok ? 16u : 0u));
 }
+// Such a copy's word about its line: out of the L2 before the others, as what
+// nobody reads any more.
+__device__ __forceinline__ uint64_t pd_l2_drop() {
+    uint64_t p;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(p));
+    return p;
+}
+// pd_f16_cpa16 with such a word about the line. The min is ptxas 13's: left to
+// itself it splits the shared address into a register and a uniform one, which
+// this form of the copy has no field for, and the launch dies of an illegal
+// instruction.
+__device__ __forceinline__ void pd_f16_cpa16_l2(void* smem, const void* gmem, bool ok,
+                                                uint64_t policy) {
+    uint32_t sm;
+    asm volatile("min.u32 %0, %1, 0x3ffff;"
+                 : "=r"(sm)
+                 : "r"((uint32_t)__cvta_generic_to_shared(smem)));
+    asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2, %3;" ::"r"(sm),
+                 "l"(gmem), "r"(ok ? 16u : 0u), "l"(policy)
+                 : "memory");
+}
 __device__ __forceinline__ void pd_f16_cpa_commit() {
     asm volatile("cp.async.commit_group;");
 }

@@ -153,7 +153,10 @@ pub(super) struct KvPages {
     /// uploaded before the walk or replay that needs it (`sync`).
     pub(super) d_tab: CudaSlice<u32>,
     pub(super) bps: usize,
-    dirty: bool,
+    /// `d_tab` lags `host`, and so does the decode lane's table parked
+    /// beside it (`swap_table`): a `back` dirties both, a `sync` cleans the
+    /// one it uploads
+    dirty: [bool; 2],
     /// the entry an unbacked table slot names (see `host`)
     spare: BlockId,
     /// the prefix radix over this pool's pages, its checkpoints paged; None
@@ -184,7 +187,7 @@ impl KvPages {
             host,
             d_tab,
             bps,
-            dirty: false,
+            dirty: [false; 2],
             spare,
             radix,
         })
@@ -228,7 +231,7 @@ impl KvPages {
             let base = slot * self.bps;
             self.host[base + had..base + now]
                 .copy_from_slice(&self.tables[slot].blocks()[had..now]);
-            self.dirty = true;
+            self.dirty = [true; 2];
         }
         Ok(())
     }
@@ -257,7 +260,7 @@ impl KvPages {
         let b = self.tables[slot].blocks();
         row[..b.len()].copy_from_slice(b);
         row[b.len()..].fill(self.spare);
-        self.dirty = true;
+        self.dirty = [true; 2];
     }
 
     /// The radix and the pool it retains from, together (every radix call
@@ -291,11 +294,27 @@ impl KvPages {
     /// Upload the table if a `back` grew it. Called by every walk's staging,
     /// after its `back`s and before the walk or replay reads the table.
     pub(super) fn sync(&mut self, e: &GpuExecutor) -> Result<(), GpuModelError> {
-        if self.dirty {
+        if self.dirty[0] {
             e.upload_u32(&self.host, &mut self.d_tab)?;
-            self.dirty = false;
+            self.dirty[0] = false;
         }
         Ok(())
+    }
+
+    /// A second device table for the decode lane (forward/lane.rs): the
+    /// mirror as it stands, so it starts clean.
+    pub(super) fn table_twin(&self, e: &GpuExecutor) -> Result<CudaSlice<u32>, GpuModelError> {
+        Ok(e.to_device_u32(&self.host)?)
+    }
+
+    /// Trade `d_tab` for the decode lane's table: the walks and replays that
+    /// follow read `other`, which `sync` keeps up to date from here on. A
+    /// prompt span on the main lane reads its table while the decode lane's
+    /// ticks back pages and upload theirs - one table would be rewritten
+    /// under the span's walk.
+    pub(super) fn swap_table(&mut self, other: &mut CudaSlice<u32>) {
+        std::mem::swap(&mut self.d_tab, other);
+        self.dirty.swap(0, 1);
     }
 
     /// `slot`'s pool blocks in page order - the pages its positions

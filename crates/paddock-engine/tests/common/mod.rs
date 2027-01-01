@@ -234,6 +234,29 @@ pub fn gpu_arc() -> Option<std::sync::Arc<GpuExecutor>> {
     gpu().map(std::sync::Arc::new)
 }
 
+/// Report an arm the device declined though the pack has its slots. An arm
+/// measured on GB10 (cc 12.1) alone is elected there alone, and other boards
+/// keep the path they had: on GB10 the arm should run, so the decline is
+/// [`missing`]; on another device nothing is missing, and it is a skip with a
+/// notice that strict mode leaves a skip. Ask the pack for the arm's slots
+/// first: a pack without them is `missing` on any device.
+pub fn gb10_only(exec: &GpuExecutor, what: &str) {
+    match exec.compute_capability() {
+        (12, 1) => missing(&format!("{what}, declined on GB10")),
+        (major, minor) => notice(&format!(
+            "SKIP: {what} - not elected on this device (cc {major}.{minor}); its gate is GB10's"
+        )),
+    }
+}
+
+/// Report a part of a gate the load in hand does not take, by a property of
+/// the load the gate has checked (a GGUF's experts, say, where an arm is
+/// elected over NVFP4 ones). The load is the one asked for, so nothing is
+/// missing: a skip with a notice, under strict mode too.
+pub fn not_for_this_load(what: &str) {
+    notice(&format!("SKIP: {what} - not for this load"));
+}
+
 /// `PADDOCK_HEAVY_TESTS` - the deliberate opt-in for gates that upload a whole
 /// model. Skipping one is a CHOICE, not a missing input, so it stays a skip
 /// even under strict mode. It just says so now, where a bare `return` did not.

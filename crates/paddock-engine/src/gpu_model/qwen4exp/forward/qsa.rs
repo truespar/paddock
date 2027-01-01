@@ -397,12 +397,16 @@ pub(super) fn qsa_index(
     tab: &CudaSlice<u32>,
     bps: usize,
     n: usize,
+    // the projection is there
+    indexed: bool,
 ) -> Result<(), GpuModelError> {
     let (ih, ihd) = (c.idx_heads, c.idx_head_dim);
     let ld = (ih + c.idx_kv_heads) * ihd;
     let koff = ih * ihd;
     let yarn = yarn_params(c);
-    w.idx_qk.matmul(e, &sc.d_bi, &mut sc.d_idx_qk, n, stage)?;
+    if !indexed {
+        w.idx_qk.matmul(e, &sc.d_bi, &mut sc.d_idx_qk, n, stage)?;
+    }
     e.q4x_idx_q(
         &sc.d_idx_qk,
         &w.idx_q_norm.buf,

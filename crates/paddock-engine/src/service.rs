@@ -40,8 +40,11 @@ use admit_knobs::{
     adm_max_hold_ms, adm_min_free, adm_predict_h, adm_predict_k, adm_resync, overlap_admit_max,
 };
 mod conf_census;
+mod copy_draft;
+use copy_draft::CopyDrafts;
 #[cfg(test)]
 mod scheduler_tests;
+mod span_lane;
 mod spec_budget;
 use spec_budget::{
     async_spec_on, backend_spec_k_budget, serve_spec_k_budget, serve_spec_k_floor,
@@ -2282,6 +2285,23 @@ impl Slot {
         }
     }
 
+    /// The model drafter's depth ladder after a round that verified
+    /// `chunk_len` rows of this slot and accepted `a` drafts: double on a
+    /// full accept, fall to the accepted run - held at the backend's miss
+    /// floor - on a miss. A one-row chunk drafted nothing and moves nothing.
+    fn climb_k(&mut self, chunk_len: usize, a: usize, generator: &dyn Generator) {
+        if chunk_len > 1 {
+            self.k_now = if a == chunk_len - 1 {
+                (self.k_now * 2).min(serve_spec_max_k())
+            } else {
+                let floor = generator
+                    .spec_k_miss_floor()
+                    .unwrap_or_else(serve_spec_k_floor);
+                (a + 1).clamp(floor.min(self.k_now), self.k_now)
+            };
+        }
+    }
+
     /// Book one speculative round: `drafted` tokens rode the verify pass for
     /// this slot, `accepted` of them matched. Called by every spec shape.
     ///
@@ -2673,6 +2693,18 @@ fn abort_backend_chunks(
     generator: &mut dyn Generator,
     chunking: &mut std::collections::HashSet<usize>,
 ) {
+    // a span beside the decode lane still walks its prompts: it lands first,
+    // and those it finished were failed slots' too. So does the next one, where
+    // the failed tick had landed a span and launched another
+    while generator.supports_span_lane() {
+        match generator.unified_span_finish() {
+            Ok(finished) => chunking.retain(|k| !finished.iter().any(|f| f.0 == *k)),
+            Err(e) => tracing::warn!("serve: the span in flight at a failed tick: {e}"),
+        }
+        if !generator.unified_span_live() {
+            break;
+        }
+    }
     for &k in chunking.iter() {
         if !generator.prefill_abort(k) {
             tracing::warn!(
@@ -3019,6 +3051,8 @@ fn run_batched(
     // row budget, which doesn't know about a VRAM-degraded draft alloc)
     let spec_live_cap = generator.spec_live_cap();
     let fixed_draft_depth = generator.spec_fixed_draft_depth();
+    // drafts from the slot's own context where it is copying (copy_draft.rs)
+    let copy_drafts = CopyDrafts::elect(&*generator, spec_policy);
     // Fused device sampling: eligible decode rows come back as bare token ids
     // instead of [B, vocab] logits (25.7 MB/step at B=32) + host sampling.
     // Probed before any per-row uniforms are drawn, so seed streams never pay
@@ -3106,6 +3140,14 @@ fn run_batched(
     let mut dp_count: u32 = 0;
     // the last pass gave its plain tick to the next prompt chunk (phase 2)
     let mut tick_held = false;
+    // the decode lane (service/span_lane.rs): a prompt span in flight beside
+    // the plain ticks, between its launch and its finish
+    let span_lane = chunk_ok && generator.supports_span_lane();
+    let mut span_live = false;
+    let mut aside = span_lane::Aside::elect(&*generator);
+    if span_lane {
+        tracing::info!("serve: prompt spans walk beside a decode lane");
+    }
     // Quiet-period pipe economics: a pipe segment's cold begin (~1.4 ms
     // 2000-node graph launch) only amortizes over LONG decode stretches.
     // Admission-heavy regimes (short-prompt churn: an arrival every ~4
@@ -4154,6 +4196,23 @@ fn run_batched(
         }
 
         ph_prefill = tick_t0.elapsed();
+        // The decode lane: finish the span in flight once its walk is done -
+        // or now, with no decoding row left to tick beside it.
+        if span_live && (!span_lane::lane_rows(&slots, &chunking) || generator.unified_span_done())
+        {
+            span_lane::finish(
+                generator,
+                &mut slots,
+                &mut chunking,
+                &mut mm_encoding,
+                &mut mix_deferred,
+                &mut preempted,
+                pool_stats,
+                metrics,
+            );
+            // (the next one may be on its way: launched beside the round)
+            span_live = generator.unified_span_live();
+        }
         // Phase 2m - MIXED tick while a chunked prefill is in flight: every
         // live decode row plus the next prompt chunk in one weight-amortized
         // pass. Decode rows commit exactly like phase 2/3; when the chunk
@@ -4187,9 +4246,33 @@ fn run_batched(
                 }
             }
         }
+        // The decode lane: launch the next span beside the decoding rows; the
+        // plain tick below then runs beside it, and the mixed tick stands down.
+        if span_lane
+            && !span_live
+            && !chunking.is_empty()
+            && !generator.encoding_pending()
+            && span_lane::lane_rows(&slots, &chunking)
+        {
+            match span_lane::launch(
+                generator,
+                &mut slots,
+                &mut chunking,
+                &mut mm_encoding,
+                &mut mix_deferred,
+                &mut preempted,
+                pool_stats,
+                metrics,
+            ) {
+                Ok(launched) => span_live = launched,
+                Err(()) => continue,
+            }
+        }
         let held = std::mem::take(&mut tick_held);
         // nothing chunking: still a mixed round when it can host the encoder
-        let run_mixed = if chunking.is_empty() {
+        let run_mixed = if span_live {
+            false // the span walks beside the plain ticks
+        } else if chunking.is_empty() {
             !enc_stalled
                 && unified_ok
                 && generator.encoding_pending()
@@ -4811,19 +4894,7 @@ fn run_batched(
                                 // where a reasoning row's mask stops holding
                                 let pr = pr.get(base..).unwrap_or(&[]);
                                 let a = slot.sampler.walk_device_run(&picks[base..=base + a], pr);
-                                if chunk.len() > 1 {
-                                    if a == chunk.len() - 1 {
-                                        slot.k_now = (slot.k_now * 2).min(serve_spec_max_k());
-                                    } else {
-                                        slot.k_now = (a + 1).clamp(
-                                            generator
-                                                .spec_k_miss_floor()
-                                                .unwrap_or_else(serve_spec_k_floor)
-                                                .min(slot.k_now),
-                                            slot.k_now,
-                                        );
-                                    }
-                                }
+                                slot.climb_k(chunk.len(), a, &*generator);
                                 slot.spec_round(&mut tick_tally, chunk.len() - 1, a);
                                 slot.pos += (a + 1) as u32;
                                 slot.pending = picks[base + a];
@@ -5271,6 +5342,13 @@ fn run_batched(
         }
 
         ph_mixed = tick_t0.elapsed();
+        // Beside a span the decoding rows stand aside for a while at a time.
+        if !span_live || !span_lane::aside_for(&slots, &chunking) {
+            aside.over();
+        } else if aside.stands(generator) {
+            metrics.phase.store(PHASE_PREFILL, Relaxed);
+            continue;
+        }
         // Phase 2a - speculative round: when every active slot samples pure
         // greedy and the backend verifies drafts, run one ragged multi-slot
         // pass (per slot: pending token + n-gram drafts) instead of the
@@ -5357,7 +5435,7 @@ fn run_batched(
                 // k=0 cell every other K is judged against was itself measured
                 // on the round instead of the tick it names. Booking the tick
                 // here is also what finally makes that cell honest.
-                tick_open = Some((std::time::Instant::now(), live.len(), 0, false));
+                tick_open = Some((std::time::Instant::now(), live.len(), 0, span_live));
             } else if greedy {
                 if paddock_models::dev_var_os!("PADDOCK_SPEC_DEBUG").is_some() {
                     tracing::info!(
@@ -5369,7 +5447,7 @@ fn run_batched(
                         serve_spec_max_rows()
                     );
                 }
-                tick_open = Some((std::time::Instant::now(), live.len(), k_budget, false));
+                tick_open = Some((std::time::Instant::now(), live.len(), k_budget, span_live));
                 // MTP catch-up - the mixed tick's per-slot warmth, now on
                 // the pure-decode round too. Dense interlude ticks
                 // advance a slot without advancing its draft KV; the desync
@@ -5442,6 +5520,7 @@ fn run_batched(
                     }
                     reqs.push((k, slot.pos as usize, chunk));
                 }
+                let copies = copy_drafts.lengthen(&*generator, &mut slots, &mut reqs);
                 // Nothing to verify: no drafter, and the n-gram lookup found
                 // no continuation for any slot. The round would be a decode
                 // tick done the expensive way; the dense tick below is the
@@ -5477,20 +5556,13 @@ fn run_batched(
                                 let pr = pr.get(base..).unwrap_or(&[]);
                                 let a = slot.sampler.walk_device_run(&picks[base..=base + a], pr);
                                 accs.push(a + 1);
-                                if chunk.len() > 1 {
-                                    if a == chunk.len() - 1 {
-                                        slot.k_now = (slot.k_now * 2).min(serve_spec_max_k());
-                                    } else {
-                                        slot.k_now = (a + 1).clamp(
-                                            generator
-                                                .spec_k_miss_floor()
-                                                .unwrap_or_else(serve_spec_k_floor)
-                                                .min(slot.k_now),
-                                            slot.k_now,
-                                        );
-                                    }
-                                }
-                                slot.spec_round(&mut tick_tally, chunk.len() - 1, a);
+                                slot.book_round(
+                                    &mut tick_tally,
+                                    chunk.len(),
+                                    a,
+                                    copies[ri],
+                                    &*generator,
+                                );
                                 // rows 0..=a became context; the bonus pick is
                                 // the new pending (set by accept)
                                 slot.pos += (a + 1) as u32;
@@ -5584,7 +5656,7 @@ fn run_batched(
                 let t0s = std::time::Instant::now(); // spec bucket: warmth + chain + verify
                 let warm: Vec<bool> = spec_warm_vec(generator, &slots, &live);
                 // k_budget was decided before the branch (and is > 0 here)
-                tick_open = Some((std::time::Instant::now(), live.len(), k_budget, false));
+                tick_open = Some((std::time::Instant::now(), live.len(), k_budget, span_live));
                 let any_warm = warm.iter().any(|&w| w);
                 let pendings: Vec<(usize, u32)> = if any_warm {
                     live.iter()
@@ -5670,6 +5742,14 @@ fn run_batched(
                         }
                         reqs.push((k, slot.pos as usize, chunk));
                     }
+                    // an async round's chunk lengths are the device assembly's
+                    // contract (placeholder rows): only a synchronous round
+                    // takes copies
+                    let copies = if async_k.is_none() {
+                        copy_drafts.lengthen(&*generator, &mut slots, &mut reqs)
+                    } else {
+                        vec![None; reqs.len()]
+                    };
                     // one plan (one uniform) per chunk row from the slot's
                     // own seed stream; rows past the first mismatch discard
                     // theirs (distribution-identical, not seed-replay-equal)
@@ -5744,19 +5824,11 @@ fn run_batched(
                                     let sa = &strip[ri];
                                     let chunk_len = reqs[ri].2.len();
                                     let slot = slots[k].as_mut().expect("live");
-                                    if chunk_len > 1 {
-                                        if sa.accepted == chunk_len {
-                                            slot.k_now = (slot.k_now * 2).min(serve_spec_max_k());
-                                        } else {
-                                            slot.k_now = sa.accepted.clamp(
-                                                generator
-                                                    .spec_k_miss_floor()
-                                                    .unwrap_or_else(serve_spec_k_floor)
-                                                    .min(slot.k_now),
-                                                slot.k_now,
-                                            );
-                                        }
-                                    }
+                                    slot.climb_k(
+                                        chunk_len,
+                                        sa.accepted.saturating_sub(1),
+                                        &*generator,
+                                    );
                                     // sa.accepted counts the committed run (a+1)
                                     slot.spec_round(
                                         &mut tick_tally,
@@ -6048,20 +6120,13 @@ fn run_batched(
                                     let pr = pr.get(base..).unwrap_or(&[]);
                                     let a =
                                         slot.sampler.walk_device_run(&picks[base..=base + a], pr);
-                                    if chunk.len() > 1 {
-                                        if a == chunk.len() - 1 {
-                                            slot.k_now = (slot.k_now * 2).min(serve_spec_max_k());
-                                        } else {
-                                            slot.k_now = (a + 1).clamp(
-                                                generator
-                                                    .spec_k_miss_floor()
-                                                    .unwrap_or_else(serve_spec_k_floor)
-                                                    .min(slot.k_now),
-                                                slot.k_now,
-                                            );
-                                        }
-                                    }
-                                    slot.spec_round(&mut tick_tally, chunk.len() - 1, a);
+                                    slot.book_round(
+                                        &mut tick_tally,
+                                        chunk.len(),
+                                        a,
+                                        copies[ri],
+                                        &*generator,
+                                    );
                                     slot.pos += (a + 1) as u32;
                                     slot.pending = picks[base + a];
                                     let mut slot_dead = false;
@@ -6200,6 +6265,7 @@ fn run_batched(
                             chunk.extend(drafts[i].iter().copied().take(cap));
                             reqs.push((k, slot.pos as usize, chunk));
                         }
+                        let copies = copy_drafts.lengthen(&*generator, &mut slots, &mut reqs);
                         // Each row's device head instead of the row where
                         // every sampler draws from a head: the round then
                         // reads 64 entries a row back instead of the
@@ -6294,20 +6360,13 @@ fn run_batched(
                                     }
 
                                     let a = picks.len() - 1;
-                                    if chunk.len() > 1 {
-                                        if a == chunk.len() - 1 {
-                                            slot.k_now = (slot.k_now * 2).min(serve_spec_max_k());
-                                        } else {
-                                            slot.k_now = (a + 1).clamp(
-                                                generator
-                                                    .spec_k_miss_floor()
-                                                    .unwrap_or_else(serve_spec_k_floor)
-                                                    .min(slot.k_now),
-                                                slot.k_now,
-                                            );
-                                        }
-                                    }
-                                    slot.spec_round(&mut tick_tally, chunk.len() - 1, a);
+                                    slot.book_round(
+                                        &mut tick_tally,
+                                        chunk.len(),
+                                        a,
+                                        copies[ri],
+                                        &*generator,
+                                    );
                                     slot.pos += (a + 1) as u32;
                                     slot.pending = picks[a];
                                     let mut slot_dead = false;

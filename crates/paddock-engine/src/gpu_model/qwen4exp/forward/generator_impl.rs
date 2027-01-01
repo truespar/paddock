@@ -7,6 +7,7 @@ use crate::generator::{RowSample, SampledStep};
 
 impl crate::generator::Generator for Qwen4ExpGpu {
     fn release_idle_memory(&mut self) {
+        self.settle_flight();
         self.exec.trim_mem_pool();
     }
 
@@ -34,9 +35,12 @@ impl crate::generator::Generator for Qwen4ExpGpu {
     }
 
     fn release_inactive_slots(&mut self, occupied: &[bool]) {
-        Qwen4ExpGpu::release_inactive_slots(self, occupied);
+        self.lane_if_flight(|m| Qwen4ExpGpu::release_inactive_slots(m, occupied));
     }
     fn reset(&mut self) {
+        self.settle_flight();
+        self.flight_settled.clear();
+        self.flight_lost = None;
         // trait returns unit; a state-clear failure here would surface on the
         // next forward as a driver error rather than being swallowed silently
         if let Err(e) = Qwen4ExpGpu::reset(self) {
@@ -45,6 +49,7 @@ impl crate::generator::Generator for Qwen4ExpGpu {
     }
 
     fn forward(&mut self, token: u32) -> Result<Vec<f32>, crate::generator::GenError> {
+        self.settle_flight();
         self.decode_step(token).map_err(q4x_gen_err)
     }
     fn vocab(&self) -> usize {
@@ -68,6 +73,7 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         slot: usize,
         tokens: &[u32],
     ) -> Result<Vec<f32>, crate::generator::GenError> {
+        self.settle_flight();
         self.prefill_slot(slot, tokens).map_err(q4x_gen_err)
     }
 
@@ -78,6 +84,7 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         &mut self,
         items: &[(usize, Vec<u32>)],
     ) -> Result<Vec<Vec<f32>>, crate::generator::GenError> {
+        self.settle_flight();
         if !super::super::prefill_wave_enabled() || !self.exec.has_gated_delta_recurrent_runs() {
             return items
                 .iter()
@@ -115,6 +122,7 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         &mut self,
         tokens: &[u32],
     ) -> Result<Vec<f32>, crate::generator::GenError> {
+        self.settle_flight();
         self.forward_prompt(tokens).map_err(q4x_gen_err)
     }
 
@@ -128,35 +136,8 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         tokens: &[u32],
         positions: &[u32],
     ) -> Result<Vec<f32>, crate::generator::GenError> {
-        if tokens.len() != positions.len() {
-            return Err(crate::generator::GenError::Backend(format!(
-                "forward_batch: {} tokens vs {} positions",
-                tokens.len(),
-                positions.len()
-            )));
-        }
-        // The scheduler ticks its whole occupied PREFIX, not just the live
-        // rows: a slot that finished (or is occupied but not yet prefilled)
-        // rides along as a HOLE feeding (token 0, position 0), and the rows
-        // are only meaningful where it is not. `forward_batch` has no plans
-        // to read, so position 0 is the hole marker - a decode row is always
-        // at position >= 1 because it follows a prompt.
-        let rows: Vec<(usize, u32)> = tokens
-            .iter()
-            .copied()
-            .enumerate()
-            .filter(|&(i, _)| positions[i] != 0)
-            .collect();
-        Self::check_positions(&self.pos, &rows, positions)?;
-        let per_row = self.decode_step_batch(&rows).map_err(q4x_gen_err)?;
-        self.mtp_flush().map_err(q4x_gen_err)?;
-        // hand back a full [rows, vocab] plane: hole rows keep their zeros,
-        // which is what the caller's own Hole arm discards
-        let mut out = vec![0f32; tokens.len() * self.cfg.vocab];
-        for ((i, _), row) in rows.iter().copied().zip(per_row) {
-            out[i * self.cfg.vocab..(i + 1) * self.cfg.vocab].copy_from_slice(&row);
-        }
-        Ok(out)
+        // beside a prompt span in flight: on the decode lane (forward/lane.rs)
+        self.lane_if_flight(|m| m.tick_logits(tokens, positions))
     }
 
     /// The service checks this before drawing per-row uniforms, so answering
@@ -173,6 +154,7 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         slot: usize,
         chunks: &[crate::service::MmChunk],
     ) -> Result<(Vec<f32>, usize), crate::generator::GenError> {
+        self.settle_flight();
         self.prefill_multimodal(slot, chunks).map_err(q4x_gen_err)
     }
 
@@ -181,6 +163,7 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         &mut self,
         items: Vec<(usize, Vec<crate::service::MmChunk>)>,
     ) -> Vec<(usize, Result<(Vec<f32>, usize), crate::generator::GenError>)> {
+        self.settle_flight();
         self.prefill_multimodal_batch(items)
             .into_iter()
             .map(|(s, r)| (s, r.map_err(q4x_gen_err)))
@@ -196,6 +179,10 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         &mut self,
         items: Vec<(usize, Vec<crate::service::MmChunk>)>,
     ) -> Vec<(usize, crate::generator::MmAdmit)> {
+        self.settle_flight();
+        // (as `prefill_begin`: what a reused slot's last prompt left is stale)
+        self.flight_settled
+            .retain(|f| items.iter().all(|i| i.0 != f.0));
         self.prefill_begin_multimodal_impl(items)
     }
 
@@ -204,6 +191,7 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         &mut self,
         chunks: &[crate::service::MmChunk],
     ) -> Result<Option<(Vec<f32>, usize)>, crate::generator::GenError> {
+        self.settle_flight();
         if !self.has_vision() {
             return Ok(None);
         }
@@ -237,7 +225,7 @@ impl crate::generator::Generator for Qwen4ExpGpu {
     }
 
     fn take_stop_pressure(&mut self) -> Vec<bool> {
-        self.stop.take(&self.exec)
+        self.lane_if_flight(|m| m.stop.take(&m.exec))
     }
 
     /// Device-sampled decode tick: the walk lands `[rows, vocab]` in `d_out`,
@@ -252,40 +240,8 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         positions: &[u32],
         plans: &[RowSample],
     ) -> Result<SampledStep, crate::generator::GenError> {
-        if tokens.len() != positions.len() || plans.len() != tokens.len() {
-            return Err(crate::generator::GenError::Backend(format!(
-                "forward_batch_sampled: {} tokens, {} positions, {} plans",
-                tokens.len(),
-                positions.len(),
-                plans.len()
-            )));
-        }
-        // Hole rows are the scheduler's own convention for a slot inside the
-        // occupied prefix that must not decode this tick (finished, or
-        // occupied with no KV behind it yet) and they feed (0, 0). Ticking
-        // them anyway is what a first cut did, and the position check then
-        // failed the whole tick: 269 requests died as "slot 0: scheduler says
-        // position 0, model is at 309" across the first serve ladder.
-        let rows: Vec<(usize, u32)> = tokens
-            .iter()
-            .copied()
-            .enumerate()
-            .filter(|&(i, _)| !matches!(plans[i], RowSample::Hole))
-            .collect();
-        Self::check_positions(&self.pos, &rows, positions)?;
-        if rows.is_empty() {
-            return Ok(SampledStep {
-                ids: vec![0u32; tokens.len()],
-                host_rows: Vec::new(),
-            });
-        }
-        self.decode_batch_walk(&rows).map_err(q4x_gen_err)?;
-        let step = self
-            .sample_rows_from_logits(&rows, plans)
-            .map_err(q4x_gen_err)?;
-        // after the sample: feeding the head reuses the walk's scratch
-        self.mtp_flush().map_err(q4x_gen_err)?;
-        Ok(step)
+        // beside a prompt span in flight: on the decode lane (forward/lane.rs)
+        self.lane_if_flight(|m| m.tick_sampled(tokens, positions, plans))
     }
 
     // ---- chunked prefill: the mixed tick (forward/chunked.rs) ----------
@@ -317,11 +273,69 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         slot: usize,
         tokens: Vec<u32>,
     ) -> Result<(), crate::generator::GenError> {
-        self.prefill_begin_impl(slot, tokens).map_err(q4x_gen_err)
+        // a slot the span in flight still walks was given up and is reused:
+        // the span lands first, and its finish there is stale
+        if self.flight_holds(slot) {
+            self.settle_flight();
+        }
+        self.flight_settled.retain(|f| f.0 != slot);
+        // an admission's restore rides the decode lane while a span is in
+        // flight: in stream order ahead of any page a lane tick takes
+        self.lane_if_flight(|m| m.prefill_begin_impl(slot, tokens))
+            .map_err(q4x_gen_err)
     }
 
     fn prefill_abort(&mut self, slot: usize) -> bool {
+        // a span in flight walks it: the service retries next tick
+        if self.flight_holds(slot) {
+            self.prefill_give_up(slot);
+            return false;
+        }
         self.prefill_abort_impl(slot)
+    }
+
+    fn supports_span_lane(&self) -> bool {
+        self.span_lane_ready()
+    }
+
+    /// Measured on GB10 only, with Qwen 4: there the memory bounds a span and
+    /// a decode round alike. Side by side each goes at a part of its own
+    /// speed, and the two parts come to 1.08 beside 4 streams and 1.05 beside
+    /// 8 (the recorded agent request's rate against its rate alone, a cold
+    /// 16.7K-token prompt's first token alone against beside it). Other boards
+    /// keep a round beside every span until measured.
+    fn span_stands_aside(&self) -> bool {
+        self.cfg.qwen4 && self.exec.compute_capability() == (12, 1)
+    }
+
+    fn unified_span_launch(
+        &mut self,
+        budget: usize,
+        fin_plans: &[(usize, RowSample)],
+    ) -> Result<bool, crate::generator::GenError> {
+        // (a span beside the lane ends in its prompts' last logits: a plan
+        // would be dropped, and its caller would not know)
+        if !fin_plans.is_empty() {
+            return Err(crate::generator::GenError::Backend(
+                "qwen4exp: a span beside the decode lane takes no sampling plans".into(),
+            ));
+        }
+        self.span_launch(budget).map_err(q4x_gen_err)
+    }
+
+    fn unified_span_done(&self) -> bool {
+        self.span_done()
+    }
+
+    fn unified_span_live(&self) -> bool {
+        self.span_live()
+    }
+
+    fn unified_span_finish(
+        &mut self,
+    ) -> Result<Vec<(usize, crate::generator::FinishSample, usize)>, crate::generator::GenError>
+    {
+        self.span_finish().map_err(q4x_gen_err)
     }
 
     fn prefill_queue(&self) -> Vec<(usize, usize, usize)> {
@@ -339,6 +353,7 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         decodes: &[(usize, u32, u32)],
         budget: usize,
     ) -> Result<(Vec<f32>, Vec<(usize, Vec<f32>, usize)>), crate::generator::GenError> {
+        self.settle_flight();
         let mut w = self.mixed_walk(decodes, budget).map_err(q4x_gen_err)?;
         // the host waits on the walk below: gather the next one's PLE rows
         self.prefetch_next_walk(&w);
@@ -375,6 +390,7 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         ),
         crate::generator::GenError,
     > {
+        self.settle_flight();
         if plans.len() != decodes.len() {
             return Err(crate::generator::GenError::Backend(format!(
                 "forward_mixed_sampled: {} decode rows, {} plans",
@@ -426,6 +442,7 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         ),
         crate::generator::GenError,
     > {
+        self.settle_flight();
         let Some(picks) = self.verify_round_plans(reqs, plans).map_err(q4x_gen_err)? else {
             return Ok((None, Vec::new()));
         };
@@ -464,7 +481,8 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         &mut self,
         reqs: &[(usize, usize, Vec<u32>)],
     ) -> Result<Option<Vec<u32>>, crate::generator::GenError> {
-        self.verify_round(reqs).map_err(q4x_gen_err)
+        self.lane_round(round_rows(reqs), |m| m.verify_round(reqs))
+            .map_err(q4x_gen_err)
     }
 
     /// The sampled twin: every verify row drawn on device from its own plan.
@@ -475,7 +493,8 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         reqs: &[(usize, usize, Vec<u32>)],
         plans: &[crate::sampler::DevicePlan],
     ) -> Result<Option<Vec<u32>>, crate::generator::GenError> {
-        self.verify_round_plans(reqs, plans).map_err(q4x_gen_err)
+        self.lane_round(round_rows(reqs), |m| m.verify_round_plans(reqs, plans))
+            .map_err(q4x_gen_err)
     }
 
     /// The host-sampled round - the one constrained slots, i.e. every
@@ -488,9 +507,11 @@ impl crate::generator::Generator for Qwen4ExpGpu {
     ) -> Result<Option<Vec<f32>>, crate::generator::GenError> {
         // the round's rows exactly, in zeroed pages straight from the
         // allocator: nothing is written to them before the logits land
-        let n: usize = reqs.iter().map(|r| r.2.len()).sum();
+        let n = round_rows(reqs);
         let mut rows = vec![0.0; n * self.cfg.vocab];
-        let open = self.verify_open(reqs, &mut rows).map_err(q4x_gen_err)?;
+        let open = self
+            .lane_round(n, |m| m.verify_open(reqs, &mut rows))
+            .map_err(q4x_gen_err)?;
         Ok(open.then_some(rows))
     }
 
@@ -501,7 +522,8 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         reqs: &[(usize, usize, Vec<u32>)],
         rows: &mut Vec<f32>,
     ) -> Result<bool, crate::generator::GenError> {
-        self.verify_open(reqs, rows).map_err(q4x_gen_err)
+        self.lane_round(round_rows(reqs), |m| m.verify_open(reqs, rows))
+            .map_err(q4x_gen_err)
     }
 
     /// The same round with each row's device head in place of the row (see
@@ -515,7 +537,8 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         reqs: &[(usize, usize, Vec<u32>)],
         heads: &mut Vec<(u32, f32)>,
     ) -> Result<bool, crate::generator::GenError> {
-        self.verify_open_heads(reqs, heads).map_err(q4x_gen_err)
+        self.lane_round(round_rows(reqs), |m| m.verify_open_heads(reqs, heads))
+            .map_err(q4x_gen_err)
     }
 
     fn spec_verify_row(
@@ -524,13 +547,13 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         out: &mut Vec<f32>,
     ) -> Result<(), crate::generator::GenError> {
         // (the service commits nothing of a round that it could not read)
-        self.verify_row(row, out)
-            .inspect_err(|_| self.spec_open = None)
+        self.lane_if_flight(|m| m.verify_row(row, out).inspect_err(|_| m.spec_open = None))
             .map_err(q4x_gen_err)
     }
 
     fn spec_commit(&mut self, committed: &[u32]) -> Result<(), crate::generator::GenError> {
-        self.verify_close(committed).map_err(q4x_gen_err)
+        self.lane_if_flight(|m| m.verify_close(committed))
+            .map_err(q4x_gen_err)
     }
 
     fn spec_draft_batch(
@@ -541,18 +564,9 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         if self.mtp.is_none() {
             return Ok(None);
         }
-        // several slots: one head pass a chain step for all of them
-        if pendings.len() > 1 && super::super::mtp_multi_on() {
-            return self
-                .mtp_draft_multi(pendings, k)
-                .map(Some)
-                .map_err(q4x_gen_err);
-        }
-        let mut out = Vec::with_capacity(pendings.len());
-        for &(slot, tok) in pendings {
-            out.push(self.mtp_draft(slot, tok, k).map_err(q4x_gen_err)?);
-        }
-        Ok(Some(out))
+        self.lane_if_flight(|m| m.draft_batch(pendings, k))
+            .map(Some)
+            .map_err(q4x_gen_err)
     }
 
     /// No re-warm path: every walk feeds the head's stash, so a cold slot is
@@ -564,7 +578,7 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         _committed: &[u32],
         want_pos: u32,
     ) -> Result<bool, crate::generator::GenError> {
-        Ok(self.mtp_warm(slot, want_pos as usize + 1))
+        Ok(self.lane_if_flight(|m| m.mtp_warm(slot, want_pos as usize + 1)))
     }
 
     /// Depth 3, elected in serving - the row budget asks for 7 at one live
@@ -676,6 +690,48 @@ impl crate::generator::Generator for Qwen4ExpGpu {
         (self.cfg.qwen4 && self.nvf4_lane).then(|| (32 / rows).min(self.spec_live_cap()))
     }
 
+    /// The NVFP4 lane's verify walks keep every row on the tick's numerics up
+    /// to `VERIFY_BAND_ROWS`: the routed experts stay on the GEMV band and the
+    /// dense planes on the verify twins, which reduce each row as the one-row
+    /// tick does. Gated by `gpu_qwen4_verify_exact`'s checkpoint leg inside
+    /// the band: by default at 1:3 and 8:1, and with copy chunks of 7 drafts
+    /// at 1:3:1:7 and, beside drafted slots, at 4:2:1:7 and 8:1:2:7; by hand
+    /// (`QWEN4_VERIFY_WIDTHS`) at 1:2, 3:3 and 16:1. The leg's 32:1 is a
+    /// round of 64 rows, past the band.
+    /// The GGUF lane makes its own promise row by row and states no band.
+    fn spec_exact_rows(&self) -> Option<usize> {
+        (self.cfg.qwen4 && self.nvf4_lane && spec::verify_exact_on())
+            .then_some(moe_layer::VERIFY_BAND_ROWS)
+    }
+
+    /// The dense planes' 12-bit copies serve a verify walk up to
+    /// `gpu::B12_MAX_ROWS` rows; from the next row every plane that has one
+    /// reads bf16, 29 % more bytes. `gpu_qwen4_verify_exact`'s cost leg on
+    /// GB10 (greedy verify walks, ms a round, the lower of two medians): 4
+    /// slots at 12 / 14 / 16 / 17 / 22 rows 40.3 / 45.4 / 48.7 / 58.0 / 64.2,
+    /// 8 slots at 16 / 17 / 22 rows 46.2 / 57.3 / 66.4 - at 4 slots 2 ms a row
+    /// up to the knee, and 9 for the first row past it.
+    /// `None` on a load whose planes have no such copies: of the planes a
+    /// verify reads, the lm_head gets its copy last (`mtp.rs`, `seat_b12`).
+    fn spec_row_knee(&self) -> Option<usize> {
+        let copied = matches!(&self.lm_head, DensePlane::Dual { b12: Some(_), .. });
+        (self.cfg.qwen4 && self.nvf4_lane && copied).then_some(crate::gpu::B12_MAX_ROWS)
+    }
+
+    /// Elected on the exact NVFP4 lane, where the verify rows the copies add
+    /// are bit-identical to the tick's. Measured on GB10 (without copies /
+    /// with them, tok/s a stream, the mean over two servers, sampled at their
+    /// own settings): a rewrite of a 2.5K-token source file 112.2 / 180.5 at 1
+    /// stream, 48.3 / 62.4 at 4, 26.9 / 36.4 at 8; a recorded 16.7K-token
+    /// agent request 87.8 / 88.4, 53.0 / 53.7 and 33.3 / 33.5. The second
+    /// needs the knee (`spec_row_knee`): an earlier build, whose copies began
+    /// at six tokens of evidence and passed it at will, lost 7 % there at 8
+    /// streams. This build's copies on 32 or more tokens of evidence kept
+    /// 99.8 % of their drafts (2834 chunks).
+    fn spec_copy_drafts(&self) -> bool {
+        self.cfg.qwen4 && self.nvf4_lane && spec::verify_exact_on()
+    }
+
     /// Widths Qwen4 speculates at: every width its 64-row depth-1 round holds
     /// (`PADDOCK_Q4X_SPEC_LIVE_MAX`, default 32). The cap used to be 8, on
     /// measurements that never had the head warm past it - the prefill warm
@@ -723,5 +779,108 @@ impl crate::generator::Generator for Qwen4ExpGpu {
 
     fn spec_rs_stash(&mut self, draws: Vec<crate::generator::SpecRsDraw>) {
         self.spec_rs_draws = Some(draws);
+    }
+}
+
+/// A speculative round's verify rows: each request's chunk.
+fn round_rows(reqs: &[(usize, usize, Vec<u32>)]) -> usize {
+    reqs.iter().map(|r| r.2.len()).sum()
+}
+
+/// The plain tick's bodies, which `forward_batch` and
+/// `forward_batch_sampled` run here or on the decode lane.
+impl Qwen4ExpGpu {
+    /// `Generator::spec_draft_batch`'s drafts, the head attached.
+    fn draft_batch(
+        &mut self,
+        pendings: &[(usize, u32)],
+        k: usize,
+    ) -> Result<Vec<Vec<u32>>, GpuModelError> {
+        // several slots: one head pass a chain step for all of them
+        if pendings.len() > 1 && super::super::mtp_multi_on() {
+            return self.mtp_draft_multi(pendings, k);
+        }
+        pendings
+            .iter()
+            .map(|&(slot, tok)| self.mtp_draft(slot, tok, k))
+            .collect()
+    }
+
+    fn tick_logits(
+        &mut self,
+        tokens: &[u32],
+        positions: &[u32],
+    ) -> Result<Vec<f32>, crate::generator::GenError> {
+        if tokens.len() != positions.len() {
+            return Err(crate::generator::GenError::Backend(format!(
+                "forward_batch: {} tokens vs {} positions",
+                tokens.len(),
+                positions.len()
+            )));
+        }
+        // The scheduler ticks its whole occupied PREFIX, not just the live
+        // rows: a slot that finished (or is occupied but not yet prefilled)
+        // rides along as a HOLE feeding (token 0, position 0), and the rows
+        // are only meaningful where it is not. `forward_batch` has no plans
+        // to read, so position 0 is the hole marker - a decode row is always
+        // at position >= 1 because it follows a prompt.
+        let rows: Vec<(usize, u32)> = tokens
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(i, _)| positions[i] != 0)
+            .collect();
+        Self::check_positions(&self.pos, &rows, positions)?;
+        let per_row = self.decode_step_batch(&rows).map_err(q4x_gen_err)?;
+        self.mtp_flush().map_err(q4x_gen_err)?;
+        // hand back a full [rows, vocab] plane: hole rows keep their zeros,
+        // which is what the caller's own Hole arm discards
+        let mut out = vec![0f32; tokens.len() * self.cfg.vocab];
+        for ((i, _), row) in rows.iter().copied().zip(per_row) {
+            out[i * self.cfg.vocab..(i + 1) * self.cfg.vocab].copy_from_slice(&row);
+        }
+        Ok(out)
+    }
+
+    fn tick_sampled(
+        &mut self,
+        tokens: &[u32],
+        positions: &[u32],
+        plans: &[RowSample],
+    ) -> Result<SampledStep, crate::generator::GenError> {
+        if tokens.len() != positions.len() || plans.len() != tokens.len() {
+            return Err(crate::generator::GenError::Backend(format!(
+                "forward_batch_sampled: {} tokens, {} positions, {} plans",
+                tokens.len(),
+                positions.len(),
+                plans.len()
+            )));
+        }
+        // Hole rows are the scheduler's own convention for a slot inside the
+        // occupied prefix that must not decode this tick (finished, or
+        // occupied with no KV behind it yet) and they feed (0, 0). Ticking
+        // them anyway is what a first cut did, and the position check then
+        // failed the whole tick: 269 requests died as "slot 0: scheduler says
+        // position 0, model is at 309" across the first serve ladder.
+        let rows: Vec<(usize, u32)> = tokens
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|&(i, _)| !matches!(plans[i], RowSample::Hole))
+            .collect();
+        Self::check_positions(&self.pos, &rows, positions)?;
+        if rows.is_empty() {
+            return Ok(SampledStep {
+                ids: vec![0u32; tokens.len()],
+                host_rows: Vec::new(),
+            });
+        }
+        self.decode_batch_walk(&rows).map_err(q4x_gen_err)?;
+        let step = self
+            .sample_rows_from_logits(&rows, plans)
+            .map_err(q4x_gen_err)?;
+        // after the sample: feeding the head reuses the walk's scratch
+        self.mtp_flush().map_err(q4x_gen_err)?;
+        Ok(step)
     }
 }

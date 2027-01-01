@@ -23,7 +23,8 @@ mod attn_paged;
 mod attn_rows;
 mod attn_verify;
 mod b12;
-pub use b12::B12Plane;
+mod b8;
+pub use b12::{B12_MAX_ROWS, B12Plane};
 mod basic_ops;
 mod batch_ops;
 mod bf16;
@@ -64,6 +65,7 @@ mod inkling2_vision;
 mod spec_ops;
 mod spec_tree;
 pub use attention::PfQ;
+pub use b8::{B8Plane, PlaneWords, b8_to_bf16, bf16_to_b8};
 pub use canvas::CanvasStatus;
 pub use hadamard::HadamardGdnHeads;
 pub use inkling2::{
@@ -94,7 +96,7 @@ pub use face::{
 mod ocr;
 pub use ocr::LayoutOp;
 mod types;
-pub use kquant::q40_to_q8_blocks;
+pub use kquant::{bf16_to_nvf4, nvf4_to_bf16, q40_to_q8_blocks};
 mod mamba;
 mod nemotron_asr;
 mod nemotron_embed;
@@ -117,7 +119,7 @@ mod moe_q8;
 mod q8_gemm;
 pub mod qsa;
 mod qwen4exp;
-pub use qwen4exp::{HcPlane, HcPlaneMut};
+pub use qwen4exp::{HcPlane, HcPlaneMut, ROUTE_FRONT_TICKETS, RouterPlane};
 mod ripple;
 mod sam3;
 mod sam3_memory;
@@ -132,6 +134,10 @@ pub use stop_mask::StopMaskLane;
 mod muse_tower;
 mod nvf4_dense;
 mod nvf4_gs;
+mod nvf4_hc_chain;
+pub use nvf4_hc_chain::{HcBlock, HcShape, Nvf4HcChain, Nvf4HcMix, Nvf4HcWords};
+mod nvf4_stream;
+pub use nvf4_stream::{StreamPlane, StreamRooms};
 mod nvpf;
 mod nvpf_r2;
 mod ternary;
@@ -1244,6 +1250,91 @@ impl GpuExecutor {
         Ok(())
     }
 
+    /// Whether the pack can give a stream its own bf16 K-split plane
+    /// (`bf16ks_own_planes`).
+    pub fn has_bf16ks_lane(&self) -> bool {
+        self.kernels.bf16ks_lane.is_some()
+    }
+
+    /// Give this executor's compute and side streams bf16 K-split partial
+    /// planes of their own (`on`), or free them. A lane forked to run BESIDE
+    /// its parent needs them: streams without one share the process plane,
+    /// and two K-split launches in flight at once interleave their partials
+    /// in it (gemm/bf16_dense.cuh). Taking them allocates, so it comes before
+    /// the lane captures anything; freeing them comes after the lane drained
+    /// and before its streams go, with no graph captured on it replaying
+    /// again. A failed take frees the plane it took before the one that
+    /// failed, and no other. Ok(false): the pack has no such slot
+    /// (`has_bf16ks_lane`). The pack keeps a plane for eight streams at most:
+    /// past them a take is refused as such, not as out of memory.
+    pub fn bf16ks_own_planes(&self, on: bool) -> Result<bool, GpuError> {
+        let Some(f) = self.kernels.bf16ks_lane else {
+            return Ok(false);
+        };
+        let call = |st: &Arc<CudaStream>, on: bool| {
+            // SAFETY: ABI contract; the stream outlives the call
+            match unsafe { f(st.cu_stream() as *mut core::ffi::c_void, on as i32) } {
+                -1 => Err(GpuError::Unsupported(
+                    "bf16ks_own_planes: eight streams have a bf16 K-split plane of their own \
+                     already, the most the pack keeps (slot 1178)"
+                        .into(),
+                )),
+                status => error::check(status),
+            }
+        };
+        let streams = [&self.stream, &self.side_stream];
+        if !on {
+            // (both, whatever the first one's free says)
+            let [a, b] = streams.map(|st| call(st, false));
+            return a.and(b).map(|()| true);
+        }
+        for (i, st) in streams.iter().enumerate() {
+            if let Err(e) = call(st, true) {
+                for st in &streams[..i] {
+                    let _ = call(st, false);
+                }
+                return Err(e);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether the pack keeps what a stream's launches leave to another
+    /// lane's (`lane_share`, slot 1180).
+    pub fn has_lane_share(&self) -> bool {
+        self.kernels.lane_share.is_some()
+    }
+
+    /// What launches on this executor's compute stream, and with `side` on
+    /// its side stream, leave to another lane's (slot 1180) where they ask
+    /// for it (lanes.cuh): those the memory paces take `sms` of the SMs, and
+    /// a prompt walk's long ones give theirs back every `stay` tasks. 0 and 0:
+    /// nothing. A pack without the slot is
+    /// the same device, shared as it comes. The pack keeps a share for sixteen
+    /// streams at most: past them it is refused as such. A refusal on the
+    /// side stream leaves the compute stream's share as this call set it: the
+    /// caller gives it back (0 and 0).
+    pub fn lane_share(&self, sms: usize, stay: usize, side: bool) -> Result<(), GpuError> {
+        let Some(f) = self.kernels.lane_share else {
+            return Ok(());
+        };
+        let streams = [Some(&self.stream), side.then_some(&self.side_stream)];
+        for s in streams.into_iter().flatten() {
+            // SAFETY: ABI contract (slot 1180): a handle and two numbers
+            match unsafe { f(s.cu_stream() as *const _, sms as u32, stay as u32) } {
+                -1 => {
+                    return Err(GpuError::Unsupported(
+                        "lane_share: sixteen streams have a share of the SMs already, the most \
+                         the pack keeps (slot 1180)"
+                            .into(),
+                    ));
+                }
+                status => error::check(status)?,
+            }
+        }
+        Ok(())
+    }
+
     /// (event tracking is disabled by design).
     pub fn fork_stream(&self) -> Result<Self, GpuError> {
         self.fork_stream_at(lane_prio() != LanePrio::Spans)
@@ -1257,12 +1348,20 @@ impl GpuExecutor {
         self.stream.synchronize().map_err(drv)?;
         // default (least) priority - the parent's greatest-priority compute
         // stream must win dispatch over forked lanes (see `new`; PADDOCK_LANE_PRIO)
-        let stream = match cudarc::driver::result::stream::get_priority_range() {
-            Ok((_least, top)) if greatest => self.ctx.new_stream_with_priority(top).map_err(drv)?,
-            _ => self.ctx.new_stream().map_err(drv)?,
+        let lane = || {
+            match cudarc::driver::result::stream::get_priority_range() {
+                Ok((_least, top)) if greatest => self.ctx.new_stream_with_priority(top),
+                _ => self.ctx.new_stream(),
+            }
+            .map_err(drv)
         };
+        let stream = lane()?;
         let copy_stream = self.ctx.new_stream().map_err(drv)?;
-        let side_stream = self.ctx.new_stream().map_err(drv)?;
+        // The side stream carries a walk's forked branches (a GDN layer's z, the
+        // shared expert, an attention layer's keys and index), and the stream
+        // waits for each: at the priority of the stream, or a branch stands in
+        // line behind whatever runs beside the lane.
+        let side_stream = lane()?;
         let pf_stream = self.ctx.new_stream().map_err(drv)?;
         let [stream, copy_stream, side_stream, pf_stream] =
             [stream, copy_stream, side_stream, pf_stream].map(|raw| self.stream.beside(raw));

@@ -79,6 +79,40 @@ pub enum DenseClass {
     /// profile showed is launch-sensitive. Lossy: coarser than the per-32
     /// block scales a Q8_0 lane would carry.
     F8Row,
+    /// NVFP4 on the planes a decode tick's dense bytes are in
+    /// (`nv4_wants`): e2m1 weights with one e4m3 scale per 16 along K,
+    /// quantized at load from the checkpoint's bf16 (`gpu::bf16_to_nvf4`) -
+    /// the format the routed experts ship in, and what the published all-NVFP4
+    /// exports of this model hold their attention planes in. Such a plane is
+    /// a `Dual` over its image: the decode band (the one-row tick, every row
+    /// of a verify walk, a batched tick's rows, an MTP head pass) reads the
+    /// 4.5-bit image, in launches that bring its words in a stream
+    /// (`nv4_stream_plane`, and a hyper-connection mix's own) or, where those
+    /// do not take the plane, through the W4A16 GEMV family, whose multi-row
+    /// twin is the one-row kernel's bits a row. The prompt walks read the image's
+    /// exact bf16 / f16 halves through the served class's own kernels. Every
+    /// other plane is the served class's, untouched, the router included. Any
+    /// device but GB10 (12.1), where the class is gated and was measured, is
+    /// refused at load, as is a pack without that family
+    /// (`load::dense_class_served`). Lossy: W4A16.
+    Nvf4,
+    /// B8 on the planes whose words the decode band's launches bring in a
+    /// stream (`GpuExecutor::gemm_stream_takes`, and a hyper-connection
+    /// mix's two projections): an integer of seven bits and a sign over a
+    /// power of two a block of 32 along K, rounded at load from the
+    /// checkpoint's bf16 (`gpu::bf16_to_b8`). Such a plane is a `Dual` over
+    /// its image as NVFP4's is, its bf16 and f16 halves the image's numbers
+    /// exactly, so the prompt walks are the served class's own kernels; the
+    /// decode band reads half its bytes. Every other plane is the served
+    /// class's, untouched. The router is in B8 for the decode band's rows
+    /// alone, which read it in the launch of the shared expert's gate and up
+    /// ([`MoeW::router_b8`]): every other walk routes on the checkpoint's f32
+    /// router, so a token's experts in its decode and in a later prompt walk
+    /// over it can differ where two of them nearly tie. The stream is the
+    /// format's one reader, so a load where it takes none of the model's
+    /// planes (off GB10, or other shapes) is refused
+    /// (`load::dense_class_served`). Lossy: W8A16.
+    B8,
 }
 
 impl DenseClass {
@@ -88,6 +122,8 @@ impl DenseClass {
             DenseClass::F16 => "f16",
             DenseClass::Dual => "bf16+f16",
             DenseClass::F8Row => "f8row",
+            DenseClass::Nvf4 => "nvfp4",
+            DenseClass::B8 => "b8",
         }
     }
     /// Bytes per weight element, for the residency ledger.
@@ -97,7 +133,15 @@ impl DenseClass {
             DenseClass::F16 => 2.0,
             DenseClass::Dual => 4.0,
             DenseClass::F8Row => 1.0,
+            // the image beside its bf16 and f16 halves
+            DenseClass::Nvf4 => 4.5625,
+            DenseClass::B8 => 5.03125,
         }
+    }
+    /// Whether the decode band reads planes of the class off an image of
+    /// their own ([`DensePlane::reads_image`]).
+    pub(crate) fn images(self) -> bool {
+        matches!(self, DenseClass::Nvf4 | DenseClass::B8)
     }
 }
 
@@ -169,6 +213,8 @@ fn parse_dense_class() -> DenseClass {
         Ok("bf16") => DenseClass::Bf16,
         Ok("f16") | Ok("f16tc") => DenseClass::F16,
         Ok("f8row") | Ok("f8r") => DenseClass::F8Row,
+        Ok("nvfp4") | Ok("nvf4") | Ok("nv4") => DenseClass::Nvf4,
+        Ok("b8") => DenseClass::B8,
         Ok(other) => panic!("PADDOCK_Q38FN_DENSE={other:?} is not a dense class this build knows"),
     }
 }
@@ -196,6 +242,14 @@ pub enum DensePlane {
         /// planes (`b12_wants`), once a draft head is attached; `None` on
         /// every other plane
         b12: Option<Box<crate::gpu::B12Plane>>,
+        /// the plane's NVFP4 image under `DenseClass::Nvf4`, where it carries
+        /// one (`nv4_wants`): `w` and `w16` then hold the image's numbers
+        /// exactly, and the decode band reads the image (`matmul`). `None`
+        /// in the served class and on every other plane.
+        nv4: Option<Box<crate::gpu::Nvf4Plane>>,
+        /// its B8 image under `DenseClass::B8`, where the decode band's
+        /// stream takes the plane: as `nv4`, and never beside it
+        b8: Option<Box<crate::gpu::B8Plane>>,
         in_dim: usize,
         out_dim: usize,
     },
@@ -325,6 +379,9 @@ pub struct DenseStage {
     /// counters are allocated zeroed and the kernel returns them to zero.
     pub sk_part: CudaSlice<f32>,
     pub sk_cnt: CudaSlice<u32>,
+    /// What the streamed launches of the walk's two streams work in
+    /// (`nv4_stream_plane`): theirs where the class has images, else none
+    pub rooms: crate::gpu::StreamRooms,
     /// f16 view of the activation the F16 class feeds `pd_f16_gemm`. One cast
     /// per (plane, tick); the same buffer serves every plane because the walk
     /// is strictly sequential inside a layer.
@@ -371,7 +428,8 @@ impl DenseStage {
     /// widest dense input is `width` floats, `out_max` the widest plane a
     /// row-exact walk lands a row of, `kq` whether the lane carries Q8_0 /
     /// k-quant planes (their quantize, tile and K-split planes; one element
-    /// otherwise). Every flag starts off - the lane sets its own.
+    /// otherwise). Every flag starts off - the lane sets its own, and its
+    /// `rooms` where it streams planes.
     pub(crate) fn alloc(
         exec: &GpuExecutor,
         rows: usize,
@@ -410,6 +468,7 @@ impl DenseStage {
             // and the counters are the same plane one word per (row, out).
             sk_part: exec.alloc(kq_or(SK_MAX_BATCH * SK_MAX_OUT * SK_MAX_SPLIT))?,
             sk_cnt: exec.alloc_u32(kq_or(SK_MAX_BATCH * SK_MAX_OUT))?,
+            rooms: crate::gpu::StreamRooms::none(exec)?,
             x16: exec.alloc_f16(rows * width)?,
             xb16: exec.stream_alloc_bf16(rows * width)?,
             f16_ok: false,
@@ -441,6 +500,16 @@ impl DenseStage {
     /// keep.
     pub fn exact_rows(&self, n: usize) -> bool {
         self.exact_band && !self.inv && (n == 1 || self.row_exact)
+    }
+
+    /// Do these `n` rows read the small images of the decode band's planes
+    /// (`DensePlane::reads_image`)? The one-row tick, every row of a row-exact
+    /// walk at any width, and the narrow passes beside them: a batched tick,
+    /// an MTP head pass. Of a prompt walk's rows, which are one class at every
+    /// width (`inv`), only those of its output head, which run row-exact
+    /// (`inv::head`).
+    pub(crate) fn band_rows(&self, n: usize) -> bool {
+        !self.inv && (self.row_exact || n <= NV4_MAX_ROWS)
     }
 }
 
@@ -571,6 +640,74 @@ pub(crate) fn b12_wants(e: &GpuExecutor, in_dim: usize, out_dim: usize) -> bool 
         && out_dim >= nk_gemv_min_out().max(32 * e.sm_count())
 }
 
+/// Whether a `[in_dim -> out_dim]` plane carries an NVFP4 image under
+/// `DenseClass::Nvf4`: the wide-out planes the decode band's GEMV family
+/// reads, the shared expert's down among them, which the 12-bit copies leave
+/// out ([`b12_wants`]). They are where a tick's dense bytes are (on Qwen4
+/// 3.66 GB of the 4.63 GB of bf16 dense planes: that down, the GDN and
+/// attention projections and the lm_head).
+pub(crate) fn nv4_wants(in_dim: usize, out_dim: usize) -> bool {
+    in_dim > 256
+        && in_dim.is_multiple_of(64)
+        && in_dim <= nk_gemv_max_in()
+        && out_dim >= nk_gemv_min_out()
+}
+
+/// The narrow planes `DenseClass::Nvf4` images as well, by name: the
+/// hyper-connection's two projections (`[4 * hidden -> lowrank]` and back)
+/// and the shared expert's gate and up. None is a wide-out plane, so the
+/// shape gate passes them over, and on Qwen4 they are 0.84 GB of bf16 a tick
+/// between them (two mixes and one shared expert a layer), where the class's
+/// own wide planes are 1.03 GB in 4 bits.
+pub(crate) fn nv4_also(name: &str) -> bool {
+    [
+        "input_mix_weight_down",
+        "input_mix_weight_up",
+        "shared_expert.gate_proj",
+        "shared_expert.up_proj",
+    ]
+    .iter()
+    .any(|p| name.contains(p))
+}
+
+/// Widest walk, in rows, that reads a plane's NVFP4 image off a row-exact
+/// walk (which reads it at any width - its rows are the tick's): a batched
+/// tick, an MTP head pass. Past it the halves' own tile (16 bits a weight,
+/// read once) stays: nothing wider was measured.
+pub(crate) const NV4_MAX_ROWS: usize = DECODE_BAND_ROWS;
+
+/// Whether the decode band reads its NVFP4 planes off streams of their words
+/// (slot 1185) where the pack takes them. Default on;
+/// `PADDOCK_Q4X_NV4_STREAM=0` keeps the kernels that stage a ring at a time.
+pub(crate) fn nv4_stream_on() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            paddock_models::dev_var!("PADDOCK_Q4X_NV4_STREAM").as_deref(),
+            Ok("0")
+        )
+    })
+}
+
+/// Whether `p` is one of those planes: by its shape alone, so that the tick's
+/// row, a verify walk's and a batch's are one class.
+pub(crate) fn nv4_stream_plane(e: &GpuExecutor, p: &crate::gpu::Nvf4Plane) -> bool {
+    nv4_stream_on() && p.words().is_some_and(|w| e.nvf4_gemm_stream_takes(w))
+}
+
+/// The first `rows` rows of the NVFP4 plane `p` for such a launch, into `y`.
+pub(crate) fn stream_plane<'a>(
+    p: &'a crate::gpu::Nvf4Plane,
+    rows: usize,
+    y: &'a mut CudaSlice<f32>,
+) -> Result<crate::gpu::StreamPlane<'a>, GpuError> {
+    let plane = p.words().ok_or_else(|| {
+        GpuError::Unsupported("a stream over an NVFP4 plane that is not row-major".into())
+    })?;
+    Ok(crate::gpu::StreamPlane { plane, rows, y })
+}
+
 /// Whether the MTP head's passes read the 12-bit copies the verify keeps
 /// (`DenseStage::draft_b12`, which `head_block` sets from this and the
 /// head's planes and `draft_picks` read): the same rows the verify's twin
@@ -607,6 +744,57 @@ pub(crate) fn gu_group_on(e: &GpuExecutor) -> bool {
                 Ok("0") | Ok("off")
             )
         })
+}
+
+/// The routing front's arm for a verify walk ([`GpuExecutor::q4x_route_front`],
+/// slot 1179): one launch for the router's rows-exact logits, the top-k and
+/// the grouped gate|up's columns, each the three launches' bits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RouteFront {
+    /// the three launches
+    Off,
+    /// the front, on the f32 router plane
+    F32,
+    /// the front, on the router's bf16 image where the checkpoint stored it
+    /// in bf16 (half the bytes, the same products), else the f32 plane
+    Bf16,
+    /// no front where a walk streams its dense planes: the router is one of
+    /// them, in the launch of the shared expert's gate and up
+    /// ([`MoeW::router_b8`]). Else `Bf16`
+    Auto,
+}
+
+/// [`RouteFront`]: `Auto` by default. In a development build
+/// PADDOCK_Q4X_ROUTE_FRONT=0 runs the three launches, =bf16 the front at
+/// every width and =f32 that on the f32 plane - the A/B arms.
+pub(crate) fn route_front_arm() -> RouteFront {
+    use std::sync::OnceLock;
+    static ARM: OnceLock<RouteFront> = OnceLock::new();
+    *ARM.get_or_init(
+        || match paddock_models::dev_var!("PADDOCK_Q4X_ROUTE_FRONT").as_deref() {
+            Ok(v) if !matches!(v, "0" | "off" | "f32" | "bf16") => {
+                tracing::warn!("PADDOCK_Q4X_ROUTE_FRONT={v:?} names no arm: the default stands");
+                RouteFront::Auto
+            }
+            Ok("0") | Ok("off") => RouteFront::Off,
+            Ok("f32") => RouteFront::F32,
+            Ok("bf16") => RouteFront::Bf16,
+            _ => RouteFront::Auto,
+        },
+    )
+}
+
+/// Whether a verify walk takes the front under `arm`. The default, `Auto`,
+/// is elected on GB10, where the front was measured: another board keeps the
+/// three launches, and with them the shape slot 1176 elects for its die,
+/// until the front is measured there (the bits are the same either way). An
+/// arm that only a development build can ask for runs on any board.
+pub(crate) fn route_front_on(e: &GpuExecutor, arm: RouteFront) -> bool {
+    match arm {
+        RouteFront::Off => false,
+        RouteFront::F32 | RouteFront::Bf16 => true,
+        RouteFront::Auto => e.compute_capability() == (12, 1),
+    }
 }
 
 /// Whether an exact walk runs the hyper-connection down's two segments (the
@@ -1808,6 +1996,98 @@ impl DensePlane {
         }
     }
 
+    /// Whether a `batch`-row call reads this plane's image
+    /// (`DenseClass::Nvf4`, `DenseClass::B8`): where its rows are the decode
+    /// band's ([`DenseStage::band_rows`]). Where it does, [`Self::matmul`] is
+    /// the plane's reader and no fused bf16 rung may take its place - a tick
+    /// and a verify row would part.
+    pub(crate) fn reads_image(&self, stage: &DenseStage, batch: usize) -> bool {
+        matches!(
+            self,
+            DensePlane::Dual { nv4: Some(_), .. } | DensePlane::Dual { b8: Some(_), .. }
+        ) && stage.band_rows(batch)
+    }
+
+    /// The plane's NVFP4 image, where it has one.
+    pub(crate) fn nv4(&self) -> Option<&crate::gpu::Nvf4Plane> {
+        match self {
+            DensePlane::Dual { nv4, .. } => nv4.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// The image a `batch`-row call streams ([`GpuExecutor::nvf4_gemm_stream`]),
+    /// NVFP4 or B8, where it reads one so.
+    pub(crate) fn streamed(
+        &self,
+        e: &GpuExecutor,
+        stage: &DenseStage,
+        batch: usize,
+    ) -> Option<crate::gpu::PlaneWords<'_>> {
+        match self {
+            _ if !self.reads_image(stage, batch) => None,
+            DensePlane::Dual { nv4: Some(p), .. } => {
+                nv4_stream_plane(e, p).then(|| p.words()).flatten()
+            }
+            // (the stream is the format's one reader)
+            DensePlane::Dual { b8: Some(p), .. } => Some(p.words()),
+            _ => None,
+        }
+    }
+
+    /// Up to three planes over the same rows `x` in one launch, each into its
+    /// own plane: apart, every one costs a launch's start, which for the narrow
+    /// ones is most of it. The same bits. `Ok(false)` where the walk does not
+    /// stream them all ([`Self::streamed`]), nothing run.
+    #[track_caller]
+    pub(crate) fn matmul_together(
+        e: &GpuExecutor,
+        planes: &mut [(&DensePlane, &mut CudaSlice<f32>)],
+        x: &CudaSlice<f32>,
+        batch: usize,
+        stage: &mut DenseStage,
+    ) -> Result<bool, GpuError> {
+        Self::matmul_behind(e, None, planes, x, batch, stage)
+    }
+
+    /// [`Self::matmul_together`] with `lead` the first of the launch: a plane
+    /// that is its image and nothing else ([`MoeW::router_b8`]).
+    #[track_caller]
+    pub(crate) fn matmul_behind(
+        e: &GpuExecutor,
+        lead: Option<crate::gpu::StreamPlane<'_>>,
+        planes: &mut [(&DensePlane, &mut CudaSlice<f32>)],
+        x: &CudaSlice<f32>,
+        batch: usize,
+        stage: &mut DenseStage,
+    ) -> Result<bool, GpuError> {
+        let site = std::panic::Location::caller();
+        let out = planes.iter().map(|p| p.0.in_out().1).sum::<usize>()
+            + lead.as_ref().map_or(0, |p| p.rows);
+        let mut list = Vec::with_capacity(planes.len() + 1);
+        list.extend(lead);
+        for (p, y) in planes.iter_mut() {
+            match p.streamed(e, stage, batch) {
+                Some(words) => {
+                    list.push(crate::gpu::StreamPlane::whole(words, y));
+                }
+                _ => return Ok(false),
+            }
+        }
+        if !e.nvf4_gemm_stream_takes_all(&list) {
+            return Ok(false);
+        }
+        dense_site(
+            site,
+            x.len() / batch.max(1),
+            out,
+            batch,
+            "gemm_stream, together",
+        );
+        e.nvf4_gemm_stream(&mut list, x, batch, &mut stage.rooms)?;
+        Ok(true)
+    }
+
     pub fn matmul(
         &self,
         e: &GpuExecutor,
@@ -1817,6 +2097,35 @@ impl DensePlane {
         stage: &mut DenseStage,
     ) -> Result<(), GpuError> {
         let site = std::panic::Location::caller();
+        // The planes whose images the band streams, NVFP4 or B8: every row
+        // count through the one kernel, whose rows do not depend on the rows
+        // beside them.
+        if let Some(words) = self.streamed(e, stage, batch) {
+            let (k, out) = self.in_out();
+            dense_site(site, k, out, batch, "gemm_stream");
+            let planes = &mut [crate::gpu::StreamPlane::whole(words, y)];
+            return e.nvf4_gemm_stream(planes, x, batch, &mut stage.rooms);
+        }
+        // An NVFP4 image that no stream takes (`DenseClass::Nvf4`): the band
+        // reads it too - the one-row tick, every row of a row-exact walk
+        // at any width, and the narrow walks beside them. One kernel family
+        // (the multi-row twin is the plain one-row GEMV's K walk and
+        // reduction a row), so a verify row is the tick's row and no row
+        // count moves a plane between classes inside the band - with the
+        // tick on the family's row-exact entry: the one-row GEMV's staged
+        // kernel, which owns the K-aligned planes of up to 4096 rows, sums
+        // in another order (`GpuExecutor::nvf4_gemv_row_exact`).
+        if self.reads_image(stage, batch)
+            && let DensePlane::Dual { nv4: Some(p), .. } = self
+        {
+            return if batch == 1 {
+                dense_site(site, p.in_dim, p.out_dim, batch, "nvf4_gemv");
+                e.nvf4_gemv_row_exact(p, x, y, None)
+            } else {
+                dense_site(site, p.in_dim, p.out_dim, batch, "nvf4_gemv_batch");
+                e.nvf4_gemv_batch(p, x, y, None, batch)
+            };
+        }
         // A row-exact walk (the speculative verify): every row where the
         // decode tick's one-row call lands it. The GGUF classes carry their
         // own multi-row exact arms (`kq_matmul_rows_exact`); every other
@@ -2138,6 +2447,11 @@ impl DensePlane {
             return Ok(false);
         }
         match self {
+            // a plane with its image: the band reads that, through `matmul`
+            // (`reads_image`)
+            DensePlane::Dual { nv4: Some(_), .. } | DensePlane::Dual { b8: Some(_), .. } => {
+                Ok(false)
+            }
             DensePlane::Bf16(w) | DensePlane::Dual { w, .. } => {
                 e.bf16_gemv_silu(w, x, y, mirror, silu_rows, inv)
             }
@@ -2240,6 +2554,9 @@ impl DensePlane {
     /// so a byte-identity oracle cannot silently pass on one.
     pub fn raw_bf16(&self) -> Option<&CudaSlice<u8>> {
         match self {
+            // an image's bf16 half is the image's numbers, not the
+            // checkpoint's bytes
+            DensePlane::Dual { nv4: Some(_), .. } | DensePlane::Dual { b8: Some(_), .. } => None,
             DensePlane::Bf16(w) | DensePlane::Dual { w, .. } => Some(&w.bytes),
             DensePlane::F16 { .. }
             | DensePlane::F8Row { .. }
@@ -2267,8 +2584,16 @@ impl DensePlane {
                 in_dim,
                 out_dim,
                 b12,
+                nv4,
+                b8,
                 ..
-            } => in_dim * out_dim * 4 + b12.as_ref().map_or(0, |p| p.bytes()),
+            } => {
+                in_dim * out_dim * 4
+                    + b12.as_ref().map_or(0, |p| p.bytes())
+                    // e2m1 nibbles and one e4m3 scale per 16
+                    + nv4.as_ref().map_or(0, |_| in_dim * out_dim * 9 / 16)
+                    + b8.as_ref().map_or(0, |p| p.bytes())
+            }
             DensePlane::F16 {
                 in_dim, out_dim, ..
             } => in_dim * out_dim * 2,
@@ -2287,6 +2612,8 @@ impl DensePlane {
     pub fn class(&self) -> &'static str {
         match self {
             DensePlane::Bf16(_) => "bf16",
+            DensePlane::Dual { nv4: Some(_), .. } => "nvfp4",
+            DensePlane::Dual { b8: Some(_), .. } => "b8",
             DensePlane::Dual { .. } => "bf16+f16",
             DensePlane::F16 { .. } => "f16",
             DensePlane::F8Row { .. } => "f8row",
@@ -3067,6 +3394,13 @@ pub struct HcW {
     /// at batch 1. The inject was a [4, 10240] f32 matvec: 164 KB that cost
     /// 20.3 us because a 4-row grid is 4 blocks on a 148-SM card.
     pub down: DensePlane,
+    /// The NVFP4 class's image of a folded `down`'s low-rank rows
+    /// (`DenseClass::Nvf4`, `nv4_also`): what the decode band reads for
+    /// them, as it reads the class's wide planes. `down` then holds the
+    /// image's numbers in those rows, for the prompt walks' kernels, and the
+    /// inject rows are the checkpoint's in both. (An unfolded `down` carries
+    /// its image itself, as any plane of the class.)
+    pub down4: Option<Box<crate::gpu::Nvf4Plane>>,
     /// rows of `down` that are the low-rank projection
     pub lowrank: usize,
     /// inject rows appended to `down`, or 0 when they were not folded (the
@@ -3092,6 +3426,20 @@ pub struct HcW {
     /// GGUF's fused down + inject tensor): the int8 decode class reads them in
     /// the down plane's launch (`q8_int8_sk_pair`), not as an f32 matvec.
     pub inject_q8: Option<DensePlane>,
+    /// The NVFP4 or the B8 class's mix as a decode walk's one launch reads it
+    /// (`hc::tick_chain`): the images of its down and its up, its inject rows
+    /// and its norm weight. `None` without both images, or where the device
+    /// does not elect the launch.
+    pub chain4: Option<crate::gpu::Nvf4HcMix>,
+}
+
+/// The shape of every hyper-connection mix of `c`.
+pub(crate) fn hc_shape(c: &paddock_models::qwen4exp::Qwen4ExpConfig) -> crate::gpu::HcShape {
+    crate::gpu::HcShape {
+        hc: c.hc_count,
+        hidden: c.hidden,
+        lr: c.hc_lowrank,
+    }
 }
 
 /// GDN (gated DeltaNet) mixer - split planes, sigmoid output gate.
@@ -3175,6 +3523,15 @@ pub struct MoeW {
     /// bf16 twin of the router plane for the TGV lane (slot 547);
     /// built at load only when PADDOCK_Q38FN_TGV armed the loader.
     pub router16: Option<CudaSlice<u8>>,
+    /// the router plane's bf16 image for the verify walk's routing front
+    /// (slot 1179): only where every weight is a bf16 value (a bf16
+    /// checkpoint widened), so its products are the f32 plane's
+    pub router_b16: Option<CudaSlice<u16>>,
+    /// the folded router plane in B8 beside a shared expert in that format, its
+    /// rows filled up with zeros to the stream's tiles: what a walk reads that
+    /// streams its dense planes, in one launch with the shared expert's gate
+    /// and up (`RouteFront::Auto`)
+    pub router_b8: Option<crate::gpu::B8Plane>,
     /// routed expert planes, 512 experts each, by residency class
     pub seats: ExpertSeats,
     /// shared expert [640, hidden] x2 + [hidden, 640]

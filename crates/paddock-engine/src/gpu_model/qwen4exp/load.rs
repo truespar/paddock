@@ -8,12 +8,12 @@ use std::sync::Arc;
 use crate::gpu::{DeviceTensor, GpuError, GpuExecutor, Nvf4MoePlane, QuantTensor};
 use crate::gpu_model::gpt_oss::GpuModelError;
 use crate::gpu_model::st_load::{
-    bf16_bytes, bf16_concat_plane, bf16_plane, bf16_to_f16_exact, bf16_to_f32, f32_tensor,
+    bf16_bytes, bf16_concat_plane, bf16_to_f16_exact, bf16_to_f16_held, bf16_to_f32, f32_tensor,
     nvf4_expert_stack,
 };
 use paddock_models::ggml_type::GgmlType;
 use paddock_models::qwen4exp::{Qwen4ExpBlock, Qwen4ExpConfig};
-use paddock_models::safetensors::{ShardedSafetensors, StDtype};
+use paddock_models::safetensors::{SafetensorsFile, ShardedSafetensors, StDtype};
 
 use super::*;
 use super::{DenseClass, DensePlane, dense_class_from_env};
@@ -157,8 +157,22 @@ fn dense(
     if let Some(r) = mxfp8_plane(exec, st, name, n, k) {
         return r;
     }
-    match dense_class_from_env() {
-        DenseClass::Bf16 => Ok(DensePlane::Bf16(bf16_plane(exec, st, name, n, k)?)),
+    let class = match dense_class_for(name) {
+        // a draft head beside a target in B8: what NVFP4 does not image of it
+        // is in B8 as the target's is, and streamed as that is
+        DenseClass::Nvf4 if dense_class_from_env() == DenseClass::B8 && !nv4_takes(name, n, k) => {
+            DenseClass::B8
+        }
+        class => class,
+    };
+    match class {
+        DenseClass::Bf16 => Ok(DensePlane::Bf16(QuantTensor {
+            bytes: exec
+                .to_device_u8(bf16_bytes(st, name, n * k)?)
+                .map_err(GpuModelError::from)?,
+            ty: GgmlType::Bf16,
+            dims: vec![k, n],
+        })),
         DenseClass::F16 => {
             if !exec.has_f16_gemm() {
                 return Err(GpuModelError::Unsupported(
@@ -185,20 +199,7 @@ fn dense(
                     "PADDOCK_Q38FN_DENSE=dual but the pack has no f16_gemm (slot 383)".into(),
                 ));
             }
-            let raw = bf16_bytes(st, name, n * k)?;
-            Ok(DensePlane::Dual {
-                w16: exec
-                    .f16_to_device(&bf16_to_f16_exact(raw, name)?)
-                    .map_err(GpuModelError::from)?,
-                w: QuantTensor {
-                    bytes: exec.to_device_u8(raw).map_err(GpuModelError::from)?,
-                    ty: GgmlType::Bf16,
-                    dims: vec![k, n],
-                },
-                b12: None,
-                in_dim: k,
-                out_dim: n,
-            })
+            dual_plane(exec, bf16_bytes(st, name, n * k)?, name, n, k)
         }
         DenseClass::F8Row => {
             if !exec.has_bf16_to_f8row() {
@@ -216,7 +217,415 @@ fn dense(
                 out_dim: n,
             })
         }
+        DenseClass::Nvf4 => {
+            if !exec.has_f16_gemm() || !exec.has_nvf4_ckpt() || !exec.has_nvf4_gemv_batch() {
+                return Err(GpuModelError::Unsupported(
+                    "dense_dtype = \"nvfp4\" but the pack has no f16_gemm (slot 383) or no NVFP4 \
+                     GEMV family"
+                        .into(),
+                ));
+            }
+            nvf4_plane(exec, bf16_bytes(st, name, n * k)?, name, n, k)
+        }
+        DenseClass::B8 => {
+            let raw = bf16_bytes(st, name, n * k)?;
+            let plane = if b8_takes(exec, n, k) {
+                let (raw, image) = b8_image(exec, raw, name, n, k)?;
+                image_plane(exec, &raw, name, n, k, None, Some(image))
+            } else {
+                dual_plane(exec, raw, name, n, k)
+            };
+            // (the output head: what the class has rounded, said where it is
+            // all but done)
+            if n >= 100_000 {
+                b8_said();
+            }
+            plane
+        }
     }
+}
+
+/// Whether the planes beside `name` may also seat their bf16 byte concat (the
+/// fused `zqkv`, `qkv_f` and `sh_gu` planes): not where the checkpoint holds
+/// MXFP8 (a scale plane beside each payload, nothing to concatenate), and not
+/// under the NVFP4 class or over a plane the B8 class rounds, where a fused
+/// bf16 arm would read the other class's numbers off its own bytes.
+fn bf16_concat_ok(exec: &GpuExecutor, st: &ShardedSafetensors, name: &str) -> bool {
+    let rounded = match dense_class_for(name) {
+        DenseClass::Nvf4 => true,
+        DenseClass::B8 => st
+            .bytes(name)
+            .is_some_and(|(t, _)| matches!(t.shape[..], [n, k] if b8_takes(exec, n, k))),
+        _ => false,
+    };
+    !is_mxfp8(st, name) && !rounded
+}
+
+/// The class a plane is seated in: the lane's (`dense_class_from_env`), but
+/// under the B8 class the draft head's planes are NVFP4 ([`draft_in_nv4`]).
+fn dense_class_for(name: &str) -> DenseClass {
+    if name.starts_with("mtp.") && draft_in_nv4() {
+        return DenseClass::Nvf4;
+    }
+    dense_class_from_env()
+}
+
+/// Whether the draft head's planes are NVFP4 beside a target in B8: the head
+/// only proposes, so it is free to take the fewer bytes. Default on under that
+/// class; `PADDOCK_Q4X_B8_DRAFT=8` seats the head in B8 too (the A/B arm).
+fn draft_in_nv4() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        dense_class_from_env() == DenseClass::B8
+            && paddock_models::dev_var!("PADDOCK_Q4X_B8_DRAFT").as_deref() != Ok("8")
+    })
+}
+
+/// Refuses a lossy dense class that this device, its pack or the model's
+/// shapes would leave unserved, before a plane is read: a load that rounded
+/// nothing would serve another class under the asked one's name, and say
+/// nothing of it. An NVFP4 image that the decode walks' stream does not take is
+/// read by the NVFP4 GEMV family, and the class is gated and measured on GB10
+/// (12.1) alone; B8's are read by the stream alone ([`b8_takes`]), so a model
+/// none of whose planes that takes is refused.
+pub(crate) fn dense_class_served(
+    exec: &GpuExecutor,
+    c: &Qwen4ExpConfig,
+) -> Result<(), GpuModelError> {
+    let (major, minor) = exec.compute_capability();
+    let why = match dense_class_from_env() {
+        DenseClass::Nvf4 if (major, minor) != (12, 1) => format!(
+            "this device has compute capability {major}.{minor}, and the class is gated and \
+             measured on GB10 (12.1) alone"
+        ),
+        DenseClass::Nvf4
+            if !exec.has_f16_gemm() || !exec.has_nvf4_ckpt() || !exec.has_nvf4_gemv_batch() =>
+        {
+            "the pack has no f16_gemm (slot 383) or no NVFP4 GEMV family".into()
+        }
+        // (ahead of the shapes: without the launch no plane is taken, and the
+        // device and the widths are not what is wrong)
+        DenseClass::B8 if !exec.has_gemm_stream() => {
+            "the pack has no launch that reads such planes (slots 1184-1186) until packs/cuda is \
+             rebuilt"
+                .into()
+        }
+        DenseClass::B8 if !trunk_planes(c).iter().any(|&(n, k)| b8_takes(exec, n, k)) => format!(
+            "it would round none of this model's dense planes on this device (compute capability \
+             {major}.{minor}, hidden size {}): their one reader in B8, the decode walks' stream \
+             (slots 1184-1186), runs on GB10 (12.1) alone, and there over planes whose input is \
+             512, 1024, 2048 or 4096 wide",
+            c.hidden
+        ),
+        _ => return Ok(()),
+    };
+    Err(dense_class_refused(&why))
+}
+
+/// Refuses such a class over a checkpoint that has its dense planes in MXFP8:
+/// they are seated as they are ([`mxfp8_plane`]), so nothing of them would be
+/// rounded. The first layer's mixer speaks for them.
+pub(crate) fn dense_class_rounds(
+    st: &ShardedSafetensors,
+    c: &Qwen4ExpConfig,
+) -> Result<(), GpuModelError> {
+    let mixer = match c.blocks.first() {
+        Some(Qwen4ExpBlock::Gdn) => "linear_attn.in_proj_qkv",
+        _ => "self_attn.q_proj",
+    };
+    let name = format!("model.language_model.layers.0.{mixer}.weight");
+    if dense_class_from_env().images() && is_mxfp8(st, &name) {
+        return Err(dense_class_refused(
+            "the checkpoint has its dense planes in MXFP8, and they are served as they are",
+        ));
+    }
+    Ok(())
+}
+
+fn dense_class_refused(why: &str) -> GpuModelError {
+    GpuModelError::Unsupported(format!(
+        "dense_dtype = {:?}: {why}; leave it at auto",
+        dense_class_from_env().label()
+    ))
+}
+
+/// A layer's dense planes and the output head, `[out, in]`.
+fn trunk_planes(c: &Qwen4ExpConfig) -> [(usize, usize); 9] {
+    let h = c.hidden;
+    [
+        (c.gdn_qkv_rows(), h),
+        (c.gdn_z_rows(), h),
+        (h, c.gdn_z_rows()),
+        (c.attn_q_rows(), h),
+        (c.n_kv_heads * c.head_dim, h),
+        (h, c.attn_o_in()),
+        (c.shared_ff, h),
+        (h, c.shared_ff),
+        (c.vocab, h),
+    ]
+}
+
+/// A `[n, k]` bf16 plane with its exact f16 twin (`DenseClass::Dual`).
+fn dual_plane(
+    exec: &GpuExecutor,
+    raw: &[u8],
+    name: &str,
+    n: usize,
+    k: usize,
+) -> Result<DensePlane, GpuModelError> {
+    Ok(DensePlane::Dual {
+        w16: exec
+            .f16_to_device(&bf16_to_f16_exact(raw, name)?)
+            .map_err(GpuModelError::from)?,
+        w: QuantTensor {
+            bytes: exec.to_device_u8(raw).map_err(GpuModelError::from)?,
+            ty: GgmlType::Bf16,
+            dims: vec![k, n],
+        },
+        b12: None,
+        nv4: None,
+        b8: None,
+        in_dim: k,
+        out_dim: n,
+    })
+}
+
+/// Whether `DenseClass::Nvf4` images the `[n, k]` plane `name`: the wide-out
+/// planes the decode band's GEMV family reads ([`super::nv4_wants`]) and the
+/// narrow ones it names ([`super::nv4_also`]; a K of whole 32s, the image
+/// kernels' step) - but no plane whose name holds a part of
+/// `PADDOCK_Q4X_NV4_KEEP=<part[,part]>` (default `mtp.`: the draft head
+/// keeps its numbers, where the class is the target's too).
+fn nv4_takes(name: &str, n: usize, k: usize) -> bool {
+    use std::sync::OnceLock;
+    static KEEP: OnceLock<Vec<String>> = OnceLock::new();
+    let keep = KEEP.get_or_init(|| {
+        paddock_models::dev_var!("PADDOCK_Q4X_NV4_KEEP")
+            .unwrap_or_else(|_| if draft_in_nv4() { "" } else { "mtp." }.into())
+            .split(',')
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .collect()
+    });
+    (super::nv4_wants(k, n) || (super::nv4_also(name) && k.is_multiple_of(32)))
+        && !keep.iter().any(|p| name.contains(p.as_str()))
+}
+
+/// The NVFP4 triple (`packed`, `scales`, `scale2`) of the `[n, k]` bf16 plane
+/// `name` for `DenseClass::Nvf4`: the image built ahead where the images
+/// file holds one ([`nv4_image`]), else the load's own rounding
+/// (`bf16_to_nvf4`, with its scale search). Says once, at the lm_head (the
+/// last plane a load seats), what the class's images cost and what its band
+/// reads, as the 12-bit copies say theirs.
+fn nv4_triple(
+    raw: &[u8],
+    name: &str,
+    n: usize,
+    k: usize,
+) -> Result<(Vec<u8>, Vec<u8>, f32), GpuModelError> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    static BF16: AtomicUsize = AtomicUsize::new(0);
+    static BUILT: AtomicUsize = AtomicUsize::new(0);
+    let triple = match nv4_image(name, n, k)? {
+        Some(triple) => {
+            BUILT.fetch_add(1, Ordering::Relaxed);
+            triple
+        }
+        None => crate::gpu::bf16_to_nvf4(raw, k, true).map_err(|at| {
+            GpuModelError::Unsupported(format!("{name}: weight {at} is not finite"))
+        })?,
+    };
+    let planes = N.fetch_add(1, Ordering::Relaxed) + 1;
+    let bf = BF16.fetch_add(raw.len(), Ordering::Relaxed) + raw.len();
+    if n >= 100_000 {
+        let built = BUILT.load(Ordering::Relaxed);
+        eprintln!(
+            "[nv4] {planes} planes: {:.1} MB bf16 -> {:.1} MB NVFP4 in the decode band (4.5 \
+             bits a weight{})",
+            bf as f64 / 1e6,
+            bf as f64 * 9.0 / 32.0 / 1e6,
+            if built > 0 {
+                format!("; {built} of them images built ahead")
+            } else {
+                String::new()
+            }
+        );
+    }
+    Ok(triple)
+}
+
+/// A `[n, k]` bf16 plane in the NVFP4 class (`DenseClass::Nvf4`). Where the
+/// class images it ([`nv4_takes`]) the plane is quantized to NVFP4
+/// ([`nv4_triple`]) and seated as a `Dual` over that image: the triple the
+/// decode band reads, and the image's exact bf16 and f16 forms for the
+/// prompt walks' kernels - no 12-bit copy, which nothing would read. Any
+/// other plane is the served class's.
+fn nvf4_plane(
+    exec: &GpuExecutor,
+    raw: &[u8],
+    name: &str,
+    n: usize,
+    k: usize,
+) -> Result<DensePlane, GpuModelError> {
+    if !nv4_takes(name, n, k) {
+        return dual_plane(exec, raw, name, n, k);
+    }
+    let (packed, scales, scale2) = nv4_triple(raw, name, n, k)?;
+    let raw = crate::gpu::nvf4_to_bf16(&packed, &scales, scale2);
+    let nv4 = exec
+        .nvf4_upload(&packed, &scales, scale2, n, k)
+        .map_err(GpuModelError::from)?;
+    image_plane(exec, &raw, name, n, k, Some(nv4), None)
+}
+
+/// A `Dual` plane over one image: `raw` is the image's numbers in bf16, and
+/// its f16 half must be the same numbers, so a weight f16 does not hold
+/// refuses the plane by name ([`bf16_to_f16_held`]) rather than round.
+#[allow(clippy::too_many_arguments)]
+fn image_plane(
+    exec: &GpuExecutor,
+    raw: &[u8],
+    name: &str,
+    n: usize,
+    k: usize,
+    nv4: Option<crate::gpu::Nvf4Plane>,
+    b8: Option<crate::gpu::B8Plane>,
+) -> Result<DensePlane, GpuModelError> {
+    Ok(DensePlane::Dual {
+        w16: exec
+            .f16_to_device(&bf16_to_f16_held(raw, name)?)
+            .map_err(GpuModelError::from)?,
+        w: QuantTensor {
+            bytes: exec.to_device_u8(raw).map_err(GpuModelError::from)?,
+            ty: GgmlType::Bf16,
+            dims: vec![k, n],
+        },
+        b12: None,
+        nv4: nv4.map(Box::new),
+        b8: b8.map(Box::new),
+        in_dim: k,
+        out_dim: n,
+    })
+}
+
+/// Whether `DenseClass::B8` images a `[n, k]` plane: where the decode band's
+/// stream takes it, the one reader of the format. (A mix's two projections
+/// are too narrow for that and have a launch of their own: [`hc_weights`].)
+fn b8_takes(exec: &GpuExecutor, n: usize, k: usize) -> bool {
+    super::nv4_stream_on() && exec.gemm_stream_takes(k, n)
+}
+
+/// The `[n, k]` bf16 plane `name` rounded to B8 (`bf16_to_b8`): its numbers
+/// as bf16 bytes, and its image on the device.
+fn b8_image(
+    exec: &GpuExecutor,
+    raw: &[u8],
+    name: &str,
+    n: usize,
+    k: usize,
+) -> Result<(Vec<u8>, crate::gpu::B8Plane), GpuModelError> {
+    let (codes, exps, scale2) = crate::gpu::bf16_to_b8(raw, k)
+        .map_err(|at| GpuModelError::Unsupported(format!("{name}: weight {at} is not finite")))?;
+    let image = exec
+        .b8_upload(&codes, &exps, scale2, n, k)
+        .map_err(GpuModelError::from)?;
+    B8_PLANES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    B8_BF16.fetch_add(raw.len(), std::sync::atomic::Ordering::Relaxed);
+    Ok((crate::gpu::b8_to_bf16(&codes, &exps, scale2), image))
+}
+
+/// The B8 class's images so far, their bf16 bytes and the layers whose router
+/// is one of them, for the line [`b8_said`] says.
+static B8_PLANES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static B8_BF16: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static B8_ROUTERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Says what the B8 class has rounded so far, at the output head, as the NVFP4
+/// class's `[nv4]` line does: what a load in it serves is never implicit.
+fn b8_said() {
+    use std::sync::atomic::Ordering;
+    let bf = B8_BF16.load(Ordering::Relaxed) as f64;
+    eprintln!(
+        "[b8] {} planes so far, the routers of {} layers among them: {:.1} MB bf16 -> {:.1} MB \
+         B8 in the decode band (8.25 bits a weight)",
+        B8_PLANES.load(Ordering::Relaxed),
+        B8_ROUTERS.load(Ordering::Relaxed),
+        bf / 1e6,
+        bf * 33.0 / 64.0 / 1e6
+    );
+}
+
+/// `PADDOCK_Q4X_NV4_IMAGES=<file.safetensors>`: NVFP4 images of dense planes
+/// built ahead of the load - a quantizer that had the planes' activations
+/// (GPTQ over a sample of prompts) rounds better than the load's own
+/// nearest-with-scale-search can. A plane `name` is there as
+/// `<name>.nv4` (`[n, k/2]` u8, modelopt's nibble order), `<name>.nv4_scale`
+/// (`[n, k/16]` u8, e4m3) and `<name>.nv4_scale2` (one f32, a power of two:
+/// the image must be exact in bf16); a plane the file does not hold is
+/// quantized here. A triple of another geometry, a scale byte that is
+/// negative or no number (e4m3's sign bit, or 0x7f; a zero scales a block of
+/// zeros), a plane scale that is no power of two, or a file that does not open
+/// is refused.
+fn nv4_image(
+    name: &str,
+    n: usize,
+    k: usize,
+) -> Result<Option<(Vec<u8>, Vec<u8>, f32)>, GpuModelError> {
+    let Some(file) = nv4_file()? else {
+        return Ok(None);
+    };
+    let Some((_, packed)) = file.bytes(&format!("{name}.nv4")) else {
+        return Ok(None);
+    };
+    let bad = |what: &str| GpuModelError::Unsupported(format!("{name}: its NVFP4 image {what}"));
+    let (_, scales) = file
+        .bytes(&format!("{name}.nv4_scale"))
+        .ok_or_else(|| bad("has no .nv4_scale"))?;
+    let (_, s2) = file
+        .bytes(&format!("{name}.nv4_scale2"))
+        .ok_or_else(|| bad("has no .nv4_scale2"))?;
+    if packed.len() != n * k / 2 || scales.len() != n * k / 16 || s2.len() != 4 {
+        return Err(bad(&format!(
+            "is {} + {} + {} bytes, not a [{n}, {k}] plane's",
+            packed.len(),
+            scales.len(),
+            s2.len()
+        )));
+    }
+    let scale2 = f32::from_le_bytes([s2[0], s2[1], s2[2], s2[3]]);
+    if !(scale2.is_normal() && scale2 > 0.0 && scale2.to_bits() & 0x007f_ffff == 0) {
+        return Err(bad(&format!(
+            "has the plane scale {scale2}, not a power of two"
+        )));
+    }
+    if let Some(at) = scales.iter().position(|&b| b >= 0x7F) {
+        return Err(bad(&format!(
+            "has the scale byte {:#04x} at {at}",
+            scales[at]
+        )));
+    }
+    Ok(Some((packed.to_vec(), scales.to_vec(), scale2)))
+}
+
+/// The images file `PADDOCK_Q4X_NV4_IMAGES` names, opened once. One that does
+/// not open fails the load: rounding every plane here instead would measure
+/// other images than the ones named.
+fn nv4_file() -> Result<Option<&'static SafetensorsFile>, GpuModelError> {
+    use std::sync::OnceLock;
+    static FILE: OnceLock<Result<Option<SafetensorsFile>, String>> = OnceLock::new();
+    FILE.get_or_init(|| {
+        let Ok(path) = paddock_models::dev_var!("PADDOCK_Q4X_NV4_IMAGES") else {
+            return Ok(None);
+        };
+        SafetensorsFile::open(std::path::Path::new(&path))
+            .map(Some)
+            .map_err(|e| format!("PADDOCK_Q4X_NV4_IMAGES={path}: {e}"))
+    })
+    .as_ref()
+    .map(Option::as_ref)
+    .map_err(|e| GpuModelError::Unsupported(e.clone()))
 }
 
 /// What the 12-bit copies leave free for what a load takes after them: the
@@ -231,7 +640,13 @@ const B12_SPARE: u64 = 4 << 30;
 pub(super) fn seat_b12<'a>(exec: &GpuExecutor, planes: impl Iterator<Item = &'a mut DensePlane>) {
     let want: Vec<_> = planes
         .filter_map(|p| match p {
-            DensePlane::Dual { w, b12, .. } => Some((&*w, b12)),
+            DensePlane::Dual {
+                w,
+                b12,
+                nv4: None,
+                b8: None,
+                ..
+            } => Some((&*w, b12)),
             _ => None,
         })
         .filter(|(w, _)| super::b12_wants(exec, w.dims[0], w.dims[1]))
@@ -321,7 +736,12 @@ pub(crate) fn hc_weights(
         .map(|(t, _)| t.dtype == StDtype::Bf16)
         .unwrap_or(false);
     let fold = inject
-        && matches!(dense_class_from_env(), DenseClass::Bf16 | DenseClass::Dual)
+        // (the NVFP4 and B8 classes seat the inject rows as the served class
+        // does)
+        && matches!(
+            dense_class_for(&inj_name),
+            DenseClass::Bf16 | DenseClass::Dual | DenseClass::Nvf4 | DenseClass::B8
+        )
         && inj_is_bf16;
     // one-shot witness: the unfolded path costs 1.24 ms/tick at c8 (two
     // pd_matvec_f32_batch launches, 18.7 us + 7.3 us, for an 82 KB plane),
@@ -337,13 +757,19 @@ pub(crate) fn hc_weights(
         }
     }
     let norm = f32_dt(exec, st, &format!("{pfx}.hc_norm.weight"), vec![hw])?;
-    let up = dense(
-        exec,
-        st,
-        &format!("{pfx}.input_mix_weight_up.weight"),
-        hw,
-        lr,
-    )?;
+    // The B8 class rounds a mix's two projections where its decode walks'
+    // launch reads the format (`HcW::chain4`): the planes hold the rounded
+    // numbers for every other kernel, and the images are gone once the chain
+    // has them in its own order.
+    let b8 = dense_class_for(&down_name) == DenseClass::B8 && exec.hc_chain_takes(hc_shape(c), 8);
+    let mix_plane = |name: &str, n: usize, k: usize| {
+        if !b8 {
+            return dense(exec, st, name, n, k).map(|p| (p, None));
+        }
+        let (raw, image) = b8_image(exec, bf16_bytes(st, name, n * k)?, name, n, k)?;
+        image_plane(exec, &raw, name, n, k, None, None).map(|p| (p, Some(image)))
+    };
+    let (up, up8) = mix_plane(&format!("{pfx}.input_mix_weight_up.weight"), hw, lr)?;
     // Permuted twin for the FUSED mix epilogue (slots 530-531). Built once at
     // load; declines to None when the pack lacks the slots or the shape does
     // not qualify, and the forward keeps the two-launch path in that case.
@@ -355,13 +781,39 @@ pub(crate) fn hc_weights(
         _ => None,
     };
     if fold {
-        let mut raw = bf16_bytes(st, &down_name, lr * hw)?.to_vec();
+        let down_raw = bf16_bytes(st, &down_name, lr * hw)?;
+        // the NVFP4 class images the low-rank rows: the decode band reads the
+        // image (`HcW::down4`), the folded plane holds its numbers for every
+        // other kernel, and the inject rows stay the checkpoint's
+        let (mut raw, down4, down8) =
+            if dense_class_for(&down_name) == DenseClass::Nvf4 && nv4_takes(&down_name, lr, hw) {
+                let (packed, scales, scale2) = nv4_triple(down_raw, &down_name, lr, hw)?;
+                let image = exec
+                    .nvf4_upload(&packed, &scales, scale2, lr, hw)
+                    .map_err(GpuModelError::from)?;
+                (
+                    crate::gpu::nvf4_to_bf16(&packed, &scales, scale2),
+                    Some(Box::new(image)),
+                    None,
+                )
+            } else if b8 {
+                let (raw, image) = b8_image(exec, down_raw, &down_name, lr, hw)?;
+                (raw, None, Some(image))
+            } else {
+                (down_raw.to_vec(), None, None)
+            };
         raw.extend_from_slice(bf16_bytes(st, &inj_name, hc * hw)?);
         let plane = QuantTensor {
             bytes: exec.to_device_u8(&raw).map_err(GpuModelError::from)?,
             ty: GgmlType::Bf16,
             dims: vec![hw, lr + hc],
         };
+        let inject = bf16_bytes(st, &inj_name, hc * hw)?;
+        let images = match (&down8, &up8) {
+            (Some(down), Some(up)) => Some((down.words(), up.words())),
+            _ => nv4_words(down4.as_deref()).zip(nv4_words(up.nv4())),
+        };
+        let chain4 = hc_chain4(exec, c, images, Some((inject, &inj_name)), &norm)?;
         // the folded hc down plane is a byte concatenation, so it is bf16-only;
         // under Dual it keeps the bf16 half and simply never takes the f16
         // twin (it is a 2-segment store, which has no f16 entry anyway)
@@ -377,6 +829,7 @@ pub(crate) fn hc_weights(
         return Ok(HcW {
             norm,
             down: DensePlane::Bf16(plane),
+            down4,
             lowrank: lr,
             inject_rows: hc,
             up,
@@ -385,11 +838,24 @@ pub(crate) fn hc_weights(
             up_p42,
             inject: None,
             inject_q8: None,
+            chain4,
         });
     }
+    let inject = inject
+        .then(|| f32_dt(exec, st, &inj_name, vec![hc, hw]))
+        .transpose()?;
+    let (down, down8) = mix_plane(&down_name, lr, hw)?;
+    let images = match (&down8, &up8) {
+        // (an unfolded block mix reads its inject rows by themselves)
+        _ if inject.is_some() => None,
+        (Some(down), Some(up)) => Some((down.words(), up.words())),
+        _ => nv4_words(down.nv4()).zip(nv4_words(up.nv4())),
+    };
+    let chain4 = hc_chain4(exec, c, images, None, &norm)?;
     Ok(HcW {
         norm,
-        down: dense(exec, st, &down_name, lr, hw)?,
+        down,
+        down4: None,
         lowrank: lr,
         inject_rows: 0,
         up,
@@ -397,13 +863,43 @@ pub(crate) fn hc_weights(
         // island needs the folded inject rows; unfolded lanes keep the chain
         down_p42: None,
         up_p42: None,
-        inject: if inject {
-            Some(f32_dt(exec, st, &inj_name, vec![hc, hw])?)
-        } else {
-            None
-        },
+        inject,
         inject_q8: None,
+        chain4,
     })
+}
+
+fn nv4_words(p: Option<&crate::gpu::Nvf4Plane>) -> Option<crate::gpu::PlaneWords<'_>> {
+    p.and_then(|p| p.words())
+}
+
+/// A mix's planes for the decode walk's one launch (`HcW::chain4`): its down's
+/// and its up's images, its inject rows (bf16 bytes and their name; `None` for
+/// a mixer that injects nothing) and its norm weight. `None` where there are
+/// no images or the device does not elect the launch. The launch reads the
+/// inject rows in f16: one past f16's range refuses the load by name, as the
+/// class's planes do.
+fn hc_chain4(
+    exec: &GpuExecutor,
+    c: &Qwen4ExpConfig,
+    images: Option<(crate::gpu::PlaneWords<'_>, crate::gpu::PlaneWords<'_>)>,
+    inject: Option<(&[u8], &str)>,
+    norm: &DeviceTensor,
+) -> Result<Option<crate::gpu::Nvf4HcMix>, GpuModelError> {
+    let Some((down, up)) = images else {
+        return Ok(None);
+    };
+    let inject = match inject {
+        Some((raw, name)) => {
+            let rows = bf16_to_f16_exact(raw, name)?;
+            Some(exec.f16_to_device(&rows).map_err(GpuModelError::from)?)
+        }
+        None => None,
+    };
+    let mix = exec.nvf4_hc_chain_pack(down, inject.as_ref(), up, &norm.buf, hc_shape(c))?;
+    // the launch reads `inject`, which goes away here
+    exec.synchronize()?;
+    Ok(mix)
 }
 
 fn moe_plane(
@@ -933,7 +1429,8 @@ pub fn load_layer_named(
                     h,
                 )?,
                 // byte concat - refused on MXFP8, see `is_mxfp8`
-                zqkv: if super::fuse_gdn_zq_on() && !is_mxfp8(st, &format!("{g}.in_proj_z.weight"))
+                zqkv: if super::fuse_gdn_zq_on()
+                    && bf16_concat_ok(exec, st, &format!("{g}.in_proj_z.weight"))
                 {
                     Some(bf16_concat_plane(
                         exec,
@@ -983,7 +1480,8 @@ pub fn load_layer_named(
                 k: dense(exec, st, &format!("{a}.k_proj.weight"), kv, h)?,
                 v: dense(exec, st, &format!("{a}.v_proj.weight"), kv, h)?,
                 // byte concat - refused on MXFP8, see `is_mxfp8`
-                qkv_f: if super::fuse_attn_qkv_on() && !is_mxfp8(st, &format!("{a}.q_proj.weight"))
+                qkv_f: if super::fuse_attn_qkv_on()
+                    && bf16_concat_ok(exec, st, &format!("{a}.q_proj.weight"))
                 {
                     Some(bf16_concat_plane(
                         exec,
@@ -1108,10 +1606,19 @@ pub fn load_layer_named(
             cal,
         }
     };
+    let router_b16 = router_bf16_image(exec, c, &router_v)?;
+    let router_b8 = router_image(
+        exec,
+        &format!("{p}.mlp.gate.weight"),
+        &router_v,
+        (h, 2 * c.shared_ff),
+    )?;
     let moe = MoeW {
         // the shared expert's scalar gate rides as row n_expert
         router: dt(exec, router_v, vec![c.n_expert + 1, h])?,
         router16,
+        router_b16,
+        router_b8,
         seats,
         sh_gate: dense(
             exec,
@@ -1124,7 +1631,7 @@ pub fn load_layer_named(
         // MXFP8 pair has a scale plane beside each payload, so there is
         // nothing to concatenate and the two-call path is correct
         sh_gu: if super::fuse_sh_on()
-            && !is_mxfp8(st, &format!("{p}.mlp.shared_expert.gate_proj.weight"))
+            && bf16_concat_ok(exec, st, &format!("{p}.mlp.shared_expert.gate_proj.weight"))
         {
             Some(bf16_concat_plane(
                 exec,
@@ -1305,6 +1812,66 @@ pub fn load_ple_table(
     ple.table = Some(dev);
     ple.table_rows = rows;
     Ok(())
+}
+
+/// [`MoeW::router_b16`]: the router plane's bf16 image ([`bf16_exact_plane`])
+/// where the verify walk's routing front reads it - a pack and a router it
+/// serves, an arm that reads the image - else None, and nothing uploaded.
+pub(super) fn router_bf16_image(
+    exec: &GpuExecutor,
+    c: &Qwen4ExpConfig,
+    v: &[f32],
+) -> Result<Option<cudarc::driver::CudaSlice<u16>>, GpuModelError> {
+    let arm = super::route_front_arm();
+    if !exec.q4x_route_front_takes(c.n_expert, c.n_active)
+        || !super::route_front_on(exec, arm)
+        || arm == super::RouteFront::F32
+    {
+        return Ok(None);
+    }
+    bf16_exact_plane(exec, v)
+}
+
+/// The bf16 image of an f32 plane whose every value is a bf16 value (its low
+/// 16 bits zero, as a bf16 checkpoint loads), else None: a walk reading it
+/// widens each weight back to the f32 plane's value, off half the bytes.
+pub(super) fn bf16_exact_plane(
+    exec: &GpuExecutor,
+    v: &[f32],
+) -> Result<Option<cudarc::driver::CudaSlice<u16>>, GpuModelError> {
+    if v.iter().any(|x| x.to_bits() & 0xFFFF != 0) {
+        return Ok(None);
+    }
+    let b16: Vec<u16> = v.iter().map(|x| (x.to_bits() >> 16) as u16).collect();
+    Ok(Some(exec.to_device_u16(&b16)?))
+}
+
+/// The folded router plane `v` over `in_dim` columns in B8 (`MoeW::router_b8`),
+/// where the decode band streams the shared expert's gate and up in that
+/// format, `beside` outputs, and the checkpoint has it in bf16. (Alone it is
+/// too small for such a launch.)
+fn router_image(
+    exec: &GpuExecutor,
+    name: &str,
+    v: &[f32],
+    (in_dim, beside): (usize, usize),
+) -> Result<Option<crate::gpu::B8Plane>, GpuModelError> {
+    /// the outputs of one of the stream's tiles
+    const TILE: usize = 16;
+    let n = (v.len() / in_dim).next_multiple_of(TILE);
+    if dense_class_for(name) != DenseClass::B8
+        || super::route_front_arm() != super::RouteFront::Auto
+        || !b8_takes(exec, n + beside, in_dim)
+        || v.iter().any(|x| x.to_bits() & 0xFFFF != 0)
+    {
+        return Ok(None);
+    }
+    let bytes = |x: &f32| ((x.to_bits() >> 16) as u16).to_le_bytes();
+    let mut raw: Vec<u8> = v.iter().flat_map(bytes).collect();
+    raw.resize(n * in_dim * 2, 0);
+    let image = b8_image(exec, &raw, name, n, in_dim)?.1;
+    B8_ROUTERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(Some(image))
 }
 
 #[cfg(test)]

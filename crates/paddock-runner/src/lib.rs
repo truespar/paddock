@@ -532,6 +532,10 @@ pub async fn run(
                 .into());
             }
         }
+        // the dense weights' format takes the same road to the engine
+        if let Some(class) = cfg.dense_class(path)? {
+            unsafe { std::env::set_var("PADDOCK_Q38FN_DENSE", class) }
+        }
         if paddock_models::phonon::is_model(path) {
             if cfg.mmproj.is_some()
                 || cfg.kv_offload.enabled

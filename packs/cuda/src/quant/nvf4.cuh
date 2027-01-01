@@ -3908,6 +3908,11 @@ int pd_nvf4_gemv(const void* data, const void* scale, const void* bias,
     // unaligned K (nemotron's lm_head is 2688) would silently drop the
     // remainder -- caught in the bench, where those arms produced nothing at
     // all rather than a wrong number.
+    // The engine restates this election (GpuExecutor::nvf4_gemv_staged): it
+    // sends a plane the staged kernel would take to the row-batched kernel at
+    // one row, so that a tick's row is a verify walk's. Whoever moves the
+    // bound moves it there too; tests/gpu_nvf4_dense_rows.rs holds the two
+    // together.
     if ((in_dim % PD_NV4CPW_KC) == 0u && out_dim <= 4096u) {
         const uint32_t grid = (out_dim + 3u) / 4u;
         pd_nvf4_gemv_cpw_kernel<3u, 4u><<<grid, 128u, 0, (cudaStream_t)stream>>>(

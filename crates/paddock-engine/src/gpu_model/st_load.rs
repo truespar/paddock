@@ -70,9 +70,27 @@ pub(crate) fn bf16_bytes<'a>(
 /// load on qwen4exp's 3.2G dense elements, which is why it is written out.
 /// Lives here because the second family to want it (dinov3) arrived.
 pub(crate) fn bf16_to_f16_exact(raw: &[u8], what: &str) -> Result<Vec<half::f16>, GpuModelError> {
+    bf16_to_f16(raw, what, false)
+}
+
+/// [`bf16_to_f16_exact`] for a plane that f16 must hold weight for weight,
+/// such as an NVFP4 or B8 image's numbers, which their kernels read in bf16
+/// and in f16 alike: a weight it would round in the subnormal tail, or flush,
+/// refuses the plane and is named, where [`bf16_to_f16_exact`] rounds it.
+pub(crate) fn bf16_to_f16_held(raw: &[u8], what: &str) -> Result<Vec<half::f16>, GpuModelError> {
+    bf16_to_f16(raw, what, true)
+}
+
+fn bf16_to_f16(raw: &[u8], what: &str, held: bool) -> Result<Vec<half::f16>, GpuModelError> {
+    let not_held = |i: usize, f: f32| {
+        GpuModelError::Unsupported(format!(
+            "{what}: weight {i} of {}, {f:e}, is not an f16 number, and this plane's must all be",
+            raw.len() / 2
+        ))
+    };
     let mut over = 0usize;
     let mut out = Vec::with_capacity(raw.len() / 2);
-    for b in raw.as_chunks::<2>().0 {
+    for (i, b) in raw.as_chunks::<2>().0.iter().enumerate() {
         let v = u16::from_le_bytes(*b);
         let sign = v & 0x8000;
         let e = ((v >> 7) & 0xff) as i32;
@@ -83,12 +101,18 @@ pub(crate) fn bf16_to_f16_exact(raw: &[u8], what: &str) -> Result<Vec<half::f16>
                 sign | (((e - 112) as u16) << 10) | (m << 3),
             ));
         } else if e == 0 {
+            if held && m != 0 {
+                return Err(not_held(i, f32::from_bits((v as u32) << 16)));
+            }
             out.push(half::f16::from_bits(sign)); // +/-0 (bf16 subnormals flush)
         } else {
             // over- or underflow: let the rounding convert decide, and count
             // the overflows so the caller can refuse the plane
             let f = f32::from_bits((v as u32) << 16);
             let h = half::f16::from_f32(f);
+            if held && h.to_f32() != f {
+                return Err(not_held(i, f));
+            }
             if f.is_finite() && !h.is_finite() {
                 over += 1;
             }
@@ -267,4 +291,31 @@ pub(crate) fn nvf4_expert_stack(
     }
     exec.nvf4_moe_upload(&cat_p, &cat_s, &s2, n_expert, rows, in_dim)
         .map_err(GpuModelError::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pairs(v: &[f32]) -> Vec<u8> {
+        v.iter()
+            .flat_map(|x| ((x.to_bits() >> 16) as u16).to_le_bytes())
+            .collect()
+    }
+
+    #[test]
+    fn a_held_plane_names_the_weight_f16_would_round() {
+        // f16's least normal, a subnormal it holds, zero, and a plain one
+        let fine = pairs(&[2f32.powi(-14), 3.0 * 2f32.powi(-24), 0.0, -1.5]);
+        let held = bf16_to_f16_held(&fine, "fine").unwrap();
+        assert_eq!(held, bf16_to_f16_exact(&fine, "fine").unwrap());
+        // between two of f16's subnormals: the one rounds it, the other names it
+        let tail = pairs(&[1.0, 1.5 * 2f32.powi(-24)]);
+        assert!(bf16_to_f16_exact(&tail, "tail").is_ok());
+        let e = bf16_to_f16_held(&tail, "tail").unwrap_err().to_string();
+        assert!(e.contains("tail: weight 1 of 2"), "{e}");
+        // past f16's range both refuse
+        assert!(bf16_to_f16_exact(&pairs(&[70000.0]), "big").is_err());
+        assert!(bf16_to_f16_held(&pairs(&[70000.0]), "big").is_err());
+    }
 }
