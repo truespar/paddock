@@ -25,12 +25,14 @@ mod attn_verify;
 mod b12;
 mod b8;
 pub use b12::{B12_MAX_ROWS, B12Plane};
+pub use qwen4exp::{GdnBlkPart, GdnRuns, Q4xHcOut, Q4xHcPlanes};
 mod basic_ops;
 mod batch_ops;
 mod bf16;
 mod canvas;
 mod clef;
 mod cohere_asr;
+mod cols;
 pub use cohere_asr::{CaAttn, CaGvOut, CaIn, CaW8Out};
 mod clef_vision;
 mod dash;
@@ -55,13 +57,22 @@ mod fused_gemv;
 mod graph;
 mod hadamard;
 mod head_pick;
+mod hyv4draft;
+mod hyv4flash;
 mod inkling2;
 mod inkling2_draft;
 mod inkling2_prefix;
 mod kolibri11;
 mod mistral5;
+mod mla;
+pub use cols::{Cols, Land};
+pub use hyv4draft::{HY4D_CHAIN, HY4D_NEAR, HY4D_PICK, Hy4dChain, Hy4dKept, Hy4dRows, hy4d_token};
+pub use hyv4flash::{HY4_TURN_PART, HY4_WIDTH, Hy4Into, Hy4Land, Hy4Read};
 pub use kolibri11::{UNION_CAP, UNION_ROWS};
 pub use mistral5::{M5_MQA_PART_ROW, M5_TOP2_PART_ROW, M5Gates, M5Runs};
+pub use mla::{
+    IPOOL_KEY, IPOOL_RING, IndexPool, MLA_BLOCK, MLA_ROW, MlaRows, MlaSees, MlaValue, mla_part,
+};
 mod inkling2_vision;
 mod spec_ops;
 mod spec_tree;
@@ -143,6 +154,7 @@ mod muse_tower;
 mod nvf4_dense;
 mod nvf4_gs;
 mod nvf4_hc_chain;
+mod nvf4_moe;
 pub use nvf4_hc_chain::{HcBlock, HcShape, Nvf4HcChain, Nvf4HcMix, Nvf4HcWords};
 mod nvf4_stream;
 pub use nvf4_stream::{StreamPlane, StreamRooms};
@@ -150,6 +162,8 @@ mod nvpf;
 mod nvpf_r2;
 mod ternary;
 mod tier_xfer;
+mod tp;
+pub use tp::{PlanePart, TpDeal, TpLink, TpWire, set_tp_gpus, tp_gpus, tp_link, tp_rows};
 mod transcribe;
 mod transfer;
 mod unified_mem;
@@ -192,6 +206,12 @@ fn lane_prio() -> LanePrio {
 /// Owns the CUDA context, stream, cuBLAS handle, and kernel pack - the
 /// execution substrate model graphs build on.
 pub struct GpuExecutor {
+    /// Set when this executor is one rank of a tensor-parallel group
+    /// (`gpu/tp.rs`).
+    tp: std::sync::OnceLock<TpLink>,
+    /// A fork or sibling of a rank: it has no link of its own, so a walk that
+    /// has to sum on it is refused rather than left a part of the answer.
+    tp_beside: bool,
     #[allow(dead_code)]
     ctx: Arc<CudaContext>,
     /// The compute stream; a read to the host lands as `gpu/landing.rs` says.
@@ -391,6 +411,21 @@ impl GpuExecutor {
         ordinal: usize,
         pack_path: Option<&std::path::Path>,
     ) -> Result<Self, GpuError> {
+        match tp_gpus() {
+            [] => Self::with_pack_rank(ordinal, pack_path),
+            several => Err(GpuError::Unsupported(format!(
+                "this model serves on one GPU and `gpu` names {}: give it one of them",
+                several.len()
+            ))),
+        }
+    }
+
+    /// [`Self::with_pack`] for a loader that splits its model over
+    /// [`tp_gpus`].
+    pub(crate) fn with_pack_rank(
+        ordinal: usize,
+        pack_path: Option<&std::path::Path>,
+    ) -> Result<Self, GpuError> {
         // A preload used to run here, mapping paddock's own CUDA libraries by
         // absolute path so cudarc's by-name request for `cublas64_13.dll` could
         // not be answered from PATH by whatever Toolkit the box happened to
@@ -520,6 +555,8 @@ impl GpuExecutor {
             .map_err(drv)?
             != 0;
         let exec = Self {
+            tp: std::sync::OnceLock::new(),
+            tp_beside: false,
             ctx,
             stream,
             copy_stream,
@@ -564,6 +601,8 @@ impl GpuExecutor {
             Err(_) => ctx.new_stream().map_err(drv)?,
         };
         Ok(Self {
+            tp: std::sync::OnceLock::new(),
+            tp_beside: self.tp_beside || self.tp.get().is_some(),
             stream: self.stream.beside(stream),
             copy_stream: self.new_side_stream()?,
             side_stream: self.new_side_stream()?,
@@ -1139,11 +1178,23 @@ impl GpuExecutor {
     /// graph capture the record/wait pair becomes plain DAG edges (the
     /// decode tick records the fork into its graph).
     pub fn side_fork(&self) -> Result<(), GpuError> {
+        self.side_behind()?;
+        self.side_arm();
+        Ok(())
+    }
+
+    /// The first half of [`Self::side_fork`]: position the side stream here
+    /// and stay on the compute stream. What is launched now, before
+    /// [`Self::side_arm`], is ahead of the side branch in the die's queue.
+    pub fn side_behind(&self) -> Result<(), GpuError> {
         let ev = self.stream.record_event(None).map_err(drv)?;
-        self.side_stream.wait(&ev).map_err(drv)?;
+        self.side_stream.wait(&ev).map_err(drv)
+    }
+
+    /// The second half: subsequent launches go to the side stream.
+    pub fn side_arm(&self) {
         self.side_armed
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        Ok(())
     }
 
     /// End the forked section: launches return to the compute stream; the
@@ -1284,7 +1335,7 @@ impl GpuExecutor {
             match unsafe { f(st.cu_stream() as *mut core::ffi::c_void, on as i32) } {
                 -1 => Err(GpuError::Unsupported(
                     "bf16ks_own_planes: eight streams have a bf16 K-split plane of their own \
-                     already, the most the pack keeps (slot 1178)"
+                     already, the most the pack keeps (slot 1209)"
                         .into(),
                 )),
                 status => error::check(status),
@@ -1308,13 +1359,13 @@ impl GpuExecutor {
     }
 
     /// Whether the pack keeps what a stream's launches leave to another
-    /// lane's (`lane_share`, slot 1180).
+    /// lane's (`lane_share`, slot 1211).
     pub fn has_lane_share(&self) -> bool {
         self.kernels.lane_share.is_some()
     }
 
     /// What launches on this executor's compute stream, and with `side` on
-    /// its side stream, leave to another lane's (slot 1180) where they ask
+    /// its side stream, leave to another lane's (slot 1211) where they ask
     /// for it (lanes.cuh): those the memory paces take `sms` of the SMs, and
     /// a prompt walk's long ones give theirs back every `stay` tasks. 0 and 0:
     /// nothing. A pack without the slot is
@@ -1328,12 +1379,12 @@ impl GpuExecutor {
         };
         let streams = [Some(&self.stream), side.then_some(&self.side_stream)];
         for s in streams.into_iter().flatten() {
-            // SAFETY: ABI contract (slot 1180): a handle and two numbers
+            // SAFETY: ABI contract (slot 1211): a handle and two numbers
             match unsafe { f(s.cu_stream() as *const _, sms as u32, stay as u32) } {
                 -1 => {
                     return Err(GpuError::Unsupported(
                         "lane_share: sixteen streams have a share of the SMs already, the most \
-                         the pack keeps (slot 1180)"
+                         the pack keeps (slot 1211)"
                             .into(),
                     ));
                 }
@@ -1374,6 +1425,8 @@ impl GpuExecutor {
         let [stream, copy_stream, side_stream, pf_stream] =
             [stream, copy_stream, side_stream, pf_stream].map(|raw| self.stream.beside(raw));
         Ok(Self {
+            tp: std::sync::OnceLock::new(),
+            tp_beside: self.tp_beside || self.tp.get().is_some(),
             ctx: self.ctx.clone(),
             stream,
             copy_stream,
@@ -1414,6 +1467,13 @@ impl GpuExecutor {
             return self.side_stream.cu_stream() as *mut core::ffi::c_void;
         }
         self.stream.cu_stream() as *mut core::ffi::c_void
+    }
+
+    /// Whether the DeltaNet state's class is f16, not another of its width.
+    pub fn dn_state_f16() -> bool {
+        static F16: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let on = || std::env::var("PADDOCK_DN_STATE_F16").is_ok_and(|v| v != "0");
+        Self::dn_state_esz() == 2 && *F16.get_or_init(on)
     }
 
     /// DeltaNet recurrent-state element size in BYTES: 4 (f32, exact) or 2

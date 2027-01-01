@@ -7,9 +7,10 @@ use std::sync::Arc;
 
 use crate::gpu::{DeviceTensor, GpuError, GpuExecutor, Nvf4MoePlane, QuantTensor};
 use crate::gpu_model::gpt_oss::GpuModelError;
+use crate::gpu_model::st_load::MidScale;
 use crate::gpu_model::st_load::{
     bf16_bytes, bf16_concat_plane, bf16_to_f16_exact, bf16_to_f16_held, bf16_to_f32, f32_tensor,
-    nvf4_expert_stack,
+    nvf4_expert_stack, nvf4_moe_cal,
 };
 use paddock_models::ggml_type::GgmlType;
 use paddock_models::qwen4exp::{Qwen4ExpBlock, Qwen4ExpConfig};
@@ -307,14 +308,14 @@ pub(crate) fn dense_class_served(
         // (ahead of the shapes: without the launch no plane is taken, and the
         // device and the widths are not what is wrong)
         DenseClass::B8 if !exec.has_gemm_stream() => {
-            "the pack has no launch that reads such planes (slots 1184-1186) until packs/cuda is \
+            "the pack has no launch that reads such planes (slots 1215-1217) until packs/cuda is \
              rebuilt"
                 .into()
         }
         DenseClass::B8 if !trunk_planes(c).iter().any(|&(n, k)| b8_takes(exec, n, k)) => format!(
             "it would round none of this model's dense planes on this device (compute capability \
              {major}.{minor}, hidden size {}): their one reader in B8, the decode walks' stream \
-             (slots 1184-1186), runs on GB10 (12.1) alone, and there over planes whose input is \
+             (slots 1215-1217), runs on GB10 (12.1) alone, and there over planes whose input is \
              512, 1024, 2048 or 4096 wide",
             c.hidden
         ),
@@ -667,7 +668,10 @@ pub(super) fn seat_b12<'a>(exec: &GpuExecutor, planes: impl Iterator<Item = &'a 
     let mb = |bytes: u64| bytes as f64 / 1e6;
     // (the copies come to about three quarters of the planes' own bytes)
     let need = want.iter().map(|(w, _)| w.bytes.len() as u64).sum::<u64>() + B12_SPARE;
-    let left = exec.vram_headroom().unwrap_or(0);
+    let left = match exec.tp_agree_min(exec.vram_headroom().unwrap_or(0)) {
+        Ok(v) => v,
+        Err(e) => return tracing::warn!("qwen4exp: {e}"),
+    };
     if left < need {
         eprintln!(
             "[b12] no 12-bit copies of the dense planes: {:.1} MB of memory left, {:.1} wanted",
@@ -749,7 +753,7 @@ pub(super) fn seat_head_copy(
         if exec.compute_capability() == (12, 1) && !exec.has_head_pick() {
             tracing::warn!(
                 "qwen4exp: the kernel pack has no reads of the output head's best tokens (slots \
-                 1196 and 1197): rounds that sample their rows make its logits"
+                 1227 and 1228): rounds that sample their rows make its logits"
             );
         }
         return;
@@ -1000,56 +1004,6 @@ fn moe_plane(
         rows,
         in_dim,
     )
-}
-
-/// A layer's W4A4 activation calibration (see [`super::Nvf4MoeCal`]), from
-/// every expert's ModelOpt `input_scale`; None when any is missing - a W4A16
-/// export, which then serves W4A16 at every width (`moe_pass`).
-fn moe_cal(
-    exec: &GpuExecutor,
-    st: &ShardedSafetensors,
-    c: &Qwen4ExpConfig,
-    pfx: &str,
-) -> Result<Option<Box<super::Nvf4MoeCal>>, GpuModelError> {
-    let scalar = |name: String| -> Option<f32> {
-        let (t, b) = st.bytes(&name)?;
-        (t.dtype == StDtype::F32 && b.len() == 4)
-            .then(|| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-            .filter(|v| *v > 0.0 && v.is_finite())
-    };
-    let mut in_max = 0.0f32;
-    let (mut gs2, mut us2, mut ds2, mut mid) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    for e in 0..c.n_expert {
-        let x = format!("{pfx}.mlp.experts.{e}");
-        let (Some(gi), Some(ui), Some(di)) = (
-            scalar(format!("{x}.gate_proj.input_scale")),
-            scalar(format!("{x}.up_proj.input_scale")),
-            scalar(format!("{x}.down_proj.input_scale")),
-        ) else {
-            return Ok(None);
-        };
-        let s2 = |role: &str| {
-            paddock_models::modelopt::nvfp4_view(st, &format!("{x}.{role}")).map(|v| v.scale2)
-        };
-        let (Ok(g2), Ok(u2), Ok(d2)) = (s2("gate_proj"), s2("up_proj"), s2("down_proj")) else {
-            return Ok(None);
-        };
-        in_max = in_max.max(gi).max(ui);
-        gs2.push(g2);
-        us2.push(u2);
-        ds2.push(d2 * di);
-        mid.push(1.0 / di);
-    }
-    let up =
-        |v: &[f32]| -> Result<_, GpuModelError> { exec.to_device(v).map_err(GpuModelError::from) };
-    let fold = |v: Vec<f32>| -> Vec<f32> { v.iter().map(|s| s * in_max).collect() };
-    Ok(Some(Box::new(super::Nvf4MoeCal {
-        gs_in: 1.0 / in_max,
-        gs_mid: up(&mid)?,
-        gate_s2: up(&fold(gs2))?,
-        up_s2: up(&fold(us2))?,
-        down_s2: up(&ds2)?,
-    })))
 }
 
 /// bf16 twin of a host f32 plane for the TGV lane (slot 547): built only
@@ -1481,19 +1435,28 @@ pub fn load_layer_named(
     p: &str,
     kind: Qwen4ExpBlock,
 ) -> Result<Qwen4ExpLayer, GpuModelError> {
+    // a tensor-parallel rank reads its part of the layer's tensors
+    let part;
+    let st = if c.tp.is_some() {
+        part = st
+            .cut_view(&format!("{p}."), |name| c.tp_cut(name))
+            .map_err(|e| GpuModelError::Unsupported(format!("qwen4exp: {e}")))?;
+        &part
+    } else {
+        st
+    };
     let h = c.hidden;
     let mixer = match kind {
         Qwen4ExpBlock::Gdn => {
             let g = format!("{p}.linear_attn");
-            // a then b, which is delta_gate_ab's fused layout; hoisted so
-            // the bf16 twin (TGV lane) is built from the same host bytes.
+            // a then b, which is delta_gate_ab's fused layout
             let mut ab_v = f32_tensor(st, &format!("{g}.in_proj_a.weight"), c.gdn_v_heads * h)?;
             ab_v.extend(f32_tensor(
                 st,
                 &format!("{g}.in_proj_b.weight"),
                 c.gdn_v_heads * h,
             )?);
-            let ab16 = None;
+            let ab16 = super::narrow::twin(exec, &ab_v, 2 * c.gdn_v_heads, h)?;
             MixerW::Gdn(GdnW {
                 qkv: dense(
                     exec,
@@ -1602,17 +1565,13 @@ pub fn load_layer_named(
             })
         }
     };
-    // router + shared gate row hoisted so the bf16 twin (TGV lane) is
-    // built from the same host bytes.
     let mut router_v = f32_tensor(st, &format!("{p}.mlp.gate.weight"), c.n_expert * h)?;
     router_v.extend(f32_tensor(
         st,
         &format!("{p}.mlp.shared_expert_gate.weight"),
         h,
     )?);
-    // padded to 64 rows so the low-M dense GEMM (slot 566) can take it; the
-    // batch-1 gemv reads the real 513 rows by stride.
-    let router16 = None;
+    let router16 = super::narrow::twin(exec, &router_v, c.n_expert + 1, h)?;
     // The seat follows what the checkpoint actually ships, not what the caller
     // expects. NVIDIA's NVFP4 export quantizes the DECODER's routed experts to
     // NVFP4 but leaves the MTP head's at block-scaled FP8 (they live in
@@ -1669,7 +1628,14 @@ pub fn load_layer_named(
             moe_plane(exec, st, c, p, "up_proj", c.moe_ff, h)?,
             moe_plane(exec, st, c, p, "down_proj", h, c.moe_ff)?,
         );
-        let cal = moe_cal(exec, st, c, p)?;
+        let cal = nvf4_moe_cal(
+            exec,
+            st,
+            |e| format!("{p}.mlp.experts.{e}"),
+            c.n_expert,
+            MidScale::Expert,
+        )?
+        .map(Box::new);
         if p.ends_with(".layers.0") {
             eprintln!(
                 "[q4x-nvf4] {p}.. experts: {}",

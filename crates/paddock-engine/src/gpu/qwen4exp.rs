@@ -15,9 +15,10 @@
 //! qwen4exp` in `tests/gpu_qwen4exp_ops.rs`.
 
 use cudarc::driver::{CudaSlice, DevicePtr, DevicePtrMut, SyncOnDrop};
+use paddock_kernels::abi::{GDN_BLK_TOKENS, gdn_blk_scratch};
 
 use super::error::check;
-use super::types::{Nvf4MoeLayout, Nvf4MoePlane};
+use super::types::{Nvf4MoeLayout, Nvf4MoePlane, QuantTensor};
 use super::{GpuError, GpuExecutor};
 
 /// A hyper-connection state plane: f32, or f16 - a prompt walk keeps its
@@ -91,6 +92,30 @@ impl HcPlaneMut<'_> {
             HcPlaneMut::F16(p) => p.device_ptr_mut(stream),
         }
     }
+}
+
+/// What a call of the block recurrence (slot 1183) launches: the chunks'
+/// coefficients, the walk off them, or both. One launch of the first over rows
+/// `0..n` serves walks over pieces of them that start on a page of 16.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GdnBlkPart {
+    Coef,
+    Walk,
+    Both,
+}
+
+/// The rows a block recurrence (slot 1183) walks.
+pub enum GdnRuns<'a> {
+    /// `len` rows from row `from`, against one state.
+    One { from: usize, len: usize },
+    /// `runs` runs over the first `rows` rows, the longest `longest`:
+    /// `tables` = (row offset, length, slot) a run.
+    Many {
+        tables: (&'a CudaSlice<u32>, &'a CudaSlice<u32>, &'a CudaSlice<u32>),
+        runs: usize,
+        rows: usize,
+        longest: usize,
+    },
 }
 
 impl GpuExecutor {
@@ -993,7 +1018,7 @@ impl GpuExecutor {
             return Ok(false);
         };
         // a null routing asks the slot to take `cols` as given: only a pack
-        // with the routing front (slot 1179) knows to
+        // with the routing front (slot 1210) knows to
         if idx.is_none() && self.kernels.q4x_route_front.is_none() {
             return Ok(false);
         }
@@ -1047,7 +1072,7 @@ impl GpuExecutor {
         Ok(true)
     }
 
-    /// Whether the pack carries the verify walk's routing front (slot 1179,
+    /// Whether the pack carries the verify walk's routing front (slot 1210,
     /// [`Self::q4x_route_front`]).
     pub fn has_q4x_route_front(&self) -> bool {
         self.kernels.q4x_route_front.is_some()
@@ -1067,7 +1092,7 @@ impl GpuExecutor {
         batch * k <= 256
     }
 
-    /// A verify walk's MoE routing in one launch (slot 1179): the router's
+    /// A verify walk's MoE routing in one launch (slot 1210): the router's
     /// logits over `batch` rows of `x` into `logits` (`matvec_f32_rows_exact`'s
     /// bits, off `w`), each row's top-`k` picks and weights into `idx` and
     /// `topw` (`moe_topk_batch`'s over `bias`), and - with `cols` - the
@@ -1148,7 +1173,7 @@ impl GpuExecutor {
         let cols = cols.map(|c| c.device_ptr_mut(&self.stream));
         let cp = cols.as_ref().map_or(0, |(p, _)| *p);
         let (kp, _a8) = tickets.device_ptr_mut(&self.stream);
-        // SAFETY: ABI contract (slot 1179); every plane was checked against
+        // SAFETY: ABI contract (slot 1210); every plane was checked against
         // the shape above
         let rc = unsafe {
             f(
@@ -1486,6 +1511,8 @@ impl GpuExecutor {
         dim: usize,
         k: usize,
         dil: usize,
+        // the walk's rows `[at, at + rows)`
+        at: usize,
         rows: usize,
     ) -> Result<(), GpuError> {
         let f = self
@@ -1498,6 +1525,8 @@ impl GpuExecutor {
         let (pp, _g4) = pos.device_ptr(&self.stream);
         let (np, _g5) = win.device_ptr_mut(&self.stream);
         let (op, _g6) = out.device_ptr_mut(&self.stream);
+        let (xp, op) = (xp + (at * dim * 4) as u64, op + (at * dim * 4) as u64);
+        let (sp, pp) = (sp + (at * 4) as u64, pp + (at * 4) as u64);
         // SAFETY: ABI contract (slot 533)
         check(unsafe {
             f(
@@ -1912,6 +1941,79 @@ impl GpuExecutor {
         })
     }
 
+    pub fn has_q4x_hc_turn(&self) -> bool {
+        self.kernels.q4x_hc_turn_h16.is_some()
+    }
+
+    /// A hyper-connection pass over the f16 state (slot 1188): `mix [rows,
+    /// hidden]` into `state [rows, 4, hidden]` by the logits `inj`, then the
+    /// next mix of the state in `out` and its logits in `inj` - the bits of
+    /// the launches it stands for. `out16` is `out` in bf16; with `wire` that
+    /// is `out` in f16, and `out` is rounded to it. `Ok(false)`, with nothing
+    /// written, when the pack lacks the slot or declines the shape.
+    pub fn q4x_hc_turn(
+        &self,
+        w: Q4xHcPlanes<'_>,
+        state: &mut CudaSlice<half::f16>,
+        mix: &CudaSlice<f32>,
+        inj: &mut CudaSlice<f32>,
+        scratch: &mut CudaSlice<f32>,
+        out: Q4xHcOut<'_>,
+        (rows, hidden, eps): (usize, usize, f32),
+    ) -> Result<bool, GpuError> {
+        let Some(f) = self.kernels.q4x_hc_turn_h16 else {
+            return Ok(false);
+        };
+        let (hw, lr) = (4 * hidden, w.down.dims[1] - 4);
+        let need = paddock_kernels::abi::hc_turn_scratch(rows, hidden, lr);
+        assert!(w.down.dims[0] == hw && w.norm.len() >= hw && w.up.len() >= 2 * hw * lr);
+        assert!(state.len() >= rows * hw && inj.len() >= rows * 4 && 4 * scratch.len() >= need);
+        assert!(mix.len() >= rows * hidden && out.y.len() >= rows * hidden);
+        let down = self.bf16_plane(w.down, "q4x_hc_turn")?;
+        let (hp, _g1) = state.device_ptr_mut(&self.stream);
+        let (bp, _g2) = mix.device_ptr(&self.stream);
+        let (ip, _g3) = inj.device_ptr_mut(&self.stream);
+        let (np, _g4) = w.norm.device_ptr(&self.stream);
+        let (dp, _g5) = down.bytes.device_ptr(&self.stream);
+        let (up, _g6) = w.up.device_ptr(&self.stream);
+        let (sp, _g7) = scratch.device_ptr_mut(&self.stream);
+        let (yp, _g8) = out.y.device_ptr_mut(&self.stream);
+        let y16 = out.y16.map(|p| {
+            assert!(p.len() >= rows * hidden, "q4x_hc_turn");
+            p.device_ptr_mut(&self.stream)
+        });
+        let wire = out.wire.map(|p| {
+            assert!(p.len() >= rows * hidden, "q4x_hc_turn");
+            p.device_ptr_mut(&self.stream)
+        });
+        // SAFETY: ABI contract (slot 1188); every plane holds `rows` rows,
+        // checked above
+        let rc = unsafe {
+            f(
+                hp as *mut _,
+                bp as *const _,
+                ip as *mut _,
+                np as *const _,
+                dp as *const _,
+                up as *const _,
+                sp as *mut _,
+                yp as *mut _,
+                y16.as_ref().map_or(0, |(p, _)| *p) as *mut _,
+                wire.as_ref().map_or(0, |(p, _)| *p) as *mut _,
+                rows as u32,
+                hidden as u32,
+                lr as u32,
+                eps,
+                self.stream_ptr(),
+            )
+        };
+        if rc == -2 {
+            return Ok(false);
+        }
+        check(rc)?;
+        Ok(true)
+    }
+
     /// Split the GDN conv output `[rows, 2*hk*kd + hv*vd]` into q, k (widened
     /// hk -> hv heads by REPEAT_INTERLEAVE) and v, RAW - `gated_delta_recurrent`
     /// applies the L2 norm and the 1/sqrt(D) scale itself.
@@ -2207,6 +2309,140 @@ impl GpuExecutor {
         check(rc).map(|()| true)
     }
 
+    pub fn has_gated_delta_recurrent_blk(&self) -> bool {
+        self.kernels.gated_delta_recurrent_blk.is_some() && Self::dn_state_f16()
+    }
+
+    /// Slot 1183: the recurrence over prompt rows in blocks of 16 tokens
+    /// (f16 state, 128-wide heads), `runs` against `state` from its element
+    /// `st_off`. A run's bits are the same in any walk. `cuts` as slot
+    /// 1078's; a cut row is a multiple of 16 or its run's end. The rows of
+    /// `q` are consumed; `cf` holds [`gdn_blk_scratch`] floats.
+    #[allow(clippy::type_complexity)]
+    pub fn gated_delta_recurrent_blk(
+        &self,
+        (q, k, v, gp): (
+            &mut CudaSlice<f32>,
+            &CudaSlice<f32>,
+            &CudaSlice<f32>,
+            &CudaSlice<f32>,
+        ),
+        (state, st_off): (&mut CudaSlice<f32>, usize),
+        out: &mut CudaSlice<f32>,
+        runs: GdnRuns<'_>,
+        n_heads: usize,
+        cuts: Option<(
+            &CudaSlice<u32>,
+            &CudaSlice<u32>,
+            &mut CudaSlice<f32>,
+            usize,
+            usize,
+        )>,
+        cf: &mut CudaSlice<f32>,
+        part: GdnBlkPart,
+    ) -> Result<(), GpuError> {
+        const D: usize = 128;
+        let f = self
+            .kernels
+            .gated_delta_recurrent_blk
+            .ok_or(GpuError::MissingOp("gated_delta_recurrent_blk"))?;
+        let (row0, rows, longest, n_runs, tables) = match runs {
+            GdnRuns::One { from, len } => (from, len, len, 1, None),
+            GdnRuns::Many {
+                tables,
+                runs,
+                rows,
+                longest,
+            } => (0, rows, longest, runs, Some(tables)),
+        };
+        let (kdim, end) = (n_heads * D, row0 + rows);
+        // a piece of a span finds its chunks where the span's launch put them
+        let (page, split) = (row0 % GDN_BLK_TOKENS == 0, part != GdnBlkPart::Both);
+        let cf0 = if split {
+            gdn_blk_scratch(row0, 0, n_heads)
+        } else {
+            0
+        };
+        let short = [q.len(), k.len(), v.len(), out.len()]
+            .iter()
+            .any(|&l| l < end * kdim);
+        if short
+            || gp.len() < end * n_heads * 4
+            || (split && !page)
+            || cf.len() < cf0 + gdn_blk_scratch(rows, n_runs, n_heads)
+            || state.len() * 4 < (st_off + kdim * D) * Self::dn_state_esz() as usize
+            || tables.is_some_and(|(o, l, s)| o.len().min(l.len()).min(s.len()) < n_runs)
+            || cuts
+                .as_ref()
+                .is_some_and(|(r, b, ..)| r.len().min(b.len()) < 3 * n_runs)
+        {
+            return Err(GpuError::Unsupported(format!(
+                "gated_delta_recurrent_blk: rows {row0}..{end} in {n_runs} runs against undersized \
+                 planes"
+            )));
+        }
+        let at = |p: u64, per_row: usize| p + (row0 * per_row * 4) as u64;
+        let (qp, _g1) = q.device_ptr_mut(&self.stream);
+        let (kp, _g2) = k.device_ptr(&self.stream);
+        let (vp, _g3) = v.device_ptr(&self.stream);
+        let (xp, _g4) = gp.device_ptr(&self.stream);
+        let (sp, _g5) = state.device_ptr_mut(&self.stream);
+        let (op, _g6) = out.device_ptr_mut(&self.stream);
+        let table = tables.map(|(o, l, s)| [o, l, s].map(|t| t.device_ptr(&self.stream)));
+        let [rop, rlp, rsp] = table.as_ref().map_or([0; 3], |t| [t[0].0, t[1].0, t[2].0]);
+        let cf_len = cf.len() - cf0;
+        let (cp, _g7) = cf.device_ptr_mut(&self.stream);
+        let cut_guards = cuts.map(|(r, b, snap, stride, off)| {
+            (
+                r.device_ptr(&self.stream),
+                b.device_ptr(&self.stream),
+                snap.device_ptr_mut(&self.stream),
+                stride,
+                off,
+            )
+        });
+        let (crp, cbp, snp, stride, off) = cut_guards
+            .as_ref()
+            .map_or((0, 0, 0, 0, 0), |((r, _), (b, _), (n, _), st, of)| {
+                (*r, *b, *n, *st, *of)
+            });
+        // SAFETY: ABI contract (slot 1183); the planes hold rows `row0..end`,
+        // the run table is the walk's and its slots lie inside the state, the
+        // cut blobs inside `snap` (the caller's staging)
+        check(unsafe {
+            f(
+                at(qp, kdim) as *mut _,
+                at(kp, kdim) as *const _,
+                at(vp, kdim) as *const _,
+                match part {
+                    GdnBlkPart::Walk => std::ptr::null(),
+                    _ => at(xp, n_heads * 4) as *const _,
+                },
+                (sp + st_off as u64 * Self::dn_state_esz()) as *mut _,
+                match part {
+                    GdnBlkPart::Coef => std::ptr::null_mut(),
+                    _ => at(op, kdim) as *mut _,
+                },
+                rop as *const _,
+                rlp as *const _,
+                rsp as *const _,
+                n_runs as u32,
+                rows as u32,
+                longest as u32,
+                n_heads as u32,
+                D as u32,
+                crp as *const _,
+                cbp as *const _,
+                snp as *mut _,
+                stride as u64,
+                off as u64,
+                (cp + 4 * cf0 as u64) as *mut _,
+                cf_len as u64,
+                self.stream_ptr(),
+            )
+        })
+    }
+
     /// Slot 1078: the segment walk (slot 1061) over a runs walk, run r from
     /// slot `run_slot[r]`'s state - bit for bit slot 1061 over each run
     /// alone. `cuts` = (cut_row `[runs][3]`, cut_blob `[runs][3]`, snap,
@@ -2381,4 +2617,21 @@ fn q4x_gu_planes_ok(who: &str, gate: &Nvf4MoePlane, up: &Nvf4MoePlane) -> Result
         )));
     }
     Ok(())
+}
+
+/// The planes of the mix [`GpuExecutor::q4x_hc_turn`] ends in: its norm's
+/// weight, the low-rank down plane with the four inject rows behind it, and
+/// the up plane in `bf16_hcmix_permute`'s row order.
+#[derive(Clone, Copy)]
+pub struct Q4xHcPlanes<'a> {
+    pub norm: &'a CudaSlice<f32>,
+    pub down: &'a QuantTensor,
+    pub up: &'a CudaSlice<u8>,
+}
+
+/// Where [`GpuExecutor::q4x_hc_turn`] leaves the block input.
+pub struct Q4xHcOut<'a> {
+    pub y: &'a mut CudaSlice<f32>,
+    pub y16: Option<&'a mut CudaSlice<half::bf16>>,
+    pub wire: Option<&'a mut CudaSlice<half::f16>>,
 }

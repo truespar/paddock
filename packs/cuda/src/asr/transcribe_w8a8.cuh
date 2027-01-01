@@ -181,7 +181,7 @@ __global__ void __launch_bounds__(256) pd_tr_w8a8_kernel(
 }
 
 static bool pd_trw8_die_ok() {
-    static int ok = -1;
+    PD_DEV_STATIC(int, ok, -1);
     if (ok < 0) {
         int dev = 0, ccM = 0, ccm = 0;
         cudaGetDevice(&dev);

@@ -1,5 +1,5 @@
 //! The dense NVFP4 and B8 planes of a decode walk off a stream of their words
-//! (slots 1184, 1185 and 1186) against the kernel they stand in for, the B8
+//! (slots 1215, 1216 and 1217) against the kernel they stand in for, the B8
 //! ones against the host's sums. It is a class of its own - its products are
 //! the tensor cores' over f16 rows, their sums in f32 - so either is a
 //! reference to a tolerance. What has to hold bit for bit is inside the class:
@@ -102,7 +102,7 @@ fn streamed(
     ys.iter().map(|y| e.to_host(y).unwrap()).collect()
 }
 
-/// Why a stream took no plane: a pack without slots 1184 - 1186 is missing
+/// Why a stream took no plane: a pack without slots 1215 - 1217 is missing
 /// them; one with them is on a device that does not elect the launch.
 fn declined(e: &GpuExecutor) {
     let in_pack = e.kernels().is_ok_and(|k| {
@@ -111,10 +111,10 @@ fn declined(e: &GpuExecutor) {
             && k.nvf4_gemm_stream_room.is_some()
     });
     if in_pack {
-        common::gb10_only(e, "the streamed dense planes (slot 1185)");
+        common::gb10_only(e, "the streamed dense planes (slot 1216)");
     } else {
         common::missing(
-            "pack has no streamed dense planes (slots 1184 - 1186; rebuild packs/cuda)",
+            "pack has no streamed dense planes (slots 1215 - 1217; rebuild packs/cuda)",
         );
     }
 }

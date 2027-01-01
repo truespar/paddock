@@ -405,9 +405,9 @@ int pd_kquant_gemm_w4a8_pipe4(const void* data, const void* scales, const void* 
     const uint32_t ntiles = ((out_dim + 127u) / 128u) * (((batch + 127u) & ~127u) >> 7u);
     #define PD_KWP4_LAUNCH(DTV)                                                   \
         do {                                                                      \
-            static const cudaError_t attr = cudaFuncSetAttribute(                 \
+            PD_DEV_ONCE(cudaError_t, attr, cudaFuncSetAttribute(                 \
                 (const void*)pd_kquant_w4a8_pipe4_kernel<DTV>,                    \
-                cudaFuncAttributeMaxDynamicSharedMemorySize, (int)pd_kwp4_smem<DTV>()); \
+                cudaFuncAttributeMaxDynamicSharedMemorySize, (int)pd_kwp4_smem<DTV>())); \
             if (attr != cudaSuccess) return attr;                                 \
             pd_kquant_w4a8_pipe4_kernel<DTV><<<ntiles, 256, pd_kwp4_smem<DTV>(),  \
                                               (cudaStream_t)stream>>>(            \

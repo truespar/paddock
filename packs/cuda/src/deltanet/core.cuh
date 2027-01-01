@@ -305,7 +305,7 @@ __global__ void pd_gated_delta_recurrent_kernel(
 
 // Kill switch back to the runtime-D kernel, so the twin can be A/B'd in place.
 static inline bool pd_dn_rec_generic_env() {
-    static int v = -1;
+    PD_DEV_STATIC(int, v, -1);
     if (v < 0) {
         const char* e = getenv("PADDOCK_DN_REC_GENERIC");
         v = (e && *e && e[0] != '0') ? 1 : 0;
@@ -1657,7 +1657,7 @@ int pd_causal_conv1d_silu_qkv(const void* x, const void* w, void* q_out,
     if (s > 128 || (s & 31u)) return cudaErrorInvalidValue;
     if (pd_conv_qkv_once_enabled()) {
         if (pd_env("PADDOCK_ROUTE_WITNESS")) {
-            static bool once = false;
+            PD_DEV_STATIC(bool, once, false);
             if (!once) { fprintf(stderr, "pd route: conv1d_silu_qkv fused (once)\n"); once = true; }
         }
         dim3 grid(n_k_heads + n_v_heads, n_rows);
@@ -1667,7 +1667,7 @@ int pd_causal_conv1d_silu_qkv(const void* x, const void* w, void* q_out,
         return pd_launch_status();
     }
     if (pd_env("PADDOCK_ROUTE_WITNESS")) {
-        static bool once = false;
+        PD_DEV_STATIC(bool, once, false);
         if (!once) { fprintf(stderr, "pd route: conv1d_silu_qkv fused\n"); once = true; }
     }
     dim3 grid(n_v_heads, n_rows);
@@ -1902,7 +1902,7 @@ int pd_causal_conv1d_silu_qkv_b16(const void* x, const void* w, void* q_out,
     if (s > 128 || (s & 31u)) return cudaErrorInvalidValue;
     if (pd_conv_qkv_once_enabled()) {
         if (pd_env("PADDOCK_ROUTE_WITNESS")) {
-            static bool once = false;
+            PD_DEV_STATIC(bool, once, false);
             if (!once) { fprintf(stderr, "pd route: conv1d_silu_qkv v-b16 (once)\n"); once = true; }
         }
         dim3 grid(n_k_heads + n_v_heads, n_rows);
@@ -1912,7 +1912,7 @@ int pd_causal_conv1d_silu_qkv_b16(const void* x, const void* w, void* q_out,
         return pd_launch_status();
     }
     if (pd_env("PADDOCK_ROUTE_WITNESS")) {
-        static bool once = false;
+        PD_DEV_STATIC(bool, once, false);
         if (!once) { fprintf(stderr, "pd route: conv1d_silu_qkv v-b16\n"); once = true; }
     }
     dim3 grid(n_v_heads, n_rows);
@@ -2816,7 +2816,7 @@ int pd_swiglu_e4m3_row(const void* fused, void* q, void* rscale, uint32_t ff,
     // Grow the attribute as shapes appear, like the attention launchers do.
     const uint32_t smem = ff * 4u;
     if (smem > 200u * 1024u) return cudaErrorInvalidValue;   // caller splits
-    static uint32_t hw = 0;
+    PD_DEV_STATIC(uint32_t, hw, 0);
     if (smem > hw) {
         if (cudaFuncSetAttribute((const void*)pd_swiglu_e4m3_row_kernel,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -3700,7 +3700,7 @@ int pd_q8_0_gemm_repacked_x2(const void* da, const void* sa, const void* db,
     // opt-in cap (~99 KB on sm_86/sm_120, ~227 KB on sm_90/sm_100); a hidden size
     // past ~6.2k would need retiling, not just a bigger opt-in.
     const size_t shmem = (size_t)PD_GEMM_X2_RT * in_dim * sizeof(float);
-    static uint32_t x2_optin = 0;
+    PD_DEV_STATIC(uint32_t, x2_optin, 0);
     if ((uint32_t)shmem > x2_optin) {
         cudaFuncSetAttribute((const void*)pd_q8_0_gemm_repacked_x2_kernel,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, (int)shmem);

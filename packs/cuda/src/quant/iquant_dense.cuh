@@ -434,7 +434,7 @@ __global__ void pd_iqd_gather_kernel(const uint8_t* __restrict__ data,
 // (SMs x blocks/SM, capped by the work), so each block stages x once and
 // walks rows grid-stride.
 static inline uint32_t pd_iqd_sm_count() {
-    static int v = 0;
+    PD_DEV_STATIC(int, v, 0);
     if (v == 0) {
         int dev = 0;
         cudaGetDevice(&dev);

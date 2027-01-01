@@ -687,7 +687,7 @@ int pd_attn_decode_tc5_paged(const void* q, const void* pool_k, const void* pool
     const bool dns5 = head_dim == 256u && group == 6u;
     if (!tc5ok || kv_dtype != PD_KV_FP8_E4M3 || !(swa5 || glb5 || dns5)
         || n_heads != n_kv_heads * group || swa_window == 0u) {
-        static uint32_t declined = 0;
+        PD_DEV_STATIC(uint32_t, declined, 0);
         if (!declined) {
             fprintf(stderr, "[tc5-attn] declined: ok=%d kv=%u hd=%u g=%u win=%u\n",
                     tc5ok, kv_dtype, head_dim, group, swa_window);
@@ -705,15 +705,15 @@ int pd_attn_decode_tc5_paged(const void* q, const void* pool_k, const void* pool
             return (uint32_t)(n > 0 ? n : 1);
         }();
         static const uint32_t lpt_d = pd_env("PADDOCK_NO_TC5D_LPT") != nullptr ? 0u : 1u;
-        static int attr_d = -1;
+        PD_DEV_STATIC(int, attr_d, -1);
         if (attr_d < 0)
             attr_d = cudaFuncSetAttribute((const void*)pd_attn_decode_tc5d_kernel<6u>,
                                           cudaFuncAttributeMaxDynamicSharedMemorySize,
                                           (int)PD_TC5D_SMEM) == cudaSuccess ? 1 : 0;
         if (attr_d) {
             struct PdTmEntD { const void* p; uint32_t kd; CUtensorMap m; };
-            static PdTmEntD tdc[64];
-            static uint32_t tdn = 0;
+            PD_DEV_STATIC_ARR(PdTmEntD, tdc, 64);
+            PD_DEV_STATIC(uint32_t, tdn, 0);
             auto get_tmd = [&](const void* base) -> const CUtensorMap* {
                 for (uint32_t i = 0; i < tdn; ++i)
                     if (tdc[i].p == base && tdc[i].kd == kv_dim) return &tdc[i].m;
@@ -727,7 +727,7 @@ int pd_attn_decode_tc5_paged(const void* q, const void* pool_k, const void* pool
             if (tkd && tvd) {
                 const uint32_t cells = batch * n_kv_heads;
                 const uint32_t grid = cells < nsm_d ? cells : nsm_d;
-                static bool wit = false;
+                PD_DEV_STATIC(bool, wit, false);
                 if (!wit) {
                     fprintf(stderr, "[tc5-attn] elected tc5d: hd=%u g=%u cells=%u grid=%u smem=%u window=%u\n",
                             head_dim, group, cells, grid, (uint32_t)PD_TC5D_SMEM, swa_window);
@@ -760,14 +760,14 @@ int pd_attn_decode_tc5_paged(const void* q, const void* pool_k, const void* pool
     const uint32_t nch_max = ((swa_window >> 4) + 1u + bpc - 1u) / bpc;
     if (cpc > 16u || cpc * nch_max > 1024u) return -2;   // kernel MAXC / MAXT
     const uint32_t smem5 = 2u * 2u * 49152u + cpc * qsz + 2u * 2048u + 1024u;
-    static int smem_cap = -1;
+    PD_DEV_STATIC(int, smem_cap, -1);
     if (smem_cap < 0)
         cudaDeviceGetAttribute(&smem_cap, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0);
     if ((int)smem5 > smem_cap) return -3;
     // per-pool tensor maps: pools are per LAYER (v9q's t9 cache precedent)
     struct PdTmEnt5 { const void* p; uint32_t kd; CUtensorMap m; };
-    static PdTmEnt5 t5c[64];
-    static uint32_t t5n = 0;
+    PD_DEV_STATIC_ARR(PdTmEnt5, t5c, 64);
+    PD_DEV_STATIC(uint32_t, t5n, 0);
     auto get_tm5 = [&](const void* base) -> const CUtensorMap* {
         for (uint32_t i = 0; i < t5n; ++i)
             if (t5c[i].p == base && t5c[i].kd == kv_dim) return &t5c[i].m;
@@ -784,7 +784,7 @@ int pd_attn_decode_tc5_paged(const void* q, const void* pool_k, const void* pool
     // GLB A/B can prove hd512 engagement even when SWA elected first.
     // stderr, unbuffered ([widenth] precedent: stdout printf never flushes
     // under a redirected serve log).
-    static uint32_t witnessed[3] = {0u, 0u, 0u};
+    PD_DEV_STATIC_ARR(uint32_t, witnessed, 3);
     const uint32_t wix = glb5 ? 1u : (dns5 ? 2u : 0u);
     if (!witnessed[wix]) {
         fprintf(stderr, "[tc5-attn] elected: hd=%u g=%u cells=%u cpc=%u grid=%u smem=%u window=%u\n",
@@ -792,7 +792,7 @@ int pd_attn_decode_tc5_paged(const void* q, const void* pool_k, const void* pool
         witnessed[wix] = 1;
     }
     if (dns5) {
-        static uint32_t smset5d = 0;
+        PD_DEV_STATIC(uint32_t, smset5d, 0);
         if (smem5 > smset5d) {
             cudaFuncSetAttribute((const void*)pd_attn_decode_tc5e_kernel<256u, 6u>,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem5);
@@ -805,7 +805,7 @@ int pd_attn_decode_tc5_paged(const void* q, const void* pool_k, const void* pool
                   (const uint32_t*)block_tables, blocks_per_slot, swa_window, scale,
                   n_kv_heads, batch, cpc, 0u, kvh_div);
     } else if (swa5) {
-        static uint32_t smset5 = 0;
+        PD_DEV_STATIC(uint32_t, smset5, 0);
         if (smem5 > smset5) {
             cudaFuncSetAttribute((const void*)pd_attn_decode_tc5e_kernel<256u, 2u>,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem5);
@@ -818,7 +818,7 @@ int pd_attn_decode_tc5_paged(const void* q, const void* pool_k, const void* pool
                   (const uint32_t*)block_tables, blocks_per_slot, swa_window, scale,
                   n_kv_heads, batch, cpc, 0u, kvh_div);
     } else {
-        static uint32_t smset5g = 0;
+        PD_DEV_STATIC(uint32_t, smset5g, 0);
         if (smem5 > smset5g) {
             cudaFuncSetAttribute((const void*)pd_attn_decode_tc5e_kernel<512u, 8u>,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem5);

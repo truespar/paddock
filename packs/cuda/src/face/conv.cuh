@@ -431,7 +431,7 @@ static int pd_face_conv_go(const PdFaceConv& a, uint32_t M, uint32_t groups, uin
 }
 
 static int pd_face_sm_count() {
-    static int sms = 0;
+    PD_DEV_STATIC(int, sms, 0);
     if (sms == 0) {
         int dev = 0;
         cudaGetDevice(&dev);

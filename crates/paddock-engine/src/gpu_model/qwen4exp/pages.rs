@@ -118,6 +118,8 @@ pub(super) fn plan_pool(
                 .into(),
         )
     })?;
+    // the ranks of a group page alike, or one runs dry where the other goes on
+    let grant = e.tp_agree_min(grant)?;
     let plan = demand
         .plan(grant)
         .map_err(|w| GpuModelError::WontFit(w.message))?;

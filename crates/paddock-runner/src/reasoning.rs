@@ -32,7 +32,7 @@
 //! reaches the wire instead of a house value - the same principle as the
 //! elected sampling profiles in `paddock_models::sampling`.
 
-use crate::parsers::Dialect;
+use crate::parsers::{Dialect, HUNYUAN};
 
 /// The two template variables any family we serve grades effort with. Probed
 /// by name because a template reading neither is the common case (Qwen3.6,
@@ -299,7 +299,9 @@ pub fn probe(template: &str, dialect: Dialect) -> ReasoningCaps {
         // are its ladder
         (levels.clone(), levels, source)
     };
-    if levels.is_empty() {
+    // One rung beside an off switch grades nothing: Hy4.1-flash's `high` is
+    // thinking on, and its other name is thinking off.
+    if levels.is_empty() || (off && validating && levels.len() == 1) {
         return ReasoningCaps {
             off,
             preserve,
@@ -384,6 +386,7 @@ pub(crate) fn stop_policy(
     }
     let (close, call) = match model.dialect {
         Dialect::QwenXml | Dialect::Laguna => ("</think>", Some("<tool_call>")),
+        Dialect::Hunyuan => (HUNYUAN.think_end, Some(HUNYUAN.wrap[0])),
         Dialect::GemmaChannel => (crate::parsers::G_CLOSE, None),
         _ => return None,
     };
@@ -482,6 +485,16 @@ mod tests {
     const LAGUNA: &str = include_str!("../tests/fixtures/laguna_chat_template.jinja");
     const GRANITE: &str = include_str!("../tests/fixtures/granite_chat_template.jinja");
     const INKLING2: &str = include_str!("../tests/fixtures/inkling2_chat_template.jinja");
+
+    /// Hy4.1-flash spells the switch as an effort (`no_think` / `high`); under
+    /// the wire's own names it is a toggle that can keep past thinking.
+    #[test]
+    fn hunyuan_is_a_toggle_under_the_wire_names() {
+        let t = include_str!("../tests/fixtures/hyv4flash_chat_template.jinja");
+        let c = probe(&crate::chat_template::hunyuan(t), Dialect::Hunyuan);
+        assert_eq!((c.style(), c.off, c.preserve), ("toggle", true, true));
+        assert!(c.kwarg.is_none());
+    }
 
     #[test]
     fn qwen38_grades_low_medium_xhigh_and_defaults_to_xhigh() {

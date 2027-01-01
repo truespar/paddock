@@ -1,5 +1,5 @@
 // gemm/nvf4_stream.cuh - the dense NVFP4 and B8 planes of a decode walk at the
-// rate the memory brings them (slots 1184, 1185 and 1186).
+// rate the memory brings them (slots 1215, 1216 and 1217).
 // Textually-included segment of the single pack translation unit.
 // Not standalone-compilable: include order is defined by ../pack.cu.
 //
@@ -257,7 +257,7 @@ struct PdNvsBlock {
             asm volatile("" ::: "memory");
             if (lane == 0u) f.posted = task + many;
             if (many == 0u) break;
-            const bool near = tile[0] + 2u * nb * PD_LET_ROUNDS >= tiles;
+            const bool near_end = tile[0] + 2u * nb * PD_LET_ROUNDS >= tiles;
             const uint8_t *w[2], *z[2];
             #pragma unroll
             for (uint32_t i = 0; i < 2u; ++i) {
@@ -272,7 +272,7 @@ struct PdNvsBlock {
                     if (spread(f.done[at]) != want) until<WIN - 1>(st, at, want);
                     __syncwarp();
                     // (the launch before is over)
-                    if (near && lane == 0u && !let && f.rows != 0u) {
+                    if (near_end && lane == 0u && !let && f.rows != 0u) {
                         PD_PDL_RELEASE();
                         let = true;
                     }
@@ -599,7 +599,7 @@ static bool pd_nvf4_stream_run(PdNvsArgs& a, uint32_t* room, uint32_t turn, cuda
 }
 #endif
 
-// 1184: the rows a launch of slot 1185 takes at most over a plane [out][in]; 0
+// 1215: the rows a launch of slot 1216 takes at most over a plane [out][in]; 0
 // where it is not one of its planes.
 PD_EXPORT uint32_t pd_nvf4_gemm_stream_takes(uint32_t in_dim, uint32_t out_dim) {
 #ifdef PD_BS_HOST
@@ -613,15 +613,15 @@ PD_EXPORT uint32_t pd_nvf4_gemm_stream_takes(uint32_t in_dim, uint32_t out_dim) 
 #endif
 }
 
-// 1186: the bytes of the room that the launches of slot 1185 on one stream
+// 1217: the bytes of the room that the launches of slot 1216 on one stream
 // share.
 PD_EXPORT unsigned long long pd_nvf4_gemm_stream_room(void) { return PdNvs::ROOM; }
 
-// 1185: y_p[n][out_p] = x[n][in] * W_p^T for up to three row-major planes over
-// the same rows, as many as slot 1184 says, of NVFP4 (bits 4: codes low nibble
+// 1216: y_p[n][out_p] = x[n][in] * W_p^T for up to three row-major planes over
+// the same rows, as many as slot 1215 says, of NVFP4 (bits 4: codes low nibble
 // first, an e4m3 scale byte a 16, a global scale f_p) or of B8 (bits 8:
 // gemm/b8.cuh); out_p a plane's rows or its first ones, a multiple of 16, 0 no
-// such plane. room: slot 1186's bytes, zero at first, then this stream's
+// such plane. room: slot 1217's bytes, zero at first, then this stream's
 // launches'; turn: one more from launch to launch, whose blocks may meet.
 // -1: declined, nothing touched.
 PD_EXPORT int pd_nvf4_gemm_stream(const void* d0, const void* s0, float f0, void* y0, uint32_t n0,

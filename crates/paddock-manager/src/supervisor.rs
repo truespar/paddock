@@ -19,6 +19,7 @@ use paddock_admin::client::AdminClient;
 use serde::{Deserialize, Serialize};
 
 mod configuration;
+pub use configuration::merge_owned_keys;
 mod startup_text;
 use startup_text::died_on_startup_text;
 
@@ -342,100 +343,6 @@ const MODEL_CONFIG_KEYS: &[&str] = &[
     "repeat_penalty",
     "repeat_last_n",
 ];
-
-/// Lay a freshly rendered config over the file as it stands: owned keys come
-/// from `rendered` (absent there = removed), everything else survives from
-/// `current`, comments and layout included.
-///
-/// Why not just hand back `rendered`: the Studio's Simple tab renders through
-/// this so its settings can appear in the Advanced/file tabs, and a file may
-/// hold keys Simple has no control for. Replacing the text wholesale would fix
-/// one silent loss by introducing another. The saves of that tab write through
-/// it for the same reason (`laid_over`).
-///
-/// `toml_edit` keeps the user's comments and key order, but inserting a new
-/// scalar into a document that already ends in an array-of-tables would place it
-/// after that block, where TOML reads it as a member of the last table. Rather
-/// than reason about item positions, the merge VERIFIES itself: if the edited
-/// text does not parse back to the value the merge intended, it falls back to a
-/// plain re-serialization, which loses comments but can never lose meaning. The
-/// common case - every owned key already present, because the manager wrote the
-/// file - is an in-place value swap that never trips the fallback.
-pub fn merge_owned_keys(current: &str, rendered: &str) -> Result<String, String> {
-    use toml::Value;
-    let cur_val: Value =
-        toml::from_str(current).map_err(|e| format!("current config is not valid TOML: {e}"))?;
-    let new_val: Value =
-        toml::from_str(rendered).map_err(|e| format!("rendered config is not valid TOML: {e}"))?;
-    let (Some(cur_tbl), Some(new_tbl)) = (cur_val.as_table(), new_val.as_table()) else {
-        return Err("a config file must be a TOML table".into());
-    };
-    // what the merge means, as a value - the yardstick for the check below
-    let mut want = cur_tbl.clone();
-    for k in OWNED_CONFIG_KEYS {
-        match new_tbl.get(*k) {
-            Some(v) => {
-                want.insert((*k).to_string(), v.clone());
-            }
-            None => {
-                want.remove(*k);
-            }
-        }
-    }
-    // `no_spec` is the older spelling of spec = "off", and the runner refuses a
-    // file where the two disagree: a rendered policy takes its place.
-    let respelled = new_tbl.contains_key("spec");
-    if respelled {
-        want.remove("no_spec");
-    }
-    // A key the renderer emits but nobody declared: keep it (dropping it would
-    // silently un-set a real setting) and let the test say so on the next build.
-    for (k, v) in new_tbl {
-        if !OWNED_CONFIG_KEYS.contains(&k.as_str()) {
-            tracing::warn!(key = %k, "rendered config key is not in OWNED_CONFIG_KEYS - add it there");
-            want.insert(k.clone(), v.clone());
-        }
-    }
-    let mut doc: toml_edit::DocumentMut = current
-        .parse()
-        .map_err(|e| format!("current config is not valid TOML: {e}"))?;
-    let new_doc: toml_edit::DocumentMut = rendered
-        .parse()
-        .map_err(|e| format!("rendered config is not valid TOML: {e}"))?;
-    for k in OWNED_CONFIG_KEYS {
-        match new_doc.get(k) {
-            Some(item) => doc[*k] = item.clone(),
-            None => {
-                doc.remove(k);
-            }
-        }
-    }
-    if respelled {
-        doc.remove("no_spec");
-    }
-    for (k, _) in new_tbl {
-        if !OWNED_CONFIG_KEYS.contains(&k.as_str())
-            && let Some(item) = new_doc.get(k)
-        {
-            doc[k.as_str()] = item.clone();
-        }
-    }
-    let merged = doc.to_string();
-    match toml::from_str::<Value>(&merged) {
-        Ok(Value::Table(t)) if t == want => Ok(merged),
-        _ => {
-            tracing::debug!(
-                "merged config did not round-trip - re-serializing without the original comments"
-            );
-            let body = toml::to_string_pretty(&Value::Table(want))
-                .map_err(|e| format!("could not serialize the merged config: {e}"))?;
-            Ok(crate::automatic_budget::preserve(
-                rendered,
-                format!("{CONFIG_HEADER}{body}"),
-            ))
-        }
-    }
-}
 
 /// One endpoint as its config FILE describes it - the filesystem is the
 /// enumeration, so this covers stopped endpoints too, which is the whole point:
@@ -3437,14 +3344,19 @@ impl Supervisor {
     /// device UUID; a "GPU-..." selector passes through untouched (respawns
     /// re-read it from the file). A bare index with no NVML answer is written
     /// as-is, loudly: the runner reads it as a CUDA ordinal, which can differ
-    /// from the NVML order on multi-GPU boxes.
+    /// from the NVML order on multi-GPU boxes. A comma list (one model split
+    /// over several GPUs) resolves item by item, in its order.
     async fn resolve_gpu(&self, sel: Option<&str>, wait: bool) -> Option<String> {
-        let sel = sel?.trim().to_string();
-        if sel.is_empty() {
-            return None;
+        let mut out = Vec::new();
+        for one in sel?.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            out.push(self.resolve_one_gpu(one, wait).await);
         }
+        (!out.is_empty()).then(|| out.join(","))
+    }
+
+    async fn resolve_one_gpu(&self, sel: &str, wait: bool) -> String {
         let Ok(idx) = sel.parse::<u32>() else {
-            return Some(sel);
+            return sel.into();
         };
         if let Some(t) = &self.gpu {
             // The NVML sampler may still be starting (a boot respawn races it
@@ -3468,14 +3380,14 @@ impl Supervisor {
                 .and_then(|g| g.uuid.clone())
             {
                 tracing::info!(gpu = idx, uuid = %u, "GPU pin resolved to device UUID");
-                return Some(u);
+                return u;
             }
         }
         tracing::warn!(
             gpu = idx,
             "no NVML UUID for the GPU pin - writing the numeric index (the runner reads it as a CUDA ordinal, which may differ from the NVML order on multi-GPU boxes)"
         );
-        Some(sel)
+        sel.into()
     }
 
     /// The process-mechanics half of a launch: run `paddock-runner --config

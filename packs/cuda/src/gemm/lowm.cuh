@@ -234,7 +234,7 @@ static int pd_lowm_launch(const void* w16, const void* x16, void* y,
                         + per * PD_LOWM_KC * 8u * 2u
                         + (split - 1u) * PD_LOWM_BM * 8u * 4u
                         + 3u * 8u + 1024u;
-    static bool attr = false;
+    PD_DEV_STATIC(bool, attr, false);
     if (!attr) {
         cudaFuncSetAttribute((const void*)pd_lowm_kernel<8u>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, 200 * 1024);
@@ -528,11 +528,11 @@ static int pd_lowm5_launch(const void* w16, const void* x16, void* y,
       for (uint32_t c : {8u, 4u, 2u, 1u}) if (c <= split && c <= smax) { pick = c; break; }
       split = pick; }
     // W tmap CACHED per plane (round 5: 2 host encodes x 84 calls/tick of
-    // the old form were real wall). Launch path is single-threaded (forked
-    // walk launches from one host thread); plain statics suffice.
+    // the old form were real wall). One host thread launches on a device (the
+    // forked walk included), so a table a device needs no lock.
     struct WmEnt { const void* w; uint32_t in, out; CUtensorMap m; };
-    static WmEnt* wcache = new WmEnt[512];
-    static uint32_t nwc = 0;
+    PD_DEV_STATIC_ARR(WmEnt, wcache, 512);
+    PD_DEV_STATIC(uint32_t, nwc, 0);
     CUtensorMap wm; bool hit = false;
     for (uint32_t i = 0; i < nwc; ++i)
         if (wcache[i].w == w16 && wcache[i].in == in_dim && wcache[i].out == out_dim) {
@@ -549,7 +549,7 @@ static int pd_lowm5_launch(const void* w16, const void* x16, void* y,
     const uint32_t S = (gx * split <= 128u) ? 6u : 4u;
     const uint32_t smem = S * (16384u + nto * 128u)
                         + (split - 1u) * 128u * nto * 4u + 8u * (2u * S + 2u) + 1024u;
-    static bool attr = false;
+    PD_DEV_STATIC(bool, attr, false);
     if (!attr) {
         for (auto k : {(const void*)pd_lowm5_kernel<4u>, (const void*)pd_lowm5_kernel<6u>}) {
             cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, 200 * 1024);

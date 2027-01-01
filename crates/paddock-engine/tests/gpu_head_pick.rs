@@ -1,5 +1,5 @@
 //! The best tokens of a walk's rows off the output head's copy in two bits
-//! (slots 1196 and 1197) against the logits of the whole head: the same ids
+//! (slots 1227 and 1228) against the logits of the whole head: the same ids
 //! and the same bits, in both formats a decode band streams a head in. And
 //! what a speculative round leans on: a row's best are the same whatever rows
 //! run beside it, each at a margin of its own, and a row the copy cannot tell
@@ -150,9 +150,9 @@ fn in_both_formats_of(raw: &[u8], check: impl Fn(&GpuExecutor, &HeadCopy, PlaneW
         // a pack without the slots is missing them; one with them is on a
         // device that does not elect the launch
         if e.has_head_pick() {
-            common::gb10_only(&e, "the head's best rows (slot 1197)");
+            common::gb10_only(&e, "the head's best rows (slot 1228)");
         } else {
-            common::missing("pack has no head's best rows (slots 1196 - 1197; rebuild packs/cuda)");
+            common::missing("pack has no head's best rows (slots 1227 - 1228; rebuild packs/cuda)");
         }
         return;
     }

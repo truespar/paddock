@@ -1021,6 +1021,61 @@ impl GpuExecutor {
         Ok(true)
     }
 
+    pub fn has_bf16_gemm_inv16(&self) -> bool {
+        self.kernels.bf16_gemm_mma_inv.is_some() && self.kernels.bf16_gemm_inv16.is_some()
+    }
+
+    /// `ya [batch, oq]` and, with `ob`, `yb [batch, ob]` = the plane's rows
+    /// `[0, oq)` and `[oq, oq + ob)` over the bf16 activations at `x[at..]`,
+    /// in one association at every row count (slot 1182). `Ok(false)` when the
+    /// pack lacks the slot or declines the shape.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bf16_gemm_inv16(
+        &self,
+        w: &QuantTensor,
+        (oq, ob): (usize, usize),
+        x: &CudaSlice<half::bf16>,
+        at: usize,
+        ya: &mut CudaSlice<f32>,
+        yb: Option<&mut CudaSlice<f32>>,
+        batch: usize,
+    ) -> Result<bool, GpuError> {
+        let Some(f) = self.kernels.bf16_gemm_inv16 else {
+            return Ok(false);
+        };
+        let w = self.bf16_plane(w, "bf16_gemm_inv16")?;
+        let in_dim = w.dims[0];
+        assert!(oq + ob <= w.dims[1] && (ob > 0) == yb.is_some());
+        assert!(x.len() >= at + batch * in_dim && ya.len() >= batch * oq);
+        assert!(yb.as_ref().is_none_or(|y| y.len() >= batch * ob));
+        let (wp, _g1) = w.bytes.device_ptr(&self.stream);
+        let (xp, _g2) = x.device_ptr(&self.stream);
+        let (ap, _g3) = ya.device_ptr_mut(&self.stream);
+        let second = yb.map(|y| y.device_ptr_mut(&self.stream));
+        let bp = second.as_ref().map_or(0, |(p, _)| *p);
+        // SAFETY: ABI contract (slot 1182); every plane holds the rows named
+        // above
+        let rc = unsafe {
+            f(
+                wp as *const _,
+                core::ptr::null(),
+                (xp + 2 * at as u64) as *const _,
+                ap as *mut _,
+                bp as *mut _,
+                in_dim as u32,
+                oq as u32,
+                ob as u32,
+                batch as u32,
+                self.stream_ptr(),
+            )
+        };
+        if rc == -2 {
+            return Ok(false);
+        }
+        check(rc)?;
+        Ok(true)
+    }
+
     /// `bf16_gemm_tile` over a row segment of a fused plane: the
     /// `bf16_gemm_rows` entry for a family that elected the tile over the
     /// 2..=8 multi-row GEMV (see `bf16_gemm_tile`). One row stays on the

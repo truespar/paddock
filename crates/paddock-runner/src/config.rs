@@ -80,6 +80,10 @@ pub struct Config {
     /// config field, not a CUDA_VISIBLE_DEVICES trick, so a manager-started,
     /// service-started, and hand-started server all pin identically. None =
     /// device 0.
+    ///
+    /// Several, comma-separated ("1,3"), split one model over them (tensor
+    /// parallelism): GPUs of one kind that reach each other's memory, and a
+    /// family that splits - anything else is refused at startup.
     pub gpu: Option<String>,
     /// Kernel pack path (required for device = "cuda").
     pub kernel_pack: Option<PathBuf>,

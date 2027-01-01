@@ -331,7 +331,7 @@ __device__ __forceinline__ void pd_nv4m_gu_epilogue(
     const float (&accg)[WN / 4u][4], const float (&accu)[WN / 4u][4],
     const uint32_t* tok, float s2g, float s2u, uint8_t* __restrict__ fq,
     uint8_t* __restrict__ fs, size_t srow0, uint32_t row0, uint32_t col0, uint32_t ff,
-    float gs_out = 0.0f) {
+    float gs_out = 0.0f, float lim = 0.0f) {
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t g = lane >> 2, tq = lane & 3u;
     const uint32_t tmask = 0x11111111u << tq;
@@ -349,7 +349,12 @@ __device__ __forceinline__ void pd_nv4m_gu_epilogue(
                 const float u0 = accu[(j0 >> 3) + n][qc] * s2u;
                 const float u1 = accu[(j0 >> 3) + n][qc + 2u] * s2u;
                 float v0, v1;
-                if (MODE == 1u) {
+                if (MODE == 3u) {
+                    // the clamped SwiGLU: silu(min(g, lim)) * clamp(u, -lim, lim)
+                    const float h0 = fminf(g0, lim), h1 = fminf(g1, lim);
+                    v0 = pad ? 0.0f : h0 * (1.0f / (1.0f + __expf(-h0))) * fminf(fmaxf(u0, -lim), lim);
+                    v1 = pad ? 0.0f : h1 * (1.0f / (1.0f + __expf(-h1))) * fminf(fmaxf(u1, -lim), lim);
+                } else if (MODE == 1u) {
                     v0 = pad ? 0.0f : g0 * (1.0f / (1.0f + __expf(-g0))) * u0;
                     v1 = pad ? 0.0f : g1 * (1.0f / (1.0f + __expf(-g1))) * u1;
                 } else {
@@ -365,7 +370,7 @@ __device__ __forceinline__ void pd_nv4m_gu_epilogue(
                 }
                 // SwiGLU is signed, relu^2 is not - the twin takes the raw
                 // max, so match it exactly under the gate
-                float a = (MODE == 1u) ? fmaxf(fabsf(v0), fabsf(v1)) : fmaxf(v0, v1);
+                float a = (MODE == 1u || MODE == 3u) ? fmaxf(fabsf(v0), fabsf(v1)) : fmaxf(v0, v1);
                 a = fmaxf(a, __shfl_xor_sync(tmask, a, 4));
                 a = fmaxf(a, __shfl_xor_sync(tmask, a, 8));
                 a = fmaxf(a, __shfl_xor_sync(tmask, a, 16));
@@ -402,7 +407,7 @@ __device__ __forceinline__ void pd_nv4m_gu_epilogue(
 // therefore separates THIS kernel's plumbing from its SwiGLU epilogue - the
 // one question a pipeline-vs-pipeline rel-l2 cannot answer. Production always
 // instantiates true; the bench instantiates both.
-template <uint32_t KB, uint32_t MODE = 1u>   // 0 = relu2(gate), 1 = swiglu, 2 = relu2(up)
+template <uint32_t KB, uint32_t MODE = 1u>   // 0 = relu2(gate), 1 = swiglu, 2 = relu2(up), 3 = swiglu clamped at lim
 __global__ void __launch_bounds__(256, 2) pd_nvf4_moe_gu_swiglu_bs_kernel(
     const uint8_t* __restrict__ gdata, const uint8_t* __restrict__ gscale,
     const float* __restrict__ gscale2, const uint8_t* __restrict__ udata,
@@ -411,7 +416,7 @@ __global__ void __launch_bounds__(256, 2) pd_nvf4_moe_gu_swiglu_bs_kernel(
     const uint32_t* __restrict__ block_expert, const uint8_t* __restrict__ xq,
     const uint8_t* __restrict__ xs, uint8_t* __restrict__ fq,
     uint8_t* __restrict__ fs, uint32_t in_dim, uint32_t ff,
-    const float* __restrict__ gs_out = nullptr) {
+    const float* __restrict__ gs_out = nullptr, float lim = 0.0f) {
 #if PD_BS_OK
     constexpr uint32_t WROW = PD_NV4M_WROW(KB);
     constexpr uint32_t YROW = PD_NV4M_YROW(KB);
@@ -549,7 +554,7 @@ __global__ void __launch_bounds__(256, 2) pd_nvf4_moe_gu_swiglu_bs_kernel(
 
     pd_nv4m_gu_epilogue<MODE, 16u>(accg, accu, tok, gscale2[e], uscale2[e], fq, fs,
                                    (size_t)blk * PD_NV4M_BM, row_base + i0, joff, ff,
-                                   gs_out != nullptr ? gs_out[e] : 0.0f);
+                                   gs_out != nullptr ? gs_out[e] : 0.0f, lim);
 #else
     (void)gdata; (void)gscale; (void)gscale2; (void)udata; (void)uscale;
     (void)uscale2; (void)sorted_row; (void)block_expert; (void)xq; (void)xs;
@@ -567,7 +572,7 @@ __global__ void __launch_bounds__(256, 2) pd_nvf4_moe_gu_swiglu_bs_kernel(
 #define PD_NV4M_GU_MS_SMEM(KB, BT, ST) \
     ((ST) * (2u * 128u * PD_NV4M_WROW(KB) + (BT) * PD_NV4M_YROW(KB)))
 template <uint32_t KB, uint32_t BT, uint32_t WN, uint32_t ST, uint32_t PFW = 128u,
-          uint32_t LA = 2u>
+          uint32_t LA = 2u, uint32_t MODE = 1u>
 __global__ void __launch_bounds__(4u * BT / WN * 32u,
                                   PD_NV4M_GU_MS_SMEM(KB, BT, ST) <= 46080u ? 2 : 1)
 pd_nvf4_moe_gu_swiglu_ms_kernel(
@@ -577,7 +582,8 @@ pd_nvf4_moe_gu_swiglu_ms_kernel(
     const uint32_t* __restrict__ sorted_row,
     const uint32_t* __restrict__ block_expert, const uint8_t* __restrict__ xq,
     const uint8_t* __restrict__ xs, uint8_t* __restrict__ fq,
-    uint8_t* __restrict__ fs, uint32_t in_dim, uint32_t ff) {
+    uint8_t* __restrict__ fs, uint32_t in_dim, uint32_t ff,
+    const float* __restrict__ gs_out = nullptr, float lim = 0.0f) {
 #if PD_BS_OK
     constexpr uint32_t WROW = PD_NV4M_WROW(KB);
     constexpr uint32_t YROW = PD_NV4M_YROW(KB);
@@ -782,12 +788,13 @@ pd_nvf4_moe_gu_swiglu_ms_kernel(
             }
         }
     }
-    pd_nv4m_gu_epilogue<1u, WN>(accg, accu, tok, gscale2[e], uscale2[e], fq, fs,
-                                (size_t)blk * BT, row_base + i0, tb + joff, ff);
+    pd_nv4m_gu_epilogue<MODE, WN>(accg, accu, tok, gscale2[e], uscale2[e], fq, fs,
+                                  (size_t)blk * BT, row_base + i0, tb + joff, ff,
+                                  gs_out != nullptr ? gs_out[e] : 0.0f, lim);
 #else
     (void)gdata; (void)gscale; (void)gscale2; (void)udata; (void)uscale;
     (void)uscale2; (void)sorted_row; (void)block_expert; (void)xq; (void)xs;
-    (void)fq; (void)fs; (void)in_dim; (void)ff;
+    (void)fq; (void)fs; (void)in_dim; (void)ff; (void)gs_out;
 #endif
 }
 
@@ -1239,7 +1246,7 @@ int pd_nvf4_moe_up_relu2_bs(const void* data, const void* scale,
                 (const uint8_t*)xq, (const uint8_t*)xs, (uint8_t*)fq,              \
                 (uint8_t*)fs, in_dim, ff)
         if (pd_nv4t_kt() == 128u && (in_dim & 127u) == 0u) {
-            static bool at = false;
+            PD_DEV_STATIC(bool, at, false);
             if (!at) { cudaFuncSetAttribute(
                 (const void*)pd_nv4t_moe_up_relu2_kernel<2u, 128u>,
                 cudaFuncAttributeMaxDynamicSharedMemorySize, PD_NV4T_SMEM(2u, 128u));
@@ -1479,16 +1486,20 @@ __global__ void __launch_bounds__(256, 2) pd_nvf4_moe_down_bs_kernel(  // SFOLD:
 // for every 128-row tile and runs two K chunks a CTA at ff 512 - all
 // pipeline fill. Same tile, same per-accumulator mma order, same bf16
 // scatter: bit-identical part rows. ff % (KB*32) == 0 required.
+__device__ __forceinline__ void pd_nv4m_part(__nv_bfloat16* p, float v) { *p = __float2bfloat16(v); }
+__device__ __forceinline__ void pd_nv4m_part(__half* p, float v) { *p = __float2half_rn(v); }
+__device__ __forceinline__ void pd_nv4m_part(float* p, float v) { *p = v; }
 #define PD_NV4M_DN_MS_SMEM(KB, BT, ST, ff) \
     ((ST) * 128u * PD_NV4M_WROW(KB) + ((ff) / ((KB) * 32u)) * (BT) * PD_NV4M_YROW(KB))
-template <uint32_t KB, uint32_t BT, uint32_t WN, uint32_t ST, uint32_t RPC>
+template <uint32_t KB, uint32_t BT, uint32_t WN, uint32_t ST, uint32_t RPC,
+          typename PT = __nv_bfloat16>
 __global__ void __launch_bounds__(4u * BT / WN * 32u, 1) pd_nvf4_moe_down_ms_kernel(
     const uint8_t* __restrict__ data, const uint8_t* __restrict__ scale,
     const float* __restrict__ scale2, const uint32_t* __restrict__ sorted_row,
     const uint32_t* __restrict__ sorted_slot,
     const uint32_t* __restrict__ block_expert, const float* __restrict__ topk_w,
     const uint8_t* __restrict__ fq, const uint8_t* __restrict__ fs,
-    __nv_bfloat16* __restrict__ part, uint32_t ff, uint32_t embd, uint32_t kw,
+    PT* __restrict__ part, uint32_t ff, uint32_t embd, uint32_t kw,
     uint32_t np, uint32_t slot_off) {
 #if PD_BS_OK
     static_assert(KB == 8u, "16-byte scale slots: KB*2 == 16");
@@ -1642,9 +1653,9 @@ __global__ void __launch_bounds__(4u * BT / WN * 32u, 1) pd_nvf4_moe_down_ms_ker
                     for (uint32_t n = 0; n < 2u; ++n) {
                         const uint32_t r0 = rt * 128u + i0 + n * 16u + g;
                         const uint32_t r8 = r0 + 8u;
-                        if (r0 < embd) part[pb + r0] = __float2bfloat16(acc[(j0 >> 3) + n][qc] * w);
+                        if (r0 < embd) pd_nv4m_part(part + pb + r0, acc[(j0 >> 3) + n][qc] * w);
                         if (r8 < embd)
-                            part[pb + r8] = __float2bfloat16(acc[(j0 >> 3) + n][qc + 2u] * w);
+                            pd_nv4m_part(part + pb + r8, acc[(j0 >> 3) + n][qc + 2u] * w);
                     }
                 }
             }
@@ -1888,7 +1899,7 @@ int pd_nvf4_moe_down_bs(const void* data, const void* scale, const void* scale2,
                 (const uint8_t*)fq, (const uint8_t*)fs, (float*)part, ff, embd,    \
                 kw, np, slot_off)
         if (pd_nv4t_kt() == 128u && (ff & 127u) == 0u) {
-            static bool at = false;
+            PD_DEV_STATIC(bool, at, false);
             if (!at) { cudaFuncSetAttribute(
                 (const void*)pd_nv4t_moe_down_kernel<2u, 128u>,
                 cudaFuncAttributeMaxDynamicSharedMemorySize, PD_NV4T_SMEM(2u, 128u));
@@ -2001,16 +2012,15 @@ int pd_nvf4_moe_gu_swiglu_ms(const void* gdata, const void* gscale,
     if ((in_dim & 127u) != 0 || (ff & 15u) != 0) return cudaErrorInvalidValue;
     auto k = pd_nvf4_moe_gu_swiglu_ms_kernel<4u, 64u, 16u, 3u>;
     constexpr uint32_t smem = PD_NV4M_GU_MS_SMEM(4u, 64u, 3u);
-    static const bool attr =
-        cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) ==
-        cudaSuccess;
+    PD_DEV_ONCE(bool, attr, cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) ==
+        cudaSuccess);
     if (!attr) return cudaErrorInvalidConfiguration;
     k<<<nblocks * ((ff + 127u) / 128u), 512, smem, (cudaStream_t)stream>>>(
         (const uint8_t*)gdata, (const uint8_t*)gscale, (const float*)gscale2,
         (const uint8_t*)udata, (const uint8_t*)uscale, (const float*)uscale2,
         (const uint32_t*)sorted_row, (const uint32_t*)block_expert,
         (const uint8_t*)xq, (const uint8_t*)xs, (uint8_t*)fq, (uint8_t*)fs,
-        in_dim, ff);
+        in_dim, ff, nullptr, 0.0f);
     return pd_launch_status();
 #endif
 }
@@ -2039,19 +2049,131 @@ int pd_nvf4_moe_down_ms_b16(const void* data, const void* scale, const void* sca
     auto k = whole ? pd_nvf4_moe_down_ms_kernel<8u, 64u, 16u, 3u, 20u>
                    : pd_nvf4_moe_down_ms_kernel<8u, 64u, 16u, 3u, 5u>;
     const uint32_t rpc = whole ? 20u : 5u;
-    static const bool attr =
-        cudaFuncSetAttribute(pd_nvf4_moe_down_ms_kernel<8u, 64u, 16u, 3u, 20u>,
+    PD_DEV_ONCE(bool, attr, cudaFuncSetAttribute(pd_nvf4_moe_down_ms_kernel<8u, 64u, 16u, 3u, 20u>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize,
                              (int)PD_NV4M_DN_MS_SMEM(8u, 64u, 3u, 1024u)) == cudaSuccess &&
         cudaFuncSetAttribute(pd_nvf4_moe_down_ms_kernel<8u, 64u, 16u, 3u, 5u>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize,
-                             (int)PD_NV4M_DN_MS_SMEM(8u, 64u, 3u, 1024u)) == cudaSuccess;
+                             (int)PD_NV4M_DN_MS_SMEM(8u, 64u, 3u, 1024u)) == cudaSuccess);
     if (!attr) return cudaErrorInvalidConfiguration;
     k<<<nb * ((n_rt + rpc - 1u) / rpc), 512, smem, (cudaStream_t)stream>>>(
         (const uint8_t*)data, (const uint8_t*)scale, (const float*)scale2,
         (const uint32_t*)sorted_row, (const uint32_t*)sorted_slot,
         (const uint32_t*)block_expert, (const float*)topk_w, (const uint8_t*)fq,
         (const uint8_t*)fs, (__nv_bfloat16*)part, ff, embd, kw, np, slot_off);
+    return pd_launch_status();
+#endif
+}
+
+// Slots 1184 / 1185: the ring pair at the block and partial of the caller's
+// walk, for a wide die. `bm` 32 with f32 partials lands slots 631 / 1084 and
+// 408's bits (a tick's), `bm` 64 with f16 partials is the prompt walk's: its
+// partials are half the bytes to scatter, and the fold (slot 1074) finds them
+// in L2. `bm` 32 with f16 partials has that pair's bits, for a family whose
+// prompts and ticks share a launch. gs_out as slot 1084's, null = block scales
+// alone.
+//
+// The tiles are the ones that won on an RTX PRO 6000 Max-Q (188 SMs), where a
+// launch is a few CTAs an SM: 256-wide K chunks in a two-deep ring, one CTA an
+// SM. GB10's three-deep ring of 128-wide chunks (slot 830) loses there. us a
+// launch, 256 experts, top-8, 2048 -> ff 256 -> 2048 (one of two ranks), cold
+// weights, this pair against the bs pair:
+//   tokens      8      32     128    1024    2048
+//   gate|up   37/17   83/60  146/100  150/117  237/138
+//   down      11/8    33/27   62/47    96/62   169/94
+//   fold                              12/8     98/15
+// Shape laws: gate|up in_dim % 256 == 0, ff % 16 == 0; down ff % 256 == 0 up
+// to 1024. -2 = declined (shape, or a die without the packed-fp4 mma).
+PD_EXPORT
+int pd_nvf4_moe_gu_swiglu_ring(const void* gdata, const void* gscale, const void* gscale2,
+                               const void* udata, const void* uscale, const void* uscale2,
+                               const void* sorted_row, const void* block_expert, const void* xq,
+                               const void* xs, void* fq, void* fs, uint32_t in_dim, uint32_t ff,
+                               uint32_t nblocks, uint32_t bm, const void* gs_out, void* stream) {
+#ifndef PD_BS_HOST
+    (void)gdata; (void)gscale; (void)gscale2; (void)udata; (void)uscale; (void)uscale2;
+    (void)sorted_row; (void)block_expert; (void)xq; (void)xs; (void)fq; (void)fs; (void)in_dim;
+    (void)ff; (void)nblocks; (void)bm; (void)gs_out; (void)stream;
+    return -2;
+#else
+    if (nblocks == 0 || ff == 0) return 0;
+    if (pd_nv4t_arm() || (in_dim & 255u) != 0 || (ff & 15u) != 0 || (bm != 32u && bm != 64u))
+        return -2;
+    // a tick's few CTAs start together and gain nothing from an L2 window
+    auto k32 = pd_nvf4_moe_gu_swiglu_ms_kernel<8u, 32u, 16u, 2u, 0u, 1u>;
+    auto k64 = pd_nvf4_moe_gu_swiglu_ms_kernel<8u, 64u, 16u, 2u>;
+    constexpr uint32_t s32 = PD_NV4M_GU_MS_SMEM(8u, 32u, 2u), s64 = PD_NV4M_GU_MS_SMEM(8u, 64u, 2u);
+    PD_DEV_ONCE(bool, attr,
+                cudaFuncSetAttribute(k32, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)s32) ==
+                        cudaSuccess &&
+                    cudaFuncSetAttribute(k64, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                         (int)s64) == cudaSuccess);
+    if (!attr) return cudaErrorInvalidConfiguration;
+    const bool wide = bm == 64u;
+    (wide ? k64 : k32)<<<nblocks * ((ff + 127u) / 128u), wide ? 512 : 256, wide ? s64 : s32,
+                         (cudaStream_t)stream>>>(
+        (const uint8_t*)gdata, (const uint8_t*)gscale, (const float*)gscale2,
+        (const uint8_t*)udata, (const uint8_t*)uscale, (const float*)uscale2,
+        (const uint32_t*)sorted_row, (const uint32_t*)block_expert, (const uint8_t*)xq,
+        (const uint8_t*)xs, (uint8_t*)fq, (uint8_t*)fs, in_dim, ff, (const float*)gs_out, 0.0f);
+    return pd_launch_status();
+#endif
+}
+
+PD_EXPORT
+int pd_nvf4_moe_down_ring(const void* data, const void* scale, const void* scale2,
+                          const void* sorted_row, const void* sorted_slot,
+                          const void* block_expert, const void* topk_w, const void* fq,
+                          const void* fs, void* part, uint32_t ff, uint32_t embd, uint32_t kw,
+                          uint32_t np, uint32_t slot_off, uint32_t nb, uint32_t bm, uint32_t half,
+                          void* stream) {
+#ifndef PD_BS_HOST
+    (void)data; (void)scale; (void)scale2; (void)sorted_row; (void)sorted_slot;
+    (void)block_expert; (void)topk_w; (void)fq; (void)fs; (void)part; (void)ff; (void)embd;
+    (void)kw; (void)np; (void)slot_off; (void)nb; (void)bm; (void)half; (void)stream;
+    return -2;
+#else
+    if (embd == 0 || nb == 0) return 0;
+    if (np == 0) return cudaErrorInvalidValue;
+    // the (block, partial) pairs a walk runs
+    const bool wide = bm == 64u && half != 0u;
+    if (pd_nv4t_arm() || ff == 0 || (ff & 255u) != 0 || ff > 1024u || !(wide || bm == 32u))
+        return -2;
+    auto k32 = pd_nvf4_moe_down_ms_kernel<8u, 32u, 16u, 2u, 4u, float>;
+    auto k32h = pd_nvf4_moe_down_ms_kernel<8u, 32u, 16u, 2u, 4u, __half>;
+    auto k64 = pd_nvf4_moe_down_ms_kernel<8u, 64u, 16u, 2u, 8u, __half>;
+    PD_DEV_ONCE(bool, attr,
+                cudaFuncSetAttribute(k32, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     (int)PD_NV4M_DN_MS_SMEM(8u, 32u, 2u, 1024u)) == cudaSuccess &&
+                    cudaFuncSetAttribute(k32h, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                         (int)PD_NV4M_DN_MS_SMEM(8u, 32u, 2u, 1024u)) ==
+                        cudaSuccess &&
+                    cudaFuncSetAttribute(k64, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                         (int)PD_NV4M_DN_MS_SMEM(8u, 64u, 2u, 1024u)) ==
+                        cudaSuccess);
+    if (!attr) return cudaErrorInvalidConfiguration;
+    const uint32_t n_rt = (embd + 127u) / 128u, rpc = wide ? 8u : 4u;
+    const uint32_t grid = nb * ((n_rt + rpc - 1u) / rpc);
+    const uint32_t smem =
+        wide ? PD_NV4M_DN_MS_SMEM(8u, 64u, 2u, ff) : PD_NV4M_DN_MS_SMEM(8u, 32u, 2u, ff);
+    if (wide)
+        k64<<<grid, 512, smem, (cudaStream_t)stream>>>(
+            (const uint8_t*)data, (const uint8_t*)scale, (const float*)scale2,
+            (const uint32_t*)sorted_row, (const uint32_t*)sorted_slot,
+            (const uint32_t*)block_expert, (const float*)topk_w, (const uint8_t*)fq,
+            (const uint8_t*)fs, (__half*)part, ff, embd, kw, np, slot_off);
+    else if (half)
+        k32h<<<grid, 256, smem, (cudaStream_t)stream>>>(
+            (const uint8_t*)data, (const uint8_t*)scale, (const float*)scale2,
+            (const uint32_t*)sorted_row, (const uint32_t*)sorted_slot,
+            (const uint32_t*)block_expert, (const float*)topk_w, (const uint8_t*)fq,
+            (const uint8_t*)fs, (__half*)part, ff, embd, kw, np, slot_off);
+    else
+        k32<<<grid, 256, smem, (cudaStream_t)stream>>>(
+            (const uint8_t*)data, (const uint8_t*)scale, (const float*)scale2,
+            (const uint32_t*)sorted_row, (const uint32_t*)sorted_slot,
+            (const uint32_t*)block_expert, (const float*)topk_w, (const uint8_t*)fq,
+            (const uint8_t*)fs, (float*)part, ff, embd, kw, np, slot_off);
     return pd_launch_status();
 #endif
 }
@@ -2246,6 +2368,53 @@ int pd_nvf4_moe_down_part(const void* rdata, const void* rscale,
         (const uint8_t*)sdata, (const uint8_t*)sscale, (const float*)sscale2,
         (const uint32_t*)idx, (const float*)topk_w, (const float*)act,
         (float*)part, ff_r, ff_s, embd, k);
+    return pd_launch_status();
+#endif
+}
+
+// Slot 1198: slots 1084 and 1184 with a clamped SwiGLU - silu(min(g, lim)) *
+// clamp(u, -lim, lim), g and u in real units (their `*scale2` carry the input
+// side's global) - the routed experts of Hy4.1-flash. `ring`: slot 1184's
+// launch over `bm`-token blocks, else slot 1084's (bm 32); the same bytes a
+// (token, slot) either way. -2 = declined, by shape or die.
+PD_EXPORT
+int pd_nvf4_moe_gu_swiglu_lim(const void* gdata, const void* gscale, const void* gscale2,
+                              const void* udata, const void* uscale, const void* uscale2,
+                              const void* sorted_row, const void* block_expert, const void* xq,
+                              const void* xs, void* fq, void* fs, uint32_t in_dim, uint32_t ff,
+                              uint32_t nblocks, uint32_t bm, const void* gs_out, float lim,
+                              uint32_t ring, void* stream) {
+#ifndef PD_BS_HOST
+    (void)gdata; (void)gscale; (void)gscale2; (void)udata; (void)uscale; (void)uscale2;
+    (void)sorted_row; (void)block_expert; (void)xq; (void)xs; (void)fq; (void)fs; (void)in_dim;
+    (void)ff; (void)nblocks; (void)bm; (void)gs_out; (void)lim; (void)ring; (void)stream;
+    return -2;
+#else
+    if (nblocks == 0 || ff == 0) return 0;
+    if (pd_nv4t_arm() || (ff & 15u) != 0 || !gs_out) return -2;
+    if (ring ? ((in_dim & 255u) != 0 || (bm != 32u && bm != 64u)) : ((in_dim & 31u) != 0 || bm != 32u))
+        return -2;
+    auto k32 = pd_nvf4_moe_gu_swiglu_ms_kernel<8u, 32u, 16u, 2u, 0u, 1u, 3u>;
+    auto k64 = pd_nvf4_moe_gu_swiglu_ms_kernel<8u, 64u, 16u, 2u, 128u, 2u, 3u>;
+    auto kb = pd_nvf4_moe_gu_swiglu_bs_kernel<4u, 3u>;
+    constexpr uint32_t s32 = PD_NV4M_GU_MS_SMEM(8u, 32u, 2u), s64 = PD_NV4M_GU_MS_SMEM(8u, 64u, 2u);
+    constexpr uint32_t sb = PD_NV4M_GU_SMEM(4u);
+    PD_DEV_ONCE(bool, attr,
+                cudaFuncSetAttribute(k32, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)s32) ==
+                        cudaSuccess &&
+                    cudaFuncSetAttribute(k64, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                         (int)s64) == cudaSuccess &&
+                    cudaFuncSetAttribute(kb, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                         (int)sb) == cudaSuccess);
+    if (!attr) return cudaErrorInvalidConfiguration;
+    const uint32_t nr = (ff + 127u) / 128u;
+    const bool wide = ring && bm == 64u;
+    (ring ? (wide ? k64 : k32) : kb)<<<ring ? dim3(nblocks * nr) : dim3(nblocks, nr), wide ? 512 : 256,
+                                       ring ? (wide ? s64 : s32) : sb, (cudaStream_t)stream>>>(
+        (const uint8_t*)gdata, (const uint8_t*)gscale, (const float*)gscale2,
+        (const uint8_t*)udata, (const uint8_t*)uscale, (const float*)uscale2,
+        (const uint32_t*)sorted_row, (const uint32_t*)block_expert, (const uint8_t*)xq,
+        (const uint8_t*)xs, (uint8_t*)fq, (uint8_t*)fs, in_dim, ff, (const float*)gs_out, lim);
     return pd_launch_status();
 #endif
 }

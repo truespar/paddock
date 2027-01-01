@@ -12,6 +12,7 @@ import { useRegistryStore } from '@/stores/registry'
 import { useFleetStore } from '@/stores/fleet'
 import { useReadinessStore } from '@/stores/readiness'
 import { archBlocked, archBlockReason, lowestFloor } from '@/lib/arch-floor'
+import { spokenCards } from '@/lib/gpu-pick'
 import type { CatalogModel } from '@/lib/api'
 import { fmtVram as gb, fmtBytes } from '@/lib/format'
 import Icon from '@/components/Icon.vue'
@@ -215,8 +216,8 @@ interface FitLine {
 }
 
 function fitOf(m: CatalogModel): FitLine {
-  const free = reg.estDevice?.free ?? 0
-  const total = reg.estDevice?.total ?? 0
+  let free = reg.estDevice?.free ?? 0
+  let total = reg.estDevice?.total ?? 0
   // Screen out builds whose KERNELS this GPU does not have before pricing
   // VRAM against them. A model whose only weights artifact carries a floor
   // (nemotron ships NVFP4 alone) otherwise gets a green "Should fit" here and
@@ -243,6 +244,18 @@ function fitOf(m: CatalogModel): FitLine {
     est: reg.estimates[m.id]?.artifacts?.[a.id]?.estimate,
   }))
 
+  // a model dealt over more cards than the machine has
+  const split = weights.map((a) => reg.estimates[m.id]?.artifacts?.[a.id]?.split)
+  const short = split.length && split.every((s) => s && s.have < s.need) ? split[0] : null
+  if (short)
+    return {
+      tone: 'bad',
+      label: `Needs ${short.need} cards`,
+      full: `Runs over ${short.need} graphics cards - this machine has ${short.have}`,
+    }
+  const over = split.find((s) => s)
+  if (over?.device) ({ free, total } = over.device)
+  const each = over ? ' on each card' : ''
   const priced = rows_.filter((r) => r.est)
   if (priced.length) {
     const fitting = priced.filter((r) => r.est!.fit.verdict !== 'does_not_fit')
@@ -254,12 +267,13 @@ function fitOf(m: CatalogModel): FitLine {
       return {
         tone: tight ? 'ok' : 'good',
         label: atBest ? (tight ? 'Fits - tight' : 'Fits') : `Fits at ${best.a.label}`,
-        full: `${atBest ? 'Fits your GPU' : `Fits at ${best.a.label} (${best.a.quant ?? best.a.id})`} - ${gb(e.resident)} to load, ${gb(free)} free${tight ? ' (tight)' : ''}`,
+        full: `${atBest ? (over ? `Fits ${spokenCards(over.cards)}` : 'Fits your GPU') : `Fits at ${best.a.label} (${best.a.quant ?? best.a.id})`} - ${gb(e.resident)} to load${each}, ${gb(free)} free${tight ? ' (tight)' : ''}`,
       }
     }
     // nothing fits as things stand: would stopping one running server do it?
     const need = Math.min(...priced.map((r) => r.est!.resident))
-    const single = fleet.rows.find(
+    // (not when it takes several cards: the runner may sit on one of them)
+    const single = over ? undefined : fleet.rows.find(
       (r) => !r.pinned && (r.vram?.self_mem ?? 0) + free >= need,
     )
     if (single)
@@ -272,12 +286,12 @@ function fitOf(m: CatalogModel): FitLine {
       return {
         tone: 'warn',
         label: `Needs ${gb(need)}`,
-        full: `Needs ${gb(need)} - only ${gb(free)} free right now`,
+        full: `Needs ${gb(need)}${each} - only ${gb(free)} free right now`,
       }
     return {
       tone: 'bad',
       label: "Won't fit",
-      full: `Won't fit on this machine - needs ${gb(need)}, your GPU has ${gb(total)}`,
+      full: `Won't fit on this machine - needs ${gb(need)}${each}, your GPU has ${gb(total)}`,
     }
   }
 

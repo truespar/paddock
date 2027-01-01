@@ -113,7 +113,7 @@ int pd_matvec_f32_kwin(const void* w, const void* x, void* out, uint32_t in_dim,
     if (out_dim == 0 || batch == 0) return 0;
     if ((out_dim % 32u) != 0u || in_dim == 0u || (in_dim % PD_F32_KWIN) != 0u) return -1;
     const cudaStream_t st = (cudaStream_t)stream;
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int d = 0;
         cudaGetDevice(&d);

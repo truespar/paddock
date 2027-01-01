@@ -2193,9 +2193,9 @@ __global__ void __launch_bounds__(256) pd_kq_moe_mma_kernel(
     do {                                                                      \
         constexpr uint32_t smem = pd_km_smem_bytes(DTV, 32u, 2u);             \
         if (smem > 48u * 1024u) {                                             \
-            static cudaError_t attr = cudaFuncSetAttribute(                   \
+            PD_DEV_ONCE(cudaError_t, attr, cudaFuncSetAttribute(                   \
                 (const void*)pd_kq_moe_mma_kernel<DTV, GUV, GEV, P16V>,       \
-                cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);      \
+                cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));      \
             if (attr != cudaSuccess) return attr;                             \
         }                                                                     \
         pd_kq_moe_mma_kernel<DTV, GUV, GEV, P16V><<<grid, 256, smem, st>>>(__VA_ARGS__); \

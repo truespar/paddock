@@ -859,7 +859,7 @@ static int pd_nvf4_mr_launch(const void* data, const void* scale,
                              const void* bias, const void* x, void* y,
                              float scale2, uint32_t in_dim, uint32_t out_dim,
                              uint32_t batch, cudaStream_t st) {
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int dev = 0;
         cudaGetDevice(&dev);
@@ -928,7 +928,7 @@ int pd_nvf4_gemm_mr3(const void* d0, const void* s0, float f0, void* y0, uint32_
 #else
     if (batch == 0 || n0 + n1 + n2 == 0) return 0;
     if ((in_dim & 31u) != 0 || batch > 8u) return cudaErrorInvalidValue;
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int dev = 0;
         cudaGetDevice(&dev);
@@ -1243,7 +1243,7 @@ static int pd_nvf4_tc_cfg(const uint8_t* data, const uint8_t* scale,
                           uint32_t batch, cudaStream_t st) {
     constexpr uint32_t KPAD = KT + 8u;
     constexpr uint32_t smem = ST * (BM * KPAD + BN * KPAD) * 2u;
-    static bool set = false;
+    PD_DEV_STATIC(bool, set, false);
     if (!set) {
         cudaFuncSetAttribute(pd_nvf4_gemm_tc_kernel<BM, BN, NW, ST, KT, RG, CG>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
@@ -2104,7 +2104,7 @@ static int pd_nvf4_tcp_cfg(const uint8_t* data, const uint8_t* scale,
     constexpr uint32_t smem =
         ST * (BM * (KT / 2u + 16u) + BM * (KT / 16u)
               + (BREG ? BN * (KT + 8u) * 2u : BN * (KT + 4u) * 4u));
-    static bool set = false;
+    PD_DEV_STATIC(bool, set, false);
     if (!set) {
         cudaFuncSetAttribute(
             pd_nvf4_gemm_tcp_kernel<BM, BN, NW, ST, KT, RG, CG, BREG, MINB,
@@ -2112,7 +2112,7 @@ static int pd_nvf4_tcp_cfg(const uint8_t* data, const uint8_t* scale,
             cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
         set = true;
     }
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int dev = 0;
         cudaGetDevice(&dev);
@@ -2150,8 +2150,8 @@ static int pd_nvf4_tcp_cfg(const uint8_t* data, const uint8_t* scale,
 static float* pd_nvf4_sk_scratch(size_t nfloats, size_t reserve,
                                  cudaStream_t st) {
     struct Slot { cudaStream_t st; float* p; size_t n; };
-    static Slot slots[8] = {};
-    static int used = 0;
+    PD_DEV_STATIC_ARR(Slot, slots, 8);
+    PD_DEV_STATIC(int, used, 0);
     for (int i = 0; i < used; ++i) {
         if (slots[i].st != st) continue;
         return slots[i].n >= nfloats ? slots[i].p : nullptr;  // never regrow
@@ -2196,7 +2196,7 @@ static int pd_nvf4_tcp_sk_cfg(const uint8_t* data, const uint8_t* scale,
     constexpr uint32_t smem =
         ST * (BM * (KT / 2u + 16u) + BM * (KT / 16u)
               + (BREG ? BN * (KT + 8u) * 2u : BN * (KT + 4u) * 4u));
-    static bool set = false;
+    PD_DEV_STATIC(bool, set, false);
     if (!set) {
         cudaFuncSetAttribute(
             pd_nvf4_gemm_tcp_kernel<BM, BN, NW, ST, KT, RG, CG, BREG, MINB,
@@ -2204,7 +2204,7 @@ static int pd_nvf4_tcp_sk_cfg(const uint8_t* data, const uint8_t* scale,
             cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
         set = true;
     }
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int dev = 0;
         cudaGetDevice(&dev);
@@ -2413,7 +2413,7 @@ static int pd_nvf4_tcv_cfg(const uint8_t* data, const uint8_t* scale,
               + BM * (KT / 16u))
         + (BONCE ? (X16 ? ST : 2u) * BN * (KT + 8u) * 2u
                  : ST * BN * (KT + 4u) * 4u);
-    static bool set = false;
+    PD_DEV_STATIC(bool, set, false);
     if (!set) {
         cudaFuncSetAttribute(
             pd_nvf4_gemm_tcv_kernel<BM, BN, NW, ST, KT, RG, CG, BONCE, MINB,
@@ -2421,7 +2421,7 @@ static int pd_nvf4_tcv_cfg(const uint8_t* data, const uint8_t* scale,
             cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
         set = true;
     }
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int dev = 0;
         cudaGetDevice(&dev);
@@ -2452,7 +2452,7 @@ static int pd_nvf4_tcvf_sk_cfg(const uint8_t* data, const uint8_t* scale,
     constexpr uint32_t BM = 128u, NW = 8u, ST = 2u, KT = 128u;
     constexpr uint32_t smem =
         ST * (BM * (KT / 2u) + BM * (KT / 16u)) + (X16 ? ST : 2u) * BN * (KT + 8u) * 2u;
-    static bool set = false;
+    PD_DEV_STATIC(bool, set, false);
     if (!set) {
         cudaFuncSetAttribute(
             pd_nvf4_gemm_tcv_kernel<BM, BN, NW, ST, KT, 1u, CG, true, MINB,
@@ -2460,7 +2460,7 @@ static int pd_nvf4_tcvf_sk_cfg(const uint8_t* data, const uint8_t* scale,
             cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
         set = true;
     }
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int dev = 0;
         cudaGetDevice(&dev);
@@ -2502,7 +2502,7 @@ static int pd_nvf4_tcvf(const uint8_t* data, const uint8_t* scale,
         const int rc = pd_nvf4_tcw(data, scale, bias, x, y, scale2, in_dim, out_dim, batch, st);
         if (rc >= 0) return rc;
     }
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int dev = 0;
         cudaGetDevice(&dev);
@@ -2927,7 +2927,7 @@ __device__ __forceinline__ void pd_q4x_gu_staged_row(const uint8_t* sg, const ui
     ga = 0.0f;
     ua = 0.0f;
 #if PD_NV4_OK
-    constexpr uint32_t IN = ST * 512u, CB = IN / 2u, SB = IN / 16u;
+    constexpr uint32_t NIN = ST * 512u, CB = NIN / 2u, SB = NIN / 16u;
     const uint8_t* grow = sg + warp * CB;
     const uint8_t* urow = su + warp * CB;
     const uint8_t* gsrow = ssg + warp * SB;
@@ -2984,7 +2984,7 @@ __global__ void __launch_bounds__(256) pd_q4x_moe_gu_swiglu_st_kernel(
     float* __restrict__ y, uint32_t ff, uint32_t k) {
     PD_PDL_ARM_GB10();  // on GB10 a programmatic dependent, on the split arm (abi.cuh)
 #if PD_NV4_OK
-    constexpr uint32_t IN = ST * 512u, CB = IN / 2u, SB = IN / 16u, R = 8u;
+    constexpr uint32_t NIN = ST * 512u, CB = NIN / 2u, SB = NIN / 16u, R = 8u;
     extern __shared__ __align__(16) unsigned char pd_q4x_sm[];
     uint8_t* sg = pd_q4x_sm;
     uint8_t* su = sg + R * CB;
@@ -3006,8 +3006,8 @@ __global__ void __launch_bounds__(256) pd_q4x_moe_gu_swiglu_st_kernel(
         pd_cp_async16(ssg + i * 16u, gscale + so + i * 16u, true);
         pd_cp_async16(ssu + i * 16u, uscale + so + i * 16u, true);
     }
-    const float* xrow = PD_PDL_AFTER_GB10(x) + (size_t)(slot / k) * IN;
-    for (uint32_t i = threadIdx.x; i < IN / 4u; i += 256u) {
+    const float* xrow = PD_PDL_AFTER_GB10(x) + (size_t)(slot / k) * NIN;
+    for (uint32_t i = threadIdx.x; i < NIN / 4u; i += 256u) {
         const uint32_t el = 4u * i, st = el / 512u, ln = (el % 512u) / 16u, j = (el % 16u) / 4u;
         xs[(st * 4u + j) * 32u + ln] = *reinterpret_cast<const float4*>(xrow + el);
     }
@@ -3039,7 +3039,7 @@ __global__ void __launch_bounds__(256) pd_q4x_moe_gu_swiglu_st_kernel(
 // The body below runs on the slots staged in `se` (se[t] = slot t's expert,
 // all ones past nk; every thread of the 256-thread block has stored its own
 // and passed a barrier): the kernel stages the router's plane, the routing
-// front (slot 1179) the picks its own blocks wrote.
+// front (slot 1210) the picks its own blocks wrote.
 template <uint32_t CAP>
 __device__ __forceinline__ void pd_moe_slot_columns_staged(const uint32_t* se, uint32_t nk,
                                                            uint2* __restrict__ cols,
@@ -3100,7 +3100,7 @@ __global__ void __launch_bounds__(256) pd_q4x_moe_gu_swiglu_grp_kernel(
     float* __restrict__ y, uint32_t ff, uint32_t k) {
     PD_PDL_ARM();
 #if PD_NV4_OK
-    constexpr uint32_t IN = ST * 512u, CB = IN / 2u, SB = IN / 16u, R = 8u;
+    constexpr uint32_t NIN = ST * 512u, CB = NIN / 2u, SB = NIN / 16u, R = 8u;
     extern __shared__ __align__(16) unsigned char pd_q4x_sm[];
     uint8_t* sg = pd_q4x_sm;
     uint8_t* su = sg + R * CB;
@@ -3127,8 +3127,8 @@ __global__ void __launch_bounds__(256) pd_q4x_moe_gu_swiglu_grp_kernel(
     for (uint32_t c = 0; c < n; ++c) {
         const uint32_t slot = (col.y >> (8u * c)) & 0xFFu;
         if (c != 0u) __syncthreads();  // the last slot's walk is done with xs
-        const float* xrow = x + (size_t)(slot / k) * IN;
-        for (uint32_t i = threadIdx.x; i < IN / 4u; i += 256u) {
+        const float* xrow = x + (size_t)(slot / k) * NIN;
+        for (uint32_t i = threadIdx.x; i < NIN / 4u; i += 256u) {
             const uint32_t el = 4u * i, st = el / 512u, ln = (el % 512u) / 16u, j = (el % 16u) / 4u;
             xs[(st * 4u + j) * 32u + ln] = *reinterpret_cast<const float4*>(xrow + el);
         }
@@ -3184,7 +3184,7 @@ int pd_q4x_moe_gu_swiglu(const void* gdata, const void* gscale,
     if ((in_dim & 31u) != 0) return cudaErrorInvalidValue;
     const uint32_t rows_per_cta = 8u;
     dim3 grid((ff + rows_per_cta - 1u) / rows_per_cta, batch * k);
-    static int lut_env = -1;
+    PD_DEV_STATIC(int, lut_env, -1);
     if (lut_env < 0) {
         const char* le = getenv("PADDOCK_Q4X_MOE_LUT");
         lut_env = (le && *le && le[0] != '0') ? 1 : 0;
@@ -3252,7 +3252,7 @@ int pd_q4x_moe_gu_swiglu_grp(const void* gdata, const void* gscale,
     // CAP 4: a hot expert's column walks 4 slots and not every row's. One
     // expert under all 128 slots of 16 rows would be one CTA's serial walk
     // of 128 at every row block; 4 slots a column already share the read.
-    // idx == nullptr: `cols` already holds them (the routing front, slot 1179)
+    // idx == nullptr: `cols` already holds them (the routing front, slot 1210)
     if (idx != nullptr) {
         pd_pdl_go(pd_moe_slot_columns_kernel<4u>, dim3(1), dim3(256), 0u, (cudaStream_t)stream,
                   (const uint32_t*)idx, nk, (uint2*)cols);
@@ -3269,7 +3269,7 @@ int pd_q4x_moe_gu_swiglu_grp(const void* gdata, const void* gscale,
 #endif
 }
 
-// Slot 1179: a verify walk's MoE routing front in one launch - what were three
+// Slot 1210: a verify walk's MoE routing front in one launch - what were three
 // ahead of the grouped gate|up (slot 1177): the router matvec (slot 1176's
 // walk, pd_rows_x_body: every logit its bits), the top-k (pd_moe_topk_batch's
 // shared-memory kernel: the same selection routine over the same staged
@@ -3337,7 +3337,7 @@ __global__ __launch_bounds__(256) void pd_q4x_route_front_kernel(
     if (threadIdx.x == 0u) tickets[0] = 0u;
 }
 
-// Slot 1179's launcher. w_bf16 != 0: `w` is the bf16 plane the f32 one widens
+// Slot 1210's launcher. w_bf16 != 0: `w` is the bf16 plane the f32 one widens
 // (pd_rows_x_body). cols == nullptr: no columns (a walk that runs the pair
 // launcher). 801 past its laws - more than 256 experts (the 8-register
 // selection), k > 16, batch > PD_ROUTE_FRONT_ROWS, or batch * k > 256 with
@@ -3721,7 +3721,7 @@ int pd_nvf4_moe_down_acc(const void* data, const void* scale,
     // embd/rows_per_cta: at 8 an embd=2560 model gets 320 blocks, ~2 per SM on
     // a 148-SM die, and the kernel sits at ~360 GB/s. Tunable so the shape can
     // be swept per model rather than fixed at a value chosen for a wider embd.
-    static int rpc_env = -1;
+    PD_DEV_STATIC(int, rpc_env, -1);
     if (rpc_env < 0) {
         const char* e = getenv("PADDOCK_NVF4_DOWN_RPC");
         rpc_env = (e && *e) ? atoi(e) : 0;
@@ -3731,12 +3731,12 @@ int pd_nvf4_moe_down_acc(const void* data, const void* scale,
         rows_per_cta = (uint32_t)rpc_env;
     dim3 grid((embd + rows_per_cta - 1u) / rows_per_cta, batch);
     if (part) grid.z = (k + 1u) / 2u;
-    static int wide_env = -1;
+    PD_DEV_STATIC(int, wide_env, -1);
     if (wide_env < 0) {
         const char* e = getenv("PADDOCK_NVF4_DOWN16");
         wide_env = (e && *e && e[0] != '0') ? 1 : 0;
     }
-    static int shx_env = -1;
+    PD_DEV_STATIC(int, shx_env, -1);
     if (shx_env < 0) {
         const char* e = getenv("PADDOCK_NVF4_DOWN_SHX");
         shx_env = (e && *e && e[0] != '0') ? 1 : 0;
@@ -3765,7 +3765,7 @@ int pd_nvf4_moe_down_acc(const void* data, const void* scale,
     // neutral; RPW 8 no better. Longer rows (nemotron, qwen4exp) already
     // walk several steps a warp and keep 1. Bit-identical at any RPW.
     // PADDOCK_NVF4_DOWN_RPW=1|2|4|8 pins it.
-    static int rpw_env = -1;
+    PD_DEV_STATIC(int, rpw_env, -1);
     if (rpw_env < 0) {
         const char* e = pd_env("PADDOCK_NVF4_DOWN_RPW");
         rpw_env = (e && *e) ? atoi(e) : 0;

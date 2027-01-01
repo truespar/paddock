@@ -675,12 +675,12 @@ static int pd_add_rmsnorm_quant_pf_go(void* x, const void* proj, const void* w, 
     if ((n & 31u) != 0) return cudaErrorInvalidValue;
     const uint32_t smem = n * 4u;
     if (smem > 96u * 1024u) return cudaErrorInvalidValue;
-    static cudaError_t attr0 = cudaFuncSetAttribute(
+    PD_DEV_ONCE(cudaError_t, attr0, cudaFuncSetAttribute(
         (const void*)pd_add_rmsnorm_quant_pf_kernel<false, QK>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024);
-    static cudaError_t attr1 = cudaFuncSetAttribute(
+        cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
+    PD_DEV_ONCE(cudaError_t, attr1, cudaFuncSetAttribute(
         (const void*)pd_add_rmsnorm_quant_pf_kernel<true, QK>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024);
+        cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
     if (attr0 != cudaSuccess) return attr0;
     if (attr1 != cudaSuccess) return attr1;
     if (proj_b16 && proj == nullptr) return cudaErrorInvalidValue;
@@ -1448,7 +1448,7 @@ int pd_nvf4_gemm_f4b(const void* data, const void* scale, const void* bias,
     const uint32_t batch_pad = (batch + 127u) & ~127u;
     const uint32_t ntiles = ((out_dim + 127u) / 128u) * (batch_pad >> 7);
     if (st >= 3) {
-        static int smem_set = 0;
+        PD_DEV_STATIC(int, smem_set, 0);
         const uint32_t smem = 3u * 128u * (PD_F4_WROW + PD_F4_YROW);
         if (!smem_set) {
             cudaFuncSetAttribute(pd_mxfp4_gemm_nv4b_kernel<3, false>,
@@ -1720,7 +1720,7 @@ int pd_nvf4_gemm_f4cn(const void* data, const void* scale, const void* bias,
     if (out_dim == 0 || batch == 0) return 0;
     if ((in_dim & 255u) != 0 || batch > PD_F4CN_BN) return cudaErrorInvalidValue;
     const uint32_t ntiles = (out_dim + 127u) / 128u;   // One 32-col batch tile
-    static int smem_set = 0;
+    PD_DEV_STATIC(int, smem_set, 0);
     if (!smem_set) {
         cudaFuncSetAttribute(pd_mxfp4_gemm_nv4c_kernel<false, PD_F4CN_WR, PD_F4CN_BN>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_F4CN_SMEM);
@@ -1760,7 +1760,7 @@ int pd_nvf4_gemm_f4cn(const void* data, const void* scale, const void* bias,
 #define PD_F4CD_SMEM(ST, RT) ((ST) * ((RT) * PD_F4CN_WR + PD_F4CN_BN * PD_F4CN_WR))
 template <bool SPLIT, uint32_t ST, uint32_t RT>
 static inline void pd_f4cd_attr_once() {
-    static int done = 0;
+    PD_DEV_STATIC(int, done, 0);
     if (!done) {
         cudaFuncSetAttribute(pd_mxfp4_gemm_nv4c_kernel<SPLIT, PD_F4CN_WR, PD_F4CN_BN, ST, RT>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_F4CD_SMEM(ST, RT));
@@ -1861,7 +1861,7 @@ int pd_nvf4_gemm_f4cn_raw(const void* data, const void* scale, const void* bias,
     if (out_dim == 0 || batch == 0) return 0;
     if ((in_dim & 255u) != 0 || batch > PD_F4CN_BN || sk < 2u) return cudaErrorInvalidValue;
     const uint32_t ntiles = (out_dim + 127u) / 128u;
-    static int smem_set = 0;
+    PD_DEV_STATIC(int, smem_set, 0);
     if (!smem_set) {
         cudaFuncSetAttribute(pd_mxfp4_gemm_nv4c_kernel<true, PD_F4CN_WR, PD_F4CN_BN>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_F4CN_SMEM);
@@ -1894,7 +1894,7 @@ int pd_nvf4_gemm_f4c(const void* data, const void* scale, const void* bias,
     if ((in_dim & 255u) != 0) return cudaErrorInvalidValue;
     const uint32_t batch_pad = (batch + 127u) & ~127u;
     const uint32_t ntiles = ((out_dim + 127u) / 128u) * (batch_pad >> 7);
-    static int smem_set = 0;
+    PD_DEV_STATIC(int, smem_set, 0);
     if (!smem_set) {
         cudaFuncSetAttribute(pd_mxfp4_gemm_nv4c_kernel<false, PD_F4C_WR>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -1952,7 +1952,7 @@ int pd_nvf4_gemm_f4c_raw(const void* data, const void* scale, const void* xq,
     if ((in_dim & 255u) != 0 || sk < 2u) return cudaErrorInvalidValue;
     const uint32_t batch_pad = (batch + 127u) & ~127u;
     const uint32_t ntiles = ((out_dim + 127u) / 128u) * (batch_pad >> 7);
-    static int smem_set = 0;
+    PD_DEV_STATIC(int, smem_set, 0);
     if (!smem_set) {
         cudaFuncSetAttribute(pd_mxfp4_gemm_nv4c_kernel<true, PD_F4C_WR>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -2009,7 +2009,7 @@ int pd_nvf4_gemm_f4s(const void* data, const void* scale, const void* bias,
     if ((in_dim & 127u) != 0 || sk < 2u) return cudaErrorInvalidValue;
     const uint32_t batch_pad = (batch + 127u) & ~127u;
     const uint32_t ntiles = ((out_dim + 127u) / 128u) * (batch_pad >> 7);
-    static int smem_set = 0;
+    PD_DEV_STATIC(int, smem_set, 0);
     const uint32_t smem = 3u * 128u * (PD_F4_WROW + PD_F4_YROW);
     if (!smem_set) {
         cudaFuncSetAttribute(pd_mxfp4_gemm_nv4b_kernel<3, true>,
@@ -2687,8 +2687,8 @@ struct PdF4tYEnt { const void* p; const void* s; uint32_t rows, k; CUtensorMap d
 static inline bool pd_f4t_maps(const void* data, const void* scale, const void* xq, const void* xs,
                                uint32_t in_dim, uint32_t out_dim, uint32_t batch,
                                CUtensorMap** wdm, CUtensorMap** wsm, CUtensorMap** ydm, CUtensorMap** ysm) {
-    static PdF4tWEnt wc[256]; static uint32_t wn = 0;
-    static PdF4tYEnt yc[64]; static uint32_t yn = 0;
+    PD_DEV_STATIC_ARR(PdF4tWEnt, wc, 256); PD_DEV_STATIC(uint32_t, wn, 0);
+    PD_DEV_STATIC_ARR(PdF4tYEnt, yc, 64); PD_DEV_STATIC(uint32_t, yn, 0);
     *wdm = nullptr; *wsm = nullptr; *ydm = nullptr; *ysm = nullptr;
     for (uint32_t i = 0; i < wn; ++i)
         if (wc[i].p == data && wc[i].s == scale && wc[i].k == in_dim && wc[i].o == out_dim) { *wdm = &wc[i].dm; *wsm = &wc[i].sm; break; }
@@ -2935,8 +2935,8 @@ __global__ void __launch_bounds__(384, 1) pd_nvf4_gemm_f4t4_kernel(
 static inline bool pd_f4t4_maps(const void* data, const void* scale, const void* xq, const void* xs,
                                 uint32_t in_dim, uint32_t out_dim, uint32_t batch,
                                 CUtensorMap** wdm, CUtensorMap** wsm, CUtensorMap** ydm, CUtensorMap** ysm) {
-    static PdF4tWEnt wc[256]; static uint32_t wn = 0;
-    static PdF4tYEnt yc[64]; static uint32_t yn = 0;
+    PD_DEV_STATIC_ARR(PdF4tWEnt, wc, 256); PD_DEV_STATIC(uint32_t, wn, 0);
+    PD_DEV_STATIC_ARR(PdF4tYEnt, yc, 64); PD_DEV_STATIC(uint32_t, yn, 0);
     *wdm = nullptr; *wsm = nullptr; *ydm = nullptr; *ysm = nullptr;
     for (uint32_t i = 0; i < wn; ++i)
         if (wc[i].p == data && wc[i].s == scale && wc[i].k == in_dim && wc[i].o == out_dim) { *wdm = &wc[i].dm; *wsm = &wc[i].sm; break; }
@@ -2983,7 +2983,7 @@ int pd_nvf4_gemm_f4t4(const void* data, const void* scale, const void* bias,
         return cudaErrorNotSupported;
     const uint32_t batch_pad = (batch + 127u) & ~127u;
     const uint32_t ntiles = ((out_dim + 127u) / 128u) * (batch_pad >> 7);
-    static int smem_set = 0;
+    PD_DEV_STATIC(int, smem_set, 0);
     if (!smem_set) {
         cudaFuncSetAttribute(pd_nvf4_gemm_f4t4_kernel,
                              cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -3002,7 +3002,7 @@ static int pd_f4t_run(const CUtensorMap* wdm, const CUtensorMap* wsm, const CUte
                       const CUtensorMap* ysm, float* y, unsigned char* q, unsigned char* qs,
                       float scale2, const float* bias, uint32_t in_dim, uint32_t out_dim,
                       uint32_t batch, uint32_t ntiles, cudaStream_t stream, uint32_t blk = 0u) {
-    static int smem_set = 0;   // one per instantiation
+    PD_DEV_STATIC(int, smem_set, 0);   // one per instantiation
     if (!smem_set) {
         cudaFuncSetAttribute(pd_nvf4_gemm_f4t_kernel<SWQ, EPI>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_F4T_SMEM);

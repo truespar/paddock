@@ -2459,22 +2459,19 @@ static inline bool pd_f16_wmma_forced() {
 // f16 GEMM that splits, and 8 MB of unconditional residency is not free on a
 // card whose VRAM budget we have been fighting for.
 //
-// Keyed to the device current at allocation: a cudaMalloc pointer is valid
-// only there. On any other device we return null, and null is not a failure -
-// the launcher reads it as "stay unsplit", which is always a correct answer.
-// Same on allocation failure: we clear the sticky error (the launcher returns
+// One a device: a cudaMalloc pointer is valid only on the one it was made on.
+// Null is not a failure - the launcher reads it as "stay unsplit", which is
+// always a correct answer. On allocation failure we clear the sticky error (the launcher returns
 // cudaGetLastError(), and an OOM here must not surface as a launch error) and
 // fall back to the unsplit path.
 //
 // Note for VRAM accounting: this lives outside the engine's pool, so it does
 // not appear in settled_mem_used()'s residency split. One-shot, 8 MB, and only
 // on models that actually split.
-static float* pd_f16ks_scr() {
+static float* pd_f16ks_first() {
     struct Scr {
         float* p = nullptr;
-        int dev = -1;
         Scr() {
-            if (cudaGetDevice(&dev) != cudaSuccess) { dev = -1; return; }
             void* q = nullptr;
             if (cudaMalloc(&q, (size_t)PD_F16KS_ELEMS * sizeof(float)) == cudaSuccess)
                 p = (float*)q;
@@ -2482,10 +2479,15 @@ static float* pd_f16ks_scr() {
                 cudaGetLastError();  // swallow it; unsplit is a fine outcome
         }
     };
-    static Scr s;  // C++11 magic static: constructed once, thread-safe
-    int cur = -1;
-    if (cudaGetDevice(&cur) != cudaSuccess || cur != s.dev) return nullptr;
-    return s.p;
+    PD_DEV_ONCE(float*, p, Scr().p);
+    return p;
+}
+// The plane of stream `st`: that one for the first stream that splits, one of
+// its own for the next (a forked tick runs planes on two streams at once, and
+// through one plane they would add up each other's slabs).
+static PdPlanePool pd_f16ks_pool_dev[PD_MAX_DEV];
+static float* pd_f16ks_scr(cudaStream_t st) {
+    return pd_f16ks_pool_dev[pd_dev()].of(st, pd_f16ks_first(), (size_t)PD_F16KS_ELEMS * sizeof(float));
 }
 
 // nz policy. The grid-fill test decides whether to split; the count is a pure
@@ -2493,7 +2495,7 @@ static float* pd_f16ks_scr() {
 // at 8 and then clamped to fit the plane. 0 = stay unsplit.
 // Kill: PADDOCK_NO_F16_KSPLIT.
 //
-// Held by slot 1198 around its launch, as pd_bf16ks_hold is by slot 1091: no
+// Held by slot 1229 around its launch, as pd_bf16ks_hold is by slot 1091: no
 // split, so a row's k walk is the unsplit tile's whatever the grid.
 static thread_local bool pd_f16ks_hold = false;
 
@@ -2501,7 +2503,7 @@ static uint32_t pd_f16ks_nz(uint32_t blocks2d, uint32_t in_dim,
                             uint32_t out_m, uint32_t batch) {
     static const bool off = pd_env("PADDOCK_NO_F16_KSPLIT") != nullptr;
     if (off || pd_f16ks_hold) return 0u;
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int dev = 0;
         cudaGetDevice(&dev);
@@ -2555,7 +2557,7 @@ static int pd_f16_mma_cfg(const __half* w, const __half* x, float* y, float beta
                           cudaStream_t st, const float* bias = nullptr) {
     constexpr uint32_t KPAD = SWZ ? KT : KT + 8u;
     constexpr unsigned smem = 2u * ST * (BM + BN) * KPAD;  // bytes
-    static bool set = false;
+    PD_DEV_STATIC(bool, set, false);
     if (!set) {
         cudaFuncSetAttribute(
                 pd_f16_gemm_mma_kernel<BM, BN, NW, ST, KT, RG, CG, false, false, EPI, SWZ>,
@@ -2580,7 +2582,7 @@ static int pd_f16_mma_cfg(const __half* w, const __half* x, float* y, float beta
     // fixed-order combine. Self-gates on grid fill, slab depth and plane fit,
     // so a shape that already covers the machine falls straight through.
     const uint32_t nz = pd_f16ks_nz(grid.x * grid.y, in_dim, out_dim, batch);
-    float* part = (nz >= 2u) ? pd_f16ks_scr() : nullptr;
+    float* part = (nz >= 2u) ? pd_f16ks_scr(st) : nullptr;
     if (part) {
         // slab is KT-aligned so only the last one is ragged.
         const uint32_t slab = (((in_dim + nz - 1u) / nz + KT - 1u) / KT) * KT;
@@ -2603,7 +2605,7 @@ static int pd_f16_mma_cfg(const __half* w, const __half* x, float* y, float beta
 // 128x128 tile. The reasoning and the measured crossover are on the f32
 // launcher below, which is where they were found.
 static bool pd_f16_mma_wide_tile(unsigned int out_dim, unsigned int batch) {
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int dev = 0;
         cudaGetDevice(&dev);
@@ -2671,7 +2673,7 @@ static bool pd_f16_mma_wide_tile(unsigned int out_dim, unsigned int batch) {
 // the ST=3 landing at every shape. Elected on the same fill rule as the
 // blocked route: at least one wide block per SM.
 static bool pd_f16_mma_ring2_elect(unsigned int out_dim, unsigned int batch) {
-    static int nsm = -1;
+    PD_DEV_STATIC(int, nsm, -1);
     if (nsm < 0) {
         int dev = 0, ccM = 0, ccm = 0, n = 0;
         cudaGetDevice(&dev);
@@ -2708,7 +2710,7 @@ static bool pd_f16_mma_ring2_elect(unsigned int out_dim, unsigned int batch) {
 // shape swept, conv64 (+5%, a 60 us plane) the one shape it is behind the
 // production tuple on.
 static bool pd_f16_blk_gb10() {
-    static int on = -1;
+    PD_DEV_STATIC(int, on, -1);
     if (on < 0) {
         int dev = 0, ccM = 0, ccm = 0;
         cudaGetDevice(&dev);
@@ -2748,7 +2750,7 @@ static uint32_t pd_f16_blk_gw(uint32_t nwt, uint32_t out_dim, uint32_t batch,
 }
 
 static bool pd_f16_mma_blocked_elect(unsigned int out_dim, unsigned int batch) {
-    static int nsm = -1;
+    PD_DEV_STATIC(int, nsm, -1);
     if (nsm < 0) {
         int dev = 0, ccM = 0, ccm = 0, n = 0;
         cudaGetDevice(&dev);
@@ -2783,7 +2785,7 @@ static int pd_f16_mma_blocked_deep(const __half* w, const __half* x, void* y, fl
                                                   0u, 0u, 1.0f, nullptr, nullptr, 0u, 1.0f}) {
     constexpr uint32_t BM = 128u, BN = 128u, NW = 4u, ST = 3u, KT = 32u, RG = 4u, CG = 8u;
     constexpr unsigned smem = 2u * ST * (BM + BN) * KT;
-    static bool set = false;
+    PD_DEV_STATIC(bool, set, false);
     if (!set) {
         cudaFuncSetAttribute(
                 pd_f16_gemm_mma_kernel<BM, BN, NW, ST, KT, RG, CG, false, H16, EPI, true, true,
@@ -2828,7 +2830,7 @@ static int pd_f16_mma_blocked(const __half* w, const __half* x, void* y, float b
     // three swizzled stages, one barrier a K-step (see above): 48 KB a block
     constexpr uint32_t BM = 128u, BN = 128u, NW = 8u, ST = 3u, KT = 32u, RG = 4u, CG = 4u;
     constexpr unsigned smem = 2u * ST * (BM + BN) * KT;  // bytes, no row pad
-    static bool set = false;
+    PD_DEV_STATIC(bool, set, false);
     if (!set) {
         cudaFuncSetAttribute(
                 pd_f16_gemm_mma_kernel<BM, BN, NW, ST, KT, RG, CG, false, H16, EPI, true, true,
@@ -2895,7 +2897,7 @@ static int pd_f16_mma_cfg_h(const __half* w, const __half* x, __half* y,
                             cudaStream_t st, const float* bias = nullptr) {
     constexpr uint32_t KPAD = SWZ ? KT : KT + 8u;
     constexpr unsigned smem = 2u * ST * (BM + BN) * KPAD;  // bytes
-    static bool set = false;
+    PD_DEV_STATIC(bool, set, false);
     if (!set) {
         cudaFuncSetAttribute(
                 pd_f16_gemm_mma_kernel<BM, BN, NW, ST, KT, RG, CG, false, true, EPI, SWZ>,
@@ -3016,7 +3018,7 @@ static int pd_f16_gemm_gemv_launch(const __half* w, const __half* x, float* y,
     // partial block cannot relocate out of range
     const uint32_t smem = (in_dim * nb * 2u + 1023u) & ~1023u;
     // per-arch opt-in smem ceiling (consumer arches sit near 100KB)
-    static const int cap = [] {
+    PD_DEV_ONCE(int, cap, [] {
         int dev = 0, v = 0;
         cudaGetDevice(&dev);
         if (cudaDeviceGetAttribute(&v, cudaDevAttrMaxSharedMemoryPerBlockOptin,
@@ -3028,7 +3030,7 @@ static int pd_f16_gemm_gemv_launch(const __half* w, const __half* x, float* y,
                        (const void*)pd_f16_gemv_kernel<8>})
             cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, v);
         return v;
-    }();
+    }());
     if (smem > (uint32_t)cap) return (int)cudaErrorInvalidValue;
     const uint32_t grid = (out_dim + 7u) / 8u;
     switch (nb) {
@@ -3078,7 +3080,7 @@ static int pd_f16_gemm_tc5d_launch(const __half* w, const __half* x, float* y,
         !pd_tmap_2d(&xm, x, (uint64_t)in_dim * 2u, batch))
         return (int)cudaErrorInvalidValue;
     const uint32_t smem = 3u * S * 16384u + (3u * S + 2u) * 8u;
-    static bool attr = false;
+    PD_DEV_STATIC(bool, attr, false);
     if (!attr) {
         cudaFuncSetAttribute((const void*)pd_f16_gemm_tc5d_kernel<S, EPI>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
@@ -3150,7 +3152,7 @@ static int pd_f16_gemm_tc5p_launch(const __half* w, const __half* x, void* y,
             return (int)cudaErrorInvalidValue;
     }
     const uint32_t smem = S * (32768u + NT * 128u) + 1024u + 32768u;
-    static bool attr = false;
+    PD_DEV_STATIC(bool, attr, false);
     if (!attr) {
         cudaFuncSetAttribute((const void*)pd_f16_gemm_tc5p_kernel<S, KS, NT, EPI>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
@@ -3320,7 +3322,7 @@ static int pd_f16_gemm_tc5g_launch(const __half* w, const __half* x, float* y,
     uint32_t ncols = 2u * nto;                    // pow2 >= 32
     while (ncols & (ncols - 1u)) ncols += ncols & (~ncols + 1u);
     if (ncols < 32u) ncols = 32u;
-    static bool attr = false;
+    PD_DEV_STATIC(bool, attr, false);
     if (!attr) {
         const int mx = (int)(4u * (16384u + 128u * 128u) + 16384u + 12u * 8u);
         cudaFuncSetAttribute((const void*)pd_f16_gemm_tc5g_kernel<2u>,
@@ -3667,7 +3669,7 @@ static int pd_f16_gemm_mmaf_launch(const __half* w, const __half* x, float* y,
     if (!pd_f16t_tmap_3d(&wm, w, (uint64_t)in_dim * 2u, out_dim, rows,
                          rows == 32u ? 4u : 2u))
         return (int)cudaErrorInvalidValue;
-    static bool attr = false;
+    PD_DEV_STATIC(bool, attr, false);
     if (!attr) {
         cudaFuncSetAttribute((const void*)pd_f16_gemm_mmaf_kernel<8u, 32u>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, 232448);
@@ -3809,7 +3811,7 @@ PD_EXPORT int pd_f16_gemm(const void* w, const void* x, void* y, float beta,
     return pd_f16_gemm_mma_launch(W, X, Y, beta, in_dim, out_dim, batch, st);
 }
 
-// Slot 1198: pd_f16_gemm in ONE association at every row count, as slot 1091
+// Slot 1229: pd_f16_gemm in ONE association at every row count, as slot 1091
 // is pd_bf16_gemm_mma: the unsplit mma tiles only (the K-split held, the GEMV
 // band and the tcgen05 arms passed over). Every unsplit tile, GB10's wide TMA
 // one (f16_wide.cuh) among them, walks k in ascending k16 chunks into the

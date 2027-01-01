@@ -59,7 +59,33 @@ pub(super) fn bi_matmul(
     {
         return Ok(());
     }
-    p.matmul(e, bi, out, n, stage)?;
+    if !stage.input_gemm(e, p, out, n)? {
+        p.matmul(e, bi, out, n, stage)?;
+    }
+    Ok(())
+}
+
+/// [`bi_matmul`] for a plane whose rows `mine` [`hc::arrive`] did already.
+#[track_caller]
+pub(super) fn bi_rest(
+    e: &GpuExecutor,
+    p: &DensePlane,
+    bi: &CudaSlice<f32>,
+    out: &mut CudaSlice<f32>,
+    n: usize,
+    mine: Option<&std::ops::Range<usize>>,
+    stage: &mut DenseStage,
+) -> Result<(), GpuModelError> {
+    let Some(mine) = mine else {
+        return bi_matmul(e, p, bi, None, out, n, stage);
+    };
+    for rows in hc::others(n, mine) {
+        if !stage.input_rows(e, p, out, rows)? {
+            return Err(GpuModelError::Unsupported(
+                "a plane took this rank's rows of the block input and not its peers'".into(),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -131,6 +157,29 @@ pub(super) fn gdn_norm_out(
         }
         return Ok(());
     }
+    if norm && stage.inv && stage.other_input(e, out, &(0..n), n).is_some() {
+        // a prompt walk: the norm leaves the projection's narrowed rows, and a
+        // dealt one's peers get theirs while this rank computes its own
+        let (runs, peers) = hc::sum_order(e, sc, n);
+        for (i, r) in runs.iter().enumerate() {
+            let at = r.start * hv * vd;
+            let (x, z) = (
+                e.plane_part(&mut sc.d_dattn, at),
+                e.plane_part(&mut sc.d_zg, at),
+            );
+            let mut y = e.plane_part(&mut sc.d_core, at);
+            let mut y16 = stage.other_input(e, out, r, n);
+            let to = y16.as_deref_mut();
+            e.q4x_gdn_gated_norm(&x, &z, norm_w, &mut y, to, r.len() * hv, vd, eps)?;
+            if !stage.other_rows(e, out, &mut sc.d_mix, r, n)? {
+                return Err(declined("gdn out"));
+            }
+            if i + 1 == peers {
+                hc::send_sums(e, sc)?;
+            }
+        }
+        return Ok(());
+    }
     if norm {
         e.q4x_gdn_gated_norm(
             &sc.d_dattn,
@@ -169,9 +218,33 @@ pub(super) fn attn_gate_out(
         }
         return Ok(());
     }
-    e.mul_sigmoid(&mut sc.d_attn, &sc.d_agate, n * q_dim)?;
-    o.matmul(e, &sc.d_attn, &mut sc.d_mix, n, stage)?;
+    let (runs, peers) = hc::sum_order(e, sc, n);
+    if peers == 0 || stage.other_input(e, o, &(0..n), n).is_none() {
+        e.mul_sigmoid(&mut sc.d_attn, &sc.d_agate, n * q_dim)?;
+        o.matmul(e, &sc.d_attn, &mut sc.d_mix, n, stage)?;
+        return Ok(());
+    }
+    // a dealt prompt walk: as the GDN's (`gdn_norm_out`)
+    for (i, r) in runs.iter().enumerate() {
+        let (at, len) = (r.start * q_dim, r.len() * q_dim);
+        let mut x = e.plane_part(&mut sc.d_attn, at);
+        e.mul_sigmoid(&mut x, &e.plane_part(&mut sc.d_agate, at), len)?;
+        if let Some(mut x16) = stage.other_input(e, o, r, n) {
+            e.convert_f32_bf16(&x, &mut x16, len)?;
+        }
+        if !stage.other_rows(e, o, &mut sc.d_mix, r, n)? {
+            return Err(declined("attention o"));
+        }
+        if i + 1 == peers {
+            hc::send_sums(e, sc)?;
+        }
+    }
     Ok(())
+}
+
+/// The plane's shape was checked before the first run of rows.
+fn declined(plane: &str) -> GpuModelError {
+    GpuModelError::Unsupported(format!("{plane} projection declined a run of its rows"))
 }
 
 /// The shared expert's SwiGLU and down projection into `d_shd`: SwiGLU fused

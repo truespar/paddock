@@ -396,7 +396,7 @@ int pd_enc_attn_h(const void* qkv, const void* cu, const void* tiles, uint32_t n
     const bool has_b = bias != nullptr;
     dim3 grid(n_tiles, n_heads);
     const float scale = 1.0f / sqrtf((float)head_dim);
-    static bool attr = false;
+    PD_DEV_STATIC(bool, attr, false);
     if (!attr) {
 #define PD_VL_PREF(DP)                                               \
         pd_prefer_max_shared(pd_enc_attn_kernel<DP, false, false>);  \

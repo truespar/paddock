@@ -110,6 +110,8 @@ pub enum ToolSyntax {
     /// mirrors exactly that. So string parameters get free text and the rest
     /// run through the schema machine.
     LagunaXml,
+    /// Hy4.1-flash: Laguna's shape under its own tags ([`Self::glm`]).
+    HunyuanXml,
     /// Hermes-style JSON, which is IBM Granite 4.1's shape:
     /// `<tool_call>\n{"name": "NAME", "arguments": {...}}\n</tool_call>`.
     ///
@@ -281,6 +283,7 @@ impl ToolSet {
             let args = match syntax {
                 ToolSyntax::QwenXml
                 | ToolSyntax::LagunaXml
+                | ToolSyntax::HunyuanXml
                 | ToolSyntax::AtemXml
                 | ToolSyntax::MiniCpmXml => {
                     if params.len() > MAX_LAX_PROPS {
@@ -299,7 +302,10 @@ impl ToolSet {
                     // different terminator.
                     if matches!(
                         syntax,
-                        ToolSyntax::LagunaXml | ToolSyntax::AtemXml | ToolSyntax::MiniCpmXml
+                        ToolSyntax::LagunaXml
+                            | ToolSyntax::HunyuanXml
+                            | ToolSyntax::AtemXml
+                            | ToolSyntax::MiniCpmXml
                     ) {
                         let props = f
                             .get("parameters")
@@ -373,7 +379,6 @@ fn lag_value_grammar(schema: Option<&Value>) -> LagValue {
 }
 
 const PARAM_END: &[u8] = b"\n</parameter>\n";
-const ARG_VALUE_END: &[u8] = b"</arg_value>";
 /// MiniCPM5 writes `</param>` straight after the value, no padding, and
 /// `parse_minicpm_call` cuts the value at the tag.
 const MINICPM_PARAM_END: &[u8] = b"</param>";
@@ -417,7 +422,8 @@ const JSON_BARE_TAIL: &[u8] = b"}";
 /// free-text value runs to, and the tail a typed one is glued to.
 fn value_end(syntax: ToolSyntax) -> &'static [u8] {
     match syntax {
-        ToolSyntax::LagunaXml => ARG_VALUE_END,
+        ToolSyntax::LagunaXml => crate::parsers::LAGUNA.value_end.as_bytes(),
+        ToolSyntax::HunyuanXml => crate::parsers::HUNYUAN.value_end.as_bytes(),
         ToolSyntax::AtemXml => ATEM_PARAM_END,
         ToolSyntax::MiniCpmXml => MINICPM_PARAM_END,
         _ => PARAM_END,
@@ -549,20 +555,17 @@ impl ToolMachine {
                     lit.extend_from_slice(b">\n");
                     cands.push((lit, TNext::Boundary(i, 0)));
                 }
-                ToolSyntax::LagunaXml => {
-                    let head = |suffix: &[u8]| {
-                        let mut lit = b"<tool_call>".to_vec();
-                        lit.extend_from_slice(f.name.as_bytes());
-                        lit.extend_from_slice(suffix);
-                        lit
-                    };
+                ToolSyntax::LagunaXml | ToolSyntax::HunyuanXml => {
+                    let tags = set.syntax.glm();
+                    let head =
+                        |suffix: &str| [tags.call, f.name.as_str(), suffix].concat().into_bytes();
                     if !f.params.is_empty() {
-                        cands.push((head(b"<arg_key>"), TNext::Keys(i, 0)));
+                        cands.push((head(tags.key), TNext::Keys(i, 0)));
                     }
                     // a zero-argument call closes right after the name; only
                     // legal when nothing is required
                     if f.params.iter().all(|(_, req)| !req) {
-                        cands.push((head(b"</tool_call>"), TNext::Finish));
+                        cands.push((head(tags.call_end), TNext::Finish));
                     }
                 }
                 ToolSyntax::Json => {
@@ -749,14 +752,15 @@ impl ToolMachine {
                     cands.push((b"</function>\n</tool_call>".to_vec(), TNext::Finish));
                 }
             }
-            ToolSyntax::LagunaXml => {
+            ToolSyntax::LagunaXml | ToolSyntax::HunyuanXml => {
                 // the key literal comes after `<arg_key>` here, so the tag is
                 // its own step and the keys are a separate choice
+                let tags = self.set.syntax.glm();
                 if left {
-                    cands.push((b"<arg_key>".to_vec(), TNext::Keys(fn_idx, emitted)));
+                    cands.push((tags.key.into(), TNext::Keys(fn_idx, emitted)));
                 }
                 if all_required_done {
-                    cands.push((b"</tool_call>".to_vec(), TNext::Finish));
+                    cands.push((tags.call_end.into(), TNext::Finish));
                 }
             }
             ToolSyntax::AtemXml => {
@@ -803,8 +807,10 @@ impl ToolMachine {
         let mut cands: Vec<(Vec<u8>, TNext)> = Vec::new();
         for (i, (key, _)) in f.params.iter().enumerate() {
             if emitted & (1 << i) == 0 {
-                let mut lit = key.as_bytes().to_vec();
-                lit.extend_from_slice(b"</arg_key><arg_value>");
+                let tags = self.set.syntax.glm();
+                let lit = [key.as_str(), tags.key_end, tags.value]
+                    .concat()
+                    .into_bytes();
                 cands.push((lit, TNext::LagValue(fn_idx, emitted | (1 << i), i)));
             }
         }
@@ -992,6 +998,14 @@ fn kmp_fail(pat: &[u8], k: usize) -> usize {
 // ------------------------------------------------------------- dispatch --
 
 impl ToolSyntax {
+    /// The tags of the two GLM-shaped syntaxes.
+    fn glm(self) -> &'static crate::parsers::GlmTags {
+        match self {
+            ToolSyntax::HunyuanXml => &crate::parsers::HUNYUAN,
+            _ => &crate::parsers::LAGUNA,
+        }
+    }
+
     /// The opener that arms a call. Every candidate literal `ToolMachine::new`
     /// builds starts with this, which is what lets the dispatcher hand the
     /// trigger bytes straight to a fresh machine instead of compiling a second
@@ -999,6 +1013,8 @@ impl ToolSyntax {
     fn trigger(self) -> &'static [u8] {
         match self {
             ToolSyntax::QwenXml | ToolSyntax::LagunaXml | ToolSyntax::Json => TOOL_CALL_TAG,
+            // the wrapper ahead of it is the model's own to write
+            ToolSyntax::HunyuanXml => crate::parsers::HUNYUAN.call.as_bytes(),
             // muse addresses a call in its message HEADER, which the model has
             // already written by the time a body could arm anything - so the
             // arming tag is the ATEM opener, run through `name="` so the tool

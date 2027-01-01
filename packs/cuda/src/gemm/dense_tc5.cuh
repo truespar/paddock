@@ -2287,10 +2287,10 @@ __global__ void pd_quantize_e4m3_row2_kernel(const TI* __restrict__ x,
 // chunk count: ~2 blocks/SM target, capped by the scratch layout (C<=8) and
 // only when the single-block grid would starve the die
 static uint32_t pd_rowq_chunks(uint32_t rows, cudaStream_t st) {
-    static int no2 = -1;
+    PD_DEV_STATIC(int, no2, -1);
     if (no2 < 0) no2 = pd_env("PADDOCK_NO_ROWQ2") ? 1 : 0;
     if (no2 || rows > 48u || !pd_rowq_scr(st)) return 1u;
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int dev = 0;
         cudaGetDevice(&dev);
@@ -3396,7 +3396,7 @@ pd_quantize_e4m3_glu2_row2c_kernel(const float* __restrict__ gu,
 // mean_nll 9.96530 and ppl 21275.32169 to the digit with the arm on and off.
 // PADDOCK_GLU2_FUSE=0 forces the two-kernel path back.
 static bool pd_glu2_fuse_on() {
-    static int v = -1;
+    PD_DEV_STATIC(int, v, -1);
     if (v < 0) {
         const char* e = pd_env("PADDOCK_GLU2_FUSE");
         if (e && e[0] == '0') { v = 0; }
@@ -3735,25 +3735,25 @@ int pd_quantize_e4m3_glu2_row_b16(const void* gu, void* q, void* rscale,
                                   void* stream) {
     if (rows == 0) return 0;
     if (n_ff & 31u) return cudaErrorInvalidValue;
-    static int no1p = -1;
+    PD_DEV_STATIC(int, no1p, -1);
     if (no1p < 0) no1p = pd_env("PADDOCK_NO_GLU2_1P") ? 1 : 0;
     // smem twin first: act row parked in dynamic shared memory, 2 CTAs/SM
     // (113KB ceiling = two CTAs inside the 228KB SM budget)
     const uint32_t smem = n_ff * 4u;
     if (!no1p && smem <= 113u * 1024u) {
         if (act == 1u) {
-            static cudaError_t attr = cudaFuncSetAttribute(
+            PD_DEV_ONCE(cudaError_t, attr, cudaFuncSetAttribute(
                 (const void*)pd_quantize_e4m3_glu2_row_b16_1ps_kernel<PD_ACT_SILU>,
-                cudaFuncAttributeMaxDynamicSharedMemorySize, 113 * 1024);
+                cudaFuncAttributeMaxDynamicSharedMemorySize, 113 * 1024));
             (void)attr;
             pd_pdl_go(pd_quantize_e4m3_glu2_row_b16_1ps_kernel<PD_ACT_SILU>,
                       rows, 1024, smem, (cudaStream_t)stream,
                       (const __nv_bfloat16*)gu, (unsigned char*)q,
                       (float*)rscale, n_ff);
         } else {
-            static cudaError_t attr = cudaFuncSetAttribute(
+            PD_DEV_ONCE(cudaError_t, attr, cudaFuncSetAttribute(
                 (const void*)pd_quantize_e4m3_glu2_row_b16_1ps_kernel<PD_ACT_GELU>,
-                cudaFuncAttributeMaxDynamicSharedMemorySize, 113 * 1024);
+                cudaFuncAttributeMaxDynamicSharedMemorySize, 113 * 1024));
             (void)attr;
             pd_pdl_go(pd_quantize_e4m3_glu2_row_b16_1ps_kernel<PD_ACT_GELU>,
                       rows, 1024, smem, (cudaStream_t)stream,

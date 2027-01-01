@@ -290,3 +290,46 @@ pub(super) fn pf_overlap_min() -> usize {
             .unwrap_or(1280)
     })
 }
+
+/// Consumer-side K-split absorption. It only pays once the row kernels are
+/// wide enough: on STARVED consumers it loses, because the nz-sum lands on a
+/// 32-block geglu2 / r-block addnorm while the combine it replaced ran at
+/// full grid. With the widened row kernels it is a small consistent win.
+/// DEFAULT on; PADDOCK_NO_KSABS kills.
+pub(super) fn ksabs_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_NO_KSABS").is_none())
+}
+
+/// down-site extension of the absorption (wo/gu ship it already). Planes
+/// carry across the layer boundary in pf_skfix; the next layer's fused attn
+/// pre-norm consumes them (addnorm_e4m3_row_nz), same fixed-z sum ->
+/// gate-identical. FALSIFIED as a default: unlike wo/gu, the replaced
+/// combine overlapped the next layer's prologue while the absorbing
+/// addnorm is on the serial path into qkv and reads nz x the bytes - at
+/// c8's verify width that lands straight on the tick. OPT-IN:
+/// PADDOCK_KSABS_DOWN=1.
+pub(super) fn ksabs_down_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_KSABS_DOWN").is_some())
+}
+
+/// tcgen05/TMEM decode attention election (SWA decode arm, final-output
+/// contract - no partials/combine). DEFAULT on: interleaved A/B rounds put
+/// every arm leg ahead of every control leg on both throughput and ITL with
+/// no overlap, and its fp64-truth error gates at-or-below the v9q class and
+/// is bit-deterministic. The pack entry re-gates shape/arch (rc -2) so a bad
+/// election falls back to the fin1/split route instead of corrupting; the
+/// r >= 16 site gate keeps c1/c4/c8 on their measured routes.
+/// Kill: PADDOCK_NO_ATTN_TC5.
+pub(super) fn attn_tc5_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_NO_ATTN_TC5").is_none())
+}
+
+/// Separate kill for the GLB (window 0, hd512/G8) tc5 arm so the two
+/// levers can be A/B'd independently - PADDOCK_NO_ATTN_TC5 kills both.
+pub(super) fn attn_tc5_glb_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_NO_ATTN_TC5_GLB").is_none())
+}

@@ -169,6 +169,16 @@ pub struct ArtifactRuntime {
     pub default_max_ctx: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_max_batch: Option<usize>,
+    /// Graphics cards one server of this artifact is dealt over; absent =
+    /// one. Every card holds `shape.weight_bytes` and its own copy of the KV
+    /// pool, so a fit is judged card by card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpus: Option<u32>,
+    /// Bytes of the files that stay in the machine's memory (lookup tables a
+    /// token reads a few rows of). File cache, not an allocation: with less
+    /// memory free they are read from disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_bytes: Option<u64>,
     /// Elected policy for new configurations only. Explicit Off and existing
     /// saved configurations remain authoritative.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -193,6 +203,8 @@ impl Default for ArtifactRuntime {
             memory: None,
             default_max_ctx: None,
             default_max_batch: None,
+            gpus: None,
+            host_bytes: None,
             default_spec: None,
             backend_overrides: BTreeMap::new(),
         }
@@ -214,6 +226,11 @@ impl ArtifactRuntime {
         }
     }
 
+    /// Graphics cards one server of this artifact takes.
+    pub fn cards(&self) -> usize {
+        self.gpus.unwrap_or(1).max(1) as usize
+    }
+
     /// Fit previews must price the cache that the loader will actually
     /// allocate, even when a caller inherited the CUDA FP8 preference.
     pub fn estimate_kv_dtype(
@@ -223,6 +240,7 @@ impl ArtifactRuntime {
         match self.kv_cache_dtype.as_deref() {
             Some("f32") => paddock_estimator::KvDtype::F32,
             Some("f16" | "bf16") => paddock_estimator::KvDtype::F16,
+            Some("fp8_e4m3") => paddock_estimator::KvDtype::Fp8E4m3,
             // The runner requires `auto` for native Metal checkpoint dirs,
             // where it means BF16, not CUDA's requested FP8 storage.
             Some("auto") if self.checkpoint_dir && self.backends == ["metal"] => {

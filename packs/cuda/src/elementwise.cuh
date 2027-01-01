@@ -1497,15 +1497,15 @@ static int pd_qkv_norm_rope_batch_impl(
     if (rows == 0 || head_dim == 0) return 0;
     // v2 warp-per-slot grid (bit-identical; see kernel note). Kill:
     // PADDOCK_NO_NRV2 restores the CTA-per-slot v1.
-    static int no_v2 = -1;
+    PD_DEV_STATIC(int, no_v2, -1);
     if (no_v2 < 0) no_v2 = pd_env("PADDOCK_NO_NRV2") ? 1 : 0;
     // rope theta mode: closed-form table by default (class change vs the
     // serial chain; kill PADDOCK_NO_RTBL restores the chain)
-    static int no_tbl = -1;
+    PD_DEV_STATIC(int, no_tbl, -1);
     if (no_tbl < 0) no_tbl = pd_env("PADDOCK_NO_RTBL") ? 1 : 0;
     // v3 register-resident twin (bit-identical; see kernel note).
     // Kill: PADDOCK_NO_NRV3 restores the v2 smem-free warp-per-slot form.
-    static int no_v3 = -1;
+    PD_DEV_STATIC(int, no_v3, -1);
     if (no_v3 < 0) no_v3 = pd_env("PADDOCK_NO_NRV3") ? 1 : 0;
     const uint32_t total = rows * (n_head + 2u * n_kv);
     const bool v3ok = !no_v3 && head_dim <= 256u && (head_dim & 63u) == 0u;
@@ -2181,7 +2181,7 @@ static int pd_kv_nra_rows_impl(const void* kp, const void* vp, const void* kw,
         return cudaErrorInvalidValue;
     // rope theta mode must match the q-side v2 launcher's latch (same env)
     // or the k cache would ride a different rounding class than q
-    static int no_tbl = -1;
+    PD_DEV_STATIC(int, no_tbl, -1);
     if (no_tbl < 0) no_tbl = pd_env("PADDOCK_NO_RTBL") ? 1 : 0;
     const uint32_t total = rows * 2u * n_kv;
     const uint32_t blocks = (total + 7u) / 8u;

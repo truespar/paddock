@@ -1,4 +1,4 @@
-//! Slot 1198 (`f16_gemm_inv`): the f16 GEMM in one association at every row
+//! Slot 1229 (`f16_gemm_inv`): the f16 GEMM in one association at every row
 //! count. A row's output is the same bits in a call of 1 row or of 8192,
 //! whatever tile the grid elects and wherever in it the row lies - the
 //! property a packed prompt walk reads it for, as slot 1091 is read for its
@@ -57,7 +57,7 @@ fn f16_rows_are_row_count_invariant() {
         let (w, x) = (e.f16_to_device(&wh).unwrap(), e.f16_to_device(&xh).unwrap());
         let mut y = e.to_device(&vec![f32::NAN; full * o]).unwrap();
         if !e.f16_gemm_inv(&w, 0, &x, &mut y, k, o, full, 0.0).unwrap() {
-            common::missing("pack has no f16_gemm_inv (slot 1198; rebuild packs/cuda)");
+            common::missing("pack has no f16_gemm_inv (slot 1229; rebuild packs/cuda)");
             return;
         }
         let want = e.to_host(&y).unwrap();

@@ -370,10 +370,12 @@ pub async fn run(
     // and hand-started server all pin identically from the same file.
     let gpu_ordinal = match (&cfg.gpu, cfg.device.as_str()) {
         (Some(sel), "cuda") => {
-            let ord = paddock_engine::cuda::resolve_device(sel)
+            let all = paddock_engine::cuda::resolve_devices(sel)
                 .map_err(|e| format!("gpu = {sel:?}: {e}"))?;
-            tracing::info!(gpu = %sel, ordinal = ord, "gpu selector resolved against the CUDA driver");
-            ord
+            tracing::info!(gpu = %sel, ordinals = ?all, "gpu selector resolved against the CUDA driver");
+            let first = all[0];
+            paddock_engine::gpu::set_tp_gpus(all);
+            first
         }
         (Some(sel), other) => {
             tracing::warn!(gpu = %sel, device = other, "gpu selector ignored - device is not cuda");

@@ -7,6 +7,10 @@
 //! Heavy: `QWEN4EXP_INV_MODEL=<GGUF first shard | safetensors dir>`; on a
 //! unified-memory box also `QWEN38FN_MOE_DEVICE=1`. The prefix cache is off:
 //! this gate is about the rows beside a prompt, not about where it resumes.
+//!
+//! The KV class is the exact f16 one unless `PADDOCK_KV_CACHE_DTYPE` names
+//! another (`fp8`, `nvfp4`): each has its own attention kernels past the QSA
+//! line, so each is its own run.
 
 // Test code: a failed assumption stops the test where it happened.
 #![allow(clippy::unwrap_used)]
@@ -82,6 +86,12 @@ fn load(
     (tok, m)
 }
 
+fn kv_class() {
+    if std::env::var_os("PADDOCK_KV_CACHE_DTYPE").is_none() {
+        common::qwen4exp_exact_kv();
+    }
+}
+
 fn same_bits(what: &str, got: &[f32], want: &[f32]) -> bool {
     let off = got
         .iter()
@@ -107,7 +117,7 @@ fn packed_prompts_walk_as_they_walk_alone() {
     if std::env::var_os("QWEN38FN_MOE_DEVICE").is_none() {
         unsafe { std::env::set_var("PADDOCK_MOE_HOST", "1") };
     }
-    common::qwen4exp_exact_kv();
+    kv_class();
     unsafe { std::env::set_var("PADDOCK_NO_PREFIX_CACHE", "1") };
     // every finishing prompt that fits walks in one walk (no first-token
     // scheduling), so the widths below are the walks' own
@@ -214,7 +224,7 @@ fn split_and_resumed_prompts_walk_as_one() {
     if std::env::var_os("QWEN38FN_MOE_DEVICE").is_none() {
         unsafe { std::env::set_var("PADDOCK_MOE_HOST", "1") };
     }
-    common::qwen4exp_exact_kv();
+    kv_class();
     unsafe { std::env::remove_var("PADDOCK_Q4X_WALK_PACK") };
     // the cold references, cache off: each prompt in one walk
     unsafe { std::env::set_var("PADDOCK_NO_PREFIX_CACHE", "1") };

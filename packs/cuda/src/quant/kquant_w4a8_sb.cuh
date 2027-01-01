@@ -312,7 +312,7 @@ int pd_kquant_gemm_w4a8_sb(const void* data, const void* scales, const void* xq,
                                      dtype, stream);
     if (pd_kq_has_mu(dtype) && xsums == nullptr) return cudaErrorInvalidValue;
     auto st = (cudaStream_t)stream;
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int dev = 0;
         cudaGetDevice(&dev);

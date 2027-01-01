@@ -1,4 +1,4 @@
-//! A decode walk's routed experts in one launch (slots 1187, 1188 and 1189),
+//! A decode walk's routed experts in one launch (slots 1218, 1219 and 1220),
 //! in the formats it reads, NVFP4 and FP8: against the host's doubles to the
 //! tolerance of tensor-core products over f16 rows, and bit for bit where it
 //! has to hold - a pick's values whatever rows run beside its row and however
@@ -237,17 +237,17 @@ impl Walk<'_> {
     }
 }
 
-/// Why there is no room for the launch: a pack without slots 1187 - 1189 is
+/// Why there is no room for the launch: a pack without slots 1218 - 1220 is
 /// missing them; one with them is on a device that does not elect it.
 fn declined(e: &GpuExecutor) {
     let in_pack = e.kernels().is_ok_and(|k| {
         k.moe_band_room.is_some() && k.nvf4_moe_band.is_some() && k.f8g_moe_band.is_some()
     });
     if in_pack {
-        common::gb10_only(e, "the routed experts' one launch (slot 1188)");
+        common::gb10_only(e, "the routed experts' one launch (slot 1219)");
     } else {
         common::missing(
-            "pack has no routed experts' one launch (slots 1187 - 1189; rebuild packs/cuda)",
+            "pack has no routed experts' one launch (slots 1218 - 1220; rebuild packs/cuda)",
         );
     }
 }

@@ -132,11 +132,20 @@ impl PhaseMs {
 /// `PADDOCK_Q38FN_DUMP_TAGS=a,b,..` keeps just those tags - a whole 992-row
 /// Flash-Next walk is ~12 GB - and `PADDOCK_Q38FN_DUMP_LAYERS=3,7,..` just
 /// those layers (the QSA gate reads one attention layer's output, not 48).
+/// `{n}` in the directory stands for the walk's width, so the walks of one run
+/// keep a tree each.
+///
+/// `PADDOCK_Q38FN_FEED=<dir>` with it: [`Dump::feed`] reads that run's tree.
 pub(super) struct Dump(
     Option<std::path::PathBuf>,
     Option<Vec<String>>,
     Option<Vec<usize>>,
+    Option<std::path::PathBuf>,
 );
+
+fn at_width(dir: &std::ffi::OsStr, n: usize) -> std::path::PathBuf {
+    dir.to_string_lossy().replace("{n}", &n.to_string()).into()
+}
 
 impl Dump {
     pub(super) fn arm(n: usize) -> Self {
@@ -154,12 +163,13 @@ impl Dump {
             std::env::var_os("PADDOCK_Q38FN_DUMP")
                 .filter(|_| width_ok)
                 .map(|d| {
-                    let p = std::path::PathBuf::from(d);
+                    let p = at_width(&d, n);
                     let _ = std::fs::create_dir_all(&p);
                     p
                 }),
             tags,
             layers,
+            std::env::var_os("PADDOCK_Q38FN_FEED").map(|d| at_width(&d, n)),
         )
     }
     pub(super) fn on(&self) -> bool {
@@ -184,6 +194,39 @@ impl Dump {
         std::fs::write(dir.join(format!("L{li}.{tag}.bin")), b)
             .map_err(|err| GpuModelError::Unsupported(format!("dump write: {err}")))?;
         Ok(())
+    }
+
+    /// `buf` becomes what another run dumped under this name, so that a
+    /// sublayer's output is held against that run's on the same input and not
+    /// on inputs already apart. The layers and tags the sink keeps.
+    pub(super) fn feed(
+        &self,
+        e: &GpuExecutor,
+        li: usize,
+        tag: &str,
+        buf: &mut CudaSlice<f32>,
+        len: usize,
+    ) -> Result<(), GpuModelError> {
+        let (Some(dir), Some(_)) = (self.3.as_deref(), self.dir_for(li, tag)) else {
+            return Ok(());
+        };
+        let f = dir.join(format!("L{li}.{tag}.bin"));
+        let b = std::fs::read(&f)
+            .map_err(|x| GpuModelError::Unsupported(format!("{}: {x}", f.display())))?;
+        if b.len() != len * 4 {
+            return Err(GpuModelError::Unsupported(format!(
+                "{}: {} bytes for {len} values",
+                f.display(),
+                b.len()
+            )));
+        }
+        let v: Vec<f32> = b
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        Ok(e.upload_f32(&v, buf)?)
     }
 
     /// Read `len` elements back and write them as raw little-endian f32.

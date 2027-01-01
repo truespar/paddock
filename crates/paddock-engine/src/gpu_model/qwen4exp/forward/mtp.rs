@@ -44,14 +44,15 @@
 //! back - the region itself for a continued conversation (a table rewrite,
 //! nothing moves), a copy of the shared rows for a fork - and its head sees
 //! the whole conversation again, but for the few rows the sequence had not
-//! fed when it ended (`Regions::donor`). Rows are kept on GB10, where that
-//! was measured (`keep_on`); on another board a resume starts its head with
-//! no rows behind it, as it did.
+//! fed when it ended (`Regions::donor`). Rows are kept where that was
+//! measured (`keep_on`); on another board a resume starts its head with no
+//! rows behind it, as it did.
 
+use std::ops::Range;
 use std::path::Path;
 
 use super::*;
-use crate::gpu::GpuError;
+use crate::gpu::{GpuError, TpWire};
 
 /// Deepest chain a round drafts. A verify chunk (drafts + the pending token)
 /// must fit the 9-row PLE ring for the rollback in spec.rs to be exact.
@@ -76,8 +77,8 @@ fn fork_slack(every: usize) -> usize {
 /// lm_head a draft step reads. BPE ids are merge-ordered, so the low ids are
 /// the frequent tokens; the verify's full-vocabulary pick decides every
 /// token, so the cut can cost acceptance, never correctness. Elected where it
-/// was measured, Qwen4 on the NVFP4 lane of a GB10 (`nvf4_lane`); other lanes
-/// and boards draft over the whole vocabulary until measured.
+/// was measured, Qwen4's NVFP4 lane on the boards of `elected_on`
+/// (`nvf4_lane`); others draft over the whole vocabulary until measured.
 const DRAFT_VOCAB: usize = 32768;
 
 /// Where the draft vocabulary is cut, in ids (0: the whole vocabulary). `pin`
@@ -220,7 +221,7 @@ pub(crate) struct Mtp {
     /// the head layer's own QSA indexer state, in the trunk's layout: the
     /// compressed keys on the planes' block ids `[slots * bps, 4, 128]` bf16
     /// and the raw-key ring `[slots, QSA_RING, 128]` f32. None on a pack
-    /// without the QSA kernels and off GB10 (`head_qsa_on`): the head then
+    /// without the QSA kernels and where `head_qsa_on` says no: the head then
     /// attends densely at any depth.
     idx: Option<(CudaSlice<half::bf16>, CudaSlice<f32>)>,
     /// the table the trunk's paged attention kernels read those planes
@@ -250,6 +251,8 @@ pub(crate) struct Mtp {
     /// one a slot for the multi-slot chain (`mtp_chain_multi`), row 0 for the
     /// per-slot one
     multi: CudaSlice<f32>,
+    /// the shared draft pass's row copies, two a slot (`Copies`)
+    desc: CudaSlice<u64>,
     /// The round's view under index sharing (`ChainSee`), one a chain row in
     /// the carry's order: step 0's last row's head position and, where step 0
     /// attended through the indexer (`share_qsa`), its selection `[rows, k]`
@@ -268,6 +271,9 @@ pub(crate) struct Mtp {
     zero_inj: CudaSlice<f32>,
     wide: Q8Wide,
     seed_chunk: usize,
+    /// ...and of one that only feeds a prompt's rows (`mtp_seed`), which runs
+    /// no experts
+    feed_rows: usize,
     /// Draft vocabulary shortlist: the head's pick is taken over ids
     /// `[0, draft_prefix)` and the added-token tail `[vocab - draft_tail,
     /// vocab)` only, reading just those lm_head rows. 0 = the whole vocab.
@@ -367,24 +373,24 @@ pub(crate) fn spec_rs_on() -> bool {
 }
 
 /// Whether a released sequence keeps its head rows and a resume looks for
-/// them. Elected where it was measured, on GB10: on another board every
+/// them. Elected where it was measured (`elected_on`): on another board every
 /// resume starts its head cold, as it did. In a development build
-/// `PADDOCK_Q4X_MTP_NO_KEEP=1` is the same on GB10 (the A/B arm of the
+/// `PADDOCK_Q4X_MTP_NO_KEEP=1` does that anywhere (the A/B arm of the
 /// regions).
 fn keep_on(e: &GpuExecutor) -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    e.compute_capability() == (12, 1)
+    super::super::elected_on(e, "keep")
         && *V.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_Q4X_MTP_NO_KEEP").is_none())
 }
 
 /// Whether a chain's steps attend to what step 0 attended (`ChainSee`).
-/// Elected where it was measured, on GB10: on another board every step
+/// Elected where it was measured (`elected_on`): on another board every step
 /// selects and attends on its own, its tail running up to its own row, as it
-/// did. In a development build `PADDOCK_Q4X_MTP_NO_SHARE=1` is the same on
-/// GB10 (the A/B arm).
+/// did. In a development build `PADDOCK_Q4X_MTP_NO_SHARE=1` does that anywhere
+/// (the A/B arm).
 fn share_on(e: &GpuExecutor) -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    e.compute_capability() == (12, 1)
+    super::super::elected_on(e, "share")
         && *V.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_Q4X_MTP_NO_SHARE").is_none())
 }
 
@@ -396,12 +402,12 @@ fn seen_on() -> bool {
 }
 
 /// Whether the head keeps an indexer of its own (`Mtp::idx`). Elected where
-/// it was measured, on GB10: another board's head attends to every row at any
-/// depth, as it did. In a development build `PADDOCK_Q4X_MTP_DENSE=1` is the
-/// same on GB10 (the A/B arm).
+/// it was measured (`elected_on`): another board's head attends to every row
+/// at any depth, as it did. In a development build `PADDOCK_Q4X_MTP_DENSE=1`
+/// does that anywhere (the A/B arm).
 fn head_qsa_on(e: &GpuExecutor) -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    e.compute_capability() == (12, 1)
+    super::super::elected_on(e, "share")
         && *V.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_Q4X_MTP_DENSE").is_none())
 }
 
@@ -597,7 +603,8 @@ impl Qwen4ExpGpu {
     /// The scheduler-side half of Qwen4's width cap (`spec_live_cap`), elected
     /// at batch enable - after the head attached, before the serve loop reads
     /// either value: a round budget of 64 rows (depth 1 at 32 live slots, two
-    /// rows a slot) and the device-plans gate at 32, which is also what lets
+    /// rows a slot; 96 and depth 2 where such a walk still runs on the batched
+    /// tick's kernels, `VERIFY_DECODE_ROWS`) and the device-plans gate at 32, which is also what lets
     /// the prefill warm hint seed the head for every slot of a wide burst.
     /// Without the second, slots admitted past 8 live never had their head fed
     /// and rode every round cold. Explicit env always wins.
@@ -606,8 +613,13 @@ impl Qwen4ExpGpu {
             return;
         }
         let live = super::super::q4x_spec_live_max();
+        let per = if self.verify_wide(live, 3 * live) {
+            3
+        } else {
+            2
+        };
         if std::env::var_os("PADDOCK_SPEC_MAX_ROWS").is_none() {
-            crate::envset::set_env("PADDOCK_SPEC_MAX_ROWS", &(2 * live).max(32).to_string());
+            crate::envset::set_env("PADDOCK_SPEC_MAX_ROWS", &(per * live).max(32).to_string());
         }
         if std::env::var_os("PADDOCK_QWEN35_SPEC_PLANS_LIVE_MAX").is_none() {
             crate::envset::set_env("PADDOCK_QWEN35_SPEC_PLANS_LIVE_MAX", &live.to_string());
@@ -710,6 +722,13 @@ impl Qwen4ExpGpu {
             .unwrap_or(if share { self.walk_rows } else { SEED_CHUNK })
             .min(if share { self.walk_rows } else { SEED_CHUNK })
             .min(t);
+        // Fed rows run none of them, so where they take a prompt walk's
+        // kernels the whole walk's go at once: 2048 rows in passes of 256 were
+        // 2.1 ms on two RTX PRO 6000, a thirtieth of the prompt.
+        let feed = match DenseStage::feeds_narrowed(e, &w.head_mix.down) {
+            true => self.walk_rows.min(t).max(seed),
+            false => seed,
+        };
         let wide = Q8Wide::new(e, c, SEED_CHUNK.min(t), q8, f8)?;
         // The added-token tail: the trailing run of non-normal token types
         // (control / user-defined) above the BPE ids - 276 on this tokenizer.
@@ -795,6 +814,7 @@ impl Qwen4ExpGpu {
             stash_n: vec![0; slots],
             stash: e.alloc(slots * STASH_CAP * c.hc_width())?,
             multi: e.alloc(slots * c.hc_width())?,
+            desc: e.alloc_u64(3 * 2 * slots)?,
             share_sel: e.alloc_u32(if idx_k > 0 { slots * idx_k } else { 1 })?,
             share_cnt: e.alloc_u32(slots.max(1))?,
             share_pos: Vec::new(),
@@ -803,9 +823,10 @@ impl Qwen4ExpGpu {
             // one row a slot: `mtp_draft_multi` picks for every slot at once
             logits: e.alloc(slots * c.vocab)?,
             pick: e.alloc_u32(slots)?,
-            zero_inj: e.alloc(seed.max(STASH_CAP) * c.hc_count)?,
+            zero_inj: e.alloc(feed.max(STASH_CAP) * c.hc_count)?,
             wide,
             seed_chunk: seed,
+            feed_rows: feed,
             draft_prefix,
             draft_tail,
             seen,
@@ -1058,6 +1079,9 @@ impl Qwen4ExpGpu {
         // which plane the walk left its state in - read before the head's
         // passes below, which reset the flag for their own (f32) state
         let trunk16 = self.sc.h16;
+        // ...and the walk's rows of it on this rank, where it dealt them out
+        let me = self.exec.tp().map_or(0, |l| l.at.rank);
+        let here = |sc: &Scratch| sc.dealt.get(me).map_or(0, |r| r.start);
         let (known, seed) = {
             let Some(m) = self.mtp.as_mut() else {
                 return Ok(());
@@ -1084,45 +1108,59 @@ impl Qwen4ExpGpu {
             let known = if to < ids.len() { n } else { n - 1 };
             if known < n {
                 // before any head pass: a pass rewrites d_h from row 0
-                h_rows_out(
-                    &self.exec,
-                    &self.sc,
-                    trunk16,
-                    (row_off + n - 1) * hw,
-                    &mut m.stash,
-                    slot * STASH_CAP * hw,
-                    hw,
-                )?;
+                let (e, last, at) = (&self.exec, row_off + n - 1, slot * STASH_CAP * hw);
+                let owner = self.sc.dealt.iter().position(|r| r.contains(&last));
+                if owner.is_none_or(|r| r == me) {
+                    let from = (last - here(&self.sc)) * hw;
+                    h_rows_out(e, &self.sc, trunk16, from, &mut m.stash, at, hw)?;
+                }
+                if let Some(owner) = owner {
+                    // the rank that keeps the row hands it to the others
+                    let Scratch {
+                        d_part,
+                        d_xn,
+                        dealt,
+                        ..
+                    } = &mut self.sc;
+                    let row = |r| if r == owner { 0..1 } else { 1..1 };
+                    let rows: Vec<_> = (0..dealt.len()).map(row).collect();
+                    if owner == me {
+                        e.copy_region(&m.stash, at, d_part, 0, hw)?;
+                    }
+                    e.tp_spread(d_part, d_xn, &rows, hw, TpWire::F32)?;
+                    e.copy_region(d_xn, 0, &mut m.stash, at, hw)?;
+                }
             }
-            (known, m.seed_chunk)
+            (known, m.feed_rows)
         };
         let mut done = 0;
         while done < known {
             let len = (known - done).min(seed);
+            let run = row_off + done..row_off + done + len;
+            // the pass's rows on every rank, and mine of them
+            let clip = |r: &Range<usize>| {
+                let at = r.start.clamp(run.start, run.end);
+                at - run.start..r.end.clamp(at, run.end) - run.start
+            };
+            let deal: Vec<_> = self.sc.dealt.iter().map(clip).collect();
+            let mine = deal.get(me).cloned().unwrap_or(0..len);
             // This chunk's rows are still intact: each earlier pass wrote d_h
             // rows [0, its own len), all below this chunk's offset.
-            {
+            if !mine.is_empty() {
+                let (at, n) = (
+                    (run.start + mine.start - here(&self.sc)) * hw,
+                    mine.len() * hw,
+                );
                 let Scratch {
                     d_h, d_h16, d_gate, ..
                 } = &mut self.sc;
                 match d_h16.as_ref().filter(|_| trunk16) {
-                    Some(p) => {
-                        self.exec
-                            .q4x_hc_widen_h16(p, (row_off + done) * hw, d_gate, 0, len * hw)?
-                    }
-                    None => {
-                        self.exec
-                            .copy_region(d_h, (row_off + done) * hw, d_gate, 0, len * hw)?
-                    }
+                    Some(p) => self.exec.q4x_hc_widen_h16(p, at, d_gate, 0, n)?,
+                    None => self.exec.copy_region(d_h, at, d_gate, 0, n)?,
                 }
             }
-            self.mtp_pass(
-                slot,
-                from + done,
-                &ids[from + done + 1..from + done + len + 1],
-                false,
-                false,
-            )?;
+            let toks = &ids[from + done + 1..from + done + len + 1];
+            self.mtp_pass(slot, from + done, toks, false, false, deal)?;
             done += len;
         }
         // the walk's next prompt, if it has one, is read where this one was
@@ -1172,13 +1210,15 @@ impl Qwen4ExpGpu {
     }
 
     /// A verify round committed `c` rows of `slot` from position `pos`; their
-    /// streams sit in `d_h` at `off..`.
+    /// streams sit in `d_h` at `off..`. The copy goes on `cp`, which the
+    /// commit runs before anything reads the stash.
     pub(super) fn mtp_note_verify(
         &mut self,
         slot: usize,
         off: usize,
         pos: usize,
         c: usize,
+        cp: &mut super::spec::Copies,
     ) -> Result<(), GpuModelError> {
         let hw = self.cfg.hc_width();
         let Some(m) = self.mtp.as_mut() else {
@@ -1199,7 +1239,8 @@ impl Qwen4ExpGpu {
             Self::mtp_cold(m, slot, "verify rows out of step");
             return Ok(());
         }
-        self.exec.copy_region(
+        cp.add(
+            &self.exec,
             &self.sc.d_h,
             off * hw,
             &mut m.stash,
@@ -1258,7 +1299,7 @@ impl Qwen4ExpGpu {
             self.exec.copy_region(stash, at + f * hw, multi, 0, hw)?;
             self.exec.copy_region(multi, 0, stash, at, hw)?;
         }
-        self.mtp_pass(slot, end, &toks, false, false)?;
+        self.mtp_pass(slot, end, &toks, false, false, Vec::new())?;
         let m = self.mtp.as_mut().expect("flush checked");
         m.end[slot] = end + f;
         m.stash_n[slot] = 1;
@@ -1320,7 +1361,7 @@ impl Qwen4ExpGpu {
         let t0 = std::time::Instant::now();
         let mut drafts = Vec::with_capacity(k);
         drafts.push(
-            self.mtp_pass(slot, end, &toks, true, false)?
+            self.mtp_pass(slot, end, &toks, true, false, Vec::new())?
                 .ok_or_else(none)?,
         );
         let d_feed = t0.elapsed();
@@ -1337,7 +1378,7 @@ impl Qwen4ExpGpu {
             }
             let prev = drafts[i - 1];
             drafts.push(
-                self.mtp_pass(slot, pos - 1 + i, &[prev], true, true)?
+                self.mtp_pass(slot, pos - 1 + i, &[prev], true, true, Vec::new())?
                     .ok_or_else(none)?,
             );
         }
@@ -1428,6 +1469,7 @@ impl Qwen4ExpGpu {
         let mut runs = Vec::with_capacity(s_n);
         let mut splice = Vec::new();
         let mut off = 0;
+        let mut cp = super::spec::Copies::new(e);
         for (_, slot, p0, toks) in &items {
             let (slot, p0, n) = (*slot, *p0, toks.len());
             let base = m.base[slot];
@@ -1442,7 +1484,8 @@ impl Qwen4ExpGpu {
             pos.extend(hp0 as u32..(hp0 + n) as u32);
             slots.extend(std::iter::repeat_n(slot as u32, n));
             rope_rows.extend((hp0..hp0 + n).map(|p| (slot, p, base)));
-            e.copy_region(
+            cp.add(
+                e,
                 &m.stash,
                 slot * STASH_CAP * hw,
                 &mut sc.d_gate,
@@ -1461,6 +1504,7 @@ impl Qwen4ExpGpu {
             });
             off += n;
         }
+        cp.run(e, &mut m.desc)?;
         let (rope, block) = super::multimodal::rope_planes(mm, rope_rows.into_iter(), QSA_BLOCK);
         e.upload_u32(&toks_all, &mut sc.d_tok)?;
         e.upload_u32(&pos, &mut sc.d_pos)?;
@@ -1530,19 +1574,33 @@ impl Qwen4ExpGpu {
             logits,
             pick,
             multi,
+            desc,
             draft_prefix,
             draft_tail,
             seen,
             ..
         } = &mut **m;
-        // the head mixer and the lm_head over every slot's last row; its
+        // the head mixer and the lm_head over every slot's last row, the rows
+        // gathered in one launch where the pack has the batched copy; its
         // block output -> the chain's carry row i
         let last: Vec<usize> = runs.iter().map(|r| r.off + r.len - 1).collect();
-        head_mix(e, c, &w.head_mix, sc, stage, pre, rows, &last)?;
+        head_mix(
+            e,
+            c,
+            &w.head_mix,
+            sc,
+            stage,
+            pre,
+            rows,
+            &last,
+            Some(&mut *desc),
+        )?;
         if k > 1 {
+            let mut cp = super::spec::Copies::new(e);
             for (j, &r) in last.iter().enumerate() {
-                e.copy_region(&sc.d_h, r * hw, multi, j * hw, hw)?;
+                cp.add(e, &sc.d_h, r * hw, multi, j * hw, hw)?;
             }
+            cp.run(e, desc)?;
         }
         let row_slots: Vec<usize> = items.iter().map(|it| it.1).collect();
         let ids = draft_picks(
@@ -1689,7 +1747,7 @@ impl Qwen4ExpGpu {
                 ..
             } = &mut **m;
             let all: Vec<usize> = (0..s_n).collect();
-            head_mix(e, c, &w.head_mix, sc, stage, pre, s_n, &all)?;
+            head_mix(e, c, &w.head_mix, sc, stage, pre, s_n, &all, None)?;
             e.copy_region(&sc.d_h, 0, multi, 0, s_n * hw)?;
             let row_slots: Vec<usize> = items.iter().map(|&(_, slot)| slot).collect();
             let ids = draft_picks(
@@ -1728,6 +1786,9 @@ impl Qwen4ExpGpu {
         // a chain step past step 0 (its one row reads step 0's view under
         // index sharing, `ChainSee`)
         chain: bool,
+        // the rows whose streams each rank holds, where a dealt walk left them
+        // there; empty where every rank holds all
+        deal: Vec<Range<usize>>,
     ) -> Result<Option<u32>, GpuModelError> {
         let n = toks.len();
         let Self {
@@ -1758,13 +1819,21 @@ impl Qwen4ExpGpu {
         let base = m.base[slot];
         let (rope, block) =
             super::multimodal::rope_planes(mm, (hp0..hp0 + n).map(|p| (slot, p, base)), QSA_BLOCK);
-        e.upload_u32(toks, &mut sc.d_tok)?;
+        sc.rows = deal;
+        let mine = match e.tp().filter(|_| !sc.rows.is_empty()) {
+            Some(l) => sc.rows[l.at.rank].clone(),
+            None => 0..n,
+        };
+        if !mine.is_empty() {
+            e.upload_u32(&toks[mine.clone()], &mut sc.d_tok)?;
+        }
         e.upload_u32(&pos, &mut sc.d_pos)?;
         e.upload_u32(&rope, &mut sc.d_mrope)?;
         e.upload_u32(&block, &mut sc.d_idx_bpos)?;
         e.upload_u32(&vec![slot as u32; n], &mut sc.d_slots)?;
         // row i embeds the token at p0 + i + 1: a picture's rows there
-        let splice = super::multimodal::splices(mm[slot].as_deref(), p0 + 1, p0 + 1 + n);
+        let (a, b) = (p0 + 1 + mine.start, p0 + 1 + mine.end);
+        let splice = super::multimodal::splices(mm[slot].as_deref(), a, b);
         // one row takes the slot-vector decode attention; a span of one slot
         // takes the prefill attention at its rows' positions
         let phase = if n == 1 {
@@ -1828,7 +1897,7 @@ impl Qwen4ExpGpu {
         }
 
         // the head mixer + lm_head over the last row only, and the chain carry
-        head_mix(e, c, &w.head_mix, sc, stage, pre, n, &[n - 1])?;
+        head_mix(e, c, &w.head_mix, sc, stage, pre, n, &[n - 1], None)?;
         e.copy_region(&sc.d_h, (n - 1) * hw, multi, 0, hw)?;
         let ids = draft_picks(
             e,
@@ -1862,15 +1931,37 @@ fn head_mix(
     pre: Combined,
     rows: usize,
     at: &[usize],
+    // descriptor scratch: the rows `at` gathered in one launch (`Copies`)
+    desc: Option<&mut CudaSlice<u64>>,
 ) -> Result<(), GpuModelError> {
     let (h, hw, hc, lr, n) = (c.hidden, c.hc_width(), c.hc_count, c.hc_lowrank, at.len());
     let in_place = at.iter().enumerate().all(|(j, &r)| j == r);
+    let gather = |e: &GpuExecutor,
+                  src: &CudaSlice<f32>,
+                  dst: &mut CudaSlice<f32>,
+                  width: usize,
+                  desc: Option<&mut CudaSlice<u64>>|
+     -> Result<(), GpuModelError> {
+        match desc {
+            Some(d) => {
+                let mut cp = super::spec::Copies::new(e);
+                for (j, &r) in at.iter().enumerate() {
+                    cp.add(e, src, r * width, dst, j * width, width)?;
+                }
+                cp.run(e, d)?;
+            }
+            None => {
+                for (j, &r) in at.iter().enumerate() {
+                    e.copy_region(src, r * width, dst, j * width, width)?;
+                }
+            }
+        }
+        Ok(())
+    };
     if pre.left == Left::Tick {
         tick_chain(e, c, w, sc, stage, rows, pre)?;
         if !in_place {
-            for (j, &r) in at.iter().enumerate() {
-                e.copy_region(&sc.d_bi, r * h, &mut sc.d_pkn, j * h, h)?;
-            }
+            gather(e, &sc.d_bi, &mut sc.d_pkn, h, desc)?;
             e.copy_region(&sc.d_pkn, 0, &mut sc.d_bi, 0, n * h)?;
         }
         return Ok(());
@@ -1878,9 +1969,7 @@ fn head_mix(
     if in_place {
         e.copy_region(&sc.d_xn, 0, &mut sc.d_pkn, 0, n * hw)?;
     } else {
-        for (j, &r) in at.iter().enumerate() {
-            e.copy_region(&sc.d_xn, r * hw, &mut sc.d_pkn, j * hw, hw)?;
-        }
+        gather(e, &sc.d_xn, &mut sc.d_pkn, hw, desc)?;
     }
     w.down.matmul(e, &sc.d_pkn, &mut sc.d_m, n, stage)?;
     e.q4x_scale_silu(&mut sc.d_m, n * lr, 1.0 / hc as f32)?;
@@ -1971,7 +2060,7 @@ fn head_block(
     // a chain step's view under index sharing (`share_on`)
     see: Option<&ChainSee>,
 ) -> Result<Combined, GpuModelError> {
-    let (h, hw, hc, eps) = (c.hidden, c.hc_width(), c.hc_count, c.eps);
+    let (h, hc, eps) = (c.hidden, c.hc_count, c.eps);
     let Mtp {
         w,
         kv_k,
@@ -1992,60 +2081,33 @@ fn head_block(
     stage.lowm_ok = false;
     stage.f16_max = usize::MAX;
     stage.row_exact = false;
+    stage.wide_tick = 0;
     stage.prefill = false;
     stage.inv = false;
+    stage.narrow_off();
     stage.draft_b12 = super::super::b12_draft_on();
-    // e = fc_embedding(enorm(embed(tok))), one row per token -> d_mix
-    match embed {
-        Embed::Bf16(t) => e.embed_gather_bf16(t, &sc.d_tok, &mut sc.d_x, h, n, 1.0)?,
-        Embed::Kq(t) => e.kquant_gather(t, &sc.d_tok, &mut sc.d_x, h, n)?,
-        Embed::Q8(t) => e.embed_gather_q8(t, &sc.d_tok, &mut sc.d_x, h, n, 1.0)?,
+    // a prompt's fed rows take a prompt walk's kernels where those narrow
+    if !draft && matches!(phase, Phase::Prefill) {
+        stage.narrow_fed(e, h, &w.head_mix.down);
     }
-    for s in splice {
-        e.copy_region(&s.pic.embd, s.src * h, &mut sc.d_x, s.dst * h, s.len * h)?;
-    }
-    e.rmsnorm_batch(&sc.d_x, &w.enorm.buf, &mut sc.d_bi, h, eps, n)?;
-    w.eh_e.matmul(e, &sc.d_bi, &mut sc.d_mix, n, stage)?;
-    // h_s = fc_hidden(hnorm(stream)) over the four streams as plain rows,
-    // straight into the stream layout [n, hc, hidden] of d_h
-    // Qwen4 normalizes each stream on its own (llama.cpp's reading):
-    // measured greedy at draft depth 1, 80.1% accepted against 76.5% for
-    // the whole-row statistic Flash-Next's head keeps
-    if c.qwen4 {
-        e.q4x_group_norm_1p(
-            &sc.d_gate,
-            &w.hnorm_raw.buf,
-            &mut sc.d_xn,
-            None,
-            n,
-            hc,
-            h,
-            eps,
-        )?;
-    } else {
-        e.rmsnorm_batch(&sc.d_gate, &w.hnorm.buf, &mut sc.d_xn, hw, eps, n)?;
-    }
-    // the head's own state is f32 whatever the trunk's last walk kept
-    sc.h16 = false;
-    w.eh_h.matmul(e, &sc.d_xn, &mut sc.d_h, n * hc, stage)?;
-    // x_s = h_s + e: the combine at weight exactly 1
-    e.q4x_hc_combine(
-        crate::gpu::HcPlaneMut::F32(&mut sc.d_h),
-        &sc.d_mix,
-        zero_inj,
-        n,
-        hc,
-        h,
-    )?;
-
-    // the block - the trunk's own sub-passes, on the head's weights and KV
     let l = &w.layer;
     let MixerW::Attn(aw) = &l.mixer else {
         return Err(GpuModelError::Unsupported(
             "MTP head block is not an attention block".into(),
         ));
     };
-    let attn_inj = hc_mix_pass(e, c, &l.attn_hc, sc, stage, n, Combined::default())?;
+    // the head's own state is f32 whatever the trunk's last walk kept
+    sc.h16 = false;
+    // Every rank's rows of the block input: a dealt walk's seed computes each
+    // where its streams are, and they cross as the trunk's do.
+    let attn_inj = hc::mixed_by(e, sc, (n, h, TpWire::F16), |sc, n| {
+        if n == 0 {
+            return Ok(hc::Inj::Separate);
+        }
+        head_input(e, c, embed, w, zero_inj, sc, stage, n, splice)
+    })?;
+    sc.rows.clear();
+    stage.narrow_gathered(e, &sc.d_bi, n)?;
     // Fed rows (a prompt's seed, a stash drain) are written for their K / V
     // and index keys alone: one block, so a row's cache entry is its own
     // input's projection and nothing past the appends reads it. A 28K
@@ -2076,8 +2138,11 @@ fn head_block(
         see,
     )?;
     if !draft {
+        stage.inv = false;
+        stage.narrow_off();
         return Ok(Combined::default());
     }
+    tp_sum(e, sc, n * h)?;
     let next = NextMix::mixer(&l.mlp_hc);
     let mlp_pre = combine(e, sc, attn_inj, next, n, hc, h, eps, stage)?;
     let mlp_inj = hc_mix_pass(e, c, &l.mlp_hc, sc, stage, n, mlp_pre)?;
@@ -2086,9 +2151,75 @@ fn head_block(
         _ => wide,
     };
     let next = NextMix::mixer(&w.head_mix);
-    let leave = mix_sums(e, sc, mlp_inj, next, n, hc, h, c.n_active, stage);
+    // (a tensor-parallel rank's routed sums cross the link whole: it leaves
+    // none of them to the combine)
+    let leave = e.tp().is_none() && mix_sums(e, sc, mlp_inj, next, n, hc, h, c.n_active, stage);
     let parts = moe_pass(e, c, &l.moe, sc, stage, n, false, n == 1, leave, Some(wide))?;
+    tp_sum(e, sc, n * h)?;
     combine(e, sc, mlp_inj, next, n, hc, h, eps, stage)?.with_parts(parts)
+}
+
+/// The head block's input for `n` rows of streams in `d_gate` and tokens in
+/// `d_tok`: the two projected and added into the head's own state (`d_h`), and
+/// the first mix of it in `d_bi`.
+#[allow(clippy::too_many_arguments)]
+fn head_input(
+    e: &GpuExecutor,
+    c: &Qwen4ExpConfig,
+    embed: &Embed,
+    w: &crate::gpu_model::qwen4exp::load_gguf::MtpWeights,
+    zero_inj: &CudaSlice<f32>,
+    sc: &mut Scratch,
+    stage: &mut DenseStage,
+    n: usize,
+    splice: &[super::multimodal::Splice],
+) -> Result<hc::Inj, GpuModelError> {
+    let (h, hw, hc, eps) = (c.hidden, c.hc_width(), c.hc_count, c.eps);
+    // e = fc_embedding(enorm(embed(tok))), one row per token -> d_mix
+    match embed {
+        Embed::Bf16(t) => e.embed_gather_bf16(t, &sc.d_tok, &mut sc.d_x, h, n, 1.0)?,
+        Embed::Kq(t) => e.kquant_gather(t, &sc.d_tok, &mut sc.d_x, h, n)?,
+        Embed::Q8(t) => e.embed_gather_q8(t, &sc.d_tok, &mut sc.d_x, h, n, 1.0)?,
+    }
+    for s in splice {
+        e.copy_region(&s.pic.embd, s.src * h, &mut sc.d_x, s.dst * h, s.len * h)?;
+    }
+    e.rmsnorm_batch(&sc.d_x, &w.enorm.buf, &mut sc.d_bi, h, eps, n)?;
+    w.eh_e.matmul(e, &sc.d_bi, &mut sc.d_mix, n, stage)?;
+    // h_s = fc_hidden(hnorm(stream)) over the four streams as plain rows,
+    // straight into the stream layout [n, hc, hidden] of d_h
+    // Qwen4 normalizes each stream on its own (llama.cpp's reading):
+    // measured greedy at draft depth 1, 80.1% accepted against 76.5% for
+    // the whole-row statistic Flash-Next's head keeps
+    if c.qwen4 {
+        e.q4x_group_norm_1p(
+            &sc.d_gate,
+            &w.hnorm_raw.buf,
+            &mut sc.d_xn,
+            stage.narrow_state(n),
+            n,
+            hc,
+            h,
+            eps,
+        )?;
+    } else {
+        e.rmsnorm_batch(&sc.d_gate, &w.hnorm.buf, &mut sc.d_xn, hw, eps, n)?;
+    }
+    if !stage.streams_gemm(e, &w.eh_h, &mut sc.d_h, n, hc)? {
+        w.eh_h.matmul(e, &sc.d_xn, &mut sc.d_h, n * hc, stage)?;
+    }
+    // x_s = h_s + e: the combine at weight exactly 1
+    e.q4x_hc_combine(
+        crate::gpu::HcPlaneMut::F32(&mut sc.d_h),
+        &sc.d_mix,
+        zero_inj,
+        n,
+        hc,
+        h,
+    )?;
+
+    // the block's first mix - the trunk's own pass, on the head's weights
+    hc_mix_pass(e, c, &w.layer.attn_hc, sc, stage, n, Combined::default())
 }
 
 /// The head's picks for `rows` rows of `x` (the head mixer's output): the

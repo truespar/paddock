@@ -181,7 +181,7 @@ template <uint32_t BT>
 static void pd_b12_gemv_nk_mrs_go(const PdB12Plane& w, const void* x, void* y, uint32_t in_dim,
                                   uint32_t out_dim, uint32_t batch, cudaStream_t st) {
     constexpr uint32_t WPB = 8u, WR = 4u, smem = 2u * BT * 64u * 16u;
-    static bool set = false;
+    PD_DEV_STATIC(bool, set, false);
     if (!set) {
         cudaFuncSetAttribute(pd_b12_gemv_nk_mrs_f32_kernel<WPB, BT, WR>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, smem);

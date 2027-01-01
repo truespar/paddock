@@ -330,8 +330,8 @@ __global__ void pd_tcw_grp_reduce_kernel(const float* __restrict__ part,
 // (rows past N read as zeros); a small cache keyed on (plane, rows, K, box)
 static bool pd_tcw_xmap(const void* x, uint32_t K, uint32_t N, uint32_t bmt, CUtensorMap** out) {
     struct Ent { const void* p; uint32_t k, n, b; CUtensorMap m; };
-    static Ent c[64];
-    static uint32_t cn = 0;
+    PD_DEV_STATIC_ARR(Ent, c, 64);
+    PD_DEV_STATIC(uint32_t, cn, 0);
     for (uint32_t i = 0; i < (cn < 64u ? cn : 64u); ++i)
         if (c[i].p == x && c[i].k == K && c[i].n == N && c[i].b == bmt) { *out = &c[i].m; return true; }
     Ent& e = c[cn % 64u];
@@ -360,7 +360,7 @@ static int pd_tcw_go(const CUtensorMap* xm, const uint8_t* data, const uint8_t* 
                      uint32_t grid, uint32_t sk, cudaStream_t st, PdTcwSpan sp,
                      const PdTcwGrp* grp = nullptr, uint32_t o16 = 0u) {
     constexpr uint32_t smem = 2u * (2u * BMT * 128u + 9216u);
-    static bool set = false;
+    PD_DEV_STATIC(bool, set, false);
     if (!set) {
         cudaFuncSetAttribute(pd_nvf4_gemm_tcw_kernel<BMT, TS, SPLIT, PW>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
@@ -422,7 +422,7 @@ static int pd_nvf4_tcw(const uint8_t* data, const uint8_t* scale, const float* b
     static const bool off = pd_env("PADDOCK_NO_NVF4_TCW") != nullptr;
     if (pd_tcw_override == 0 || (pd_tcw_override < 0 && off)) return -1;
     if ((M & 1u) != 0 || (K & 127u) != 0 || N <= 16u) return -1;
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int dev = 0;
         cudaGetDevice(&dev);
@@ -536,7 +536,7 @@ int pd_nvf4_tcw_group_o16(const void* x16, const void* const* data, const void* 
     // Muse's q|k|v (17.3 MB) wins everywhere (2048 rows 1492 -> 1291, 4096
     // 3017 -> 2563), q|gate|k|v (34.6 MB) loses past 256 rows (384 536 ->
     // 580, 2048 2670 -> 2773)
-    static int l2 = -1;
+    PD_DEV_STATIC(int, l2, -1);
     if (l2 < 0) {
         int dev = 0;
         cudaGetDevice(&dev);
@@ -560,7 +560,7 @@ int pd_nvf4_tcw_group_o16(const void* x16, const void* const* data, const void* 
     }
     const uint32_t mtiles = g.mt0[np], mtot = mtiles * 128u;
     cudaStream_t st = (cudaStream_t)stream;
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int dev = 0;
         cudaGetDevice(&dev);

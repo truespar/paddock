@@ -18,9 +18,11 @@
 mod forward;
 mod load;
 mod load_gguf;
+mod narrow;
 mod pages;
 mod prefix;
 
+pub(crate) use forward::{PleHostTable, PleSource};
 pub use forward::{QsaMode, Qwen4ExpGpu};
 pub use load::{load_layer, load_ple_projections, load_ple_table};
 
@@ -319,6 +321,9 @@ pub struct DenseStage {
     /// row, so each row's output is bit-identical to a decode tick's call on
     /// that row (`kq_matmul_rows_exact`). Set per walk, like the flags below.
     pub row_exact: bool,
+    /// Slots of a verify walk that runs on the batched tick's kernels, 0 for
+    /// any other walk (`tick_rows`).
+    pub wide_tick: usize,
     /// The lane's dense planes take one kernel per row at EVERY width (set
     /// once, at load): the bf16 planes' fused arms elect by row count (the
     /// one-row inject+silu, up+mix and swiglu GEMVs against the 2-segment and
@@ -397,8 +402,7 @@ pub struct DenseStage {
     /// prefill electing it while the wave cannot split the prefill paths
     /// into different f32 orders - battery-proven).
     pub lowm_ok: bool,
-    /// bf16 view of the activation for the TGV lane (slot 547); one cast
-    /// per (plane, call), same contract as `x16`.
+    /// A prompt walk's activations in bf16 (narrow.rs).
     pub xb16: CudaSlice<half::bf16>,
     /// May this walk take the f16 tensor-core twin? Set per walk from the
     /// phase, and false wherever the walk FORKS a side stream.
@@ -428,6 +432,8 @@ pub struct DenseStage {
     /// GEMM, and `draft_picks` reads the lm_head's draft rows off its copy.
     /// Set by each head pass, cleared by each trunk walk.
     pub draft_b12: bool,
+    /// What `xb16` holds during a prompt walk (narrow.rs).
+    pub narrow: narrow::Narrow,
 }
 
 impl DenseStage {
@@ -447,6 +453,7 @@ impl DenseStage {
         let kq_or = |n: usize| if kq { n } else { 1 };
         Ok(Self {
             row_exact: false,
+            wide_tick: 0,
             forked: false,
             exact_band: false,
             wide_decode: false,
@@ -483,6 +490,7 @@ impl DenseStage {
             lowm_ok: false,
             f16_max: usize::MAX,
             draft_b12: false,
+            narrow: narrow::Narrow::new(width),
         })
     }
 
@@ -508,6 +516,12 @@ impl DenseStage {
     /// keep.
     pub fn exact_rows(&self, n: usize) -> bool {
         self.exact_band && !self.inv && (n == 1 || self.row_exact)
+    }
+
+    /// Rows of the decode tick a verify walk's rows have to agree with, for
+    /// the kernels whose bits follow a tick's width; 0 for any other walk.
+    pub fn tick_rows(&self) -> usize {
+        if self.row_exact { 1 } else { self.wide_tick }
     }
 
     /// Do these `n` rows read the small images of the decode band's planes
@@ -636,12 +650,12 @@ pub(crate) fn b12_on() -> bool {
 /// verify's multi-row narrow-K arm serves it (the shape gate of
 /// `DensePlane::matmul`'s row-exact twin), and it is one of the deep, wide
 /// planes the GEMV over the copy takes (`pd_bf16_nk_staged` in
-/// packs/cuda/src/gemm/bf16_dense.cuh). Measured on GB10 only, where the
-/// copy's fewer bytes are the walk's time: other boards keep the older
-/// residency until measured.
+/// packs/cuda/src/gemm/bf16_dense.cuh). On GB10 alone, where the copy's
+/// fewer bytes are the walk's time; an RTX PRO 6000 gained 1 % from it
+/// (`elected_on`), and other boards were not measured.
 pub(crate) fn b12_wants(e: &GpuExecutor, in_dim: usize, out_dim: usize) -> bool {
     b12_on()
-        && e.compute_capability() == (12, 1)
+        && elected_on(e, "b12")
         && in_dim >= 2048
         && in_dim.is_multiple_of(64)
         && in_dim <= nk_gemv_max_in()
@@ -685,7 +699,7 @@ pub(crate) fn nv4_also(name: &str) -> bool {
 pub(crate) const NV4_MAX_ROWS: usize = DECODE_BAND_ROWS;
 
 /// Whether the decode band reads its NVFP4 planes off streams of their words
-/// (slot 1185) where the pack takes them. Default on;
+/// (slot 1216) where the pack takes them. Default on;
 /// `PADDOCK_Q4X_NV4_STREAM=0` keeps the kernels that stage a ring at a time.
 pub(crate) fn nv4_stream_on() -> bool {
     use std::sync::OnceLock;
@@ -740,12 +754,12 @@ pub(crate) fn b12_draft_on() -> bool {
 /// ([`GpuExecutor::q4x_moe_gu_swiglu_grp`], slot 1177) instead of a column
 /// per (token, pick) slot: several rows that pick one expert then stream its
 /// rows once. Each slot is the same bits either way. Default on, on GB10
-/// alone, where it was measured: other boards keep the column a slot until
-/// measured. In a development build PADDOCK_Q38FN_GU_GROUP=0 is the A/B arm.
+/// alone: an RTX PRO 6000 lost 1 % to it (`elected_on`), and other boards were
+/// not measured. In a development build PADDOCK_Q38FN_GU_GROUP=0 is the A/B arm.
 pub(crate) fn gu_group_on(e: &GpuExecutor) -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
-    e.compute_capability() == (12, 1)
+    elected_on(e, "gu")
         && *ON.get_or_init(|| {
             !matches!(
                 paddock_models::dev_var!("PADDOCK_Q38FN_GU_GROUP").as_deref(),
@@ -755,7 +769,7 @@ pub(crate) fn gu_group_on(e: &GpuExecutor) -> bool {
 }
 
 /// Whether a decode walk's routed NVFP4 or FP8 experts run as one launch that
-/// reads an expert once ([`GpuExecutor::moe_band`], slots 1188 and 1189)
+/// reads an expert once ([`GpuExecutor::moe_band`], slots 1219 and 1220)
 /// where the device elects it: the tick's row, a verify walk's and a batch's,
 /// one class.
 /// `PADDOCK_Q4X_NO_MOE_BAND=1` keeps gate|up and down apart.
@@ -766,7 +780,7 @@ pub(crate) fn moe_band_on() -> bool {
 }
 
 /// The routing front's arm for a verify walk ([`GpuExecutor::q4x_route_front`],
-/// slot 1179): one launch for the router's rows-exact logits, the top-k and
+/// slot 1210): one launch for the router's rows-exact logits, the top-k and
 /// the grouped gate|up's columns, each the three launches' bits.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RouteFront {
@@ -898,22 +912,6 @@ pub(crate) fn fuse_upmix_on() -> bool {
     *ON.get_or_init(|| {
         !matches!(
             std::env::var("PADDOCK_Q38FN_FUSE_UPMIX").as_deref(),
-            Ok("0")
-        )
-    })
-}
-
-/// Route the n==1 ROUTER through the CTA-per-row bf16 gemv instead of TGV.
-/// TGV tiles 64 output rows a CTA, so a 513-row router grids NINE CTAs on a
-/// 148-SM die - 5.36 us in-walk for 2.63 MB (0.49 TB/s), while the
-/// block-per-row gemv measures 2.50 us a graph node at the same shape.
-/// `PADDOCK_Q38FN_ROUTER_GEMV=0` restores the TGV arm.
-pub(crate) fn router_gemv_on() -> bool {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("PADDOCK_Q38FN_ROUTER_GEMV").as_deref(),
             Ok("0")
         )
     })
@@ -1081,7 +1079,8 @@ pub(crate) fn mxf8_ks_on() -> bool {
 }
 
 /// Lowest token-batch that takes the NVFP4 W4A4 routed pair (slot 631 + 408)
-/// instead of the W4A16 GEMV. `PADDOCK_Q38FN_NVF4_BS_MIN=<n>`, default 32.
+/// instead of the W4A16 GEMV: 8 on cc 12.0 (188 SMs), 32 elsewhere.
+/// `PADDOCK_Q38FN_NVF4_BS_MIN=<n>` overrides.
 ///
 /// A width gate, not a quality one: the bs pair is BM=32 TOKEN COLUMNS, so a
 /// decode-width routing leaves a 32-wide block ~7.5% live (measured for the
@@ -1089,15 +1088,42 @@ pub(crate) fn mxf8_ks_on() -> bool {
 /// class change it does make is real and deliberate - W4A16 f32 activations
 /// to W4A4 - and it is what modelopt's `group_nvfp4_routed_experts` declares
 /// the export was quantized for.
-pub(crate) fn nvf4_bs_min_rows() -> usize {
+pub(crate) fn nvf4_bs_min_rows(e: &GpuExecutor) -> usize {
     use std::sync::OnceLock;
-    static N: OnceLock<usize> = OnceLock::new();
-    *N.get_or_init(|| {
+    static N: OnceLock<Option<usize>> = OnceLock::new();
+    N.get_or_init(|| {
         std::env::var("PADDOCK_Q38FN_NVF4_BS_MIN")
+            .ok()?
+            .parse()
             .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(32)
     })
+    .unwrap_or(match e.compute_capability() {
+        (12, 0) => 8,
+        _ => 32,
+    })
+}
+
+/// Live streams from which an NVFP4 lane's verify walk takes the batched
+/// tick's kernels instead of the one-row tick's (`DenseStage::row_exact`);
+/// `None` where every width keeps the latter.
+///
+/// The exact twins read a plane once but reduce a row at a time, so a wide die
+/// runs out of compute under them, and beside two streams or more they match
+/// nothing that runs: the tick there is a batched one, whose planes are on the
+/// tiles. Two RTX PRO 6000 (12.0), Qwen4-35B NVFP4, tok/s of a depth-2 round,
+/// exact -> batched: 2 streams 566 -> 622, 4 861 -> 994, 6 855 -> 1410. From
+/// 16 streams on its rows are that tick's bit for bit.
+/// `PADDOCK_Q4X_VERIFY_WIDE=<n>` (0 = never) is the A/B.
+pub(crate) fn verify_wide_from(e: &GpuExecutor) -> Option<usize> {
+    use std::sync::OnceLock;
+    static N: OnceLock<Option<usize>> = OnceLock::new();
+    let set = N.get_or_init(|| std::env::var("PADDOCK_Q4X_VERIFY_WIDE").ok()?.parse().ok());
+    match (set, e.compute_capability()) {
+        (Some(0), _) => None,
+        (Some(n), _) => Some(*n),
+        (None, (12, 0)) => Some(2),
+        (None, _) => None,
+    }
 }
 
 /// Lowest batch that takes the block-scale MMA instead of the batched GEMV.
@@ -1153,7 +1179,7 @@ pub(crate) fn q4x_spec_live_max() -> usize {
 
 /// Tokens between two of a reply's rolling checkpoints (stage F in
 /// forward.rs): four 16-token pages on the lane they were measured on, Qwen4
-/// on the NVFP4 lane of a GB10 (`elected`, `Qwen4ExpGpu::reply_ckpt_every`);
+/// on its NVFP4 lane (`elected`, `Qwen4ExpGpu::reply_ckpt_every`);
 /// every page on the other lanes and boards until measured. In a development
 /// build `PADDOCK_Q4X_REPLY_CKPT_PAGES=<n>` sets the page count on every lane;
 /// 1 is the per-page cadence, for the A/B.
@@ -1519,6 +1545,12 @@ pub(crate) fn verify_mix_fork_on() -> bool {
     })
 }
 
+/// Whether a prompt walk's GDN gate projection runs beside the recurrence
+/// rather than beside the q|k|v one (`PADDOCK_Q4X_GDN_LATE_Z=0/1`, an A/B).
+fn gdn_late_z() -> bool {
+    paddock_models::dev_var!("PADDOCK_Q4X_GDN_LATE_Z").as_deref() != Ok("0")
+}
+
 pub(crate) fn gdn_fork_enabled() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
@@ -1591,6 +1623,40 @@ fn mr_band_enabled() -> bool {
             Some("1") | Some("on")
         )
     })
+}
+
+/// Whether an election first measured on GB10 (cc 12.1) holds on this card.
+///
+/// On the RTX PRO 6000 (12.0), Qwen4-35B NVFP4 over HTTP with speculation, one
+/// at a time on top of the pack's verify twins: `depth` takes one stream from
+/// 218 to 293 tok/s, `fork` 5 % more (eight streams 448 -> 465 in total),
+/// `keep` with `share` a 23k-token prompt's stream from 220 to 264. `gu` lost
+/// 1 % there and `b12` won 1 % for a second copy of its planes: both stay off.
+/// `PADDOCK_Q4X_ELECT=<name,..|all>` tries one where it is off.
+pub(super) fn elected_on(e: &GpuExecutor, name: &str) -> bool {
+    let here = match e.compute_capability() {
+        (12, 1) => true,
+        (12, 0) => matches!(name, "depth" | "fork" | "keep" | "share"),
+        _ => false,
+    };
+    here || paddock_models::dev_var!("PADDOCK_Q4X_ELECT")
+        .is_ok_and(|v| v.split(',').any(|x| x == name || x == "all"))
+}
+
+/// Whether a row segment of a dense plane takes the MMA tile at 2+ rows, on
+/// the dies it was measured on. On sm_120 (RTX PRO 6000 Max-Q, 188 SMs) the
+/// multi-row GEMV under it cost the hyper-connection down 83 us a mix at 8
+/// rows against 10 at one; Qwen4-35B NVFP4 decode, whole model, GEMV -> tile:
+/// 4 streams 374 -> 509 tok/s, 8 streams 526 -> 813.
+/// `PADDOCK_Q38FN_SEG_TILE=1|0` for the A/B.
+fn segment_on_tile(cc: (u32, u32)) -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<Option<bool>> = OnceLock::new();
+    ON.get_or_init(|| {
+        let v = std::env::var("PADDOCK_Q38FN_SEG_TILE").ok()?;
+        Some(v != "0")
+    })
+    .unwrap_or(matches!(cc, (12, 0 | 1)))
 }
 
 fn nk_gemv_min_out() -> usize {
@@ -2243,12 +2309,16 @@ impl DensePlane {
         // a batch-invariant prompt walk: the bf16 plane on the unsplit MMA
         // tiles at every width (slot 1091) - the GEMV / mr / K-split rungs
         // each sum in their own order
-        if stage.inv
-            && let DensePlane::Bf16(w) | DensePlane::Dual { w, .. } = self
-            && e.bf16_gemm_inv(w, 0, w.dims[1], x, y, batch)?
-        {
-            dense_site(site, w.dims[0], w.dims[1], batch, "bf16_gemm_inv");
-            return Ok(());
+        // (a walk on narrowed activations: slot 1182)
+        if let DensePlane::Bf16(w) | DensePlane::Dual { w, .. } = self {
+            if stage.other_gemm(e, w, x, y, batch)? {
+                dense_site(site, w.dims[0], w.dims[1], batch, "bf16_gemm_inv16");
+                return Ok(());
+            }
+            if stage.inv && e.bf16_gemm_inv(w, 0, w.dims[1], x, y, batch)? {
+                dense_site(site, w.dims[0], w.dims[1], batch, "bf16_gemm_inv");
+                return Ok(());
+            }
         }
         // an MTP head pass: the plane's 12-bit copy, where it has one and the
         // rows are few enough (it declines past 16 and the election below
@@ -2573,15 +2643,14 @@ impl DensePlane {
         match self {
             // The family's decode-band election (`mr_band_enabled`), which
             // `bf16_matmul` takes for whole planes, for a row segment too -
-            // on GB10, where that was measured; other boards keep segments
-            // on the multi-row GEMV until it is measured there. The GEMV's
+            // where that was measured (`segment_on_tile`). The GEMV's
             // grid is one block per 8 output rows: the 4-row inject segment
             // of the hyper-connection down, which an exact-band tick reads
             // as two segments, ran as ONE block - 9 to 30 us a layer at 2 to
             // 8 rows for its 64 KB, where the tile takes 7 to 8 (GB10, Qwen4's
             // 8192-wide state).
             DensePlane::Bf16(w) | DensePlane::Dual { w, .. }
-                if mr_band_enabled() || e.compute_capability() != (12, 1) =>
+                if mr_band_enabled() || !segment_on_tile(e.compute_capability()) =>
             {
                 e.bf16_gemm_rows(w, first_row, out_dim, x, y, batch)
             }
@@ -3534,8 +3603,9 @@ pub struct GdnW {
     /// activation layout, so one matvec and one gate kernel replace two of
     /// each, at identical per-element math (deltanet/core.cuh:751).
     pub ab: DeviceTensor,
-    /// bf16 twin of the folded a||b plane for the TGV lane (slot 547).
-    pub ab16: Option<CudaSlice<u8>>,
+    /// The same rows in the checkpoint's bf16, for a prompt walk's narrowed
+    /// activations (`narrow::twin`).
+    pub ab16: Option<DensePlane>,
     /// conv1d [10240, 4] f32 (checkpoint [10240,1,4] squeezed); silu act
     pub conv: DeviceTensor,
     /// RAW A_log [48] f32 - the g = -exp(A_log)*softplus(a+dt_bias) fold is
@@ -3598,11 +3668,11 @@ pub struct MoeW {
     /// `n_expert`: [n_expert+1, hidden] f32. Both read the same block input;
     /// the shared gate alone was a ONE-BLOCK launch costing 6.7 us for 10 KB.
     pub router: DeviceTensor,
-    /// bf16 twin of the router plane for the TGV lane (slot 547);
-    /// built at load only when PADDOCK_Q38FN_TGV armed the loader.
-    pub router16: Option<CudaSlice<u8>>,
+    /// The same rows in the checkpoint's bf16, for a prompt walk's narrowed
+    /// activations (`narrow::twin`).
+    pub router16: Option<DensePlane>,
     /// the router plane's bf16 image for the verify walk's routing front
-    /// (slot 1179): only where every weight is a bf16 value (a bf16
+    /// (slot 1210): only where every weight is a bf16 value (a bf16
     /// checkpoint widened), so its products are the f32 plane's
     pub router_b16: Option<CudaSlice<u16>>,
     /// the folded router plane in B8 beside a shared expert in that format, its

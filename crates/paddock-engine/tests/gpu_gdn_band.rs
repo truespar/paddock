@@ -1,4 +1,4 @@
-//! A decode walk's linear attention in one launch (slots 1190-1192) against
+//! A decode walk's linear attention in one launch (slots 1221-1223) against
 //! the recurrence in double precision. Its state is in f16 and moves on by
 //! sixteen tokens at a time, so that is a reference to a tolerance. What has to
 //! hold bit for bit is inside the class: a row's values however its sequence
@@ -355,7 +355,7 @@ impl<'a> Band<'a> {
     }
 }
 
-/// Why the band has no slot for the layer: a pack without slots 1190 - 1192
+/// Why the band has no slot for the layer: a pack without slots 1221 - 1223
 /// is missing them; one with them is on a device that does not elect the
 /// launch, or holds a state class it does not read.
 fn declined(e: &GpuExecutor) {
@@ -365,11 +365,11 @@ fn declined(e: &GpuExecutor) {
     if in_pack {
         common::gb10_only(
             e,
-            "the linear attention's one launch, of an f32 or f16 state (slot 1191)",
+            "the linear attention's one launch, of an f32 or f16 state (slot 1222)",
         );
     } else {
         common::missing(
-            "pack has no linear attention's one launch (slots 1190 - 1192; rebuild packs/cuda)",
+            "pack has no linear attention's one launch (slots 1221 - 1223; rebuild packs/cuda)",
         );
     }
 }

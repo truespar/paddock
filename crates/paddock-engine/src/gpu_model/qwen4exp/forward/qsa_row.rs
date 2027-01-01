@@ -1,4 +1,4 @@
-//! The attention sublayer of a decode walk by rows (pack slots 1193 to 1195;
+//! The attention sublayer of a decode walk by rows (pack slots 1224 to 1226;
 //! attn/qsa_append.cuh, attn/qsa_row.cuh): the narrow projections, one launch
 //! that leaves the rows in the caches and makes the indexer's queries, the
 //! selection, one launch from the q | gate rows and the picks to the out
@@ -40,7 +40,7 @@ pub(super) fn room(
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::warn!(
-                "qwen4exp: no attention by rows for decode walks (pack slots 1193 - 1195): \
+                "qwen4exp: no attention by rows for decode walks (pack slots 1224 - 1226): \
                  they keep a launch for every step"
             );
         });
@@ -179,7 +179,7 @@ pub(super) fn attn_pass(
         e.upload_u32(see.pos, &mut sc.d_pos)?;
     }
     if !see.is_some_and(|s| s.staged) {
-        qsa_select(e, c, sc, keys, max_ctx, tab, bps, 0..n)?;
+        qsa_select(e, c, sc, keys, max_ctx, tab, bps, 0..n, stage.tick_rows())?;
     }
     let at = QsaAt {
         pos: &sc.d_pos,

@@ -1,5 +1,5 @@
 //! What a decode walk's rows leave in an attention layer's caches and what
-//! their indexer asks with, in one launch off the projections (pack slot 1193,
+//! their indexer asks with, in one launch off the projections (pack slot 1224,
 //! `attn/qsa_append.cuh`).
 //!
 //! - Against the nine launches it stands for - k's norm and turn, the two
@@ -299,7 +299,7 @@ fn tipped<T: Copy + Into<u32>>(name: &str, a: &[T], b: &[T]) -> usize {
 fn a_walks_rows_land_as_through_nine_launches_and_as_one_by_one() {
     let Some(e) = common::gpu() else { return };
     if !e.has_qsa_append() {
-        common::missing("a decode walk's appends in one launch (slot 1193; rebuild packs/cuda)");
+        common::missing("a decode walk's appends in one launch (slot 1224; rebuild packs/cuda)");
         return;
     }
     // runs from and to anywhere in a block and a page, one that fills a ring
@@ -350,7 +350,7 @@ fn a_walks_rows_land_as_through_nine_launches_and_as_one_by_one() {
 fn a_run_that_could_lap_the_ring_is_declined() {
     let Some(e) = common::gpu() else { return };
     if !e.has_qsa_append() {
-        common::missing("a decode walk's appends in one launch (slot 1193; rebuild packs/cuda)");
+        common::missing("a decode walk's appends in one launch (slot 1224; rebuild packs/cuda)");
         return;
     }
     let w = Walk::new(&[(0, 40..53)]);

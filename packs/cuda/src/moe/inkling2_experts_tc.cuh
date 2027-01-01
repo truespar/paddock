@@ -348,13 +348,13 @@ int pd_inkling2_moe_gu_tc(const void* w, const void* wsc, const void* wfac, cons
     constexpr uint32_t KB = 4u;  // two weight planes: KB 8 would halve occupancy
     const uint32_t smem = PD_IK2TC_GU_SMEM(KB);
     // once: decode ticks wider than the GEMVs take this arm inside a capture
-    static const bool attr = (cudaFuncSetAttribute(pd_inkling2_moe_gu_tc_kernel<KB, 0u>,
+    PD_DEV_ONCE(bool, attr, (cudaFuncSetAttribute(pd_inkling2_moe_gu_tc_kernel<KB, 0u>,
                                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                    (int)smem),
                               cudaFuncSetAttribute(pd_inkling2_moe_gu_tc_kernel<KB, 1u>,
                                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                    (int)smem),
-                              true);
+                              true));
     (void)attr;
     const dim3 grid(max_blocks, (ff + 127u) / 128u);
     #define PD_IK2TC_GU(F)                                                                       \
@@ -388,13 +388,13 @@ int pd_inkling2_moe_dn_tc(const void* w, const void* wsc, const void* wfac, cons
         return cudaErrorInvalidValue;
     constexpr uint32_t KB = 8u;
     const uint32_t smem = PD_IK2TC_DN_SMEM(KB);
-    static const bool attr = (cudaFuncSetAttribute(pd_inkling2_moe_dn_tc_kernel<KB, 0u>,
+    PD_DEV_ONCE(bool, attr, (cudaFuncSetAttribute(pd_inkling2_moe_dn_tc_kernel<KB, 0u>,
                                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                    (int)smem),
                               cudaFuncSetAttribute(pd_inkling2_moe_dn_tc_kernel<KB, 1u>,
                                                    cudaFuncAttributeMaxDynamicSharedMemorySize,
                                                    (int)smem),
-                              true);
+                              true));
     (void)attr;
     const dim3 grid(max_blocks, (hidden + 127u) / 128u);
     #define PD_IK2TC_DN(F)                                                                       \
@@ -835,10 +835,9 @@ static int pd_inkling2_moe_gu_ms_impl(const void* w, const void* wsc, const void
     constexpr uint32_t BT = 64u, WN = 16u, ST = 3u;
     auto k = pd_inkling2_moe_gu_ms_kernel<BT, WN, ST, A16>;
     constexpr uint32_t smem = PD_IK2MS_GU_SMEM(BT, ST);
-    static const bool attr =
-        cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) ==
+    PD_DEV_ONCE(bool, attr, cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) ==
             cudaSuccess ||
-        (cudaGetLastError(), false);
+        (cudaGetLastError(), false));
     if (!attr) return cudaErrorInvalidConfiguration;
     pd_pdl_go(k, max_blocks * ((ff + 127u) / 128u), 4u * BT / WN * 32u, smem, (cudaStream_t)stream,
               (const uint8_t*)w, (const uint8_t*)wsc, (const float*)wfac, (const uint8_t*)xq,
@@ -897,10 +896,9 @@ int pd_inkling2_moe_dn_ms(const void* w, const void* wsc, const void* wfac, cons
     constexpr uint32_t dyn_max = PD_IK2MS_DN_SMEM(BT, ST, 1664u);
     const uint32_t smem = PD_IK2MS_DN_SMEM(BT, ST, ff);
     if (smem > dyn_max) return cudaErrorNotSupported;
-    static const bool attr =
-        cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)dyn_max) ==
+    PD_DEV_ONCE(bool, attr, cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)dyn_max) ==
             cudaSuccess ||
-        (cudaGetLastError(), false);
+        (cudaGetLastError(), false));
     if (!attr) return cudaErrorInvalidConfiguration;
     const uint32_t n_grp = ((hidden + 127u) / 128u + RPC - 1u) / RPC;
     pd_pdl_go(k, max_blocks * n_grp, 4u * BT / WN * 32u, smem, (cudaStream_t)stream,

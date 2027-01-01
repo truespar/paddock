@@ -52,7 +52,8 @@ Metal backend. Downloads are Developer ID signed; the DMG and PKG are notarized.
 ## Our aim is being the fastest most modern inference platform
 
 Paddock aims at being the fastest inference engine for models that fit on a single
-GPU, until we support tensor parallelism, meaning splitting model layers across GPUs.
+GPU, and for models split over two with tensor parallelism. Two cards work today for
+Hy4.1 Flash and Qwen4-35B-A3B (both NVFP4); every other model runs on one.
 
 We currently beat llama.cpp, vLLM, SGLang on tested RTX PRO 6000, B200 with models such as
 Qwen 3.8 27B, Qwen 3.6 27B, Gemma 4 31B on FP8/Q8_0 and Q4_K_XL and in most cases on NVFP4.
@@ -115,6 +116,9 @@ Every model below runs on the engine today. Sizes are the checkpoint's own, and
 - **Nemotron 3.5 Super VL** - 120B-A12B; reads pictures and documents. About
   75 GB of weights, on a DGX Spark or a 96 GB RTX PRO Blackwell card; not yet
   on the B200
+- **Hy4.1 Flash** (Tencent) - 155B with 12B active, reads pictures, and drafts
+  for itself. One server takes two 96 GB RTX PRO Blackwell cards (about 52 GB on
+  each before the context) and keeps 127 GB of lookup tables in system memory
 - **Kolibri 1** and **1.1** (Aleph Alpha) - 78B and 75B, each with about 3.5B
   active, German and English, text only; 1.1 on NVIDIA GPUs for now
 - **Flint** (Recursive) - 40B with 2.5B active, for coding agents; text only, on

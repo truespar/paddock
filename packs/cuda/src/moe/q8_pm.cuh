@@ -397,7 +397,7 @@ int pd_q8_0_moe_gate_up_pm(const void* gate_data, const void* gate_scale, const 
     if (n_blocks == 0 || ff == 0) return 0;
     if (act != PD_ACT_GELU && act != PD_ACT_SILU) return cudaErrorNotSupported;
     if ((in_dim & 127u) || (ff & 127u) || (tok_pad & 127u)) return cudaErrorInvalidValue;
-    static cudaError_t attr = [] {
+    PD_DEV_ONCE(cudaError_t, attr, [] {
         cudaError_t e = cudaFuncSetAttribute((const void*)pd_q8pm_gate_up_kernel<PD_ACT_GELU>,
                                              cudaFuncAttributeMaxDynamicSharedMemorySize,
                                              (int)PD_MMQ_PIPE_SMEM);
@@ -405,7 +405,7 @@ int pd_q8_0_moe_gate_up_pm(const void* gate_data, const void* gate_scale, const 
         return cudaFuncSetAttribute((const void*)pd_q8pm_gate_up_kernel<PD_ACT_SILU>,
                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     (int)PD_MMQ_PIPE_SMEM);
-    }();
+    }());
     if (attr != cudaSuccess) return attr;
     const dim3 grid(ff / 64u, n_blocks);
     const uint32_t rows_pad = n_blocks * PD_Q8PM_BM;
@@ -432,9 +432,9 @@ static int pd_q8_0_moe_down_pm_go(const void* down_data, const void* down_scale,
                                   uint32_t n_blocks, void* stream) {
     if (n_blocks == 0 || embd == 0) return 0;
     if (ff & 127u) return cudaErrorInvalidValue;
-    static cudaError_t attr = cudaFuncSetAttribute(
+    PD_DEV_ONCE(cudaError_t, attr, cudaFuncSetAttribute(
         (const void*)pd_q8pm_down_kernel<PT, MPER>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-        (int)PD_MMQ_PIPE_SMEM);
+        (int)PD_MMQ_PIPE_SMEM));
     if (attr != cudaSuccess) return attr;
     const dim3 grid(((embd + 127u) / 128u + MPER - 1u) / MPER, n_blocks);
     pd_q8pm_down_kernel<PT, MPER><<<grid, 256, PD_MMQ_PIPE_SMEM, (cudaStream_t)stream>>>(

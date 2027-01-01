@@ -1,5 +1,5 @@
 // deltanet/band.cuh - the linear attention (GDN) of a decode walk in one
-// launch, its state written once in sixteen tokens (slots 1190-1192).
+// launch, its state written once in sixteen tokens (slots 1221-1223).
 // Textually-included segment of the single pack translation unit.
 // Not standalone-compilable: include order is defined by ../pack.cu.
 //
@@ -81,7 +81,7 @@ struct PdGdnBand {
 // A run of a walk: rows off .. off + len of one slot's sequence, the first at
 // `pos`. `base`: where the slot's state stands; `since`: where it came into the
 // band, before which its rows are the window's. fresh: the state is still the
-// slot's own plane's. to: the slot of the planes that slot 1192 writes.
+// slot's own plane's. to: the slot of the planes that slot 1223 writes.
 struct PdGdnBandRun {
     uint32_t slot, off, len, pos, base, since, fresh, to;
 };
@@ -641,7 +641,7 @@ __global__ void __launch_bounds__(PdGdnBand::NTH, 2)
 #endif
 }
 
-// 1190: the bytes a slot of slots 1191 and 1192 has of a layer with hk key and
+// 1221: the bytes a slot of slots 1222 and 1223 has of a layer with hk key and
 // hv value heads of d, a conv of `taps` and runs of up to `run` rows. 0 where
 // the device does not elect the launch, the layer is not its own or the state
 // class is neither f16 nor f32.
@@ -664,11 +664,11 @@ PD_EXPORT unsigned long long pd_gdn_band_slot(uint32_t hk, uint32_t hv, uint32_t
 #endif
 }
 
-// 1191: the linear attention of a decode walk from its projections to the out
+// 1222: the linear attention of a decode walk from its projections to the out
 // projection's rows: out[n][hv d] off the block input x[n][h], qkv[n][2 hk d +
 // hv d] and z[n][hv d]. ab[2 hv][h], ssm_a[hv], dt[hv]: the gates' weights;
 // conv[2 hk d + hv d][4]; norm_w[d]. runs[n_runs]: each a slot's next rows
-// (PdGdnBandRun). band: [slots] of slot 1190's bytes, any before a slot's
+// (PdGdnBandRun). band: [slots] of slot 1221's bytes, any before a slot's
 // first run, which is `fresh` and comes from state[slots][hv][d][d], in the
 // state class (f16 or f32); win[slots][3][2 hk d + hv d], f32, is read until
 // three rows lie behind it. Both stay as they are. A run that begins 16 tokens
@@ -732,10 +732,10 @@ PD_EXPORT int pd_gdn_band(const void* x, const void* qkv, const void* z, const v
 #endif
 }
 
-// 1192: what slot 1191's slots stand for: the state at `pos` of each run (its
+// 1223: what slot 1222's slots stand for: the state at `pos` of each run (its
 // rows up to there, at most 31 behind `base`) into slot `to` of to_state, in
 // the state class, the conv's last three inputs into that of to_win. The band
-// stays as it is. win: the window slot 1191 reads; to_win may be it. No run is
+// stays as it is. win: the window slot 1222 reads; to_win may be it. No run is
 // `fresh`: this launch has no state to take one from. -1: declined, nothing
 // touched.
 PD_EXPORT int pd_gdn_band_leave(const void* win, const void* band, const void* runs,

@@ -123,7 +123,7 @@ int pd_f8lin_gemv(const void* wlin, const void* x, void* part, void* y,
                   void* stream) {
     if (out_dim == 0) return 0;
     if ((in_dim & 127u) || (out_dim & 15u)) return cudaErrorInvalidValue;
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (!nsm) {
         int dev = 0;
         if (cudaGetDevice(&dev) != cudaSuccess) return cudaErrorInvalidValue;
@@ -162,7 +162,7 @@ int pd_f8lin_gemv(const void* wlin, const void* x, void* part, void* y,
     // die can be MEASURED instead of argued: PADDOCK_LINV_NZ pins the split
     // (1..16), PADDOCK_LINV_XWIN the x window in boxes (1..48; smaller =
     // more resident CTAs). Unset = the rule as shipped.
-    static int env_nz = -1, env_xwin = -1;
+    PD_DEV_STATIC(int, env_nz, -1); PD_DEV_STATIC(int, env_xwin, -1);
     if (env_nz < 0) {
         const char* e = pd_env("PADDOCK_LINV_NZ");
         env_nz = e ? atoi(e) : 0;

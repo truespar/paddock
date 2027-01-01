@@ -876,7 +876,7 @@ __global__ void pd_nv4tc5_reduce(const float* __restrict__ part, float* __restri
 
 #if defined(PD_TC5_HOST)
 static int pd_nv4tc5_nsm() {
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int dev = 0;
         cudaGetDevice(&dev);
@@ -927,7 +927,7 @@ int pd_nvf4_gemm_tc5(const void* data, const void* scale, const void* bias, cons
 #else
     if (out_dim == 0 || batch == 0) return 0;
     if ((in_dim & 255u) != 0u) return cudaErrorInvalidValue;
-    static int ok = -1;
+    PD_DEV_STATIC(int, ok, -1);
     if (ok < 0) {
         int dev = 0, ccM = 0, ccm = 0;
         cudaGetDevice(&dev);
@@ -940,7 +940,7 @@ int pd_nvf4_gemm_tc5(const void* data, const void* scale, const void* bias, cons
     if (!pd_tmap_2d(&wm, data, in_dim / 2u, out_dim) || !pd_tmap_2d(&xm, xq, in_dim / 2u, batch))
         return cudaErrorInvalidValue;
     constexpr uint32_t S = 4u;
-    static bool attr = false;
+    PD_DEV_STATIC(bool, attr, false);
     if (!attr) {
         cudaFuncSetAttribute((const void*)pd_nv4tc5_kt<S, false>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_NV4TC5_SMEM(S));
@@ -1001,8 +1001,8 @@ int pd_nvf4_tc5_tile_scales(const void* scale, void* tiled, uint32_t in_dim, uin
 static bool pd_nv4tc5_tmap(CUtensorMap* out, const void* base, uint64_t inner, uint64_t rows,
                            uint32_t box_rows) {
     struct E { const void* b; uint64_t in, rows; uint32_t box; CUtensorMap m; };
-    static E cache[64];
-    static uint32_t n = 0, next = 0;
+    PD_DEV_STATIC_ARR(E, cache, 64);
+    PD_DEV_STATIC(uint32_t, n, 0); PD_DEV_STATIC(uint32_t, next, 0);
     for (uint32_t i = 0; i < n; ++i)
         if (cache[i].b == base && cache[i].in == inner && cache[i].rows == rows && cache[i].box == box_rows) {
             *out = cache[i].m;
@@ -1030,9 +1030,12 @@ static bool pd_nv4tc5_tmap(CUtensorMap* out, const void* base, uint64_t inner, u
 // first eager call - and claimed per stream with host bookkeeping only. 8192 tiles a
 // lane covers every split shape (splits run only where the tile grid starves the die).
 constexpr uint32_t PD_NV4TC5_CTR_TILES = 8192u, PD_NV4TC5_CTR_LANES = 8u;
-static uint32_t* pd_nv4tc5_ctr_pool = nullptr;
-static cudaStream_t pd_nv4tc5_ctr_st[PD_NV4TC5_CTR_LANES] = {};
-static uint32_t pd_nv4tc5_ctr_used = 0;
+static PdDevState<uint32_t*> pd_nv4tc5_ctr_pool_dev{nullptr};
+#define pd_nv4tc5_ctr_pool (pd_nv4tc5_ctr_pool_dev.v[pd_dev()])
+static cudaStream_t pd_nv4tc5_ctr_st_dev[PD_MAX_DEV][PD_NV4TC5_CTR_LANES];
+#define pd_nv4tc5_ctr_st (pd_nv4tc5_ctr_st_dev[pd_dev()])
+static PdDevState<uint32_t> pd_nv4tc5_ctr_used_dev{0u};
+#define pd_nv4tc5_ctr_used (pd_nv4tc5_ctr_used_dev.v[pd_dev()])
 static void pd_nv4tc5_ctr_prepare() {
     if (pd_nv4tc5_ctr_pool) return;
     uint32_t* p = nullptr;
@@ -1063,7 +1066,7 @@ template <typename K, typename... Args>
 static bool pd_nv4tc5_ck_go(K kern, uint32_t grid, uint32_t smem, uint32_t kz, cudaStream_t st,
                             const Args&... args) {
     static const bool no_ck = pd_env("PADDOCK_NV4TC5_NO_CK") != nullptr;
-    static int fits[9] = {-1, -1, -1, -1, -1, -1, -1, -1, -1};
+    PD_DEV_STATIC_ARR(int, fits, 9);   // 0 = not probed, 1 = no, 2 = yes
     if (no_ck || kz < 2u || kz > 8u) return false;
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = dim3(grid);
@@ -1077,12 +1080,12 @@ static bool pd_nv4tc5_ck_go(K kern, uint32_t grid, uint32_t smem, uint32_t kz, c
     at[0].val.clusterDim.z = 1;
     cfg.attrs = at;
     cfg.numAttrs = 1;
-    if (fits[kz] < 0) {
+    if (fits[kz] == 0) {
         int n = 0;
-        fits[kz] = (cudaOccupancyMaxActiveClusters(&n, kern, &cfg) == cudaSuccess && n > 0) ? 1 : 0;
+        fits[kz] = (cudaOccupancyMaxActiveClusters(&n, kern, &cfg) == cudaSuccess && n > 0) ? 2 : 1;
         cudaGetLastError();
     }
-    if (!fits[kz]) return false;
+    if (fits[kz] != 2) return false;
     if (!(pd_pdl_off() || !pd_pdl_dev_ok() || pd_pdl_denied((const void*)kern))) {
         at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
         at[1].val.programmaticStreamSerializationAllowed = 1;
@@ -1103,7 +1106,7 @@ static int pd_nv4tc5_ws_go(const CUtensorMap& wm, const CUtensorMap& xm, const v
                            const void* xs, void* y, void* part, float scale2, const void* bias,
                            uint32_t in_dim, uint32_t out_dim, uint32_t batch, uint32_t kz,
                            cudaStream_t st, const unsigned char* xsw = nullptr) {
-    static bool attr = false;
+    PD_DEV_STATIC(bool, attr, false);
     if (!attr) {
         cudaFuncSetAttribute((const void*)pd_nv4tc5_ws_kt<S, BN, false, F8, ROW>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_NV4WS_SMEM(S, BN, F8, ROW));
@@ -1121,7 +1124,7 @@ static int pd_nv4tc5_ws_go(const CUtensorMap& wm, const CUtensorMap& xm, const v
     static const bool no_k2 = pd_env("PADDOCK_NO_NV4TC5_K2") != nullptr;
     if (k2_ok && kz == 1u && xsw != nullptr && (in_dim & (F8 ? 255u : 511u)) == 0u && !no_k2) {
         constexpr uint32_t KS2 = k2_ok ? 2u : 1u;   // (k2_ok false: never launched)
-        static bool attr2 = false;
+        PD_DEV_STATIC(bool, attr2, false);
         if (!attr2) {
             cudaFuncSetAttribute((const void*)pd_nv4tc5_ws_kt<S, BN, false, F8, ROW, false, KS2>,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_NV4WS_SMEM(S, BN, F8, ROW));
@@ -1170,7 +1173,7 @@ static int pd_nv4tc5_swq_go(const CUtensorMap& wm, const CUtensorMap& xm, const 
                             const void* xs, void* q, void* qs, float scale2, uint32_t in_dim,
                             uint32_t out_dim, uint32_t batch, cudaStream_t st,
                             const unsigned char* xsw = nullptr) {
-    static bool attr = false;
+    PD_DEV_STATIC(bool, attr, false);
     if (!attr) {
         cudaFuncSetAttribute((const void*)pd_nv4tc5_ws_kt<S, BN, false, false, false, true>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_NV4WS_SMEM(S, BN, false, false));
@@ -1223,7 +1226,7 @@ int pd_nvf4_gemm_tc5w(const void* data, const void* scale_tiled, const void* bia
 #else
     if (out_dim == 0 || batch == 0) return 0;
     if ((in_dim & 255u) != 0u) return cudaErrorInvalidValue;
-    static int ok = -1;
+    PD_DEV_STATIC(int, ok, -1);
     if (ok < 0) {
         int dev = 0, ccM = 0, ccm = 0;
         cudaGetDevice(&dev);
@@ -1278,7 +1281,7 @@ int pd_nvf4_gemm_tc5w_sw(const void* data, const void* scale_tiled, const void* 
 #else
     if (out_dim == 0 || batch == 0) return 0;
     if ((in_dim & 255u) != 0u) return cudaErrorInvalidValue;
-    static int ok = -1;
+    PD_DEV_STATIC(int, ok, -1);
     if (ok < 0) {
         int dev = 0, ccM = 0, ccm = 0;
         cudaGetDevice(&dev);
@@ -1314,7 +1317,7 @@ int pd_nvf4_gemm_tc5_swq(const void* data, const void* scale_tiled, const void* 
 #else
     if (out_dim == 0 || batch == 0) return 0;
     if ((in_dim & 255u) != 0u || (out_dim & 255u) != 0u) return cudaErrorInvalidValue;
-    static int ok = -1;
+    PD_DEV_STATIC(int, ok, -1);
     if (ok < 0) {
         int dev = 0, ccM = 0, ccm = 0;
         cudaGetDevice(&dev);
@@ -1357,7 +1360,7 @@ int pd_f8_gemm_tc5x(const void* data, const void* scale, const void* xq, const v
 #else
     if (out_dim == 0 || batch == 0) return 0;
     if ((in_dim & 127u) != 0u) return cudaErrorInvalidValue;
-    static int ok = -1;
+    PD_DEV_STATIC(int, ok, -1);
     if (ok < 0) {
         int dev = 0, ccM = 0, ccm = 0;
         cudaGetDevice(&dev);
@@ -1421,7 +1424,7 @@ static int pd_f8_gemm_tc5x_t_go(const void* data, const void* scale_tiled, const
 #else
     if (out_dim == 0 || batch == 0) return 0;
     if ((in_dim & 127u) != 0u) return cudaErrorInvalidValue;
-    static int ok = -1;
+    PD_DEV_STATIC(int, ok, -1);
     if (ok < 0) {
         int dev = 0, ccM = 0, ccm = 0;
         cudaGetDevice(&dev);
@@ -1487,7 +1490,7 @@ int pd_f8row_gemm_tc5x(const void* data, const void* w_rowscale, const void* xq,
 #else
     if (out_dim == 0 || batch == 0) return 0;
     if ((in_dim & 127u) != 0u) return cudaErrorInvalidValue;
-    static int ok = -1;
+    PD_DEV_STATIC(int, ok, -1);
     if (ok < 0) {
         int dev = 0, ccM = 0, ccm = 0;
         cudaGetDevice(&dev);

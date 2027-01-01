@@ -105,7 +105,7 @@ fn lane_sms(sms: usize) -> usize {
         .unwrap_or(sms / 2)
 }
 
-/// What the span's stream says of its long launches (slot 1180's `stay`):
+/// What the span's stream says of its long launches (slot 1211's `stay`):
 /// the tasks after which a block of one that asks leaves its SM (0: not
 /// before the launch is done).
 const SPAN_STAY: usize = 1;
@@ -261,7 +261,7 @@ impl DecodeLane {
         if !exec.has_bf16ks_lane() {
             tracing::warn!(
                 "qwen4exp: this pack cannot give a decode lane its own bf16 K-split plane \
-                 (slot 1178), and one shared with the span would mix their partials - no \
+                 (slot 1209), and one shared with the span would mix their partials - no \
                  decode lane"
             );
             return Ok(None);
@@ -314,7 +314,7 @@ impl DecodeLane {
         me.exec.bf16ks_own_planes(true)?;
         if !me.exec.has_lane_share() {
             tracing::warn!(
-                "qwen4exp decode lane: the pack keeps no shares of the SMs (slot 1180): the \
+                "qwen4exp decode lane: the pack keeps no shares of the SMs (slot 1211): the \
                  two lanes take the device as it comes"
             );
         }

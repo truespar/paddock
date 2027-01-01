@@ -957,6 +957,57 @@ fn runs_slots_walk_matches_per_row_slots_gn() {
             "slot 1087 (norm {with_norm}): folded rows and state bit-identical to the store form \
              + held walk, the settle to the store form"
         );
+
+        // slot 1189, that settle as a job list: the runs whole, and each cut
+        // after its first row into a commit of its own
+        if !exec.gdn_commit_jobs_ok(h, d) {
+            common::missing("pack has no gdn_commit_jobs (slot 1189)");
+            continue;
+        }
+        let esz = paddock_engine::gpu::GpuExecutor::dn_state_esz();
+        let at = |p: &cudarc::driver::CudaSlice<f32>| {
+            use cudarc::driver::DevicePtr;
+            p.device_ptr(p.stream()).0
+        };
+        for split in [false, true] {
+            let st_j = exec.to_device(&states0).expect("states");
+            let mut table = exec.alloc_u64(6 * run_len.len()).unwrap();
+            let job = |r: usize, from: u32, n: u32| {
+                let row = (run_off[r] + from) as u64;
+                let (wide, narrow) = (4 * row * hd as u64, 4 * row * h as u64);
+                [
+                    at(&dk) + wide,
+                    at(&dv) + wide,
+                    at(&dg) + narrow,
+                    at(&db) + narrow,
+                    at(&st_j) + run_slot[r] as u64 * (h * d * d) as u64 * esz,
+                    n as u64,
+                ]
+            };
+            let parts: Vec<Vec<u64>> = if split {
+                vec![
+                    (0..run_len.len()).flat_map(|r| job(r, 0, 1)).collect(),
+                    (0..run_len.len())
+                        .flat_map(|r| job(r, 1, run_len[r] - 1))
+                        .collect(),
+                ]
+            } else {
+                vec![
+                    (0..run_len.len())
+                        .flat_map(|r| job(r, 0, run_len[r]))
+                        .collect(),
+                ]
+            };
+            for jobs in &parts {
+                exec.gdn_commit_jobs(&mut table, jobs, h, d).expect("jobs");
+            }
+            let ds_j = bits(&exec.to_host(&st_j).unwrap(), &sw);
+            assert_eq!(
+                ds_j, 0,
+                "commit jobs (split {split}): {ds_j} state elements off the store form's"
+            );
+        }
+        eprintln!("slot 1189: the settle's state bit for bit, whole and split");
     }
 }
 

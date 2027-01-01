@@ -420,9 +420,13 @@ pub struct RunnerVram {
     /// attribution is unavailable (WDDM blind spot). A runner appearing on
     /// several devices reports the one holding the most bytes.
     pub gpu: Option<u32>,
+    /// Every card of a model split over several; empty for a runner on one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gpus: Vec<u32>,
     /// Outside view: NVML per-PID bytes (summed across devices).
     pub nvml_mem: Option<u64>,
-    /// Inside view: the runner's allocator-ledger self-report (model_mem).
+    /// Inside view: the runner's allocator-ledger self-report (model_mem),
+    /// over all its cards.
     /// None for encoder-only runners (no generative engine section) or when
     /// the stats capability is unreachable.
     pub self_mem: Option<u64>,
@@ -439,6 +443,19 @@ pub struct RunnerVram {
     pub engine: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub metal: Option<MetalRunnerMetrics>,
+}
+
+impl RunnerVram {
+    /// Whether NVML sees this runner on card `gpu`; None = it cannot tell.
+    pub fn sits_on(&self, gpu: u32) -> Option<bool> {
+        Some(self.gpu? == gpu || self.gpus.contains(&gpu))
+    }
+
+    /// The self-reported bytes on one of its cards: a split model deals
+    /// itself out evenly.
+    pub fn self_mem_a_card(&self) -> Option<u64> {
+        Some(self.self_mem? / self.gpus.len().max(1) as u64)
+    }
 }
 
 /// The manager's alertable gauge (doc §9): sum(self-reports) ≈ NVML per-PID ≈
@@ -570,16 +587,17 @@ async fn reconcile(
     warned: &mut DriftWarnings,
 ) -> Reconciliation {
     use futures::{StreamExt, stream};
-    // NVML per-PID, summed across devices (a runner is single-GPU today, but
-    // the join shouldn't silently break when that changes). Alongside the sum,
-    // remember which device holds the most of each pid's bytes - that is the
-    // runner's GPU as an OS-level fact (feeds the per-GPU estimator).
+    // NVML per-PID, summed across devices. Alongside the sum, remember which
+    // devices hold each pid's bytes, and which the most - that is the runner's
+    // GPU as an OS-level fact (feeds the per-GPU estimator).
     let mut by_pid: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
     let mut dev_of: std::collections::HashMap<u32, (u32, u64)> = std::collections::HashMap::new();
+    let mut cards_of: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
     for g in &snap.gpus {
         for p in &g.procs {
             if let Some(m) = p.mem {
                 *by_pid.entry(p.pid).or_insert(0) += m;
+                cards_of.entry(p.pid).or_default().push(g.index);
                 let e = dev_of.entry(p.pid).or_insert((g.index, m));
                 if m > e.1 {
                     *e = (g.index, m);
@@ -631,7 +649,13 @@ async fn reconcile(
             (Some(n), Some(s)) => Some(n as i64 - s as i64),
             _ => None,
         };
-        let flagged = drift.is_some_and(|d| !(DRIFT_LOW..=DRIFT_HIGH).contains(&d));
+        let gpus = cards_of
+            .remove(&view.pid)
+            .filter(|c| c.len() > 1)
+            .unwrap_or_default();
+        // a context and its workspaces on every card
+        let high = DRIFT_HIGH * gpus.len().max(1) as i64;
+        let flagged = drift.is_some_and(|d| !(DRIFT_LOW..=high).contains(&d));
         live_pids.insert(view.pid);
         match warned.note(view.pid, drift.unwrap_or(0), flagged) {
             Some(true) => tracing::warn!(
@@ -657,6 +681,7 @@ async fn reconcile(
             port: view.port,
             pid: view.pid,
             gpu: dev_of.get(&view.pid).map(|&(idx, _)| idx),
+            gpus,
             nvml_mem,
             self_mem,
             drift,

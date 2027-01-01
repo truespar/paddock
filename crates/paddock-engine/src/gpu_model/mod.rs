@@ -14,6 +14,7 @@ pub mod face;
 pub mod gemma4;
 pub mod gpt_oss;
 pub mod granite;
+pub mod hyv4flash;
 pub mod inkling2;
 pub mod kumo;
 pub mod laguna;

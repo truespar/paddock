@@ -555,8 +555,8 @@ static int pd_ne_attn_go(const __half* qkv, const uint32_t* cu, const uint32_t* 
                          uint32_t n_tiles, __half* out, uint32_t nh, uint32_t nkv,
                          cudaStream_t st) {
     using Geo = PdNeGeo<HD, G>;
-    static cudaError_t attr = cudaFuncSetAttribute(
-        pd_ne_attn_kernel<HD, G>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Geo::SMEM);
+    PD_DEV_ONCE(cudaError_t, attr, cudaFuncSetAttribute(
+        pd_ne_attn_kernel<HD, G>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)Geo::SMEM));
     if (attr != cudaSuccess) return attr;
     pd_ne_attn_kernel<HD, G><<<dim3(n_tiles, nkv), 256u, Geo::SMEM, st>>>(qkv, cu, tiles, out,
                                                                            nh, nkv);

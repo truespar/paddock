@@ -17,7 +17,7 @@ import Foundation
     "Recursive": "Recursive", "Ricursive": "Ricursive", "Gradium": "Gradium",
     "UniFace": "UniFace", "Thinking Machines": "ThinkingMachines", "ConvAI Innovations": "ConvAI",
     "Exa": "Exa", "Tavily": "Tavily", "Firecrawl": "Firecrawl", "Brave": "Brave",
-    "Cohere": "Cohere",
+    "Cohere": "Cohere", "Tencent": "TencentHy",
   ]
 
   /// PaddockUI's resource bundle; the status item's menu bar mark lives here too.
@@ -72,12 +72,12 @@ import Foundation
   // the disc, so a template would flatten it to a plain circle. So are the
   // square tiles - UniFace's and The Intelligence Company's glyphs are paint
   // on an opaque tile - ConvAI Innovations' full-color raster, Mistral's
-  // pixel "M", whose meaning is its five brand colors, and Cohere's three
-  // colored shapes.
+  // pixel "M", whose meaning is its five brand colors, Cohere's three colored
+  // shapes and Tencent's blue Hy emblem.
   static func usesTemplate(for vendor: String?) -> Bool {
     vendor != "KBLab" && vendor != "LightOn" && vendor != "UniFace"
       && vendor != "The Intelligence Company" && vendor != "ConvAI Innovations"
-      && vendor != "Mistral" && vendor != "Cohere"
+      && vendor != "Mistral" && vendor != "Cohere" && vendor != "Tencent"
   }
 
   // IBM has no square symbol. Preserve the 58:23 wordmark, with optical insets

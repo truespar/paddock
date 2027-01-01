@@ -14,6 +14,8 @@ import nativeArtwork from '../../../apps/macos/Sources/PaddockUI/ProviderArtwork
 import kblabWeb from '../assets/kblab.svg?raw'
 import kblabNative from '../../../apps/macos/Sources/PaddockUI/Resources/KBLab.svg?raw'
 import lightonWeb from '../assets/lighton.svg?raw'
+import tencentWeb from '../assets/tencent-hy.svg?raw'
+import tencentNative from '../../../apps/macos/Sources/PaddockUI/Resources/TencentHy.svg?raw'
 import lightonNative from '../../../apps/macos/Sources/PaddockUI/Resources/LightOn.svg?raw'
 import unifaceWeb from '../assets/uniface.svg?raw'
 import unifaceNative from '../../../apps/macos/Sources/PaddockUI/Resources/UniFace.svg?raw'
@@ -82,6 +84,7 @@ for (const mark of SHARED) {
 const COPIED = [
   { vendor: 'KBLab', file: 'KBLab', web: kblabWeb, native: kblabNative },
   { vendor: 'LightOn', file: 'LightOn', web: lightonWeb, native: lightonNative },
+  { vendor: 'Tencent', file: 'TencentHy', web: tencentWeb, native: tencentNative },
   { vendor: 'UniFace', file: 'UniFace', web: unifaceWeb, native: unifaceNative },
   { vendor: 'ConvAI Innovations', file: 'ConvAI', web: convaiWeb, native: convaiNative, png: true },
   {

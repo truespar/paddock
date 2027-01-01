@@ -124,7 +124,7 @@ __global__ void __launch_bounds__(256) pd_mv_staged_kernel(const float* __restri
 // one). Kill: PADDOCK_NO_MV_STAGED. Returns true when it launched.
 static bool pd_mv_staged_go(const void* w, const void* x, void* out, uint32_t in_dim,
                             uint32_t out_dim, uint32_t batch, cudaStream_t st) {
-    static int ok = -1;
+    PD_DEV_STATIC(int, ok, -1);
     if (ok < 0) {
         int dev = 0, cc = 0;
         cudaGetDevice(&dev);

@@ -394,8 +394,8 @@ static int pd_f4w_go(const CUtensorMap* wdm, const CUtensorMap* wsm, const CUten
                      const CUtensorMap* ysm, const CUtensorMap* wdm2, const CUtensorMap* wsm2,
                      unsigned char* q, unsigned char* qs, float scale2, float gs, uint32_t in_dim,
                      uint32_t out_dim, uint32_t batch, uint32_t blk, cudaStream_t st) {
-    static int sms = 0;
-    static bool set = false;
+    PD_DEV_STATIC(int, sms, 0);
+    PD_DEV_STATIC(bool, set, false);
     if (!sms) {
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0);
         if (sms <= 0) sms = 1;

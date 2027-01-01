@@ -577,3 +577,94 @@ int pd_gated_delta_recurrent_runs_slots_hold_carry(
                                            run_slot, gn_z, gn_w, gn_eps, n_runs, n_heads,
                                            head_dim, stream, carry);
 }
+
+// slot 1189: the commit alone, for any list of (layer, slot) jobs in one
+// launch. A job advances one slot's state of one layer over `rows` kept rows of
+// that layer's k / v / g / beta planes (its pointers stand at the first of
+// them). Slot 1087 with no rows of its own does this a layer a launch; a
+// speculative round's reply checkpoints and a settle before a prompt walk
+// want a few slots across all thirty layers, where the launches cost more
+// than the arithmetic.
+//
+// The state is slot 1087's bit for bit: the same pinned sequence per class (see
+// HOLD and pd_dn_row_f16), without the query and the output fold, which the
+// state never sees. The state rounds to its class after every row, so a commit
+// of n rows and then one of m is the commit of n + m - what lets a checkpoint
+// inside a round stop the arena on its boundary and leave the rest pending.
+struct PdGdnCommitJob {
+    const float* k;
+    const float* v;
+    const float* g;
+    const float* b;
+    void* state;
+    unsigned long long rows;
+};
+
+template <typename ST>
+__global__ __launch_bounds__(128) void pd_gdn_commit_jobs_kernel(
+        const PdGdnCommitJob* __restrict__ jobs, uint32_t n_heads) {
+    constexpr uint32_t D = 128u;
+    const uint32_t h = blockIdx.x, j = threadIdx.x;
+    const PdGdnCommitJob job = jobs[blockIdx.y];
+    const uint32_t rows = (uint32_t)job.rows;
+    if (rows == 0u) return;
+    __shared__ float k_sh[D];
+    __shared__ float inv;
+    ST* s_head = (ST*)job.state + (size_t)h * D * D;
+    float col[D];
+    #pragma unroll
+    for (uint32_t i = 0; i < D; ++i) col[i] = pd_dns_ld(s_head + (size_t)i * D + j);
+    for (uint32_t t = 0; t < rows; ++t) {
+        const size_t base = ((size_t)t * n_heads + h) * (size_t)D;
+        const float kj = job.k[base + j];
+        const float vj = job.v[base + j];
+        k_sh[j] = kj * kj;
+        __syncthreads();
+        #pragma unroll
+        for (uint32_t s = D >> 1; s > 0; s >>= 1) {
+            if (j < s) k_sh[j] += k_sh[j + s];
+            __syncthreads();
+        }
+        if (j == 0) inv = rsqrtf(k_sh[0] + 1e-6f);
+        __syncthreads();
+        k_sh[j] = kj * inv;
+        __syncthreads();
+        const float g_t = expf(job.g[(size_t)t * n_heads + h]);
+        const float beta_t = job.b[(size_t)t * n_heads + h];
+        float u = 0.0f;
+        #pragma unroll
+        for (uint32_t i = 0; i < D; ++i) u = __fmaf_rn(__fmul_rn(g_t, col[i]), k_sh[i], u);
+        const float delta = __fmul_rn(beta_t, __fsub_rn(vj, u));
+        if constexpr (pd_is_half<ST>::v) {
+            #pragma unroll
+            for (uint32_t i = 0; i < D; ++i)
+                col[i] = __half2float(__float2half_rn(__fmaf_rn(delta, k_sh[i], __fmul_rn(g_t, col[i]))));
+        } else {
+            // element 0 carries its decay unrounded, as the store form compiles
+            col[0] = __fmaf_rn(g_t, col[0], __fmul_rn(delta, k_sh[0]));
+            #pragma unroll
+            for (uint32_t i = 1; i < D; ++i) col[i] = __fmaf_rn(delta, k_sh[i], __fmul_rn(g_t, col[i]));
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (uint32_t i = 0; i < D; ++i) pd_dns_st(s_head + (size_t)i * D + j, col[i]);
+}
+
+// jobs: device memory, n_jobs PdGdnCommitJob; no two of one state. Declines as
+// slot 1087 does (-1); a zero-job call is a probe.
+PD_EXPORT
+int pd_gdn_commit_jobs(const void* jobs, uint32_t n_jobs, uint32_t n_heads, uint32_t head_dim,
+                       void* stream) {
+    const int cls = pd_dns_state_class();
+    if (cls == 1 || cls == 3 || pd_dn_slots_generic_env() || head_dim != 128u) return -1;
+    if (n_jobs == 0 || n_heads == 0) return 0;
+    const PdGdnCommitJob* jb = (const PdGdnCommitJob*)jobs;
+    // the grid's y axis holds 65,535 jobs, far past every layer of every slot
+    const dim3 grid(n_heads, n_jobs);
+    if (cls == 2)
+        pd_gdn_commit_jobs_kernel<__half><<<grid, 128, 0, (cudaStream_t)stream>>>(jb, n_heads);
+    else
+        pd_gdn_commit_jobs_kernel<float><<<grid, 128, 0, (cudaStream_t)stream>>>(jb, n_heads);
+    return pd_launch_status();
+}

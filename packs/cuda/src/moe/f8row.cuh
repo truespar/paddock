@@ -338,7 +338,7 @@ static int pd_launch_f8r_gu(const unsigned char* gd, const float* grs,
                             float* fs, uint32_t in_dim, uint32_t ff,
                             uint32_t max_blocks, cudaStream_t stream) {
     constexpr uint32_t smem = pd_f8r_smem<BM, DB>();
-    static bool attr = false;   // per-instantiation (template statics)
+    PD_DEV_STATIC(bool, attr, false);   // per-instantiation (template statics)
     if (!attr) {
         cudaFuncSetAttribute(
             (const void*)pd_f8row_moe_gate_up_mma_kernel<BM, DB, GELU, F8OUT>,
@@ -546,7 +546,7 @@ static int pd_launch_f8r_dn(const unsigned char* dd, const float* drs,
                             uint32_t ff, uint32_t embd, uint32_t n_active,
                             uint32_t max_blocks, cudaStream_t stream) {
     constexpr uint32_t smem = pd_f8r_smem<BM, DB>();
-    static bool attr = false;
+    PD_DEV_STATIC(bool, attr, false);
     if (!attr) {
         cudaFuncSetAttribute((const void*)pd_f8row_moe_down_mma_kernel<BM, DB>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, smem);

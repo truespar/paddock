@@ -1036,9 +1036,9 @@ static int pd_inkling2_attn_tile_impl(const void* q, uint32_t qs, const void* re
         do {                                                                                      \
             auto k = pd_inkling2_attn_tile_kernel<GG, F>;                                         \
             constexpr uint32_t smem = PD_IK2T_SMEM(GG, F);                                        \
-            static const bool attr = cudaFuncSetAttribute(                                        \
+            PD_DEV_ONCE(bool, attr, cudaFuncSetAttribute(                                        \
                 k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem) == cudaSuccess ||      \
-                (cudaGetLastError(), false);                                                      \
+                (cudaGetLastError(), false));                                                      \
             if (!attr) return cudaErrorInvalidConfiguration;                                      \
             pd_pdl_go(k, grid, GG * 64u, smem, (cudaStream_t)stream, (const float*)q, qs,         \
                       (const float*)rel, rs, (const float*)sink, ss, kk, vv,                      \

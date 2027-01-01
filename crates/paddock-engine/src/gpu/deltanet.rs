@@ -2818,6 +2818,56 @@ impl GpuExecutor {
         rc == 0
     }
 
+    /// True when the pack carries slot 1189 and its commit of this geometry
+    /// would run (the zero-job probe, nothing launched).
+    pub fn gdn_commit_jobs_ok(&self, n_heads: usize, head_dim: usize) -> bool {
+        // SAFETY: ABI contract (slot 1189): a zero-job call checks its declines
+        // and returns without reading the table.
+        self.kernels.gdn_commit_jobs.is_some_and(|f| unsafe {
+            f(
+                core::ptr::null(),
+                0,
+                n_heads as u32,
+                head_dim as u32,
+                self.stream_ptr(),
+            ) == 0
+        })
+    }
+
+    /// Slot 1189: slot 1087's commit alone, `jobs` = six words a (layer, slot)
+    /// (the k, v, g and beta planes at the job's first row, the slot's state,
+    /// the rows), staged in `table` and run as one launch. No two jobs may
+    /// name one state. An error when the pack declines: the caller probed it
+    /// (`gdn_commit_jobs_ok`).
+    pub fn gdn_commit_jobs(
+        &self,
+        table: &mut CudaSlice<u64>,
+        jobs: &[u64],
+        n_heads: usize,
+        head_dim: usize,
+    ) -> Result<(), GpuError> {
+        let f = self
+            .kernels
+            .gdn_commit_jobs
+            .ok_or(GpuError::MissingOp("gdn_commit_jobs"))?;
+        assert!(jobs.len().is_multiple_of(6) && jobs.len() <= table.len());
+        {
+            let mut v = table.slice_mut(0..jobs.len());
+            self.htod(jobs, &mut v)?;
+        }
+        let (tp, _g) = table.device_ptr(&self.stream);
+        // SAFETY: ABI contract; the caller's planes outlive the launch
+        check(unsafe {
+            f(
+                tp as *const _,
+                (jobs.len() / 6) as u32,
+                n_heads as u32,
+                head_dim as u32,
+                self.stream_ptr(),
+            )
+        })
+    }
+
     /// Slot 1087: slot 1080's held walk with the previous round's commit
     /// folded in. Run r replays `c_len[r]` kept rows of the `carry` planes
     /// (q, k, v, g, beta) from row `c_off[r]` - the state after them is the

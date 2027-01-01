@@ -447,7 +447,7 @@ int pd_swiglu_quant_e4m3_row(const void* gate, const void* up, void* q, void* rs
                              uint32_t n, uint32_t batch, void* stream) {
     if (n == 0 || batch == 0) return 0;
     if (n & 31u) return cudaErrorInvalidValue;
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) { int d = 0; cudaGetDevice(&d); cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, d); if (nsm <= 0) nsm = 148; }
     uint32_t C = 1u;
     if (batch * 2u < (uint32_t)nsm) { C = ((uint32_t)nsm + batch * 2u - 1u) / (batch * 2u); if (C > 8u) C = 8u; }
@@ -2361,6 +2361,37 @@ static const KernelTableV1 PD_KERNELS = {
     pd_bf16_gemv_mrow_exact_2seg_f32,
     pd_matvec_f32_rows_exact,
     pd_q4x_moe_gu_swiglu_grp,
+    pd_tp_reduce_f32,
+    pd_tp_gather_f32,
+    pd_tp_scatter_f32,
+    pd_tp_spread_f32,
+    pd_bf16_gemm_inv16,
+    pd_gated_delta_recurrent_blk,
+    pd_nvf4_moe_gu_swiglu_ring,
+    pd_nvf4_moe_down_ring,
+    pd_tp_fold_f16,
+    pd_tp_land_f16,
+    pd_q4x_hc_turn_h16,
+    pd_gdn_commit_jobs,
+    pd_mla_store,
+    pd_mla_heads,
+    pd_mla_attn,
+    pd_ipool_keys,
+    pd_ipool_scores,
+    pd_hy4_turn,
+    pd_hy4_engram_in,
+    pd_hy4_engram,
+    pd_nvf4_moe_gu_swiglu_lim,
+    pd_moe_route_at,
+    pd_quantize_nvf4_gs_at,
+    pd_rmsnorm_at,
+    pd_moe_fold_gated,
+    pd_hy4d_seed,
+    pd_hy4d_open,
+    pd_hy4d_turn,
+    pd_hy4d_keep,
+    pd_hy4d_sel,
+    pd_hy4d_step,
     pd_bf16ks_lane,
     pd_q4x_route_front,
     pd_lane_share,
@@ -2399,10 +2430,10 @@ PD_EXPORT const KernelTableV1* paddock_pack_kernels_v1(void) {
     // running device once:
     //   - kind::mxf8f6f4 block-scale families -> consumer Blackwell (cc 12)
     //   - f8w8 family (plain e4m3 mma + sw ue8m0 fold, PD_F8W8_OK) -> cc >= 8.9
-    // Single-device assumption: resolution uses the device current at first
-    // table fetch (the engine binds its device before loading the pack).
-    static KernelTableV1 t = PD_KERNELS;
-    static int resolved = 0;
+    // One table a device: resolution reads the device current at the fetch
+    // (the engine binds its device before loading the pack).
+    PD_DEV_STATIC(KernelTableV1, t, PD_KERNELS);
+    PD_DEV_STATIC(int, resolved, 0);
     if (!resolved) {
         int dev = 0, cma = 0, cmi = 0;
         cudaGetDevice(&dev);

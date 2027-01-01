@@ -957,7 +957,7 @@ static int pd_q8_0_gemm_mma_ks_impl(const void* data, const void* scale, const v
     if (in_dim & 31u) return cudaErrorInvalidValue;
     if (batch > 192u) return cudaErrorInvalidValue;
     auto st = (cudaStream_t)stream;
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int dev = 0;
         cudaGetDevice(&dev);
@@ -973,7 +973,7 @@ static int pd_q8_0_gemm_mma_ks_impl(const void* data, const void* scale, const v
     // while the 272-tile gate/up is best at the historical 2x (816 CTAs
     // regressed it 2%). PD_KS_NZ_MUL overrides both (x2 fixed = the old
     // behavior).
-    static uint32_t nz_mul2x = 0; // fixed-point x2: 4 = 2.0, 7 = 3.5
+    PD_DEV_STATIC(uint32_t, nz_mul2x, 0); // fixed-point x2: 4 = 2.0, 7 = 3.5
     if (nz_mul2x == 0) {
         const char* e = pd_env("PD_KS_NZ_MUL");
         int v = e ? atoi(e) : 0;
@@ -1027,7 +1027,7 @@ static int pd_q8_0_gemm_mma_ks_impl(const void* data, const void* scale, const v
             const uint32_t one = (9216u + 512u + ncol * 9216u + ncol * 1024u + 15u) & ~15u;
             return 2u * one;
         };
-        static uint32_t mcol_set = 0;
+        PD_DEV_STATIC(uint32_t, mcol_set, 0);
         if (mcol_set == 0) {
             cudaFuncSetAttribute((const void*)pd_q8_0_gemm_mma_mcol_kernel<64u, 2u, 8u>,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize, mcol_smem(2u));
@@ -1652,7 +1652,7 @@ __global__ void __launch_bounds__(256) pd_f8row_gemm_mcol_kernel(
 // 1 B/elem (half Q8's bytes per K-step), so the Q8-tuned collapse has to be
 // re-measured on this lane, not assumed.
 static uint32_t pd_f8_nz_mul2x() {
-    static uint32_t m = 0;
+    PD_DEV_STATIC(uint32_t, m, 0);
     if (m == 0) {
         const char* e = pd_env("PD_KS_NZ_MUL");
         int v = e ? atoi(e) : 0;
@@ -1668,7 +1668,7 @@ int pd_f8r_gemm_mma_ks(const void* data, const void* scale, const void* xq,
     if ((out_dim & 15u) || (in_dim & 31u) || ((in_dim >> 5) & 1u)) return cudaErrorInvalidValue;
     if (batch > 64u) return cudaErrorInvalidValue;
     auto st = (cudaStream_t)stream;
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int dev = 0;
         cudaGetDevice(&dev);
@@ -1721,7 +1721,7 @@ int pd_f8d_gemm_mma_ks(const void* data, const void* scale, const void* xq,
     if (out_dim == 0 || batch == 0) return 0;
     if ((out_dim & 15u) || (in_dim & 31u) || ((in_dim >> 5) & 1u)) return cudaErrorInvalidValue;
     auto st = (cudaStream_t)stream;
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int dev = 0;
         cudaGetDevice(&dev);
@@ -1798,7 +1798,7 @@ int pd_q8_0_gemm_mma_ks_qkv_rope(
     if ((out_dim & 15u) || (in_dim & 31u)) return cudaErrorInvalidValue;
     if (batch > 64u) return cudaErrorInvalidValue;
     auto st = (cudaStream_t)stream;
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int dev = 0;
         cudaGetDevice(&dev);
@@ -1878,7 +1878,7 @@ int pd_q8_0_gemm_mma_ks_qkv_rope_paged(
     if ((out_dim & 15u) || (in_dim & 31u)) return cudaErrorInvalidValue;
     if (batch > 64u) return cudaErrorInvalidValue;
     auto st = (cudaStream_t)stream;
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int dev = 0;
         cudaGetDevice(&dev);

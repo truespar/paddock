@@ -611,7 +611,7 @@ static void pd_clef_attn_tc_go(const void* q, uint32_t ldq, const void* k, uint3
                                uint32_t group, float scale, cudaStream_t s) {
     constexpr uint32_t smem =
         (BQ * PD_CLEF_TC_SK + 2u * BKV * PD_CLEF_TC_SK + BQ / 16u * 2u * 16u * BKV) * 4u;
-    static bool set = false;
+    PD_DEV_STATIC(bool, set, false);
     if (!set) {
         cudaFuncSetAttribute(pd_clef_attn_tc_kernel<BQ, BKV>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              (int)smem);
@@ -661,7 +661,7 @@ int pd_clef_gemm(const void* x, const void* w, const void* bias, void* y, uint32
     if (K == 0 || K % 32u || N % 4u || mode > PD_DIAR_GELU_TANH || mode == PD_DIAR_ROPE ||
         ((uintptr_t)x & 15u) || ((uintptr_t)w & 15u) || (M + 15u) / 16u > 65535u)
         return (int)cudaErrorInvalidValue;
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int d = 0;
         cudaGetDevice(&d);
@@ -748,7 +748,7 @@ int pd_clef_gemm_q8(const void* x, const void* w, const void* scale, const void*
     if (K == 0 || K % 32u || N % 8u || mode > PD_DIAR_GELU_TANH || mode == PD_DIAR_ROPE || !scale ||
         ((uintptr_t)x & 15u) || ((uintptr_t)w & 15u) || ((uintptr_t)scale & 15u) || (M + 15u) / 16u > 65535u)
         return (int)cudaErrorInvalidValue;
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int d = 0;
         cudaGetDevice(&d);

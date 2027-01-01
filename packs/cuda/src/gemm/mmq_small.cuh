@@ -156,7 +156,7 @@ static int pd_q8_0_gemm_mmq_s_launch(const void* data, const void* scale, const 
                                      void* y, uint32_t in_dim, uint32_t out_dim,
                                      uint32_t batch, cudaStream_t st) {
     constexpr uint32_t smem = (BN * PD_MMQ_YK + BM * PD_MMQ_XK) * 4u;
-    static bool set = false;
+    PD_DEV_STATIC(bool, set, false);
     if (!set) {
         cudaFuncSetAttribute(pd_q8_0_gemm_mmq_s_kernel<BM, BN>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
@@ -182,7 +182,7 @@ int pd_q8_0_gemm_mmq_s(const void* data, const void* scale, const void* yq, void
                        uint32_t in_dim, uint32_t out_dim, uint32_t batch, void* stream) {
     if (out_dim == 0 || batch == 0) return 0;
     if (in_dim & 31u) return cudaErrorInvalidValue;
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int dev = 0;
         cudaGetDevice(&dev);

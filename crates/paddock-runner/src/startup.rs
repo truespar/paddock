@@ -89,8 +89,9 @@ pub struct Cli {
     #[arg(long, value_name = "DEVICE")]
     pub device: Option<String>,
     /// Which GPU to serve on: a CUDA ordinal ("1") or a device UUID
-    /// ("GPU-..." as nvidia-smi prints it; a unique prefix is enough)
-    #[arg(long, value_name = "ID")]
+    /// ("GPU-..." as nvidia-smi prints it; a unique prefix is enough). A
+    /// comma-separated list splits the model over those GPUs
+    #[arg(long, value_name = "ID[,ID]")]
     pub gpu: Option<String>,
     /// Kernel pack path. Only needed by a build that has no kernels of its
     /// own - see --capabilities - and it OVERRIDES built-in kernels when both

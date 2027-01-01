@@ -1,5 +1,5 @@
 //! The decode band's linear attention: a GDN layer of a decode tick or a
-//! verify walk in one launch from its projections on (pack slot 1191,
+//! verify walk in one launch from its projections on (pack slot 1222,
 //! gpu/gdn_band.rs), over a state in f16 that is written once in sixteen
 //! tokens.
 //!
@@ -105,7 +105,7 @@ impl GdnBand {
                         if expected {
                             tracing::warn!(
                                 "qwen4exp: no launch for this linear attention's decode walks \
-                                 (pack slot 1190): they keep the state in the slots' planes"
+                                 (pack slot 1221): they keep the state in the slots' planes"
                             );
                         }
                         return Ok(None);

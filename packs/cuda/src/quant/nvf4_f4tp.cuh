@@ -225,7 +225,7 @@ static int pd_f4tp_run(const CUtensorMap* wdm, const CUtensorMap* wsm, const CUt
                        const CUtensorMap* ysm, unsigned char* q, unsigned char* qs, float scale2,
                        uint32_t in_dim, uint32_t out_dim, uint32_t batch, uint32_t grid,
                        uint32_t ntiles, cudaStream_t stream) {
-    static int smem_set = 0;
+    PD_DEV_STATIC(int, smem_set, 0);
     if (!smem_set) {
         cudaFuncSetAttribute(pd_nvf4_gemm_f4tp_kernel<PF>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_F4TP_SMEM);
@@ -243,7 +243,7 @@ static int pd_f4tp_variant(uint32_t pf, const void* data, const void* scale, con
                            uint32_t out_dim, uint32_t batch, void* stream) {
     if (out_dim == 0 || batch == 0) return 0;
     if ((in_dim & 255u) != 0 || (out_dim & 255u) != 0) return cudaErrorInvalidValue;
-    static int sms = 0;
+    PD_DEV_STATIC(int, sms, 0);
     if (!sms) { cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0); if (sms <= 0) sms = 1; }
     CUtensorMap *wdm, *wsm, *ydm, *ysm;
     if (!pd_f4t_maps(data, scale, xq, xs, in_dim, out_dim, batch, &wdm, &wsm, &ydm, &ysm))

@@ -224,7 +224,7 @@ static int pd_f16_wide(const __half* w, const __half* x, void* y, float beta, un
     CUtensorMap am, bm;
     if (!pd_f16_wide_map(&am, w, K, M, 128u) || !pd_f16_wide_map(&bm, x, K, N, 256u)) return -1;
     constexpr unsigned smem = 2u * (128u + 256u) * 128u;   // two 48 KB stages
-    static bool set = false;
+    PD_DEV_STATIC(bool, set, false);
     if (!set) {
         cudaFuncSetAttribute(pd_f16_wide_kernel<H16, EPI, BF>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, smem);

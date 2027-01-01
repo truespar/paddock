@@ -68,20 +68,19 @@ pub(super) fn qsa_attend(
     scale: f32,
     // the pools hold NVFP4 head rows (see `KV4`)
     kv4: bool,
-    // a row-exact walk (the speculative verify): every row at the split count
-    // a one-row decode tick takes
-    row_exact: bool,
+    // a verify walk: the rows of the tick beside it (`DenseStage::tick_rows`)
+    tick: usize,
     // a batch-invariant prompt walk (`DenseStage::inv`): the rows from
     // `first` on attend here (the ones before it see too few tokens for QSA
-    // and take the dense kernel), always on the pair kernel - its rows are
-    // their own CTAs at any walk width, where the split arm's split count
-    // came from the width
+    // and take the dense kernel), on the pair kernel or, over a pool that one
+    // does not read (f16, NVFP4), on one split - either way a row's CTAs do
+    // not know how wide the walk is
     inv: Option<usize>,
 ) -> Result<(), GpuModelError> {
     let inv = inv.map(|first| first.min(n));
     let rows = inv.unwrap_or(0)..n;
-    qsa_select(e, c, sc, cache, max_ctx, tab, bps, rows)?;
-    qsa_attend_selected(e, c, sc, kc, vc, tab, bps, n, scale, kv4, row_exact, inv)
+    qsa_select(e, c, sc, cache, max_ctx, tab, bps, rows, tick)?;
+    qsa_attend_selected(e, c, sc, kc, vc, tab, bps, n, scale, kv4, tick, inv)
 }
 
 /// The selection half of [`qsa_attend`]: the top k blocks and the count of
@@ -97,6 +96,7 @@ pub(super) fn qsa_select(
     tab: &CudaSlice<u32>,
     bps: usize,
     rows: std::ops::Range<usize>,
+    tick: usize,
 ) -> Result<(), GpuModelError> {
     let (ih, ihd) = (c.idx_heads, c.idx_head_dim);
     let cap = max_ctx.div_ceil(QSA_BLOCK);
@@ -104,8 +104,12 @@ pub(super) fn qsa_select(
     let (score_route, _) = qsa_routes(e, c);
     // the one-read selection: the scorer writes each row's group maxima and
     // the select reads the scores once (slots 1088-1089) - prefill batches
-    // on tensor cores; the same blocks as the pair below
-    let gmax = gmax_on(e) && matches!(score_route, QsaRoute::Mma) && cap.is_multiple_of(4);
+    // on tensor cores; the same blocks as the pair below. It streams a
+    // sequence's keys once for the rows of a run, and a verify walk's runs are
+    // 2 to 4 rows: 128 rows of 32 slots 424 us a layer against 4 x 50 on the
+    // tick's scorer (RTX PRO 6000).
+    let gmax =
+        tick == 0 && gmax_on(e) && matches!(score_route, QsaRoute::Mma) && cap.is_multiple_of(4);
     let (mut row0, end) = (rows.start, rows.end);
     while row0 < end {
         let rows = sc.qsa_rb.min(end - row0);
@@ -191,9 +195,9 @@ pub(super) fn qsa_attend_selected(
     n: usize,
     scale: f32,
     kv4: bool,
-    row_exact: bool,
+    tick: usize,
     // `qsa_attend`'s: the first row of a batch-invariant prompt walk that
-    // attends here, on the pair kernel
+    // attends here
     inv: Option<usize>,
 ) -> Result<(), GpuModelError> {
     let (nh, nkv, hd) = (c.n_heads, c.n_kv_heads, c.head_dim);
@@ -202,43 +206,47 @@ pub(super) fn qsa_attend_selected(
     // enough CTAs to fill the die at decode width; one split once the rows
     // themselves do (the partials plane holds rows x splits <= its rows).
     // A row's split count regroups its partials' merge - the bits move - so a
-    // row-exact walk gives every row the count a one-row tick takes: at 4
+    // verify walk gives every row the count the tick beside it takes: at 4
     // rows (12 splits against 16) the first layer's output moved in the 7th
     // digit and a later near-tie turned it into a 2.9 logit gap.
-    if let Some(first) = inv
+    let first = inv.unwrap_or(0);
+    if first == n {
+        return Ok(());
+    }
+    if inv.is_some()
         && !kv4
         && !pair_pinned_off()
-        && (first == n
-            || e.q4x_qsa_attn_pair_paged_at(
-                &sc.d_qn,
-                kc,
-                vc,
-                &sc.d_pos,
-                &sc.d_slots,
-                tab,
-                bps,
-                &sc.d_qsa_sel,
-                &sc.d_qsa_cnt,
-                &mut sc.d_attn,
-                (first, n - first),
-                nh,
-                nkv,
-                hd,
-                k,
-                QSA_BLOCK,
-                scale,
-                KV(),
-            )?)
+        && e.q4x_qsa_attn_pair_paged_at(
+            &sc.d_qn,
+            kc,
+            vc,
+            &sc.d_pos,
+            &sc.d_slots,
+            tab,
+            bps,
+            &sc.d_qsa_sel,
+            &sc.d_qsa_cnt,
+            &mut sc.d_attn,
+            (first, n - first),
+            nh,
+            nkv,
+            hd,
+            k,
+            QSA_BLOCK,
+            scale,
+            KV(),
+        )?
     {
         return Ok(());
     }
-    let ctas = if row_exact { nkv } else { n * nkv };
+    let ctas = if tick > 0 { tick } else { n } * nkv;
     let fill = 2 * e.sm_count().max(1);
     // prefill widths: row pairs over the union of their selections, the
     // output normalized in place (slot 1055) - a verify keeps the decode
     // tick's kernel and split count, and narrow walks keep the splits that
     // fill the die
-    if !row_exact
+    if tick == 0
+        && inv.is_none()
         && !kv4
         && n * nkv >= 2 * fill
         && !pair_pinned_off()
@@ -265,28 +273,41 @@ pub(super) fn qsa_attend_selected(
     {
         return Ok(());
     }
-    let splits = if ctas >= fill {
+    // a prompt walk always takes one: the count that fills the die is a count
+    // of the walk's rows, and on 188 SMs a prompt read in pieces of under 188
+    // rows did not land on its own cold walk's bits (20 SMs hid it: there it
+    // takes fewer than 20 rows)
+    let splits = if inv.is_some() || ctas >= fill {
         1
     } else {
         fill.div_ceil(ctas)
             .clamp(1, 16)
             .min(sc.d_qsa_cnt.len() / n.max(1))
     };
+    // the rows that attend here, and only those: `qsa_select` chose no blocks
+    // for the ones before them
+    let (rows, qw) = (n - first, nh * hd);
+    let qn = e.plane_part(&mut sc.d_qn, first * qw);
+    let pos = e.plane_part(&mut sc.d_pos, first);
+    let slots = e.plane_part(&mut sc.d_slots, first);
+    let sel = e.plane_part(&mut sc.d_qsa_sel, first * k);
+    let cnt = e.plane_part(&mut sc.d_qsa_cnt, first);
+    let mut out = e.plane_part(&mut sc.d_attn, first * qw);
     if kv4 {
         e.q4x_qsa_attn_nvf4_paged(
             attn_route,
-            &sc.d_qn,
+            &qn,
             kc,
             vc,
-            &sc.d_pos,
-            &sc.d_slots,
+            &pos,
+            &slots,
             tab,
             bps,
-            &sc.d_qsa_sel,
-            &sc.d_qsa_cnt,
+            &sel,
+            &cnt,
             &mut sc.d_qsa_po,
             &mut sc.d_qsa_pml,
-            n,
+            rows,
             nh,
             nkv,
             hd,
@@ -298,18 +319,18 @@ pub(super) fn qsa_attend_selected(
     } else {
         e.q4x_qsa_attn_paged(
             attn_route,
-            &sc.d_qn,
+            &qn,
             kc,
             vc,
-            &sc.d_pos,
-            &sc.d_slots,
+            &pos,
+            &slots,
             tab,
             bps,
-            &sc.d_qsa_sel,
-            &sc.d_qsa_cnt,
+            &sel,
+            &cnt,
             &mut sc.d_qsa_po,
             &mut sc.d_qsa_pml,
-            n,
+            rows,
             nh,
             nkv,
             hd,
@@ -323,8 +344,8 @@ pub(super) fn qsa_attend_selected(
     e.q4x_qsa_combine(
         &sc.d_qsa_po,
         &sc.d_qsa_pml,
-        &mut sc.d_attn,
-        n,
+        &mut out,
+        rows,
         nh,
         nkv,
         hd,
@@ -405,7 +426,7 @@ pub(super) fn qsa_index(
     let koff = ih * ihd;
     let yarn = yarn_params(c);
     if !indexed {
-        w.idx_qk.matmul(e, &sc.d_bi, &mut sc.d_idx_qk, n, stage)?;
+        bi_q::bi_matmul(e, &w.idx_qk, &sc.d_bi, None, &mut sc.d_idx_qk, n, stage)?;
     }
     e.q4x_idx_q(
         &sc.d_idx_qk,

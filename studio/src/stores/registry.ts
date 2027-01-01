@@ -122,6 +122,18 @@ export interface ModelEstimate {
   curve?: { at: number; ctx: number }[]
   kv_bytes_per_token?: number
   reason?: string
+  /** A model dealt over several cards: every figure above is of ONE of them,
+   *  judged on the card with the least room. */
+  split?: {
+    need: number
+    /** graphics cards in this machine */
+    have: number
+    /** the ones it would run on; empty when there are too few */
+    cards: number[]
+    device: (EstimateDevice & { index: number }) | null
+  }
+  /** files that stay in the machine's memory (lookup tables), not on a card */
+  host_bytes?: number | null
 }
 
 /** The decoding parameters this checkpoint's own authors published, as the
@@ -276,7 +288,8 @@ export const useRegistryStore = defineStore('registry', () => {
     /** NVML index of the card to price against. Absent = 0, which is what the
      *  server has always defaulted to - and what every estimate silently used
      *  while the form's GPU picker moved. */
-    gpu?: number
+    /** the cards picked, as lib/gpu-pick.ts writes them */
+    gpu?: string
     /** Prefix-cache memory budget in GiB. Arming the cache reserves device
      *  staging out of the same VRAM the pool is sized from, so an estimate
      *  that ignored it would draw a context the runner then seats smaller -
@@ -303,7 +316,7 @@ export const useRegistryStore = defineStore('registry', () => {
     if (over?.audio !== undefined) q.set('audio', String(over.audio))
     if (over?.cc) q.set('cc', `${over.cc[0]}.${over.cc[1]}`)
     if (over?.budget) q.set('budget', String(over.budget))
-    if (over?.gpu !== undefined && over.gpu >= 0) q.set('gpu', String(over.gpu))
+    if (over?.gpu) q.set('gpu', over.gpu)
     if (over?.offloadRamGb) q.set('offload_ram_gb', String(over.offloadRamGb))
     estimating.value = true
     try {

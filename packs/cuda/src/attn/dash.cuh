@@ -241,7 +241,7 @@ int pd_dash_route(const void* rq, uint32_t rstride, const void* kbar, uint32_t k
     if (rows == 0) return 0;
     if (K > PD_DASH_KCAP || M > 32u || M < K) return cudaErrorInvalidValue;
     const size_t smem = (size_t)kbar_blocks * sizeof(float);
-    static size_t opted = 48u * 1024u;
+    PD_DEV_STATIC(size_t, opted, 48u * 1024u);
     if (smem > opted) {
         if (cudaFuncSetAttribute(pd_dash_route_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  (int)smem) != cudaSuccess)

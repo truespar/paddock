@@ -1097,7 +1097,7 @@ static int pd_stb_up_go(const uint8_t* data, const uint8_t* scale, const float* 
                         const uint32_t* sr, const uint32_t* be, const uint8_t* xq,
                         const uint8_t* xs, uint8_t* fq, uint8_t* fs, uint32_t in_dim,
                         uint32_t ff, uint32_t nb, cudaStream_t st) {
-    static bool attr = false;
+    PD_DEV_STATIC(bool, attr, false);
     if (!attr) {
         cudaFuncSetAttribute(pd_nv4stb_up_kernel<ST>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              (int)PD_STB_SMEM(ST));
@@ -1114,7 +1114,7 @@ static int pd_stb_dn_go(const uint8_t* data, const uint8_t* scale, const float* 
                         const float* tkw, const uint8_t* fq, const uint8_t* fs,
                         float* part, uint32_t ff, uint32_t embd, uint32_t kw, uint32_t np,
                         uint32_t slot_off, uint32_t nb, cudaStream_t st) {
-    static bool attr = false;
+    PD_DEV_STATIC(bool, attr, false);
     if (!attr) {
         cudaFuncSetAttribute(pd_nv4stb_dn_kernel<ST>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              (int)PD_STB_SMEM(ST));

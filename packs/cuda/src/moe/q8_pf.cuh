@@ -399,7 +399,7 @@ static int pd_q8pf_launch_gu(const int8_t* gd, const __half* gs, const int8_t* u
                              uint32_t in_dim, uint32_t ff, uint32_t max_blocks,
                              cudaStream_t stream) {
     constexpr uint32_t smem = 2u * (PD_QMMA_W_INT32 + BM * PD_MMQ_XK) * 4u;
-    static bool attr = false;
+    PD_DEV_STATIC(bool, attr, false);
     if (!attr) {
         cudaFuncSetAttribute((const void*)pd_q8pf_gate_up_kernel<BM, GELU>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
@@ -420,7 +420,7 @@ static int pd_q8pf_launch_dn(const int8_t* dd, const __half* ds, const unsigned 
     const uint32_t smem = ((ff >> 8) * BM * PD_MMQ_XK + 3u * PD_QMMA_W_INT32) * 4u;
     // raised to what this K needs (the opt-in ceiling also counts the static
     // index arrays, so asking for the whole ceiling fails)
-    static uint32_t attr = 0;
+    PD_DEV_STATIC(uint32_t, attr, 0);
     if (smem > attr) {
         cudaFuncSetAttribute((const void*)pd_q8pf_down_kernel<BM, 8u, 3u>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
@@ -500,7 +500,7 @@ static int pd_launch_qmma_dn(const int8_t* dd, const __half* ds, const unsigned 
                              float* part, uint32_t ff, uint32_t embd, uint32_t n_active,
                              uint32_t max_blocks, cudaStream_t stream) {
     constexpr uint32_t smem = pd_qmma_smem<BM, DB>();
-    static bool attr = false;
+    PD_DEV_STATIC(bool, attr, false);
     if (!attr) {
         cudaFuncSetAttribute((const void*)pd_q8_0_moe_down_mma_kernel<BM, DB>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, smem);

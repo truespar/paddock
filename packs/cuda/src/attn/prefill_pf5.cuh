@@ -2326,7 +2326,7 @@ static int pd_attn_prefill_f16_paged_impl(
                  || n_heads == 16u * n_kv_heads))
         && !(head_dim == 64u && n_heads == 8u * n_kv_heads))
         return cudaErrorInvalidValue;
-    static bool carveout_done_p = false;
+    PD_DEV_STATIC(bool, carveout_done_p, false);
     if (!carveout_done_p) {
         pd_prefer_max_shared(pd_attn_prefill_f16_paged_kernel<256u>);
         pd_prefer_max_shared(pd_attn_prefill_f16_paged_kernel<64u>);
@@ -2394,7 +2394,7 @@ static int pd_attn_prefill_f16_paged_impl(
                         + MR6 * (TK6 > 128u ? 256u : 128u);
                     const uint32_t smem6f16 = base6 + TK6 * 256u * 2u
                         + MR6 * (TK6 > 128u ? 384u : 256u);
-                    static bool a6 = false;
+                    PD_DEV_STATIC(bool, a6, false);
                     if (!a6) {
                         cudaFuncSetAttribute(
                             (const void*)pd_attn_prefill_pf6g_kernel<512u, 8u, TK6>,
@@ -2442,7 +2442,7 @@ static int pd_attn_prefill_f16_paged_impl(
                 const uint32_t smemc2 = MRC2 * 512u * 2u + (TKC2 / 2u) * 512u * 2u
                     + TKC2 * (512u + 8u) * 2u + MRC2 * (TKC2 + 8u) * 2u
                     + 4u * MRC2 * 4u + 16u + 1024u;
-                static bool ac2 = false;
+                PD_DEV_STATIC(bool, ac2, false);
                 if (!ac2) {
                     cudaFuncSetAttribute(
                         (const void*)pd_attn_prefill_pf5g_c2_kernel<512u, 8u, TKC2>,
@@ -2491,7 +2491,7 @@ static int pd_attn_prefill_f16_paged_impl(
                 const uint32_t smem5g = MR5G * 512u * 2u + 2u * TK5G * 512u * 2u
                     + 2u * TK5G * (512u + 8u) * 2u + MR5G * (TK5G + 8u) * 2u
                     + 2u * MR5G * 4u + 16u + 1024u;
-                static bool a5g = false;
+                PD_DEV_STATIC(bool, a5g, false);
                 if (!a5g) {
                     cudaFuncSetAttribute(
                         (const void*)pd_attn_prefill_pf5g_kernel<512u, 8u, TK5G>,
@@ -2532,7 +2532,7 @@ static int pd_attn_prefill_f16_paged_impl(
             const uint32_t smem = FMp * (512u + 8u) * 2u
                 + 2u * FPT * (512u + 8u) * 2u
                 + FMp * (FPT + 1u) * 4u + 3u * FMp * 4u + FMp * (FPT + 8u) * 2u;
-            static bool a512 = false;
+            PD_DEV_STATIC(bool, a512, false);
             if (!a512) {
                 cudaFuncSetAttribute(
                     (const void*)pd_attn_prefill_fa_kernel<FPT, 2u, false, 256u, 512u, 3u, true>,
@@ -2565,7 +2565,7 @@ static int pd_attn_prefill_f16_paged_impl(
             // silently and every prefill launch after it returned error 1
             // (every prefill request 500'd). Oversized geometries
             // fall through to v3w.
-            static int v4w_cap = -1;
+            PD_DEV_STATIC(int, v4w_cap, -1);
             if (v4w_cap < 0) {
                 int dev = 0;
                 cudaGetDevice(&dev);
@@ -2574,7 +2574,7 @@ static int pd_attn_prefill_f16_paged_impl(
                     v4w_cap = 48 * 1024;
             }
             if (smem <= (uint32_t)v4w_cap) {
-            static bool a4w = false;
+            PD_DEV_STATIC(bool, a4w, false);
             if (!a4w) {
                 cudaFuncSetAttribute(
                     (const void*)pd_attn_prefill_f16_v4_kernel<512u, 8u, V4TK>,
@@ -2595,7 +2595,7 @@ static int pd_attn_prefill_f16_paged_impl(
         // groups of 8 (31B / 26B-A4B) and 16 (12B): every arm above is 8-only
         const bool g8_16 = n_heads == 8u * n_kv_heads || n_heads == 16u * n_kv_heads;
         if ((!no_gqa512 || kv_dtype == PD_KV_FP8_E4M3) && g8_16) {
-            static bool a3w = false;
+            PD_DEV_STATIC(bool, a3w, false);
             if (!a3w) {
                 cudaFuncSetAttribute((const void*)pd_attn_prefill_f16_v3w_kernel<512u, __half>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -2654,7 +2654,7 @@ static int pd_attn_prefill_f16_paged_impl(
             const uint32_t smem5 = MR5 * 256u * 2u + 2u * TK5 * 256u * 2u
                 + 2u * TK5 * (256u + 8u) * 2u + MR5 * (TK5 + 8u) * 2u
                 + 2u * MR5 * 4u + 32u + 1024u;
-            static bool a5 = false;
+            PD_DEV_STATIC(bool, a5, false);
             if (!a5) {
                 cudaFuncSetAttribute(
                     (const void*)pd_attn_prefill_pf5_kernel<256u, 2u, TK5>,
@@ -2688,7 +2688,7 @@ static int pd_attn_prefill_f16_paged_impl(
                 const uint32_t smem6s = MR5 * 256u * 2u + 2u * TK5 * 256u * 2u
                     + 2u * TK5 * 256u + MR5 * 128u + 2u * MR5 * 4u + 8u
                     + 2u * 8u + 1024u;
-                static bool a6s = false;
+                PD_DEV_STATIC(bool, a6s, false);
                 if (!a6s) {
                     cudaFuncSetAttribute(
                         (const void*)pd_attn_prefill_pf6s_kernel<256u, 2u, TK5>,
@@ -2713,10 +2713,12 @@ static int pd_attn_prefill_f16_paged_impl(
             // bit-identical class. Maps cached per (pool, kv_dim) like the
             // decode caches; encode failure falls back to the classic path.
             static const bool kvbulk = pd_env("PADDOCK_PF_KVBULK") != nullptr;
-            static CUtensorMap pf5_tmk, pf5_tmv;
+            PD_DEV_STATIC_ARR(CUtensorMap, pf5_tm_, 2);
+            CUtensorMap& pf5_tmk = pf5_tm_[0];
+            CUtensorMap& pf5_tmv = pf5_tm_[1];
             static const CUtensorMap pf5_tm0 = {};
-            static const void* pf5_tmkey = nullptr;
-            static uint32_t pf5_tmkd = 0;
+            PD_DEV_STATIC(const void*, pf5_tmkey, nullptr);
+            PD_DEV_STATIC(uint32_t, pf5_tmkd, 0);
             bool bulk_ok = false;
             if (f8s && f8qk && kvbulk) {
                 if (pf5_tmkey == (const void*)pool_k && pf5_tmkd == kv_dim) {
@@ -2729,7 +2731,7 @@ static int pd_attn_prefill_f16_paged_impl(
                 }
                 // route-fired witness (55 trap: a silent encode
                 // failure would fall back bit-identically - make it loud)
-                static bool bulk_said = false;
+                PD_DEV_STATIC(bool, bulk_said, false);
                 if (!bulk_said) {
                     // stderr: unbuffered, so the line survives a kill -9
                     ::fprintf(stderr, "[pf5-kvbulk] %s\n",
@@ -2781,7 +2783,7 @@ static int pd_attn_prefill_f16_paged_impl(
             + V4MR * ts4 * 4u + V4MR * ts4 * 2u + 2u * V4MR * 4u + V4TQ * 4u;
         // same device-cap guard as the hd512 arm (77.4KB fits sm_120 today;
         // the guard protects any retune)
-        static int v4s_cap = -1;
+        PD_DEV_STATIC(int, v4s_cap, -1);
         if (v4s_cap < 0) {
             int dev = 0;
             cudaGetDevice(&dev);
@@ -2790,7 +2792,7 @@ static int pd_attn_prefill_f16_paged_impl(
                 v4s_cap = 48 * 1024;
         }
         if (smem <= (uint32_t)v4s_cap) {
-        static bool a4s = false;
+        PD_DEV_STATIC(bool, a4s, false);
         if (!a4s) {
             cudaFuncSetAttribute(
                 (const void*)pd_attn_prefill_f16_v4_kernel<256u, 2u, V4TK>,
@@ -2840,12 +2842,11 @@ static int pd_attn_prefill_f16_paged_impl(
             // Q and pane 64 x 264 halves, raw K/V 64 x 256 B (the per-row
             // positions ride the pane - see the kernel)
             constexpr uint32_t RPSM = 2u * 64u * 264u * 2u + 2u * 64u * 256u;
-            static const bool rp_fits =
-                pd_smem_fits((const void*)pd_attn_prefill_pf7rp_kernel<4u>, RPSM)
+            PD_DEV_ONCE(bool, rp_fits, pd_smem_fits((const void*)pd_attn_prefill_pf7rp_kernel<4u>, RPSM)
                 && pd_smem_fits((const void*)pd_attn_prefill_pf7rp_kernel<6u>, RPSM)
-                && pd_smem_fits((const void*)pd_attn_prefill_pf7rp_kernel<8u>, RPSM);
+                && pd_smem_fits((const void*)pd_attn_prefill_pf7rp_kernel<8u>, RPSM));
             if (rp_fits) {
-                static bool arp = false;
+                PD_DEV_STATIC(bool, arp, false);
                 if (!arp) {
                     ::fprintf(stderr, "[pf7rp] ENGAGED (repacked-pane hd256 fp8)\n");
                     arp = true;
@@ -2878,7 +2879,7 @@ static int pd_attn_prefill_f16_paged_impl(
         }
         if (f8v4 && g468 && !no_pf7 && !no_v4s) {
             constexpr uint32_t P7SM = 64u * 264u * 2u + 3u * 64u * 272u + 256u;
-            static int p7cap = -1;
+            PD_DEV_STATIC(int, p7cap, -1);
             if (p7cap < 0) {
                 int dev = 0;
                 cudaGetDevice(&dev);
@@ -2888,7 +2889,7 @@ static int pd_attn_prefill_f16_paged_impl(
                     p7cap = 48 * 1024;
             }
             if (P7SM <= (uint32_t)p7cap) {
-                static bool a7 = false;
+                PD_DEV_STATIC(bool, a7, false);
                 if (!a7) {
                     cudaFuncSetAttribute(
                         (const void*)pd_attn_prefill_pf7_kernel<256u, 4u>,
@@ -2937,7 +2938,7 @@ static int pd_attn_prefill_f16_paged_impl(
                 + mr * ts4 * 4u + mr * ts4 * 2u + 2u * mr * 4u + tq * 4u;
         };
         const uint32_t smem = v4q_smem(v4mr, v4tq, f8v4);
-        static int v4q_cap = -1;
+        PD_DEV_STATIC(int, v4q_cap, -1);
         if (v4q_cap < 0) {
             int dev = 0;
             cudaGetDevice(&dev);
@@ -2946,7 +2947,7 @@ static int pd_attn_prefill_f16_paged_impl(
                 v4q_cap = 48 * 1024;
         }
         if (smem <= (uint32_t)v4q_cap) {
-            static bool a4q = false;
+            PD_DEV_STATIC(bool, a4q, false);
             if (!a4q) {
                 cudaFuncSetAttribute(
                     (const void*)pd_attn_prefill_f16_v4_kernel<256u, 4u, V4TK>,
@@ -3090,7 +3091,7 @@ static int pd_attn_prefill_f16_paged_impl(
             constexpr uint32_t P7MR = 64u, P7TK = 64u;
             constexpr uint32_t P7SM128 =
                 P7MR * 136u * 2u + 3u * P7TK * 144u + P7MR * 4u;  // 45312, 2 CTA/SM
-            static int p7c128 = -1;
+            PD_DEV_STATIC(int, p7c128, -1);
             if (p7c128 < 0) {
                 int dev = 0; cudaGetDevice(&dev);
                 if (cudaDeviceGetAttribute(&p7c128,
@@ -3098,7 +3099,7 @@ static int pd_attn_prefill_f16_paged_impl(
                     p7c128 = 48 * 1024;
             }
             if (P7SM128 <= (uint32_t)p7c128) {
-                static bool a7_128 = false;
+                PD_DEV_STATIC(bool, a7_128, false);
                 if (!a7_128) {
 #define PD_PF7_128_ATTR(GV) cudaFuncSetAttribute((const void*)pd_attn_prefill_pf7_kernel<128u, GV>, \
                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)P7SM128)
@@ -3150,7 +3151,7 @@ static int pd_attn_prefill_f16_paged_impl(
                 + mr * ts4 * 4u + mr * ts4 * 2u + 2u * mr * 4u + tq * 4u;
         };
         const uint32_t smem = v4n_smem(v4mr, v4tq, f8v4n);
-        static int v4n_cap = -1;
+        PD_DEV_STATIC(int, v4n_cap, -1);
         if (v4n_cap < 0) {
             int dev = 0;
             cudaGetDevice(&dev);
@@ -3159,7 +3160,7 @@ static int pd_attn_prefill_f16_paged_impl(
                 v4n_cap = 48 * 1024;
         }
         if (smem <= (uint32_t)v4n_cap) {
-            static bool a4n = false;
+            PD_DEV_STATIC(bool, a4n, false);
             if (!a4n) {
                 cudaFuncSetAttribute(
                     (const void*)pd_attn_prefill_f16_v4_kernel<128u, 4u, V4TK>,
@@ -3277,7 +3278,7 @@ static int pd_attn_prefill_f16_paged_impl(
         constexpr uint32_t smem = v4gmr * rowe * 2u + 4u * V4TK * rowe * 2u
             + 4u * V4TK * 64u + v4gmr * ts4 * 4u + v4gmr * ts4 * 2u
             + 2u * v4gmr * 4u + v4gtq * 4u;
-        static int v4g_cap = -1;
+        PD_DEV_STATIC(int, v4g_cap, -1);
         if (v4g_cap < 0) {
             int dev = 0;
             cudaGetDevice(&dev);
@@ -3286,7 +3287,7 @@ static int pd_attn_prefill_f16_paged_impl(
                 v4g_cap = 48 * 1024;
         }
         if (smem <= (uint32_t)v4g_cap) {
-            static bool a4g = false;
+            PD_DEV_STATIC(bool, a4g, false);
             if (!a4g) {
                 cudaFuncSetAttribute(
                     (const void*)pd_attn_prefill_f16_v4_kernel<64u, 8u, V4TK, __nv_fp8_e4m3>,
@@ -3342,7 +3343,7 @@ static int pd_attn_prefill_f16_paged_impl(
         const uint32_t smem = Mp * (head_dim + 8u) * 2u
             + (db ? 4u : 2u) * pt * (head_dim + 8u) * 2u  // KV ring
             + Mp * (pt + 1u) * 4u + 3u * Mp * 4u + Mp * (pt + 8u) * 2u;
-        static int pfa_ok = -1;
+        PD_DEV_STATIC(int, pfa_ok, -1);
         if (pfa_ok < 0) {
             int dev = 0, cap = 0;
             cudaGetDevice(&dev);
@@ -3436,12 +3437,12 @@ static int pd_attn_prefill_f16_paged_impl(
         // arm runs 512 B under the cap - see PD_AF3C_BOUNDS); v3s where it
         // would not fit.
         static const bool v3c_on = pd_env("PADDOCK_NO_PF_V3C") == nullptr;
-        static const bool v3c16 = v3c_on
-            && pd_smem_fits((const void*)pd_attn_prefill_f16_v3c_kernel<__half>, PD_AF3C_SMEM);
+        PD_DEV_ONCE(bool, v3c16, v3c_on
+            && pd_smem_fits((const void*)pd_attn_prefill_f16_v3c_kernel<__half>, PD_AF3C_SMEM));
         // fp8 carries the Phase-75 raw cp.async stage region
-        static const bool v3c8 = v3c_on
+        PD_DEV_ONCE(bool, v3c8, v3c_on
             && pd_smem_fits((const void*)pd_attn_prefill_f16_v3c_kernel<__nv_fp8_e4m3>,
-                            PD_AF3C_SMEM_P8);
+                            PD_AF3C_SMEM_P8));
         if (kv_dtype == PD_KV_FP8_E4M3 ? v3c8 : v3c16) {
             dim3 gc(n_kv_heads, (batch + PD_AF3C_NR - 1u) / PD_AF3C_NR);
             if (kv_dtype == PD_KV_FP8_E4M3)
@@ -3458,7 +3459,7 @@ static int pd_attn_prefill_f16_paged_impl(
                     n_heads, n_kv_heads, 0u, kv_dim, swa_window, batch, scale, wp);
             return pd_launch_status();
         }
-        static bool a3s = false;
+        PD_DEV_STATIC(bool, a3s, false);
         if (!a3s) {
             cudaFuncSetAttribute((const void*)pd_attn_prefill_f16_v3s_kernel<__half>,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize, PD_AF3S_SMEM);
@@ -3487,7 +3488,7 @@ static int pd_attn_prefill_f16_paged_impl(
     // takes its own multi-run fallback rather than another run's keys.
     if (pd_pf_runs_offs != nullptr) return cudaErrorNotSupported;
     if (v3p && head_dim == 256u && n_heads == 8u * n_kv_heads && batch > 0) {
-        static bool a3p = false;
+        PD_DEV_STATIC(bool, a3p, false);
         if (!a3p) {
             cudaFuncSetAttribute((const void*)pd_attn_prefill_f16_v3_kernel<256u>,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize, PD_AF3_SMEM);
@@ -3696,7 +3697,7 @@ static int pd_attn_prefill_f16_paged2_impl(
     if (n_heads == 0 || batch == 0) return 0;
     const unsigned int* wp = (const unsigned int*)win_pos;
     if (head_dim == 512u && (n_heads == 8u * n_kv_heads || n_heads == 16u * n_kv_heads)) {
-        static bool a3w16 = false;
+        PD_DEV_STATIC(bool, a3w16, false);
         if (!a3w16) {
             cudaFuncSetAttribute(
                 (const void*)pd_attn_prefill_f16_v3w_kernel<512u, __half, __half, __half>,
@@ -3727,10 +3728,10 @@ static int pd_attn_prefill_f16_paged2_impl(
     if (head_dim == 256u && n_heads == 2u * n_kv_heads && (n_kv_heads & 3u) == 0u
         && kv_dtype == PD_KV_FP8_E4M3) {
         // elected by fit, as the f32-plane entry above
-        static const bool v3c16 = pd_env("PADDOCK_NO_PF_V3C") == nullptr
+        PD_DEV_ONCE(bool, v3c16, pd_env("PADDOCK_NO_PF_V3C") == nullptr
             && pd_smem_fits(
                 (const void*)pd_attn_prefill_f16_v3c_kernel<__nv_fp8_e4m3, __half, __half>,
-                PD_AF3C_SMEM_P8);
+                PD_AF3C_SMEM_P8));
         if (v3c16) {
             dim3 gc(n_kv_heads, (batch + PD_AF3C_NR - 1u) / PD_AF3C_NR);
             pd_attn_prefill_f16_v3c_kernel<__nv_fp8_e4m3, __half, __half>
@@ -3741,7 +3742,7 @@ static int pd_attn_prefill_f16_paged2_impl(
                 n_heads, n_kv_heads, 0u, kv_dim, swa_window, batch, scale, wp);
             return pd_launch_status();
         }
-        static bool a3s16 = false;
+        PD_DEV_STATIC(bool, a3s16, false);
         if (!a3s16) {
             cudaFuncSetAttribute(
                 (const void*)pd_attn_prefill_f16_v3s_kernel<__nv_fp8_e4m3, __half, __half>,

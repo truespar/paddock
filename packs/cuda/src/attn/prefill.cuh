@@ -240,9 +240,9 @@ static int pd_attn_prefill_launch(const void* q, const void* kc, const void* vc,
                                   uint32_t swa_window, uint32_t batch, float scale,
                                   cudaStream_t stream) {
     constexpr uint32_t SMEM = pd_apf_smem<HD>();
-    static cudaError_t attr = cudaFuncSetAttribute(
+    PD_DEV_ONCE(cudaError_t, attr, cudaFuncSetAttribute(
         (const void*)pd_attn_prefill_kernel<KV, HD>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM);
+        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM));
     if (attr != cudaSuccess) return attr;
     dim3 grid(n_heads, (batch + PD_APF_TQ - 1u) / PD_APF_TQ);
     pd_attn_prefill_kernel<KV, HD><<<grid, 256, SMEM, stream>>>(
@@ -487,9 +487,9 @@ static int pd_attn_prefill_paged_launch(const void* q, const void* pool_k, const
                                         uint32_t batch, float scale, cudaStream_t stream,
                                         const void* win_pos = nullptr) {
     constexpr uint32_t SMEM = pd_apf_smem<HD>();
-    static cudaError_t attr = cudaFuncSetAttribute(
+    PD_DEV_ONCE(cudaError_t, attr, cudaFuncSetAttribute(
         (const void*)pd_attn_prefill_paged_kernel<KV, HD>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM);
+        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM));
     if (attr != cudaSuccess) return attr;
     dim3 grid(n_heads, (batch + PD_APF_TQ - 1u) / PD_APF_TQ);
     pd_attn_prefill_paged_kernel<KV, HD><<<grid, 256, SMEM, stream>>>(
@@ -752,9 +752,9 @@ static int pd_attn_prefill_batch_launch(
         uint32_t n_rows, float scale, cudaStream_t st,
         const void* block_tables = nullptr, uint32_t bps = 0) {
     constexpr uint32_t SMEM = pd_apf_smem<HD>();
-    static cudaError_t attr = cudaFuncSetAttribute(
+    PD_DEV_ONCE(cudaError_t, attr, cudaFuncSetAttribute(
         (const void*)pd_attn_prefill_batch_kernel<KV, HD, PAGED>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM);
+        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SMEM));
     if (attr != cudaSuccess) return attr;
     dim3 grid(n_heads, n_qtiles);
     pd_attn_prefill_batch_kernel<KV, HD, PAGED><<<grid, 256, SMEM, st>>>(
@@ -3138,7 +3138,7 @@ static int pd_attn_prefill_f16_impl(const void* q, const void* kc, const void* v
         kv_dtype == PD_KV_FP8_E4M3 || (max_ctx & 63u))
         return cudaErrorInvalidValue;
     const unsigned int* wp = (const unsigned int*)win_pos;
-    static bool carveout_done = false;
+    PD_DEV_STATIC(bool, carveout_done, false);
     if (!carveout_done) {
         pd_prefer_max_shared(pd_attn_prefill_f16_kernel<256u>);
         pd_prefer_max_shared(pd_attn_prefill_f16_kernel<64u>);
@@ -3157,7 +3157,7 @@ static int pd_attn_prefill_f16_impl(const void* q, const void* kc, const void* v
     }
     static const bool v3 = pd_env("PADDOCK_ATTN_PF_V3") != nullptr;
     if (v3 && head_dim == 256u && n_heads == 8u * n_kv_heads && batch > 0) {
-        static bool a3 = false;
+        PD_DEV_STATIC(bool, a3, false);
         if (!a3) {
             cudaFuncSetAttribute((const void*)pd_attn_prefill_f16_v3_kernel<256u>,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize, PD_AF3_SMEM);

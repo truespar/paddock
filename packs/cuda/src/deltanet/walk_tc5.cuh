@@ -543,8 +543,8 @@ extern "C" void pd_dnt5_prof_dump(unsigned long long* host) {
 static bool pd_dnt5_tmap(CUtensorMap* out, const void* base, uint64_t inner, uint64_t rows,
                          uint32_t box_x, bool sw128, bool f32 = false) {
     struct E { const void* b; uint64_t in, rows; uint32_t bx; bool sw, f; CUtensorMap m; };
-    static E cache[32];
-    static uint32_t n = 0, next = 0;
+    PD_DEV_STATIC_ARR(E, cache, 32);
+    PD_DEV_STATIC(uint32_t, n, 0); PD_DEV_STATIC(uint32_t, next, 0);
     for (uint32_t i = 0; i < n; ++i)
         if (cache[i].b == base && cache[i].in == inner && cache[i].rows == rows && cache[i].bx == box_x &&
             cache[i].sw == sw128 && cache[i].f == f32) {
@@ -579,7 +579,7 @@ static bool pd_dnt5_walk_go(dim3 gw, cudaStream_t s, const __nv_bfloat16* qb, co
                             const uint32_t* items, uint64_t n_chunk_rows,
                             const __nv_bfloat16* qc = nullptr, const __nv_bfloat16* kc = nullptr,
                             uint32_t n_k_heads = 0u) {
-    static int ok = -1;
+    PD_DEV_STATIC(int, ok, -1);
     if (ok < 0) {
         int dev = 0, ccM = 0, ccm = 0;
         cudaGetDevice(&dev);

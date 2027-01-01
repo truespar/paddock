@@ -32,6 +32,7 @@
 //! gain the most.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use cudarc::driver::CudaSlice;
 
@@ -52,7 +53,7 @@ const FMT_NVFP4: u32 = 1;
 /// The host lane's view of one PLE layer's table: where each row sits in
 /// the mapping and how many bytes it is, resolved once at load so a walk
 /// formats no tensor names.
-pub(super) struct PleHostTable {
+pub struct PleHostTable {
     /// slot 697's row format
     fmt: u32,
     /// the GGUF table's type - the host decode for a pack without slot 697
@@ -66,11 +67,13 @@ pub(super) struct PleHostTable {
     /// tensor)
     per_plane: usize,
     planes: Vec<(String, Option<String>)>,
+    /// whether a gather hints its pages first ([`Self::gather`])
+    hint: std::sync::atomic::AtomicBool,
 }
 
 impl PleHostTable {
     /// Bytes one staged row takes: the row, then its group scales.
-    pub(super) fn row_bytes(&self) -> usize {
+    pub(crate) fn row_bytes(&self) -> usize {
         self.row + self.scale_row
     }
 
@@ -144,11 +147,13 @@ impl PleHostTable {
             scale_row: if nvfp4 { width / 16 } else { 0 },
             per_plane,
             planes,
+            hint: true.into(),
         })
     }
 
-    /// The GGUF lane's table: one tensor of `rows` rows of `row_bytes`.
-    pub(super) fn of_gguf(
+    /// A table that is one tensor (the GGUF lane's): `rows` rows of
+    /// `row_bytes`.
+    pub(crate) fn of_tensor(
         name: &str,
         ty: GgmlType,
         row_bytes: usize,
@@ -176,14 +181,22 @@ impl PleHostTable {
             scale_row: 0,
             per_plane: rows,
             planes: vec![(name.to_owned(), None)],
+            hint: true.into(),
         })
     }
 
     /// Copy the rows `ids` name into `out` (`ids.len() * row_bytes()`, in
-    /// the ids' order), every page under them hinted first. Split over
-    /// threads for a prompt walk; a decode tick's few rows stay on the
-    /// caller's. Returns the thread count (the phase line prints it).
-    pub(super) fn gather(
+    /// the ids' order). Split over threads for a prompt walk; a decode tick's
+    /// few rows stay on the caller's. Returns the thread count (the phase
+    /// line prints it).
+    ///
+    /// The pages under the rows are hinted first for as long as gathers read
+    /// from the disk. A hint is a system call a row: over a table that is all
+    /// in memory they took 34 ms of a 131K-row gather's 36 (8 threads), and
+    /// 1.06 ms of 1.10 for 512 rows. Without them a missing page is read when
+    /// the copy reaches it, one at a time a thread, so 1 row in 100 from the
+    /// disk brings the hints back.
+    pub(crate) fn gather(
         &self,
         src: &PleSource,
         ids: &[u32],
@@ -220,25 +233,61 @@ impl PleHostTable {
             planes.push((r, s));
         }
         let threads = gather_threads(ids.len());
-        if threads == 1 {
-            self.gather_part(src, &planes, ids, out);
-            return Ok(1);
-        }
-        let per = ids.len().div_ceil(threads);
-        std::thread::scope(|s| {
-            for (ids, out) in ids.chunks(per).zip(out.chunks_mut(per * rb)) {
-                let planes = &planes;
-                s.spawn(move || self.gather_part(src, planes, ids, out));
-            }
-        });
+        let hint = self.hint.load(Ordering::Relaxed);
+        let read = if threads == 1 {
+            self.gather_part(src, &planes, ids, out, hint)
+        } else {
+            let per = ids.len().div_ceil(threads);
+            std::thread::scope(|s| {
+                let parts: Vec<_> = ids
+                    .chunks(per)
+                    .zip(out.chunks_mut(per * rb))
+                    .map(|(ids, out)| {
+                        let planes = &planes;
+                        s.spawn(move || self.gather_part(src, planes, ids, out, hint))
+                    })
+                    .collect();
+                parts
+                    .into_iter()
+                    .map(|t| t.join().unwrap_or(None))
+                    .try_fold(0, |a, b| Some(a + b?))
+            })
+        };
+        // what cannot be counted is hinted
+        let hint = read.is_none_or(|pages| pages * 100 > ids.len() as u64);
+        self.hint.store(hint, Ordering::Relaxed);
         Ok(threads)
     }
 
-    /// One thread's rows: hint them all (one call per plane touched), then
-    /// copy them. The hint queues every miss's page-in at once, so the copy
-    /// waits for the slowest page rather than for their sum.
-    fn gather_part(&self, src: &PleSource, planes: &[(&[u8], &[u8])], ids: &[u32], out: &mut [u8]) {
+    /// One thread's rows: with `hinted`, hint them all (one call per plane
+    /// touched), then copy them. The hint queues every miss's page-in at once,
+    /// so the copy waits for the slowest page rather than for their sum.
+    /// Returns the pages it had read from the disk, where the OS counts them.
+    fn gather_part(
+        &self,
+        src: &PleSource,
+        planes: &[(&[u8], &[u8])],
+        ids: &[u32],
+        out: &mut [u8],
+        hinted: bool,
+    ) -> Option<u64> {
+        let before = pages_read();
+        if hinted {
+            self.hint_rows(src, ids);
+        }
         let (row, srow, rb) = (self.row, self.scale_row, self.row_bytes());
+        for (&id, dst) in ids.iter().zip(out.chunks_exact_mut(rb)) {
+            let (p, r) = (id as usize / self.per_plane, id as usize % self.per_plane);
+            let (rows, scales) = planes[p];
+            dst[..row].copy_from_slice(&rows[r * row..(r + 1) * row]);
+            dst[row..].copy_from_slice(&scales[r * srow..(r + 1) * srow]);
+        }
+        Some(pages_read()?.saturating_sub(before?))
+    }
+
+    fn hint_rows(&self, src: &PleSource, ids: &[u32]) {
+        let (row, srow) = (self.row, self.scale_row);
+        let planes = &self.planes;
         let mut hint: Vec<Vec<(usize, usize)>> = vec![Vec::new(); planes.len()];
         let mut hint_s: Vec<Vec<(usize, usize)>> = vec![Vec::new(); planes.len()];
         for &id in ids {
@@ -248,7 +297,7 @@ impl PleHostTable {
                 hint_s[p].push((r * srow, srow));
             }
         }
-        for (p, (rows, scales)) in self.planes.iter().enumerate() {
+        for (p, (rows, scales)) in planes.iter().enumerate() {
             if !hint[p].is_empty() {
                 advise(src, rows, &hint[p]);
             }
@@ -257,12 +306,6 @@ impl PleHostTable {
             {
                 advise(src, s, &hint_s[p]);
             }
-        }
-        for (&id, dst) in ids.iter().zip(out.chunks_exact_mut(rb)) {
-            let (p, r) = (id as usize / self.per_plane, id as usize % self.per_plane);
-            let (rows, scales) = planes[p];
-            dst[..row].copy_from_slice(&rows[r * row..(r + 1) * row]);
-            dst[row..].copy_from_slice(&scales[r * srow..(r + 1) * srow]);
         }
     }
 
@@ -307,6 +350,22 @@ fn plane_bytes<'a>(src: &'a PleSource, name: &str) -> Result<&'a [u8], GpuModelE
             .map(|(_, b)| b)
             .map_err(|e| GpuModelError::Unsupported(format!("{name}: {e}"))),
     }
+}
+
+/// The 4 KB pages this thread has had read from storage, by a hint or by a
+/// fault; `None` where the OS does not count them a thread.
+fn pages_read() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: plain old data the call fills; RUSAGE_THREAD reads this
+        // thread's own counters.
+        let mut r: libc::rusage = unsafe { std::mem::zeroed() };
+        let ok = unsafe { libc::getrusage(libc::RUSAGE_THREAD, &mut r) } == 0;
+        // ru_inblock counts 512-byte blocks
+        ok.then_some(r.ru_inblock as u64 / 8)
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
 }
 
 /// Queue the page-in of `ranges` of plane `name`. Best effort: a refused
@@ -905,6 +964,10 @@ pub(super) fn ple_device_table(exec: &Arc<GpuExecutor>, c: &Qwen4ExpConfig) -> b
     let want = (c.ngram_vocab_base as usize) * c.ple_heads() * (c.ple_embed / c.ple_heads());
     let Ok((free, _)) = cudarc::driver::result::mem_get_info() else {
         return true; // no honest number - let the allocation decide
+    };
+    // the ranks of a group seat it alike
+    let Ok(free) = exec.tp_agree_min(free as u64).map(|v| v as usize) else {
+        return false;
     };
     // 4 GiB of slack: the table is the last big claim and the scratch planes
     // below it still have to fit

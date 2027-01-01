@@ -51,3 +51,43 @@ pub(super) fn alloc_recur(
     }
     Ok(recur)
 }
+
+/// A slot's reset in one batched copy: a plane of zeros as wide as its
+/// widest carried region, and the copies' descriptors. A memset a region was
+/// 61 of them for every fresh prompt.
+pub(super) struct SlotZero {
+    plane: CudaSlice<f32>,
+    desc: CudaSlice<u64>,
+}
+
+impl SlotZero {
+    pub(super) fn new(e: &Arc<GpuExecutor>, c: &Qwen4ExpConfig) -> Result<Self, GpuModelError> {
+        let g = crate::gpu_model::qwen4exp::prefix::CkptGeometry::of(c, false);
+        let widest = g.st_elems.max(g.win_elems).max(g.ple_elems);
+        let mut plane = e.alloc(widest)?;
+        e.zero_region(&mut plane, 0, widest)?;
+        Ok(Self {
+            plane,
+            desc: e.alloc_u64(3 * (2 * c.n_layer + 1))?,
+        })
+    }
+}
+
+impl super::Qwen4ExpGpu {
+    /// Zero `slot`'s recurrences, conv windows and PLE ring.
+    pub(super) fn zero_slot(&mut self, slot: usize) -> Result<(), GpuModelError> {
+        let g = crate::gpu_model::qwen4exp::prefix::CkptGeometry::of(&self.cfg, false);
+        let (e, z) = (&self.exec, &mut self.slot_zero);
+        let mut cp = super::spec::Copies::new(e);
+        for r in self.recur.iter_mut().flatten() {
+            cp.add(e, &z.plane, 0, r, slot * g.st_elems, g.st_elems)?;
+        }
+        for w in self.gdn_win.iter_mut().flatten() {
+            cp.add(e, &z.plane, 0, w, slot * g.win_elems, g.win_elems)?;
+        }
+        if let Some(w) = self.ple_win.as_mut() {
+            cp.add(e, &z.plane, 0, w, slot * g.ple_elems, g.ple_elems)?;
+        }
+        Ok(cp.run(e, &mut z.desc)?)
+    }
+}

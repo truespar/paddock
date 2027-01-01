@@ -249,7 +249,7 @@ __global__ void __launch_bounds__(256) pd_q8_0_wide_mma_kernel(
 // 260] split 6: 16 rows 49 -> 35 us, 32 rows 77 -> 39; at 1..4 rows the dp4a
 // body's 29 us beats the twin's 34).
 static inline bool pd_q8_wide_mma_ok(uint32_t in_dim, uint32_t batch, uint32_t min_rows) {
-    static const bool arch = [] {
+    PD_DEV_ONCE(bool, arch, [] {
         int dev = 0, major = 0, optin = 0;
         cudaGetDevice(&dev);
         cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
@@ -263,7 +263,7 @@ static inline bool pd_q8_wide_mma_ok(uint32_t in_dim, uint32_t batch, uint32_t m
                cudaFuncSetAttribute(pd_q8_0_wide_mma_kernel<true>,
                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     (int)sizeof(PdQwmSmem)) == cudaSuccess;
-    }();
+    }());
     return arch && batch > min_rows && in_dim >= 512u && (in_dim & 511u) == 0;
 }
 

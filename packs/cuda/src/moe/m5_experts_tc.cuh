@@ -464,7 +464,7 @@ PD_EXPORT int pd_m5_moe_tc(int mode, const void* wq, const void* ws, const void*
     return cudaErrorNotSupported;
 #else
     if (max_tiles == 0) return 0;
-    static bool once[2] = {false, false};
+    PD_DEV_STATIC_ARR(bool, once, 2);
     const uint32_t mt = mode == 0 ? 4096u / PD_M5T_M : 768u / PD_M5T_M;
     // DN: row tiles fastest - a pair tile's 6 row tiles run together, so its
     // gathered 256 KB activation block streams from DRAM once and the rest hit

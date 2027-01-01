@@ -26,13 +26,14 @@ use crate::kv_plan;
 use super::attn_arms::{attn_fmha16_arm, attn_fused16_arm};
 use super::forward::{g4_e4m3_glu, pf_down_q8, pf_gu_q8_arm, pf_mmq};
 use super::switches::r1_gu_off;
+pub(super) use super::switches::{
+    attn_tc5_glb_on, attn_tc5_on, decode_graphs_on, glb_sp4_on, ksabs_down_on, ksabs_on, kvf_on,
+    lazy_cap_on, pc_floor, pf_cap, pf_overlap_min, spec_fin_on, spec_fin_pos_floor, spec_lco_on,
+    spec_lco_pos_floor, spec_sp_on,
+};
 pub(crate) use super::switches::{
     attn16_on, chunk16_on, f8t16_on, f8t16_wo_in, fae4_on, fae4s_on, fp4_on, gu_fuse_on,
     nqf_wide_cap, nqfuse_on, vb16q_on,
-};
-pub(super) use super::switches::{
-    decode_graphs_on, glb_sp4_on, kvf_on, lazy_cap_on, pc_floor, pf_cap, pf_overlap_min,
-    spec_fin_on, spec_fin_pos_floor, spec_lco_on, spec_lco_pos_floor, spec_sp_on,
 };
 use super::{EmbdTable, kq_rows, kq_rows16, kq_stage, planes};
 
@@ -241,29 +242,6 @@ pub(super) fn attn_splits_kv(
     // across every batch rung, since one election serves them all.
     let band = kv_split_band(pmax);
     if band == 0 { full } else { full.min(band) }
-}
-
-/// Consumer-side K-split absorption. It only pays once the row kernels are
-/// wide enough: on STARVED consumers it loses, because the nz-sum lands on a
-/// 32-block geglu2 / r-block addnorm while the combine it replaced ran at
-/// full grid. With the widened row kernels it is a small consistent win.
-/// DEFAULT on; PADDOCK_NO_KSABS kills.
-pub(super) fn ksabs_on() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_NO_KSABS").is_none())
-}
-
-/// down-site extension of the absorption (wo/gu ship it already). Planes
-/// carry across the layer boundary in pf_skfix; the next layer's fused attn
-/// pre-norm consumes them (addnorm_e4m3_row_nz), same fixed-z sum ->
-/// gate-identical. FALSIFIED as a default: unlike wo/gu, the replaced
-/// combine overlapped the next layer's prologue while the absorbing
-/// addnorm is on the serial path into qkv and reads nz x the bytes - at
-/// c8's verify width that lands straight on the tick. OPT-IN:
-/// PADDOCK_KSABS_DOWN=1.
-pub(super) fn ksabs_down_on() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_KSABS_DOWN").is_some())
 }
 
 /// Whether a one-split paged decode finalizes IN-KERNEL (o / l in the
@@ -6167,26 +6145,6 @@ impl GpuGemma4 {
         }
         Ok(SampledStep { ids, host_rows })
     }
-}
-
-/// tcgen05/TMEM decode attention election (SWA decode arm, final-output
-/// contract - no partials/combine). DEFAULT on: interleaved A/B rounds put
-/// every arm leg ahead of every control leg on both throughput and ITL with
-/// no overlap, and its fp64-truth error gates at-or-below the v9q class and
-/// is bit-deterministic. The pack entry re-gates shape/arch (rc -2) so a bad
-/// election falls back to the fin1/split route instead of corrupting; the
-/// r >= 16 site gate keeps c1/c4/c8 on their measured routes.
-/// Kill: PADDOCK_NO_ATTN_TC5.
-pub(super) fn attn_tc5_on() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_NO_ATTN_TC5").is_none())
-}
-
-/// Separate kill for the GLB (window 0, hd512/G8) tc5 arm so the two
-/// levers can be A/B'd independently - PADDOCK_NO_ATTN_TC5 kills both.
-pub(super) fn attn_tc5_glb_on() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_NO_ATTN_TC5_GLB").is_none())
 }
 
 // backend bound on queued chunked prompts: crate::service::max_chunks_inflight()

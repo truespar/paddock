@@ -2863,24 +2863,103 @@ fn nvf4_tm_plane_matches_rowmajor() {
                 );
             }
         }
-        // tensor-core head class: every layout's arm is the same math in
-        // the same order (tcp REPK for tiled, tcv FRAG for fragment)
+        // tensor-core head class. Unsplit, every layout's arm is the same math
+        // in the same order (tcp REPK for row-major, tcv for tiled and
+        // fragment), so the twins are bit-exact - the tiled one here. The
+        // fragment entry also splits K where the grid would leave CTA seats
+        // idle (this plane's 34 row tiles against 2 seats a SM, at <= 32 rows,
+        // on any die past 33 SMs): a regrouped f32 sum by design, so on this
+        // plane it's held to the split's own contract - one split depth for
+        // the whole <= 32-row band (a row's bits never depend on the batch
+        // around it) and the row-major sums to within a regrouping. Its
+        // unsplit arm gets the bit-exact check on the die-filling plane below.
         if exec.has_nvf4_gemm_tc() {
-            for bt in [9usize, 32] {
-                let xs = det(bt * k, 0x7c0 + bt as u64);
-                let d_xs = exec.to_device(&xs).expect("xs");
-                let mut d_yr = exec.alloc(bt * n).expect("yr");
-                let mut d_yt = exec.alloc(bt * n).expect("yt");
-                exec.nvf4_gemm_tc(&rm, &d_xs, &mut d_yr, None, bt)
-                    .expect("rm tc");
+            let xs = det(32 * k, 0x7c0);
+            let d_xs = exec.to_device(&xs).expect("xs");
+            // bt 9 reads the first 9 of the same 32 activation rows
+            let tc = |p: &paddock_engine::gpu::Nvf4Plane, bt: usize| -> Vec<f32> {
+                let mut d_y = exec.alloc(bt * n).expect("y");
+                exec.nvf4_gemm_tc(p, &d_xs, &mut d_y, None, bt).expect("tc");
+                exec.to_host(&d_y).expect("y host")
+            };
+            let (yr9, yr32) = (tc(&rm, 9), tc(&rm, 32));
+            let (yt9, yt32) = (tc(pl, 9), tc(pl, 32));
+            for i in 0..9 * n {
+                assert!(
+                    yr9[i].to_bits() == yr32[i].to_bits() && yt9[i].to_bits() == yt32[i].to_bits(),
+                    "tc elem {i} moved with the batch: rm {} / {}, {name} {} / {}",
+                    yr9[i],
+                    yr32[i],
+                    yt9[i],
+                    yt32[i]
+                );
+            }
+            let (mut moved, mut worst) = (0usize, 0f32);
+            for r in 0..32 {
+                let (a, b) = (&yr32[r * n..(r + 1) * n], &yt32[r * n..(r + 1) * n]);
+                // a regrouping moves a sum by a few ulps of its partials; the
+                // row's largest output bounds those on random planes. A layout
+                // slip moves an output by a share of the output itself.
+                let tol = a.iter().fold(0f32, |m, v| m.max(v.abs())) * 2f32.powi(-16);
+                for i in 0..n {
+                    let d = (a[i] - b[i]).abs();
+                    assert!(
+                        if *name == "tm" {
+                            a[i].to_bits() == b[i].to_bits()
+                        } else {
+                            d <= tol
+                        },
+                        "tc bt 32 row {r} elem {i}: rm {} vs {name} {} (tol {tol})",
+                        a[i],
+                        b[i]
+                    );
+                    moved += usize::from(a[i].to_bits() != b[i].to_bits());
+                    worst = worst.max(d / tol);
+                }
+            }
+            println!(
+                "tc {name}: bt 9 = bt 32 bit for bit; {moved} of {} outputs regrouped, worst {worst:.4} of tol",
+                32 * n
+            );
+        }
+    }
+
+    // the fragment tc arm unsplit: at 2 row tiles a SM or more no width
+    // splits (past 32 rows it takes the 64-column tile), so there every
+    // layout's sums are row-major's bit for bit. Ragged last tile, as above.
+    if exec.has_nvf4_gemm_tc() {
+        let nw = 2 * exec.sm_count() * 128 + 8;
+        let packed: Vec<u8> = (0..nw * k / 2).map(|_| nb()).collect();
+        let scales: Vec<u8> = (0..nw * k / 16).map(|_| 0x28 + (nb() % 0x20)).collect();
+        let rm = exec
+            .nvf4_upload(&packed, &scales, 0.37, nw, k)
+            .expect("row-major");
+        let tm = exec
+            .nvf4_upload_tiled(&packed, &scales, 0.37, nw, k)
+            .expect("tiled");
+        let tf = exec.has_nvf4_tf().then(|| {
+            exec.nvf4_upload_frag(&packed, &scales, 0.37, nw, k)
+                .expect("frag")
+        });
+        let wide: Vec<(&str, &paddock_engine::gpu::Nvf4Plane)> = std::iter::once(("tm", &tm))
+            .chain(tf.iter().map(|p| ("tf", p)))
+            .collect();
+        for bt in [9usize, 32, 64] {
+            let xs = det(bt * k, 0x7d0 + bt as u64);
+            let d_xs = exec.to_device(&xs).expect("xs");
+            let mut d_yr = exec.alloc(bt * nw).expect("yr");
+            exec.nvf4_gemm_tc(&rm, &d_xs, &mut d_yr, None, bt)
+                .expect("rm tc");
+            let yr = exec.to_host(&d_yr).expect("yr host");
+            for (name, pl) in &wide {
+                let mut d_yt = exec.alloc(bt * nw).expect("yt");
                 exec.nvf4_gemm_tc(pl, &d_xs, &mut d_yt, None, bt)
                     .expect("twin tc");
-                let yr = exec.to_host(&d_yr).expect("yr host");
                 let yt = exec.to_host(&d_yt).expect("yt host");
-                for i in 0..bt * n {
+                for i in 0..bt * nw {
                     assert!(
                         yr[i].to_bits() == yt[i].to_bits(),
-                        "tc bt {bt} elem {i}: rm {} vs {name} {}",
+                        "tc [{nw}, {k}] bt {bt} elem {i}: rm {} vs {name} {}",
                         yr[i],
                         yt[i]
                     );
@@ -2889,7 +2968,8 @@ fn nvf4_tm_plane_matches_rowmajor() {
         }
     }
     println!(
-        "nvf4 layout twins ({}): gemv/gemv_batch/mr/tc all bit-exact vs row-major",
+        "nvf4 layout twins ({}): gemv/gemv_batch/mr bit-exact vs row-major; tc bit-exact unsplit, \
+         the fragment split batch-invariant and within a regrouping",
         planes.iter().map(|(n, _)| *n).collect::<Vec<_>>().join("+")
     );
 }

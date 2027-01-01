@@ -1,5 +1,5 @@
 //! A decode walk's QSA attention by rows, from the projection's q | gate rows to
-//! the out projection's, over an e4m3 paged pool (pack slots 1194 - 1195,
+//! the out projection's, over an e4m3 paged pool (pack slots 1225 - 1226,
 //! `attn/qsa_row.cuh`).
 //!
 //! - Every row against an f64 softmax over exactly its own token set, its
@@ -377,8 +377,8 @@ fn rows_room(e: &GpuExecutor, heads: usize) -> Option<CudaSlice<u8>> {
     e.q4x_qsa_row_room(&shape).unwrap()
 }
 
-/// Why there is no room for the launches by rows: a pack without slots 1194 -
-/// 1195 is missing them; one with them is on a device that does not elect
+/// Why there is no room for the launches by rows: a pack without slots 1225 -
+/// 1226 is missing them; one with them is on a device that does not elect
 /// them.
 fn declined_by_rows(e: &GpuExecutor) {
     if e.kernels()
@@ -386,11 +386,11 @@ fn declined_by_rows(e: &GpuExecutor) {
     {
         common::gb10_only(
             e,
-            "a decode walk's QSA attention by rows (slots 1194 - 1195)",
+            "a decode walk's QSA attention by rows (slots 1225 - 1226)",
         );
     } else {
         common::missing(
-            "pack has no decode walk's QSA attention by rows (slots 1194 - 1195; rebuild packs/cuda)",
+            "pack has no decode walk's QSA attention by rows (slots 1225 - 1226; rebuild packs/cuda)",
         );
     }
 }

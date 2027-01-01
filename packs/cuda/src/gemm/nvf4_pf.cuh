@@ -813,7 +813,7 @@ static int pd_nvpf_launch_pair(const PdNvPfArgs& A, uint32_t na, const PdNvPfArg
     constexpr uint32_t sa = pd_nvpf_smem(64u, false, 2u, 64u, true, CA);
     constexpr uint32_t sb = pd_nvpf_smem(64u, false, 2u, 64u, true, CB_);
     constexpr uint32_t smem = sa > sb ? sa : sb;
-    static bool set = false;
+    PD_DEV_STATIC(bool, set, false);
     if (!set) {
         cudaFuncSetAttribute(pd_nvpf_pair_kernel<MA, PA, CA, MB, PB, CB_>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
@@ -829,7 +829,7 @@ template <uint32_t MODE, uint32_t BN, uint32_t RING = 2u, bool OVL = PD_NVPF_OVL
 static int pd_nvpf_launch(const PdNvPfArgs& a, uint32_t grid, cudaStream_t st) {
     constexpr uint32_t smem = pd_nvpf_smem(BN, OVL, RING, KT, RD, CW);
     static_assert(smem <= 101376u, "past the per-block opt-in shared memory");
-    static bool set = false;
+    PD_DEV_STATIC(bool, set, false);
     if (!set) {
         cudaFuncSetAttribute(pd_nvpf_kernel<MODE, BN, OVL, RING, MPER, KT, RD, CW>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
@@ -847,7 +847,7 @@ static int pd_nvpf_launch3(const PdNvPf3& P, cudaStream_t st) {
     constexpr uint32_t smem0 = pd_nvpf_smem(BN, OVL, RING, KT, RD, CW);
     // NR stages 32 tokens x 132 f32 in the ring after the K loop
     constexpr uint32_t smem = NR && smem0 < 32u * 132u * 4u ? 32u * 132u * 4u : smem0;
-    static bool set = false;
+    PD_DEV_STATIC(bool, set, false);
     if (!set) {
         cudaFuncSetAttribute(pd_nvpf3_kernel<MODE, BN, OVL, RING, MPER, KT, RD, CW, NR>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, smem);

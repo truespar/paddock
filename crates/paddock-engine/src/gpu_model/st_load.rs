@@ -17,6 +17,7 @@ use paddock_models::safetensors::{ShardedSafetensors, StDtype};
 
 use crate::gpu::{GpuExecutor, Nvf4MoePlane, QuantTensor};
 use crate::gpu_model::gpt_oss::GpuModelError;
+use crate::gpu_model::qwen4exp::Nvf4MoeCal;
 
 /// Widen bf16 to f32 exactly: bf16 is the top 16 bits of an f32, so this is a
 /// shift, never a rounding.
@@ -291,6 +292,72 @@ pub(crate) fn nvf4_expert_stack(
     }
     exec.nvf4_moe_upload(&cat_p, &cat_s, &s2, n_expert, rows, in_dim)
         .map_err(GpuModelError::from)
+}
+
+/// How a layer's experts' down projections scale what they read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MidScale {
+    /// each its own `input_scale`: a quantization-aware export's
+    Expert,
+    /// the layer's largest. Calibration that saw some experts too rarely
+    /// leaves them scales their inputs overrun by several times.
+    Layer,
+}
+
+/// A layer's W4A4 activation calibration (see [`Nvf4MoeCal`]), from every
+/// expert's ModelOpt `input_scale`; `name(e)` is the expert's tensor prefix.
+/// None when any is missing: a W4A16 export.
+pub(crate) fn nvf4_moe_cal(
+    exec: &GpuExecutor,
+    st: &ShardedSafetensors,
+    name: impl Fn(usize) -> String,
+    n_expert: usize,
+    mid: MidScale,
+) -> Result<Option<Nvf4MoeCal>, GpuModelError> {
+    let scalar = |name: String| -> Option<f32> {
+        let (t, b) = st.bytes(&name)?;
+        (t.dtype == StDtype::F32 && b.len() == 4)
+            .then(|| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .filter(|v| *v > 0.0 && v.is_finite())
+    };
+    let mut in_max = 0.0f32;
+    let (mut gs2, mut us2, mut ds2, mut mids) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for e in 0..n_expert {
+        let x = name(e);
+        let (Some(gi), Some(ui), Some(di)) = (
+            scalar(format!("{x}.gate_proj.input_scale")),
+            scalar(format!("{x}.up_proj.input_scale")),
+            scalar(format!("{x}.down_proj.input_scale")),
+        ) else {
+            return Ok(None);
+        };
+        let s2 = |role: &str| nvfp4_view(st, &format!("{x}.{role}")).map(|v| v.scale2);
+        let (Ok(g2), Ok(u2), Ok(d2)) = (s2("gate_proj"), s2("up_proj"), s2("down_proj")) else {
+            return Ok(None);
+        };
+        in_max = in_max.max(gi).max(ui);
+        gs2.push(g2);
+        us2.push(u2);
+        ds2.push(d2);
+        mids.push(di);
+    }
+    if mid == MidScale::Layer {
+        let most = mids.iter().copied().fold(0.0, f32::max);
+        mids.fill(most);
+    }
+    let up = |v: Vec<f32>| -> Result<_, GpuModelError> {
+        exec.to_device(&v).map_err(GpuModelError::from)
+    };
+    let times = |v: &[f32], s: &dyn Fn(usize) -> f32| -> Vec<f32> {
+        v.iter().enumerate().map(|(e, x)| x * s(e)).collect()
+    };
+    Ok(Some(Nvf4MoeCal {
+        gs_in: 1.0 / in_max,
+        gs_mid: up(mids.iter().map(|d| 1.0 / d).collect())?,
+        gate_s2: up(times(&gs2, &|_| in_max))?,
+        up_s2: up(times(&us2, &|_| in_max))?,
+        down_s2: up(times(&ds2, &|e| mids[e]))?,
+    }))
 }
 
 #[cfg(test)]

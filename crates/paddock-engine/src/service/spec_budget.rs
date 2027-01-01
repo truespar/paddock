@@ -6,6 +6,14 @@ use super::Slot;
 use crate::generator::Generator;
 use crate::spec_policy::SpecPolicy;
 
+/// The host-sampled spec round draws from each row's device head where the
+/// backend serves one (`Generator::forward_spec_verify_heads`); in a
+/// development build PADDOCK_SPEC_NO_HEADS keeps it on whole rows (A/B).
+pub(super) fn spec_heads_env() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_SPEC_NO_HEADS").is_none())
+}
+
 /// Serving spec-decode row budget per round: total rows (1 pending + drafts
 /// per slot) must fit the models' verify-pass cap. Default 32 matches
 /// gpt-oss's SPEC_BATCH_MAX_ROWS and qwen35's alloc; backends whose verify

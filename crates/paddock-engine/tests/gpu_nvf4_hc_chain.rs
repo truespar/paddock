@@ -1,4 +1,4 @@
-//! A decode walk's hyper-connection mix in one launch (slots 1181-1183)
+//! A decode walk's hyper-connection mix in one launch (slots 1212-1214)
 //! against the launches it stands for: the combine, the grouped norm, the
 //! down with its inject rows and silu, the up with the gated mix. It is a
 //! class of its own - its products are the tensor cores' over f16 rows, its
@@ -255,12 +255,12 @@ fn gpu() -> Option<(GpuExecutor, Nvf4HcWords)> {
     });
     if !in_pack {
         common::missing(
-            "pack has no decode mix in one launch (slots 1181 - 1183; rebuild packs/cuda)",
+            "pack has no decode mix in one launch (slots 1212 - 1214; rebuild packs/cuda)",
         );
         return None;
     }
     let Some(words) = e.nvf4_hc_chain_words(S).unwrap() else {
-        common::gb10_only(&e, "the decode mix in one launch (slot 1183)");
+        common::gb10_only(&e, "the decode mix in one launch (slot 1214)");
         return None;
     };
     Some((e, words))
@@ -543,7 +543,7 @@ fn a_decode_mix_sums_the_experts() {
     let Some((e, mut words)) = gpu() else { return };
     const PICKS: usize = 8;
     if !words.sums(1, PICKS) {
-        common::missing("the mix that sums a block's parts (slot 1181's; rebuild packs/cuda)");
+        common::missing("the mix that sums a block's parts (slot 1212's; rebuild packs/cuda)");
         return;
     }
     let m = mix8(&e, 61).expect("the planes of an elected chain");
@@ -758,7 +758,7 @@ impl Walk {
 fn a_captured_run_of_decode_mixes() {
     let Some(e) = common::gpu() else { return };
     let Some(mut words) = e.nvf4_hc_chain_words(S).unwrap() else {
-        common::gb10_only(&e, "the decode mix in one launch (slot 1183)");
+        common::gb10_only(&e, "the decode mix in one launch (slot 1214)");
         return;
     };
     let mixes: Vec<Mix> = (0..3).map(|i| mix(&e, 40 + i).unwrap()).collect();

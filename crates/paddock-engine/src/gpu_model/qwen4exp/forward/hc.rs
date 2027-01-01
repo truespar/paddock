@@ -5,7 +5,7 @@
 //! [`hs`] / [`hs_mut`]); the passes take whichever plane the walk keeps.
 
 use super::*;
-use crate::gpu::{HcBlock, HcPlane, HcPlaneMut, Nvf4HcChain};
+use crate::gpu::{HcBlock, HcPlane, HcPlaneMut, Nvf4HcChain, Q4xHcOut, Q4xHcPlanes, TpWire};
 
 /// `PADDOCK_Q4X_HC_F32` keeps every walk's hc state in f32 (A/B).
 pub(super) fn hc_h16_enabled() -> bool {
@@ -34,6 +34,377 @@ pub(super) fn hs_mut<'a>(
         Some(p) => HcPlaneMut::F16(p),
         None => HcPlaneMut::F32(d_h),
     }
+}
+
+/// Sum a sublayer's output over the ranks of a tensor-parallel group; nothing
+/// on one card. A prompt walk's state is f16 the moment the combine stores
+/// it, so its parts cross in f16; every other walk's cross exactly.
+pub(super) fn tp_sum(e: &GpuExecutor, sc: &mut Scratch, n: usize) -> Result<(), GpuModelError> {
+    // `PADDOCK_Q4X_NUDGE=3e-6`: one card's sublayer outputs off by that much,
+    // which is what the split's other order of summing does to them. How far
+    // the logits then move is the checkpoint's own sensitivity.
+    if e.tp().is_none()
+        && let Some(by) = paddock_models::dev_var!("PADDOCK_Q4X_NUDGE")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+    {
+        return Ok(e.scale(&mut sc.d_mix, 1.0 + by, n)?);
+    }
+    let wire = if sc.h16 { TpWire::F16 } else { TpWire::F32 };
+    e.tp_reduce(&mut sc.d_mix, n, wire)
+        .map_err(GpuModelError::from)
+}
+
+/// Rows from which a tensor-parallel prompt walk deals its hyper-connection
+/// state out. Below, two exchanges cost more than the halved mixes save.
+/// `PADDOCK_Q4X_HC_ROWS` moves it (0 = never), an A/B.
+pub(super) fn split_from() -> usize {
+    match paddock_models::dev_var!("PADDOCK_Q4X_HC_ROWS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        Some(0) => usize::MAX,
+        Some(n) => n,
+        None => 256,
+    }
+}
+
+/// Deal the state out: from here each rank keeps the rows of its own run, at
+/// the front of the plane, and the passes below work on those alone.
+///
+/// The mixers and experts still read every row - their input is gathered
+/// after each mix, and their output, which every rank holds a part of, comes
+/// back summed over the rank's own rows. That is an all-reduce in its two
+/// halves: the bytes [`tp_sum`] moves, with the combine and the mix, which
+/// work row by row, done once a row between the ranks instead of once a rank.
+/// A prompt walk's rows are the same bits at every width (inv.rs), so with
+/// exact wires the walk's answer does not change by a bit.
+pub(super) fn split_state(
+    e: &GpuExecutor,
+    sc: &mut Scratch,
+    n: usize,
+    hw: usize,
+) -> Result<(), GpuModelError> {
+    let at = e.tp().expect("a split outside a group").at;
+    let rows = crate::gpu::tp_rows(n, at.ranks);
+    let mine = rows[at.rank].clone();
+    if mine.start > 0 {
+        let (from, len) = (mine.start * hw, mine.len() * hw);
+        match sc.d_h16.as_mut().filter(|_| sc.h16) {
+            Some(p) => e.copy_within(p, from, 0, len)?,
+            None => e.copy_within(&mut sc.d_h, from, 0, len)?,
+        }
+    }
+    sc.rows = rows;
+    Ok(())
+}
+
+/// Every rank's rows of the state back on every rank; the drafter reads them.
+pub(super) fn join_state(
+    e: &GpuExecutor,
+    sc: &mut Scratch,
+    hw: usize,
+) -> Result<(), GpuModelError> {
+    let rows = std::mem::take(&mut sc.rows);
+    match sc.d_h16.as_mut().filter(|_| sc.h16) {
+        Some(p) => e.tp_spread_within(p, &mut sc.d_xn, &rows, hw)?,
+        None => e.tp_spread_within(&mut sc.d_h, &mut sc.d_xn, &rows, hw)?,
+    }
+    Ok(())
+}
+
+/// Behind a prompt walk's last layer only its prompts' last rows, `ends`, are
+/// read: the final mixer and the head run on those. Their normalized rows move
+/// up to the front of the plane, and on a dealt walk they are what is dealt
+/// from here ([`mixed`] over `ends.len()` rows); the state itself stays where
+/// it is, each rank's own rows of it (`Scratch::dealt`), for the drafter.
+/// A prompt walk's rows are the same bits at every width, so the answer is too.
+pub(super) fn keep_ends(
+    e: &GpuExecutor,
+    sc: &mut Scratch,
+    stage: &mut DenseStage,
+    ends: &[usize],
+    n: usize,
+    hw: usize,
+) -> Result<(), GpuModelError> {
+    let ranks = std::mem::take(&mut sc.rows);
+    let mine = match e.tp().filter(|_| !ranks.is_empty()) {
+        Some(l) => ranks[l.at.rank].clone(),
+        None => 0..n,
+    };
+    let here = ends.iter().filter(|&i| mine.contains(i));
+    let moves: Vec<_> = here.map(|&i| i - mine.start).enumerate().collect();
+    for &(to, from) in moves.iter().filter(|(to, from)| to != from) {
+        e.copy_within(&mut sc.d_xn, from * hw, to * hw, hw)?;
+    }
+    stage.narrow_pick(e, mine.len(), &moves)?;
+    let before = |row: usize| ends.partition_point(|&i| i < row);
+    sc.rows = ranks
+        .iter()
+        .map(|r| before(r.start)..before(r.end))
+        .collect();
+    sc.dealt = ranks;
+    Ok(())
+}
+
+/// The rows of an `n`-row walk whose state this rank keeps.
+pub(super) fn state_rows(e: &GpuExecutor, sc: &Scratch, n: usize) -> usize {
+    match e.tp() {
+        Some(l) if !sc.rows.is_empty() => sc.rows[l.at.rank].len(),
+        _ => n,
+    }
+}
+
+/// Run `mix`, which leaves a block input in `d_bi`, over the rows this rank
+/// keeps (there may be none), and hand every rank all of them.
+pub(super) fn mixed<T>(
+    e: &GpuExecutor,
+    sc: &mut Scratch,
+    n: usize,
+    h: usize,
+    mix: impl FnOnce(&mut Scratch, usize) -> Result<T, GpuModelError>,
+) -> Result<T, GpuModelError> {
+    let wire = if sc.h16 { TpWire::F16 } else { TpWire::F32 };
+    mixed_by(e, sc, (n, h, wire), mix)
+}
+
+/// [`mixed`], the rows crossing as `wire`.
+pub(super) fn mixed_by<T>(
+    e: &GpuExecutor,
+    sc: &mut Scratch,
+    (n, h, wire): (usize, usize, TpWire),
+    mix: impl FnOnce(&mut Scratch, usize) -> Result<T, GpuModelError>,
+) -> Result<T, GpuModelError> {
+    if sc.rows.is_empty() {
+        return mix(sc, n);
+    }
+    let m = state_rows(e, sc, n);
+    std::mem::swap(&mut sc.d_bi, &mut sc.d_part);
+    let out = mix(sc, m);
+    std::mem::swap(&mut sc.d_bi, &mut sc.d_part);
+    e.tp_spread(&sc.d_part, &mut sc.d_bi, &sc.rows, h, wire)?;
+    out
+}
+
+/// Sum the ranks' parts of `d_mix` and run `fold`, which folds it into the
+/// state, over the rows this rank keeps.
+pub(super) fn summed<T>(
+    e: &GpuExecutor,
+    sc: &mut Scratch,
+    n: usize,
+    h: usize,
+    fold: impl FnOnce(&mut Scratch, usize) -> Result<T, GpuModelError>,
+) -> Result<T, GpuModelError> {
+    if sc.rows.is_empty() {
+        tp_sum(e, sc, n * h)?;
+        return fold(sc, n);
+    }
+    let m = state_rows(e, sc, n);
+    let wire = if sc.h16 { TpWire::F16 } else { TpWire::F32 };
+    e.tp_scatter(&sc.d_mix, &mut sc.d_part, &sc.rows, h, wire)?;
+    std::mem::swap(&mut sc.d_mix, &mut sc.d_part);
+    let out = fold(sc, m);
+    std::mem::swap(&mut sc.d_mix, &mut sc.d_part);
+    out
+}
+
+/// Groups the rows of an `n`-row dealt walk cross in: two once the first
+/// half's work covers the second half's crossing. `PADDOCK_Q4X_HC_GROUPS` sets
+/// it (0 = the link's own kernels), an A/B.
+fn groups(n: usize) -> usize {
+    match paddock_models::dev_var!("PADDOCK_Q4X_HC_GROUPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        Some(g) => g,
+        None if n < 1024 => 1,
+        None => 2,
+    }
+}
+
+/// `PADDOCK_Q4X_HC_TURN=0` keeps the combine and the mix apart (A/B).
+fn turn_enabled() -> bool {
+    paddock_models::dev_var!("PADDOCK_Q4X_HC_TURN").as_deref() != Ok("0")
+}
+
+/// Whether [`turn`] takes the walk's next boundary.
+fn turns<'a>(
+    e: &GpuExecutor,
+    sc: &Scratch,
+    stage: &DenseStage,
+    inj: Inj,
+    next: &'a HcW,
+) -> Option<Q4xHcPlanes<'a>> {
+    let ours = sc.h16 && stage.inv && matches!(inj, Inj::Separate) && turn_enabled();
+    stage.turn_planes(e, next).filter(|_| ours)
+}
+
+/// Ahead of a sublayer whose output [`turn`] hands to `next`: how a dealt
+/// walk's sums will cross, for the sublayer to compute its peers' rows first
+/// ([`sum_order`]) and send them off while it computes this rank's.
+pub(super) fn expect(
+    e: &GpuExecutor,
+    sc: &mut Scratch,
+    stage: &DenseStage,
+    inj: Inj,
+    next: &HcW,
+    (n, h): (usize, usize),
+) {
+    let dealt = !sc.rows.is_empty() && turns(e, sc, stage, inj, next).is_some();
+    let d = dealt.then(|| e.tp_deal(&sc.rows, h, groups(n))).flatten();
+    sc.leaving = d.map(|d| (d, false));
+}
+
+/// The runs of an `n`-row walk a sublayer's last ops go over, one after
+/// another, and how many of them are the peers': behind those it calls
+/// [`send_sums`].
+pub(super) fn sum_order(
+    e: &GpuExecutor,
+    sc: &Scratch,
+    n: usize,
+) -> (Vec<std::ops::Range<usize>>, usize) {
+    match (&sc.leaving, e.tp()) {
+        (Some((d, false)), Some(l)) if !d.run(l.at.rank).is_empty() => {
+            let mine = d.run(l.at.rank);
+            let mut runs: Vec<_> = others(n, &mine).collect();
+            let peers = runs.len();
+            runs.push(mine);
+            (runs, peers)
+        }
+        _ => (std::iter::once(0..n).collect(), 0),
+    }
+}
+
+/// The peers' rows of `d_mix` are there: off they go.
+pub(super) fn send_sums(e: &GpuExecutor, sc: &mut Scratch) -> Result<(), GpuModelError> {
+    if let Some((d, sent)) = sc.leaving.as_mut().filter(|(_, sent)| !sent) {
+        e.tp_send_sums(d, &sc.d_mix)?;
+        *sent = true;
+    }
+    Ok(())
+}
+
+/// From a sublayer's output to the next one's input on a prompt walk, in one
+/// pass (slot 1188): [`combine`] and `next`'s [`hc_mix_pass`], the same bits.
+/// On a dealt walk the rows cross in groups while others are worked on
+/// (`gpu/tp/lanes.rs`), and only this rank's rows of the block input are there
+/// after it: the sublayer brings in the others' with [`arrive`]. `None`, with
+/// nothing done, off such a walk or where the lane's planes or the pack do not
+/// take the pass.
+pub(super) fn turn(
+    e: &GpuExecutor,
+    c: &Qwen4ExpConfig,
+    sc: &mut Scratch,
+    stage: &mut DenseStage,
+    inj: Inj,
+    next: &HcW,
+    n: usize,
+) -> Result<Option<Inj>, GpuModelError> {
+    let leaving = sc.leaving.take();
+    let Some(w) = turns(e, sc, stage, inj, next) else {
+        return Ok(None);
+    };
+    let h = c.hidden;
+    if sc.rows.is_empty() {
+        tp_sum(e, sc, n * h)?;
+        if !on_rows(e, c, sc, stage, w, (0, 0, n), None)? {
+            return Err(declined());
+        }
+        stage.narrow_input(n, true);
+        return Ok(Some(inj));
+    }
+    let deal = || Some((e.tp_deal(&sc.rows, h, groups(n))?, false));
+    let Some((d, sent)) = leaving.or_else(deal) else {
+        return Ok(None);
+    };
+    let me = e.tp().expect("a deal outside a group").at.rank;
+    if !sent {
+        e.tp_send_sums(&d, &sc.d_mix)?;
+    }
+    for g in 0..d.groups() {
+        let rows = d.of(me, g);
+        e.tp_fold(&d, g, &sc.d_mix, &mut sc.d_part)?;
+        if !rows.is_empty() {
+            std::mem::swap(&mut sc.d_mix, &mut sc.d_part);
+            let mut wire = e.tp_rows_out(&d, g)?;
+            let at = (rows.start, d.run(me).start + rows.start, rows.len());
+            let done = on_rows(e, c, sc, stage, w, at, Some(&mut wire));
+            std::mem::swap(&mut sc.d_mix, &mut sc.d_part);
+            if !done? {
+                return Err(declined());
+            }
+        }
+        e.tp_send_rows(&d, g)?;
+    }
+    stage.narrow_input(n, true);
+    sc.coming = Some(d);
+    Ok(Some(inj))
+}
+
+/// By then the sums are taken; [`DenseStage::turn_planes`] checked the shape.
+fn declined() -> GpuModelError {
+    GpuModelError::Unsupported("the pack declined a hyper-connection pass".into())
+}
+
+/// The pass over `rows` rows: the state, its logits and `d_mix` from this
+/// rank's row `at` on, the block input and its bf16 copy from the walk's row
+/// `to` on. `d_xn` is its scratch: nothing reads the normalized state after it.
+fn on_rows(
+    e: &GpuExecutor,
+    c: &Qwen4ExpConfig,
+    sc: &mut Scratch,
+    stage: &mut DenseStage,
+    w: Q4xHcPlanes<'_>,
+    (at, to, rows): (usize, usize, usize),
+    wire: Option<&mut CudaSlice<half::f16>>,
+) -> Result<bool, GpuModelError> {
+    let (h, hc) = (c.hidden, c.hc_count);
+    let state = sc.d_h16.as_mut().expect("a prompt walk's f16 state");
+    let mut state = e.plane_part(state, at * hc * h);
+    let mix = e.plane_part(&mut sc.d_mix, at * h);
+    let mut inj = e.plane_part(&mut sc.d_inj, at * hc);
+    let mut y = e.plane_part(&mut sc.d_bi, to * h);
+    let mut y16 = stage.narrow_rest().map(|p| e.plane_part(p, to * h));
+    let out = Q4xHcOut {
+        y: &mut y,
+        y16: y16.as_deref_mut(),
+        wire,
+    };
+    let dims = (rows, h, c.eps);
+    Ok(e.q4x_hc_turn(w, &mut state, &mix, &mut inj, &mut sc.d_xn, out, dims)?)
+}
+
+/// The block input's rows from the other ranks, where [`turn`] left them on
+/// their way. `first` starts the sublayer on the rows this rank has while they
+/// cross, and says whether it did; the rows it did are returned. Every
+/// sublayer calls it before it reads the block input.
+pub(super) fn arrive(
+    e: &GpuExecutor,
+    sc: &mut Scratch,
+    stage: &mut DenseStage,
+    first: impl FnOnce(
+        &mut Scratch,
+        &mut DenseStage,
+        std::ops::Range<usize>,
+    ) -> Result<bool, GpuModelError>,
+) -> Result<Option<std::ops::Range<usize>>, GpuModelError> {
+    let Some(d) = sc.coming.take() else {
+        return Ok(None);
+    };
+    let mine = d.run(e.tp().expect("a deal outside a group").at.rank);
+    let done = !mine.is_empty() && first(sc, stage, mine.clone())?;
+    e.tp_land(&d, Some(&mut sc.d_bi), stage.narrow_rest())?;
+    Ok(done.then_some(mine))
+}
+
+/// The rows of an `n`-row walk beside `mine`.
+pub(super) fn others(
+    n: usize,
+    mine: &std::ops::Range<usize>,
+) -> impl Iterator<Item = std::ops::Range<usize>> {
+    [0..mine.start, mine.end..n]
+        .into_iter()
+        .filter(|r| !r.is_empty())
 }
 
 /// What a [`combine`] left the next mix ([`combine_leaves`]).
@@ -115,6 +486,12 @@ impl<'a> NextMix<'a> {
             mix: None,
             w: Some(w),
         }
+    }
+
+    /// The block mix that reads the state next, if a block's: what a
+    /// tensor-parallel walk hands its rows to (`turn`, `expect`).
+    pub(super) fn block_mix(&self) -> Option<&'a HcW> {
+        self.mix.map(|(w, _)| w)
     }
 }
 
@@ -287,7 +664,7 @@ pub(super) fn combine(
                     off,
                     &nw.buf,
                     &mut sc.d_xn,
-                    None,
+                    stage.narrow_state(n),
                     n,
                     hc,
                     hidden,
@@ -358,7 +735,7 @@ pub(super) fn combine(
                     0,
                     &nw.buf,
                     &mut sc.d_xn,
-                    None,
+                    stage.narrow_state(n),
                     n,
                     hc,
                     hidden,
@@ -451,7 +828,7 @@ pub(super) fn hc_mix_pass(
             hs(&sc.d_h, &sc.d_h16, sc.h16),
             &w.norm.buf,
             &mut sc.d_xn,
-            None,
+            stage.narrow_state(n),
             n,
             hc,
             h,
@@ -518,7 +895,10 @@ pub(super) fn hc_mix_pass(
                 Some(1.0 / hc as f32),
             )?;
         }
+        // (a prompt walk's off the rows the norm narrowed, in its own class)
+        let both = stage.state_gemm(e, &w.down, (lr, hc), &mut sc.d_m, Some(&mut sc.d_inj), n)?;
         if !silu_done
+            && !both
             && (stage.exact_band
                 || stage.inv
                 || !w
@@ -639,7 +1019,9 @@ pub(super) fn hc_mix_pass(
             // would leave a state nobody stored
             // the block input's mmq rows land too, unless its quantize is off
             // (`PADDOCK_Q4X_NO_BI_Q_FUSE` keeps the separate pass, an A/B)
+            // (nor where the rows here are not all the mixers' rows)
             let fuse = super::bi_q::bi_preq_enabled()
+                && sc.rows.is_empty()
                 && paddock_models::dev_var_os!("PADDOCK_Q4X_NO_BI_Q_FUSE").is_none();
             let bq = fuse.then_some(&mut sc.d_hcq);
             if !w.up.matmul_hcmix_rn(
@@ -666,7 +1048,10 @@ pub(super) fn hc_mix_pass(
                     .matmul_hcmix(e, &sc.d_m, &sc.d_xn, &mut sc.d_bi, n, hc, h, stage)?)
         {
             w.up.matmul(e, &sc.d_m, &mut sc.d_gate, n, stage)?;
-            e.q4x_hc_mix(&sc.d_xn, &sc.d_gate, &mut sc.d_bi, None, n, hc, h)?;
+            // every row's block input narrowed at the store too, unless the
+            // rows are dealt out and the others' are still to come
+            let bi16 = stage.narrow_input(n, sc.rows.is_empty());
+            e.q4x_hc_mix(&sc.d_xn, &sc.d_gate, &mut sc.d_bi, bi16, n, hc, h)?;
         }
     }
     pm_lap(e, "hc-up");
@@ -697,7 +1082,7 @@ pub(super) fn final_mix_pass(
             hs(&sc.d_h, &sc.d_h16, sc.h16),
             &w.norm.buf,
             &mut sc.d_xn,
-            None,
+            stage.narrow_state(n),
             n,
             hc,
             h,
@@ -713,7 +1098,9 @@ pub(super) fn final_mix_pass(
         done
     };
     if !fm_done {
-        w.down.matmul(e, &sc.d_xn, &mut sc.d_m, n, stage)?;
+        if !stage.state_gemm(e, &w.down, (lr, 0), &mut sc.d_m, None, n)? {
+            w.down.matmul(e, &sc.d_xn, &mut sc.d_m, n, stage)?;
+        }
         e.q4x_scale_silu(&mut sc.d_m, n * lr, 1.0 / hc as f32)?;
     }
     let upmix = n == 1
@@ -787,7 +1174,7 @@ pub(super) fn tick_chain_runs(w: &HcW, sc: &Scratch, n: usize, stage: &DenseStag
     w.chain4.is_some() && sc.hc_words.is_some() && !sc.h16 && stage.band_rows(n)
 }
 
-/// A decode walk's mix in one launch (slot 1183): the block's output into the
+/// A decode walk's mix in one launch (slot 1214): the block's output into the
 /// f32 state where the combine `pre` left that to it ([`Left::Tick`]), summed
 /// on the way where it is still in parts, the grouped norm, the down with the
 /// mix's inject logits, the silu, the up and the gated mix. The state, `d_inj`

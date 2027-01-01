@@ -24,6 +24,8 @@ mod prefix;
 mod spec;
 mod vision;
 
+pub(crate) use forward::pack_plans;
+
 use cudarc::driver::CudaSlice;
 
 use crate::gpu::{GpuExecutor, M5Gates};

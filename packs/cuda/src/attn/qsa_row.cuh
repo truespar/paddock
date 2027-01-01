@@ -1,6 +1,6 @@
 // attn/qsa_row.cuh - a decode walk's sparse attention, a row and a kv head a
-// task, from the projection's q | gate rows to the out projection's (slots 1194
-// - 1195).
+// task, from the projection's q | gate rows to the out projection's (slots 1225
+// - 1226).
 // Textually-included segment of the single pack translation unit.
 // Not standalone-compilable: include order is defined by ../pack.cu.
 //
@@ -644,7 +644,7 @@ __global__ void __launch_bounds__((PdQsr::NW + 1u) * 32u, 1) pd_q4x_qsa_row_kern
 #endif
 }
 
-// slot 1194: the bytes the launches of slot 1195 on one stream share, zero at
+// slot 1225: the bytes the launches of slot 1226 on one stream share, zero at
 // first; 0 where `k`, the most picks of a row, is not a multiple of 4 from 4
 // to KMAX, or the device is another than the one the ring was measured on.
 PD_EXPORT
@@ -657,7 +657,7 @@ uint32_t pd_q4x_qsa_row_room(uint32_t k) {
 #endif
 }
 
-// slot 1195: the attention of a decode walk's `rows` over their picks (`sel`
+// slot 1226: the attention of a decode walk's `rows` over their picks (`sel`
 // [rows][k] ascending, `cnt` [rows]) and the tokens of the block each stands
 // in, up to itself: `qg` [rows][16][512] is the q | gate projection's rows as
 // they land, `q_norm` [256], the pools' e4m3 planes, `mpos` [4][rows] the

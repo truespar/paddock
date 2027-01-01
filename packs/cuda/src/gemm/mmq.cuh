@@ -242,9 +242,9 @@ int pd_add_rmsnorm_quant_mmq(void* x, const void* proj, const void* w, void* xn,
     if ((n & 3u) != 0) return cudaErrorInvalidValue;
     const uint32_t smem = n * 4u;
     if (smem > 96u * 1024u) return cudaErrorInvalidValue;
-    static cudaError_t attr = cudaFuncSetAttribute(
+    PD_DEV_ONCE(cudaError_t, attr, cudaFuncSetAttribute(
         (const void*)pd_add_rmsnorm_quant_mmq_kernel<false>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024);
+        cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
     if (attr != cudaSuccess) return attr;
     const uint32_t batch_pad = (batch + 127u) & ~127u;
     pd_add_rmsnorm_quant_mmq_kernel<false><<<batch_pad, 256, smem, (cudaStream_t)stream>>>(
@@ -262,9 +262,9 @@ int pd_add_rmsnorm_quant_mmq_b16(void* x, const void* proj, const void* w, void*
     if ((n & 3u) != 0) return cudaErrorInvalidValue;
     const uint32_t smem = n * 4u;
     if (smem > 96u * 1024u) return cudaErrorInvalidValue;
-    static cudaError_t attr = cudaFuncSetAttribute(
+    PD_DEV_ONCE(cudaError_t, attr, cudaFuncSetAttribute(
         (const void*)pd_add_rmsnorm_quant_mmq_kernel<true>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024);
+        cudaFuncAttributeMaxDynamicSharedMemorySize, 96 * 1024));
     if (attr != cudaSuccess) return attr;
     const uint32_t batch_pad = (batch + 127u) & ~127u;
     pd_add_rmsnorm_quant_mmq_kernel<true><<<batch_pad, 256, smem, (cudaStream_t)stream>>>(
@@ -647,11 +647,11 @@ static int pd_q8_0_gemm_mmq_impl(const void* data, const void* scale, const void
     // not 16-aligned).
     if (in_dim & 31u) return cudaErrorInvalidValue;
     // 57344 B of dynamic shared > the default 48 KB window: opt in once.
-    static cudaError_t attr = cudaFuncSetAttribute(
+    PD_DEV_ONCE(cudaError_t, attr, cudaFuncSetAttribute(
         (const void*)pd_q8_0_gemm_mmq_kernel,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_MMQ_SMEM);
+        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_MMQ_SMEM));
     if (attr != cudaSuccess) return attr;
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int dev = 0;
         cudaGetDevice(&dev);
@@ -672,7 +672,7 @@ static int pd_q8_0_gemm_mmq_impl(const void* data, const void* scale, const void
     // (the buffer sizing contract grew by 256: 256 tiles + the flag words,
     // zeroed at alloc, self-cleaning). PADDOCK_NO_SK_FOLD=1 pins the old
     // separate fixup launch for A/B.
-    static int fold = -1;
+    PD_DEV_STATIC(int, fold, -1);
     if (fold < 0) {
         const char* e = pd_env("PADDOCK_NO_SK_FOLD");
         fold = (e && e[0] == '1') ? 0 : 1;
@@ -847,9 +847,9 @@ int pd_q8_0_gemm_mmq_hi(const void* data, const void* scale, const void* yq,
     // out_dim needs no alignment - same ragged-tolerant staging/writeback as
     // pd_q8_0_gemm_mmq (relaxation empirically verified).
     if (in_dim & 31u) return cudaErrorInvalidValue;
-    static cudaError_t attr = cudaFuncSetAttribute(
+    PD_DEV_ONCE(cudaError_t, attr, cudaFuncSetAttribute(
         (const void*)pd_q8_0_gemm_mmq_hi_kernel,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_MMQ_HI_SMEM);
+        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_MMQ_HI_SMEM));
     if (attr != cudaSuccess) return attr;
     const uint32_t batch_pad = (batch + 127u) & ~127u;
     const uint32_t nct = batch_pad >> 7;
@@ -1114,9 +1114,9 @@ int pd_q8_0_gemm_mmq_pipe(const void* data, const void* scale, const void* yq,
     // it's over-conservative like its siblings - writeback bounds-checks
     // every row, staging zero-pads the rest).
     if (in_dim & 31u) return cudaErrorInvalidValue;
-    static cudaError_t attr = cudaFuncSetAttribute(
+    PD_DEV_ONCE(cudaError_t, attr, cudaFuncSetAttribute(
         (const void*)pd_q8_0_gemm_mmq_pipe_kernel<false>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_MMQ_PIPE_SMEM);
+        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_MMQ_PIPE_SMEM));
     if (attr != cudaSuccess) return attr;
     const uint32_t batch_pad = (batch + 127u) & ~127u;
     const uint32_t nct = batch_pad >> 7;
@@ -1138,9 +1138,9 @@ int pd_q8_0_gemm_mmq_pipe_2seg(const void* data, const void* scale, const void* 
     if ((in_dim & 31u) || seg == 0u || out_dim % (2u * seg) != 0u || y == nullptr ||
         y_b == nullptr)
         return cudaErrorInvalidValue;
-    static cudaError_t attr = cudaFuncSetAttribute(
+    PD_DEV_ONCE(cudaError_t, attr, cudaFuncSetAttribute(
         (const void*)pd_q8_0_gemm_mmq_pipe_kernel<true>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_MMQ_PIPE_SMEM);
+        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_MMQ_PIPE_SMEM));
     if (attr != cudaSuccess) return attr;
     const uint32_t batch_pad = (batch + 127u) & ~127u;
     const uint32_t nct = batch_pad >> 7;
@@ -1378,7 +1378,7 @@ int pd_q8_0_gemm_mmq_gu(const void* gate_data, const void* gate_scale, const voi
     if ((in_dim & 31u) || (n_ff & 127u)) return cudaErrorInvalidValue;
     auto kern = act == PD_ACT_SILU ? pd_q8_0_gemm_mmq_gu_kernel<PD_ACT_SILU>
                                    : pd_q8_0_gemm_mmq_gu_kernel<PD_ACT_GELU>;
-    static cudaError_t attr = [] {
+    PD_DEV_ONCE(cudaError_t, attr, [] {
         cudaError_t e = cudaFuncSetAttribute((const void*)pd_q8_0_gemm_mmq_gu_kernel<PD_ACT_GELU>,
                                              cudaFuncAttributeMaxDynamicSharedMemorySize,
                                              (int)PD_MMQ_PIPE_SMEM);
@@ -1386,7 +1386,7 @@ int pd_q8_0_gemm_mmq_gu(const void* gate_data, const void* gate_scale, const voi
         return cudaFuncSetAttribute((const void*)pd_q8_0_gemm_mmq_gu_kernel<PD_ACT_SILU>,
                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
                                     (int)PD_MMQ_PIPE_SMEM);
-    }();
+    }());
     if (attr != cudaSuccess) return attr;
     const uint32_t nct = ((batch + 127u) & ~127u) >> 7;
     const uint32_t ntiles = (n_ff / 64u) * nct;
@@ -1587,9 +1587,9 @@ int pd_q8_0_gemm_mmq_pipe_hcmix(const void* data, const void* scale, const void*
                                 uint32_t batch, void* stream) {
     if (hidden == 0 || batch == 0) return 0;
     if ((in_dim & 31u) || (hidden & 7u) || xn == nullptr) return cudaErrorInvalidValue;
-    static cudaError_t attr = cudaFuncSetAttribute(
+    PD_DEV_ONCE(cudaError_t, attr, cudaFuncSetAttribute(
         (const void*)pd_q8_0_gemm_mmq_pipe_hcmix_kernel,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_MMQ_PIPE_SMEM);
+        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_MMQ_PIPE_SMEM));
     if (attr != cudaSuccess) return attr;
     const uint32_t batch_pad = (batch + 127u) & ~127u;
     const uint32_t nct = batch_pad >> 7;
@@ -1878,9 +1878,9 @@ static int pd_q8_0_gemm_mmq_pipe_hcmix_rn_go(const void* data, const void* scale
     if ((in_dim & 31u) || in_dim > 0xFFFFu || (hidden & 7u) || hidden > 0xFFFFu || h == nullptr ||
         aux == nullptr)
         return cudaErrorInvalidValue;
-    static cudaError_t attr = cudaFuncSetAttribute(
+    PD_DEV_ONCE(cudaError_t, attr, cudaFuncSetAttribute(
         (const void*)pd_q8_0_gemm_mmq_pipe_hcmix_rn_kernel<4u, HT>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_MMQ_PIPE_SMEM);
+        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_MMQ_PIPE_SMEM));
     if (attr != cudaSuccess) return attr;
     const uint32_t batch_pad = (batch + 127u) & ~127u;
     const uint32_t nct = batch_pad >> 7;
@@ -1919,9 +1919,9 @@ int pd_q8_0_gemm_mmq_pipe_hcmix_rn_h16_biq(const void* data, const void* scale, 
     if ((in_dim & 31u) || in_dim > 0xFFFFu || (hidden & 31u) || hidden > 0xFFFFu || h == nullptr ||
         aux == nullptr || yq_out == nullptr)
         return cudaErrorInvalidValue;
-    static cudaError_t attr = cudaFuncSetAttribute(
+    PD_DEV_ONCE(cudaError_t, attr, cudaFuncSetAttribute(
         (const void*)pd_q8_0_gemm_mmq_pipe_hcmix_rn_kernel<4u, __half, true>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_MMQ_PIPE_SMEM);
+        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_MMQ_PIPE_SMEM));
     if (attr != cudaSuccess) return attr;
     const uint32_t batch_pad = (batch + 127u) & ~127u;
     const uint32_t ntiles = (4u * hidden / 128u) * (batch_pad >> 7);
@@ -2116,9 +2116,9 @@ int pd_q8_0_gemm_mmq_pipe64(const void* data, const void* scale, const void* yq,
     // as the rest of this family); in_dim keeps %128 - yq is
     // 128-K packed, a real format constraint.
     if (in_dim & 127u) return cudaErrorInvalidValue;
-    static cudaError_t attr = cudaFuncSetAttribute(
+    PD_DEV_ONCE(cudaError_t, attr, cudaFuncSetAttribute(
         (const void*)pd_q8_0_gemm_mmq_pipe64_kernel,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_MMQ_P64_SMEM);
+        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_MMQ_P64_SMEM));
     if (attr != cudaSuccess) return attr;
     const uint32_t batch_pad = (batch + 127u) & ~127u;
     const uint32_t nct = batch_pad >> 7;
@@ -2323,15 +2323,15 @@ int pd_q8_0_gemm_mmq_pipe_sk(const void* data, const void* scale, const void* yq
     uint32_t splits = sm_count / tail;
     if (splits > 4u) splits = 4u;
     if (splits < 2u) splits = 2u;
-    static cudaError_t attr = cudaFuncSetAttribute(
+    PD_DEV_ONCE(cudaError_t, attr, cudaFuncSetAttribute(
         (const void*)pd_q8_0_gemm_mmq_pipe_span_kernel,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_MMQ_PIPE_SMEM);
+        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_MMQ_PIPE_SMEM));
     if (attr != cudaSuccess) return attr;
     // the full-wave part launches the PLAIN kernel directly - its smem
     // opt-in must be set here too (the plain launcher may not have run yet)
-    static cudaError_t attr_full = cudaFuncSetAttribute(
+    PD_DEV_ONCE(cudaError_t, attr_full, cudaFuncSetAttribute(
         (const void*)pd_q8_0_gemm_mmq_pipe_kernel<false>,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_MMQ_PIPE_SMEM);
+        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_MMQ_PIPE_SMEM));
     if (attr_full != cudaSuccess) return attr_full;
     if (full > 0) {
         // tiles [0, full) on the unchanged kernel - one bit-identical launch
@@ -2574,9 +2574,9 @@ int pd_q8_0_gemm_mmq_pipe_i(const void* data, const void* scale, const void* yq,
     if (out_dim == 0 || batch == 0) return 0;
     // out_dim needs no alignment (same ragged-tolerant family).
     if (in_dim & 31u) return cudaErrorInvalidValue;
-    static cudaError_t attr = cudaFuncSetAttribute(
+    PD_DEV_ONCE(cudaError_t, attr, cudaFuncSetAttribute(
         (const void*)pd_q8_0_gemm_mmq_pipe_i_kernel,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_MMQ_PIPE_SMEM);
+        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_MMQ_PIPE_SMEM));
     if (attr != cudaSuccess) return attr;
     const uint32_t batch_pad = (batch + 127u) & ~127u;
     const uint32_t nct = batch_pad >> 7;

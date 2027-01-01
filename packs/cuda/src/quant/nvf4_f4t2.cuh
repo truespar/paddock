@@ -311,7 +311,7 @@ __global__ void __launch_bounds__(256, 2) pd_nvf4_gemm_f4t2_kernel(
 #ifdef PD_BS_HOST
 // CTAs per SM the driver grants the f4t2 kernel at PD_F4T2_SMEM (2 on GB10).
 static int pd_f4t2_occupancy(void) {
-    static int n = -1;
+    PD_DEV_STATIC(int, n, -1);
     if (n < 0) {
         cudaFuncSetAttribute(pd_nvf4_gemm_f4t2_kernel<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_F4T2_SMEM);
         if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, pd_nvf4_gemm_f4t2_kernel<1>, 256, PD_F4T2_SMEM) != cudaSuccess) n = 0;
@@ -326,7 +326,7 @@ static int pd_f4t2_run(const CUtensorMap* wdm, const CUtensorMap* wsm, const CUt
                        const CUtensorMap* ysm, unsigned char* q, unsigned char* qs, float scale2,
                        uint32_t in_dim, uint32_t out_dim, uint32_t batch, uint32_t ntiles,
                        uint32_t smem, cudaStream_t stream, uint32_t blk = 0u) {
-    static uint32_t smem_set = 0;
+    PD_DEV_STATIC(uint32_t, smem_set, 0);
     if (smem_set < smem) {
         cudaFuncSetAttribute(pd_nvf4_gemm_f4t2_kernel<EPI>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
         smem_set = smem;
@@ -414,7 +414,7 @@ int pd_nvf4_gemm_f4t_swq(const void* data, const void* scale, const void* xq,
     // mainloop of the other - the default on dies under 128 SMs where it
     // was measured, when the driver grants the second CTA.
     static const int f4t2_pin = pd_env("PADDOCK_NVF4_F4T2") ? (pd_env("PADDOCK_NVF4_F4T2")[0] != '0') : -1;
-    static int sms = 0;
+    PD_DEV_STATIC(int, sms, 0);
     if (!sms) { cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0); if (sms <= 0) sms = 1; }
     const bool f4t2_on = f4t2_pin >= 0 ? (f4t2_pin != 0) : (PD_F4T2_SMALL_DIE_DEFAULT && sms < 128 && pd_f4t2_occupancy() >= 2);
     if (f4t2_on && pd_f4t_epi_default() == 1 && (in_dim & 255u) == 0 && (out_dim & 255u) == 0 && batch != 0 && out_dim != 0)
@@ -444,8 +444,8 @@ static bool pd_f4t2s_map(CUtensorMap* m, const void* base, uint64_t inner, uint6
 struct PdF4t2sW { const void* d; const void* s; uint32_t k, f; CUtensorMap dm, sm; };
 static bool pd_f4t2s_wmaps(const void* data, const void* scale, uint32_t in_dim, uint32_t ff,
                            CUtensorMap** dm, CUtensorMap** sm) {
-    static PdF4t2sW wc[512];   // gate and up of every layer of a model
-    static uint32_t wn = 0;
+    PD_DEV_STATIC_ARR(PdF4t2sW, wc, 512);   // gate and up of every layer of a model
+    PD_DEV_STATIC(uint32_t, wn, 0);
     for (uint32_t i = 0; i < wn; ++i)
         if (wc[i].d == data && wc[i].s == scale && wc[i].k == in_dim && wc[i].f == ff) {
             *dm = &wc[i].dm; *sm = &wc[i].sm;
@@ -511,7 +511,7 @@ int pd_nvf4_gemm_f4t_swq2_gs(const void* gdata, const void* gscale, const void* 
                            scale2, gs, in_dim, ff, batch, gblk, (cudaStream_t)stream);
     const uint32_t batch_pad = (batch + 127u) & ~127u;
     const uint32_t ntiles = (2u * ff / 128u) * (batch_pad >> 7);
-    static bool set = false;
+    PD_DEV_STATIC(bool, set, false);
     if (!set) {
         cudaFuncSetAttribute(pd_nvf4_gemm_f4t2_kernel<1, true>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_F4T2_SMEM);

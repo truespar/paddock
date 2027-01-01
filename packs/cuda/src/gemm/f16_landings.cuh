@@ -134,7 +134,7 @@ static int pd_f16_ring_go(const __half* w, const __half* x, float* y, unsigned i
                                          1.0f, nullptr, nullptr, 0u, 1.0f}) {
     constexpr uint32_t KPAD = SWZ ? KT : KT + 8u;
     constexpr unsigned smem = 2u * ST * (BM + BN) * KPAD;  // bytes
-    static bool set = false;
+    PD_DEV_STATIC(bool, set, false);
     if (!set) {
         cudaFuncSetAttribute(
                 pd_f16_gemm_mma_kernel<BM, BN, NW, ST, KT, RG, CG, false, false, EPI, SWZ, false,

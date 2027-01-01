@@ -1,5 +1,5 @@
 // gemm/head_pick.cuh - the best tokens of a walk's rows without their logits
-// (slots 1196 and 1197).
+// (slots 1227 and 1228).
 // Textually-included segment of the single pack translation unit.
 // Not standalone-compilable: include order is defined by ../pack.cu.
 //
@@ -16,7 +16,7 @@
 //                less the mean one, so a row needs no zero of its own.
 //   the reading  takes of each row the ids whose byte is within a margin of the
 //                best one's, 64 at least and 1024 at most, computes their
-//                logits off the head itself in the sums of slot 1185 (the same
+//                logits off the head itself in the sums of slot 1216 (the same
 //                bits), and leaves the 64 best of those in pd_topk_rows' order:
 //                its list, unless an id the copy puts lower belongs in it. A
 //                row that would need more, or ids under LOW, is one the copy
@@ -37,12 +37,12 @@ struct PdHp {
     // warps that work; one more brings the words
     static constexpr uint32_t BLOCKS = 48u, NW = 7u, NTH = (NW + 1u) * 32u;
     // a launch's rows; the head's columns
-    static constexpr uint32_t MAXR = 32u, IN = 2048u;
+    static constexpr uint32_t MAXR = 32u, NIN = 2048u;
     // a unit's columns; a tile's outputs, a task's
-    static constexpr uint32_t COLS = 256u, TR = 16u, OUT = 2u * TR;
+    static constexpr uint32_t COLS = 256u, TR = 16u, NOUT = 2u * TR;
     // an output's bytes of a unit: codes, scales
     static constexpr uint32_t CB = COLS / 4u, SB = COLS / 16u;
-    static constexpr uint32_t UB = TR * (CB + SB), PB = 2u * UB, HB = OUT * 4u, UNITS = IN / COLS;
+    static constexpr uint32_t UB = TR * (CB + SB), PB = 2u * UB, HB = NOUT * 4u, UNITS = NIN / COLS;
     // a task's bytes: 161 lines
     static constexpr uint32_t TASK = HB + UNITS * PB;
     // units on their way; their places; tasks whose scales are there
@@ -78,7 +78,7 @@ struct PdHp {
 
 struct PdHpScreen {
     const uint8_t* image;
-    const float* x;  // [n][IN]
+    const float* x;  // [n][NIN]
     uint8_t* code;   // [n][vocab]
     // [n][BINS]; the tickets, and a line on the blocks that have left
     uint32_t *bins, *next;
@@ -132,7 +132,7 @@ struct PdHpBlock {
     __device__ __forceinline__ PdHpBlock(const PdHpScreen& a, PdHpFlags& f, uint32_t* rec,
                                          float* mul, unsigned char* sm)
         : a(a), f(f), rec(rec), mul(mul), sm(sm), lane(threadIdx.x & 31u), g(lane >> 2),
-          t(lane & 3u), tasks(a.vocab / Z::OUT) {}
+          t(lane & 3u), tasks(a.vocab / Z::NOUT) {}
     static __device__ __forceinline__ uint32_t spread(uint32_t v) {
         return __shfl_sync(0xffffffffu, v, 0);
     }
@@ -200,7 +200,7 @@ struct PdHpBlock {
         PD_PDL_ARM_WAIT();
         #pragma unroll 1
         for (uint32_t r = w; r < a.n; r += Z::NW) {
-            const float* const x = a.x + (size_t)r * Z::IN + lane * 64u;
+            const float* const x = a.x + (size_t)r * Z::NIN + lane * 64u;
             float4 v[16];
             #pragma unroll
             for (uint32_t i = 0; i < 16u; ++i) v[i] = pd_nvs_load4(x + i * 4u);
@@ -311,7 +311,7 @@ struct PdHpBlock {
                 four |= c << k * 8u;
                 if (c >= 2u) atomicAdd(bin + (c >> 2), 1u << (c >> 1 & 1u) * 16u);
             }
-            *reinterpret_cast<uint32_t*>(a.code + (size_t)r * a.vocab + task * Z::OUT + g * 4u) =
+            *reinterpret_cast<uint32_t*>(a.code + (size_t)r * a.vocab + task * Z::NOUT + g * 4u) =
                 four;
         }
     }
@@ -417,7 +417,7 @@ template <class W>
 __global__ void __launch_bounds__(PdHp::NR, 2) pd_head_read_kernel(const PdHpRead a) {
 #if PD_GB10_OK
     using Z = PdHp;
-    // a part of K, its units: the sums of slot 1185 are of two
+    // a part of K, its units: the sums of slot 1216 are of two
     constexpr uint32_t KP = PdNvs::KP, UN = KP / W::SP;
     __shared__ __align__(16) unsigned char sm[2u * KP * 2u];
     __shared__ float ex[2];
@@ -432,8 +432,8 @@ __global__ void __launch_bounds__(PdHp::NR, 2) pd_head_read_kernel(const PdHpRea
                          {nullptr, nullptr, nullptr},
                          {a.by, 0.f, 0.f},
                          {0u, 0u, 0u, 0u},
-                         a.x + (size_t)row * Z::IN,
-                         Z::IN,
+                         a.x + (size_t)row * Z::NIN,
+                         Z::NIN,
                          1u,
                          1u,
                          2u,
@@ -483,7 +483,7 @@ __global__ void __launch_bounds__(PdHp::NR, 2) pd_head_read_kernel(const PdHpRea
     const uint32_t m = many;
     uint32_t place = 0u;
     if (tid == 0u && m != 0u) place = atomicAdd(a.got + row * 2u, m);
-    // 16 ids a warp, whatever ids: a tile of slot 1185's
+    // 16 ids a warp, whatever ids: a tile of slot 1216's
     #pragma unroll 1
     for (uint32_t i0 = warp * 16u; i0 < m; i0 += Z::NR / 2u) {
         const uint32_t i[2] = {i0 + g, i0 + g + 8u},
@@ -500,9 +500,9 @@ __global__ void __launch_bounds__(PdHp::NR, 2) pd_head_read_kernel(const PdHpRea
                 for (uint32_t e = 0; e < 16u; ++e) {
                     const uint32_t u = e >> 2, c = e >> 1 & 1u, h = e & 1u;
                     w[u][c][h] = *reinterpret_cast<const uint4*>(
-                        a.data + (size_t)id[h] * W::words(Z::IN) + s * W::words(KP) +
+                        a.data + (size_t)id[h] * W::words(Z::NIN) + s * W::words(KP) +
                         (u0 + u) * 128u + (c * 4u + t) * 16u);
-                    sc[u][c][h] = W::scale(a.scale + (size_t)id[h] * W::scales(Z::IN) +
+                    sc[u][c][h] = W::scale(a.scale + (size_t)id[h] * W::scales(Z::NIN) +
                                                s * W::scales(KP) + (u0 + u) * W::SB,
                                            c * 4u + t);
                 }
@@ -567,16 +567,16 @@ static void pd_head_screen2_go(const PdHpScreen& a, uint32_t smem, cudaStream_t 
                              cudaFuncAttributeMaxDynamicSharedMemorySize, 100000) == cudaSuccess;
     (void)armed;
     pd_pdl_go(pd_head_screen2_kernel<NG>,
-              dim3(min(pd_lane_blocks(st, PdHp::BLOCKS), a.vocab / PdHp::OUT)), dim3(PdHp::NTH),
+              dim3(min(pd_lane_blocks(st, PdHp::BLOCKS), a.vocab / PdHp::NOUT)), dim3(PdHp::NTH),
               smem, st, a);
 }
 #endif
 
-// 1196: the bytes of the room that slot 1197 works in over heads of up to
+// 1227: the bytes of the room that slot 1228 works in over heads of up to
 // `vocab` outputs of `in_dim` columns; 0 where the launch is not offered.
 PD_EXPORT unsigned long long pd_head_pick_room(uint32_t in_dim, uint32_t vocab) {
 #ifdef PD_BS_HOST
-    return in_dim == PdHp::IN && vocab % PdHp::PIECE == 0u && vocab >= 4096u && pd_pdl_gb10()
+    return in_dim == PdHp::NIN && vocab % PdHp::PIECE == 0u && vocab >= 4096u && pd_pdl_gb10()
                ? PdHp::room(vocab)
                : 0ull;
 #else
@@ -586,15 +586,15 @@ PD_EXPORT unsigned long long pd_head_pick_room(uint32_t in_dim, uint32_t vocab) 
 #endif
 }
 
-// 1197: the 64 best of rows x [n][in] over the first `vocab` outputs of a head
-// of NVFP4 (bits 4) or B8 (bits 8; data, scale and f as slot 1185's), n up to
+// 1228: the 64 best of rows x [n][in] over the first `vocab` outputs of a head
+// of NVFP4 (bits 4) or B8 (bits 8; data, scale and f as slot 1216's), n up to
 // 32: out[n][64][2], each an id and its logit's bits, best first, ids up among
 // equals, of the ids read: those the copy puts within the margin of the row's
 // best, 64 at least. That is pd_topk_rows' list unless an id the copy puts
 // lower belongs in it. 0xFFFFFFFF and -inf throughout a row that the screen
 // cannot tell (pd_hp_cut; the caller reads that one whole). image: the head's
 // copy in two bits (above). margin[n], or null for 8: how many logits below a
-// row's best an id can lie by the copy and be read. room: slot 1196's bytes,
+// row's best an id can lie by the copy and be read. room: slot 1227's bytes,
 // zero at first, then one stream's. -1: declined.
 PD_EXPORT int pd_head_pick(const void* image, const void* data, const void* scale, float f,
                            uint32_t bits, const void* x, uint32_t in_dim, uint32_t vocab,
@@ -609,7 +609,7 @@ PD_EXPORT int pd_head_pick(const void* image, const void* data, const void* scal
     uint32_t* const w = (uint32_t*)room;
     PdHpScreen s = {
         (const uint8_t*)image, (const float*)x, (uint8_t*)(w + Z::CODE), w + Z::BIN0, w, n, vocab};
-    s.at_z = n * Z::IN, s.at_h = s.at_z + Z::RING * Z::HB, s.at_w = s.at_h + n * Z::BINS * 2u;
+    s.at_z = n * Z::NIN, s.at_h = s.at_z + Z::RING * Z::HB, s.at_w = s.at_h + n * Z::BINS * 2u;
     s.places = min(Z::MAXP, (97u * 1024u - s.at_w) / Z::PB);
     const uint32_t smem = s.at_w + s.places * Z::PB;
     switch ((n + 7u) / 8u) {

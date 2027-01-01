@@ -62,9 +62,14 @@ pub(super) fn attn_pass(
     let (nh, nkv, hd) = (c.n_heads, c.n_kv_heads, c.head_dim);
     let (kv_dim, q_dim) = (nkv * hd, nh * hd);
     let yarn = yarn_params(c);
-    // a sparse walk of the decode band, where the pack has it by rows
+    let mine = hc::arrive(e, sc, stage, |sc, stage, rows| {
+        let on = fork_ok && !kv_only;
+        Ok(on && stage.input_rows(e, &w.q, &mut sc.d_qg, rows)?)
+    })?;
+    // a sparse walk of the decode band, where the pack has it by rows (not
+    // on a tensor-parallel rank: its heads are its share of them)
     let idx = match idx {
-        Some(held) if (qsa || kv_only) && !kv4 => {
+        Some(held) if (qsa || kv_only) && !kv4 && mine.is_none() && e.tp().is_none() => {
             if let Some(run) = qsa_row::takes(w, sc, stage, n, phase, runs) {
                 return qsa_row::attn_pass(
                     e,
@@ -136,8 +141,8 @@ pub(super) fn attn_pass(
             if DensePlane::matmul_together(e, &mut three[..planes], &sc.d_bi, n, stage)? {
                 indexed = idx.is_some();
             } else {
-                w.k.matmul(e, &sc.d_bi, &mut sc.d_k, n, stage)?;
-                w.v.matmul(e, &sc.d_bi, &mut sc.d_v, n, stage)?;
+                bi_matmul(e, &w.k, &sc.d_bi, None, &mut sc.d_k, n, stage)?;
+                bi_matmul(e, &w.v, &sc.d_bi, None, &mut sc.d_v, n, stage)?;
             }
         }
         // k_norm carries the +1 already (Gemma (1+w), folded at load)
@@ -181,7 +186,7 @@ pub(super) fn attn_pass(
         e.side_end()?;
         if !kv_only {
             if !fused_qkv {
-                w.q.matmul(e, &sc.d_bi, &mut sc.d_qg, n, stage)?;
+                bi_rest(e, &w.q, &sc.d_bi, &mut sc.d_qg, n, mine.as_ref(), stage)?;
             }
             e.split_qg(&sc.d_qg, &mut sc.d_q, &mut sc.d_agate, n, nh, hd)?;
             e.rmsnorm_batch(&sc.d_q, &w.q_norm.buf, &mut sc.d_qn, hd, c.eps, n * nh)?;
@@ -337,7 +342,7 @@ pub(super) fn attn_pass(
                     n,
                     scale,
                     kv4,
-                    stage.row_exact,
+                    stage.tick_rows(),
                     None,
                 )?,
                 _ => qsa_attend(
@@ -353,15 +358,19 @@ pub(super) fn attn_pass(
                     n,
                     scale,
                     kv4,
-                    stage.row_exact,
+                    stage.tick_rows(),
                     // a single-sequence prompt walk's rows below the QSA line
                     // are a prefix: they skip QSA for the dense kernel - from
                     // the even position before the line, since the pair
                     // kernel pairs (even, even + 1) by position and the first
                     // deep row's partner sits just below it (a runs walk
-                    // keeps every row, so the pair forms there too)
-                    (stage.inv && !kv4).then(|| match phase {
-                        Phase::Prefill => (QSA_DENSE_EXACT & !1).saturating_sub(row0).min(n),
+                    // keeps every row, so the pair forms there too). Where
+                    // no dense kernel can take them - a pack without the f16
+                    // one, an NVFP4 pool - every row stays
+                    stage.inv.then(|| match phase {
+                        Phase::Prefill if !kv4 && dense_takes_below(e, hd) => {
+                            (QSA_DENSE_EXACT & !1).saturating_sub(row0).min(n)
+                        }
                         _ => 0,
                     }),
                 )?,
@@ -437,6 +446,15 @@ pub(super) fn attn_pass(
     Ok(())
 }
 
+/// Whether the dense prefill route is the f16 kernel, which reads any row
+/// range of a walk (`dense_below_qsa`).
+fn dense_takes_below(e: &GpuExecutor, hd: usize) -> bool {
+    hd == 256
+        && e.pack_version() >= [0, 25, 0]
+        && super::super::attn_pf16_enabled()
+        && e.has_attn_prefill_f16_paged()
+}
+
 /// A batch-invariant prompt walk that attends through QSA: a row takes QSA
 /// only past `QSA_DENSE_EXACT` visible tokens (`qsa_for`'s own line), so the
 /// rows at or below it - a shallow prompt packed beside a deep one, or a deep
@@ -461,11 +479,7 @@ fn dense_below_qsa(
     scale: f32,
 ) -> Result<(), GpuModelError> {
     let (nh, nkv, hd) = (c.n_heads, c.n_kv_heads, c.head_dim);
-    if !(hd == 256
-        && e.pack_version() >= [0, 25, 0]
-        && super::super::attn_pf16_enabled()
-        && e.has_attn_prefill_f16_paged())
-    {
+    if !dense_takes_below(e, hd) {
         return Ok(());
     }
     // rows [off, off + k) of the walk see at most QSA_DENSE_EXACT tokens

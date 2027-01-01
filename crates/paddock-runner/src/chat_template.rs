@@ -501,6 +501,18 @@ const UNSERVED_PARTS: &[(&str, &str)] = &[(
     "`refusal` parts belong to assistant history the server generated, not to a request",
 )];
 
+/// Hy4.1-flash's own template under the wire's names for its two switches: it
+/// spells thinking off as `reasoning_effort: no_think`, and keeping earlier
+/// turns' thinking as `preserved_thinking`. Its own names still work.
+pub fn hunyuan(template: &str) -> String {
+    const NAMES: &str = "\
+{%- if enable_thinking is defined and not enable_thinking %}\
+{%- set reasoning_effort = 'no_think' %}{%- endif %}\
+{%- if preserve_thinking is defined and preserved_thinking is not defined %}\
+{%- set preserved_thinking = preserve_thinking %}{%- endif %}";
+    [NAMES, template].concat()
+}
+
 /// The official Qwen3-ASR chat template, verbatim from the checkpoint's
 /// `chat_template.json` (Qwen/Qwen3-ASR-1.7B - the Omni-style file
 /// transformers' AutoProcessor reads; `tokenizer_config.json` has none, so

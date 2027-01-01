@@ -306,6 +306,7 @@ pub(crate) fn think_budget(
     use crate::parsers::Dialect;
     let close = match model.dialect {
         Dialect::QwenXml | Dialect::Laguna => "</think>",
+        Dialect::Hunyuan => crate::parsers::HUNYUAN.think_end,
         Dialect::GemmaChannel => crate::parsers::G_CLOSE,
         // Inkling 2 opens its own thinking part (`<|message_model|>
         // <|content_thinking|>`, its first tokens - its card: even the lowest
@@ -534,6 +535,12 @@ pub(crate) fn content_gate(
                 .tokenizer
                 .token_to_id("</think>")
                 .ok_or("thinking model has no </think> token")?,
+        ),
+        (Dialect::Hunyuan, true) => GateSpec::AfterToken(
+            model
+                .tokenizer
+                .token_to_id(crate::parsers::HUNYUAN.think_end)
+                .ok_or("thinking model has no </think:opensource> token")?,
         ),
         // gemma4 thinking: reasoning runs free until the thought channel
         // closes; the grammar takes over at <channel|> (a single special)

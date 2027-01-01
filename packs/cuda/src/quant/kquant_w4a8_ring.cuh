@@ -241,9 +241,9 @@ int pd_kquant_gemm_w4a8_pipe3(const void* data, const void* scales, const void* 
                               uint32_t out_dim, uint32_t batch, uint32_t dtype,
                               void* stream) {
     if (out_dim == 0 || batch == 0) return 0;
-    static const cudaError_t attr = cudaFuncSetAttribute(
+    PD_DEV_ONCE(cudaError_t, attr, cudaFuncSetAttribute(
         (const void*)pd_kquant_w4a8_pipe3_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-        (int)PD_KWP3_SMEM);
+        (int)PD_KWP3_SMEM));
     if (dtype != PD_KQ_Q4K || attr != cudaSuccess || (in_dim & 255u) != 0u || xsums == nullptr)
         return pd_kquant_gemm_w4a8_pipe2(data, scales, yq, xsums, y, in_dim, out_dim, batch,
                                          dtype, stream);

@@ -1,5 +1,5 @@
 //! The dense NVFP4 and B8 planes of a decode walk at the rate the memory brings them
-//! (pack slots 1184, 1185 and 1186, gemm/nvf4_stream.cuh): up to three planes
+//! (pack slots 1215, 1216 and 1217, gemm/nvf4_stream.cuh): up to three planes
 //! over the same rows a launch, a row's bits the same whatever rows run beside
 //! it.
 
@@ -55,7 +55,7 @@ impl GpuExecutor {
 
     /// The bytes of a stream's.
     fn stream_room(&self) -> usize {
-        // SAFETY: ABI contract (slot 1186): a constant
+        // SAFETY: ABI contract (slot 1217): a constant
         self.kernels
             .nvf4_gemm_stream_room
             .map_or(0, |f| (unsafe { f() }) as usize)
@@ -97,14 +97,14 @@ impl GpuExecutor {
             self.kernels.nvf4_gemm_stream,
             self.kernels.nvf4_gemm_stream_takes,
         ) {
-            // SAFETY: ABI contract (slot 1184): a pure function of its arguments
+            // SAFETY: ABI contract (slot 1215): a pure function of its arguments
             (Some(_), Some(f)) => (unsafe { f(in_dim as u32, out_dim as u32) }) as usize,
             _ => 0,
         }
     }
 
     /// `y = x W^T` over one to three planes of one format that share `x`
-    /// `[batch, in]` (slot 1185), a launch per `Self::nvf4_stream_rows` of
+    /// `[batch, in]` (slot 1216), a launch per `Self::nvf4_stream_rows` of
     /// them. Each row of each plane is the same bits at every `batch` and
     /// beside any other plane.
     pub fn nvf4_gemm_stream(
@@ -160,7 +160,7 @@ impl GpuExecutor {
         let turn = &mut rooms.turns[usize::from(side)];
         for r0 in (0..batch).step_by(step) {
             let y = |i: usize| (ys[i] + (r0 * ns[i] * 4) as u64) as *mut core::ffi::c_void;
-            // SAFETY: ABI contract (slot 1185); every plane, its output and x
+            // SAFETY: ABI contract (slot 1216); every plane, its output and x
             // sized above, the rows of this launch inside them
             let rc = unsafe {
                 f(

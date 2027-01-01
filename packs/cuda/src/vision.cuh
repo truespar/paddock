@@ -721,7 +721,7 @@ __global__ void __launch_bounds__(256) pd_vision_attn_kernel(
 // ~38 KB static shared per block: opt into the max carveout so two blocks can
 // sit per SM (default 48 KB window fits only one). Shared by both entry points.
 static void pd_vision_attn_carveout(void) {
-    static bool va_attr = false;
+    PD_DEV_STATIC(bool, va_attr, false);
     if (!va_attr) {
         pd_prefer_max_shared(pd_vision_attn_kernel);
         va_attr = true;
@@ -1084,7 +1084,7 @@ static int pd_vision_attn_dispatch(const float* q, const float* k, const float* 
                                    float* out, uint32_t nq, uint32_t nkv,
                                    uint32_t n_heads, uint32_t hd, uint32_t n_batch,
                                    float scale, cudaStream_t stream) {
-    static int mma_arch = -1;
+    PD_DEV_STATIC(int, mma_arch, -1);
     if (mma_arch < 0) {
         int dev = 0, cc = 0;
         cudaGetDevice(&dev);
@@ -1097,7 +1097,7 @@ static int pd_vision_attn_dispatch(const float* q, const float* k, const float* 
         const uint32_t dp = (hd + 15u) & ~15u;
         dim3 grid((nq + PD_VM_QT - 1u) / PD_VM_QT, n_heads, n_batch);
         const uint32_t nth = 32u * PD_VM_QW;
-        static bool vm_attr = false;
+        PD_DEV_STATIC(bool, vm_attr, false);
         if (!vm_attr) {
             pd_prefer_max_shared(pd_vision_attn_mma_kernel<16u>);
             pd_prefer_max_shared(pd_vision_attn_mma_kernel<32u>);
@@ -1220,7 +1220,7 @@ int pd_vision_attn_h(const void* q, const void* k, const void* v, void* out, uin
     const uint32_t qw = qw4 ? 4u : PD_VM_QW;
     dim3 grid((nq + qw * 16u - 1u) / (qw * 16u), n_heads, n_batch);
     const uint32_t nth = 32u * qw;
-    static bool vh_attr = false;
+    PD_DEV_STATIC(bool, vh_attr, false);
     if (!vh_attr) {
         pd_prefer_max_shared(pd_vision_attn_mma_kernel<16u, __half>);
         pd_prefer_max_shared(pd_vision_attn_mma_kernel<32u, __half>);
@@ -1694,7 +1694,7 @@ static int pd_q8_0_gemm_mt_dp4a_impl(const void* data, const void* scale, const 
     // blocks won the sweep (128-thread 8-row blocks read ~9% slower); the gap
     // to the nc kernel's bandwidth is P6c's tensor-core tile, not dp4a tuning.
     // PD_MT_NOWIDE=1 pins the legacy 16-row tile (A/B diagnostics).
-    static int wide = -1;
+    PD_DEV_STATIC(int, wide, -1);
     if (wide < 0) {
         const char* e = pd_env("PD_MT_NOWIDE");
         wide = (e && e[0] == '1') ? 0 : 1;
@@ -2199,7 +2199,7 @@ int pd_sam_attn(const void* q, const void* k, const void* v, const void* rh,
     if (n_batch == 0 || side == 0 || n_heads == 0) return 0;
     if (hd > PD_SAM_MAXD || side > PD_SAM_MAXSIDE) return -3;
     const uint32_t n = side * side;
-    static int mma_arch = -1;
+    PD_DEV_STATIC(int, mma_arch, -1);
     if (mma_arch < 0) {
         int dev = 0, cc = 0;
         cudaGetDevice(&dev);
@@ -2209,7 +2209,7 @@ int pd_sam_attn(const void* q, const void* k, const void* v, const void* rh,
     const bool use_mma = mma_arch && hd == PD_SAMM_HD && side >= 11u
                          && !pd_vm_env_on("PADDOCK_NO_SAM_MMA");
     if (use_mma) {
-        static bool attr = false;
+        PD_DEV_STATIC(bool, attr, false);
         if (!attr) {
             pd_prefer_max_shared(pd_sam_attn_mma_kernel);
             attr = true;

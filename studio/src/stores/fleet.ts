@@ -213,8 +213,9 @@ export interface DeploySpec {
   max_ctx?: number
   max_batch?: number
   api_key?: string
-  /** NVML index; the manager resolves it to a device UUID in the file. */
-  gpu?: number
+  /** NVML indexes, comma separated (lib/gpu-pick.ts); the manager resolves
+   *  them to device UUIDs in the file. */
+  gpu?: string
   pinned?: boolean
   persist?: boolean
   /** Edit only: the file hash the page loaded (GET /api/servers/{port}/file).

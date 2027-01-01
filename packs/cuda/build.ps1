@@ -158,7 +158,12 @@ if ($gencode.Count -eq 0) { throw "no supported arches to build" }
 # guidance for MSVC-hosted nvcc is this exact flag; tma_desc.cuh static_asserts
 # the alignment so a build that loses it fails at compile time, not on a
 # user's first request.
-$crt = @('-Xcompiler', '/Zc:preprocessor', '-Xcompiler', '/Zc:__cplusplus')
+# /bigobj because the pack is one translation unit: every kernel instantiation
+# is a COMDAT section of the host object, and with tensor parallelism, Hy4.1
+# and the decode-walk kernels in (2027-01-01) it passed the plain COFF limit of
+# 65,279 sections - cl.exe stops with C1128 on the host pass, so again no .lib.
+# ELF has no such limit, which is why build.sh never needed it.
+$crt = @('-Xcompiler', '/Zc:preprocessor', '-Xcompiler', '/Zc:__cplusplus', '-Xcompiler', '/bigobj')
 if ($Static) { $crt += @('-Xcompiler', '/MT') }
 # PD_STATIC drops __declspec(dllexport) from every launcher - see abi.cuh. An
 # archive is resolved by address at link time, so exporting 430 kernel names

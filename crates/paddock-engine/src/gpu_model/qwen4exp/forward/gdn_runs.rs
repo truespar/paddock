@@ -49,6 +49,7 @@ pub(super) fn cuts_ok(e: &GpuExecutor, c: &Qwen4ExpConfig) -> bool {
         && c.gdn_v_dim == c.gdn_k_dim
         && super::super::gdn_seg_enabled()
         && e.has_q4x_gdn_runs()
+        && super::gdn_in::inpass_shape(c)
         && !super::gdn_in::inpass_pinned_off()
 }
 
@@ -69,6 +70,9 @@ pub(super) fn stage_cuts(
             .iter()
             .filter(|&&(at, _)| at > r.off && at <= r.off + r.len);
         for (j, &(at, b)) in mine.enumerate() {
+            // a span that does not start on a page takes no cuts
+            // (`span_end`), and the block walk stops only at pages
+            debug_assert!((at - r.off).is_multiple_of(super::BLOCK_TOKENS));
             if j >= 3 {
                 return Err(GpuModelError::Unsupported(format!(
                     "qwen4exp runs walk: more than three in-walk cuts in the run at row {}",
@@ -177,7 +181,17 @@ pub(super) fn walk(
     cuts: &[(usize, u32)],
     sink: Option<&mut super::super::prefix::CkptSink<'_>>,
     gdn_ord: usize,
+    // in blocks of 16 tokens (gdn_blk.rs)
+    blk: bool,
 ) -> Result<(), GpuModelError> {
+    let sink = sink.filter(|_| !cuts.is_empty());
+    if blk {
+        let snap = sink.map(|sk| {
+            let (stride, off) = (sk.cut_stride(), sk.state_off(0, gdn_ord));
+            (&mut *sk.pool, stride, off)
+        });
+        return super::gdn_blk::walk_runs(e, sc, state, runs, hv, snap);
+    }
     let Scratch {
         d_dq,
         d_dk,
@@ -191,7 +205,7 @@ pub(super) fn walk(
         d_run_cut_blob,
         ..
     } = sc;
-    let snap = sink.filter(|_| !cuts.is_empty()).map(|sk| {
+    let snap = sink.map(|sk| {
         let (stride, off) = (sk.cut_stride(), sk.state_off(0, gdn_ord));
         (
             &*d_run_cut_row,
@@ -263,6 +277,15 @@ fn shift_window(
     Ok(())
 }
 
+/// Whether [`conv_legacy`] takes these runs in one launch, off their device
+/// tables: short runs that continue their slots.
+pub(super) fn conv_one_launch(e: &GpuExecutor, runs: &[Run]) -> bool {
+    let short = |r: &Run| r.row0 > 0 && r.len <= CONV_RUNS_MAX_LEN;
+    !runs.is_empty()
+        && runs.iter().all(short)
+        && e.kernels().is_ok_and(|k| k.conv_runs_silu.is_some())
+}
+
 /// The older runs conv: short continuing runs (a verify walk's, every
 /// round) in one launch (slot 1052, the loop's bits), otherwise per run the
 /// Prefill arm at a row offset - `causal_conv1d_silu_at` documents exactly
@@ -279,10 +302,7 @@ pub(super) fn conv_legacy(
     runs: &[Run],
 ) -> Result<(), GpuModelError> {
     let (qkv_rows, km1) = (c.gdn_qkv_rows(), c.gdn_conv - 1);
-    let one_launch = !runs.is_empty()
-        && runs
-            .iter()
-            .all(|r| r.row0 > 0 && r.len <= CONV_RUNS_MAX_LEN)
+    let one_launch = conv_one_launch(e, runs)
         && e.conv_runs_silu(
             win,
             &sc.d_qkv,

@@ -1,4 +1,4 @@
-//! The sparse attention of a decode walk by rows (pack slots 1193 to 1195;
+//! The sparse attention of a decode walk by rows (pack slots 1224 to 1226;
 //! attn/qsa_append.cuh, attn/qsa_row.cuh): one launch between the projections
 //! and the blocks' scores, one between the picks and the out projection. A
 //! row's bits are the same whichever rows are beside it.
@@ -36,7 +36,7 @@ impl QsaShape {
     fn index(&self) -> usize {
         (self.idx.0 + 1) * self.idx.1
     }
-    /// Whether the launches by rows (slots 1193 and 1195) are written for it:
+    /// Whether the launches by rows (slots 1224 and 1226) are written for it:
     /// Qwen4's, 16 query heads of 256 over two kv heads, 64 of a head's values
     /// turned, an index of four query heads of 128 over blocks of four tokens.
     fn by_rows(&self) -> bool {
@@ -83,7 +83,7 @@ impl GpuExecutor {
 
     /// The projections `k`, `v [rows, kv]` and `iqk [rows, (heads + 1) * width]`
     /// of a walk's rows into the layer's caches, and the index queries `q
-    /// [rows, heads, width]` (slot 1193). `norms`: k's, which carries its one,
+    /// [rows, heads, width]` (slot 1224). `norms`: k's, which carries its one,
     /// the index query's and the index key's, which do not. `block_rope`: as
     /// `at.rope`, of the first token of the block a row stands in. Rows of one
     /// slot are neighbours at consecutive positions, at most `run` of them.
@@ -136,7 +136,7 @@ impl GpuExecutor {
         let (gp, _g15) = to.ring.device_ptr_mut(st);
         let (qp, _g16) = q.device_ptr_mut(st);
         let (turned, theta, [s0, s1, s2]) = s.rotary;
-        // SAFETY: ABI contract (slot 1193); planes sized as checked above, the
+        // SAFETY: ABI contract (slot 1224); planes sized as checked above, the
         // pools' by the pages the caller gave the slots
         let rc = unsafe {
             f(
@@ -188,7 +188,7 @@ impl GpuExecutor {
     pub fn q4x_qsa_row_room(&self, s: &QsaShape) -> Result<Option<CudaSlice<u8>>, GpuError> {
         let t = &self.kernels;
         let bytes = match (t.q4x_qsa_row_room, t.q4x_qsa_row) {
-            // SAFETY: ABI contract (slot 1194): a function of its argument
+            // SAFETY: ABI contract (slot 1225): a function of its argument
             (Some(f), Some(_)) if s.by_rows() => (unsafe { f(s.picks as u32) }) as usize,
             _ => 0,
         };
@@ -200,7 +200,7 @@ impl GpuExecutor {
 
     /// The attention of a walk's rows over their picks `sel [rows, picks]`
     /// (ascending, `cnt [rows]` of them) and the tokens of the block each
-    /// stands in (slot 1195): from the q | gate projection's rows `qg [rows,
+    /// stands in (slot 1226): from the q | gate projection's rows `qg [rows,
     /// heads, 2, head_dim]` to `out [rows, heads * head_dim]`, normalized and
     /// gated. `scale`: the scores'. False: declined, nothing touched.
     #[allow(clippy::too_many_arguments)]
@@ -224,7 +224,7 @@ impl GpuExecutor {
         let needs = self
             .kernels
             .q4x_qsa_row_room
-            // SAFETY: ABI contract (slot 1194): a function of its argument
+            // SAFETY: ABI contract (slot 1225): a function of its argument
             .map_or(0, |f| (unsafe { f(s.picks as u32) }) as usize);
         if !at.holds()
             || qg.len() < n * 2 * width
@@ -253,7 +253,7 @@ impl GpuExecutor {
         let (op, _g11) = out.device_ptr_mut(st);
         let (mp, _g12) = room.device_ptr_mut(st);
         let (turned, theta, [s0, s1, s2]) = s.rotary;
-        // SAFETY: ABI contract (slot 1195); planes and room sized as checked
+        // SAFETY: ABI contract (slot 1226); planes and room sized as checked
         // above
         let rc = unsafe {
             f(

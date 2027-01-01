@@ -317,7 +317,7 @@ int pd_attn_decode_fmha16(const void* q, const void* pool_k, const void* pool_v,
     if (n_heads == 0 || batch == 0) return 0;
     // bf16 m16n8k16 needs sm_80+; the device body compiles to a no-op below
     // that, so refuse on the host rather than launching an empty kernel.
-    static int cc_major = -1;
+    PD_DEV_STATIC(int, cc_major, -1);
     if (cc_major < 0)
         cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0);
     if (cc_major < 8) return -2;
@@ -328,11 +328,11 @@ int pd_attn_decode_fmha16(const void* q, const void* pool_k, const void* pool_v,
     constexpr uint32_t KVT = 128u, NWARP = 16u, NXQ = 2u, NXP = 2u;
     const uint32_t smem = (NXQ * 16u + KVT + KVT + NXP * 16u) * PD_FMHA16_LD * 2u
                         + (16u * 3u + NWARP * 32u) * 4u;
-    static int smem_cap = -1;
+    PD_DEV_STATIC(int, smem_cap, -1);
     if (smem_cap < 0)
         cudaDeviceGetAttribute(&smem_cap, cudaDevAttrMaxSharedMemoryPerBlockOptin, 0);
     if ((int)smem > smem_cap) return -3;
-    static uint32_t fsmem_set = 0;
+    PD_DEV_STATIC(uint32_t, fsmem_set, 0);
     if (smem > 48u * 1024u && smem > fsmem_set) {
         cudaFuncSetAttribute(
             (const void*)pd_attn_fmha16_kernel<KVT, NWARP, NXQ, NXP>,

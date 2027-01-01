@@ -1,5 +1,5 @@
-//! A decode walk's hyper-connection mix in one launch (pack slots 1181 -
-//! 1183, gemm/nvf4_hc_chain.cuh): the combine in front of the mix, its
+//! A decode walk's hyper-connection mix in one launch (pack slots 1212 -
+//! 1214, gemm/nvf4_hc_chain.cuh): the combine in front of the mix, its
 //! grouped norm, the down, the silu, and the up with the gated mix, off the
 //! mix's NVFP4 or B8 images.
 
@@ -90,12 +90,12 @@ pub struct HcShape {
 }
 
 impl GpuExecutor {
-    /// One of slot 1181's sizes; 0 where the pack lacks the chain or the
+    /// One of slot 1212's sizes; 0 where the pack lacks the chain or the
     /// device or the shape is not its own.
     fn nvf4_hc_chain_size(&self, what: u32, s: HcShape, bits: u32) -> usize {
         let k = &self.kernels;
         match (k.nvf4_hc_chain, k.nvf4_hc_chain_pack, k.nvf4_hc_chain_size) {
-            // SAFETY: ABI contract (slot 1181): a pure function of its arguments
+            // SAFETY: ABI contract (slot 1212): a pure function of its arguments
             (Some(_), Some(_), Some(f)) => {
                 (unsafe { f(what, s.hc as u32, s.hidden as u32, s.lr as u32, bits) }) as usize
             }
@@ -123,7 +123,7 @@ impl GpuExecutor {
         })
     }
 
-    /// A mix's planes for the chain (slot 1182) out of its images, both of one
+    /// A mix's planes for the chain (slot 1213) out of its images, both of one
     /// format, its inject rows `[hc, hc * hidden]` (`None`: it injects nothing)
     /// and its grouped norm's weight. `Ok(None)` where the chain does not run.
     pub fn nvf4_hc_chain_pack(
@@ -164,8 +164,8 @@ impl GpuExecutor {
             let inject = inject.map(|p| p.device_ptr(st));
             let ip = inject.as_ref().map_or(0, |(p, _)| *p);
             let (pp, _g6) = plane.device_ptr_mut(st);
-            // SAFETY: ABI contract (slot 1182); every plane checked against
-            // the shape above, the output slot 1181's size
+            // SAFETY: ABI contract (slot 1213); every plane checked against
+            // the shape above, the output slot 1212's size
             unsafe {
                 f(
                     dp as *const _,
@@ -192,7 +192,7 @@ impl GpuExecutor {
         }))
     }
 
-    /// The mix `p` over `rows` rows (slot 1183), a launch per
+    /// The mix `p` over `rows` rows (slot 1214), a launch per
     /// [`Nvf4HcWords::rows`] of them. A row's bits are the same whatever rows
     /// run beside it.
     pub fn nvf4_hc_chain(
@@ -267,7 +267,7 @@ impl GpuExecutor {
                     gp += (first * 4) as u64;
                 }
             }
-            // SAFETY: ABI contract (slot 1183); the planes hold `rows` rows
+            // SAFETY: ABI contract (slot 1214); the planes hold `rows` rows
             // of the shape (checked above) and these lie inside
             let rc = unsafe {
                 f(

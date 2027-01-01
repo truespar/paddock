@@ -28,9 +28,12 @@ struct PdTc5Lane {
     unsigned char* xsw; size_t xsw_cap;   // swizzled activation scales (pd_tc5_xsw)
 };
 #define PD_TC5_LANES 8
-static PdTc5Lane pd_tc5_lanes[PD_TC5_LANES] = {};
-static int pd_tc5_lanes_used = 0;
-static int pd_tc5_pool_ready = 0;
+static PdTc5Lane pd_tc5_lanes_dev[PD_MAX_DEV][PD_TC5_LANES];
+#define pd_tc5_lanes (pd_tc5_lanes_dev[pd_dev()])
+static PdDevState<int> pd_tc5_lanes_used_dev{0};
+#define pd_tc5_lanes_used (pd_tc5_lanes_used_dev.v[pd_dev()])
+static PdDevState<int> pd_tc5_pool_ready_dev{0};
+#define pd_tc5_pool_ready (pd_tc5_pool_ready_dev.v[pd_dev()])
 // one allocation carved per lane: 4 B work counter (kernel resets it; the
 // graph replays memsetAsync(0) + kernel), 256 fold slots (tiles <= 256 -
 // tiles >= 256 goes tc5q), 64 rows x 8 chunks of row-quant maxes

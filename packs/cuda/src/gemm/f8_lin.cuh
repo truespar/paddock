@@ -495,7 +495,7 @@ static int pd_f8_gemm_lin_go(const void* wlin, const void* wsc, const void* xq,
     if ((in_dim & 127u) || (out_dim & 15u) || batch > 64u)
         return cudaErrorInvalidValue;
     auto st = (cudaStream_t)stream;
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int dev = 0;
         cudaGetDevice(&dev);
@@ -506,7 +506,7 @@ static int pd_f8_gemm_lin_go(const void* wlin, const void* wsc, const void* xq,
     // nz: die-filling tile counts run split-free (bench: 544 CTAs = 129 us);
     // small-tile shapes (fused down: 80) split at box granularity to fill.
     // PD_LIN_NZ overrides for rebuild-free tuning.
-    static int nz_env = -1;
+    PD_DEV_STATIC(int, nz_env, -1);
     if (nz_env < 0) {
         const char* e = pd_env("PD_LIN_NZ");
         nz_env = e ? atoi(e) : 0;
@@ -526,7 +526,7 @@ static int pd_f8_gemm_lin_go(const void* wlin, const void* wsc, const void* xq,
     // (61.3/65.4/134.5 vs 58.9/64.8/132.2). Rule: tiles < SMs -> STAGES=3
     // at nz=1; else STAGES=2 at nz=1. K-split at b<=32 is dead (fiction-
     // elected). PD_LIN_NZ still overrides; PD_LIN_S3=0 reverts the depth.
-    static int s3_env = -1;
+    PD_DEV_STATIC(int, s3_env, -1);
     if (s3_env < 0) {
         const char* e = pd_env("PD_LIN_S3");
         s3_env = e ? atoi(e) : 1;
@@ -559,8 +559,8 @@ static int pd_f8_gemm_lin_go(const void* wlin, const void* wsc, const void* xq,
     // launchers' caches
     // key on exact batch: a map encoded with gdim rows=b zero-fills every
     // row >= b, so it must never serve a later, larger batch
-    static PdLinYEnt yc[64];
-    static uint32_t yn = 0;
+    PD_DEV_STATIC_ARR(PdLinYEnt, yc, 64);
+    PD_DEV_STATIC(uint32_t, yn, 0);
     CUtensorMap* ym = nullptr;
     for (uint32_t i = 0; i < yn; ++i)
         if (yc[i].p == xq && yc[i].in == in_dim && yc[i].rows == batch) {
@@ -969,34 +969,9 @@ static __device__ __forceinline__ void pd_rw_sa(
 // cover the single-wave gate on any die we target.
 __device__ unsigned pd_lin_ktzf_flag[512];
 
-// ktz partial-plane scratch, shared by the strip and rowwise kt launchers
-// (grow-only, graph-capture rules - see the allocation site)
-static void* pd_lin_ktz_part = nullptr;
-static size_t pd_lin_ktz_cap = 0;
-
-// Per-STREAM KT-lane resources. The KF epilogue's flag chain (one word per
-// tile index, `pd_lin_ktzf_flag`) and the KS partial plane
-// (`pd_lin_ktz_part`) were one copy for the process. The engine's overlap
-// scheduler runs this lane on two streams at once - the decode graph's
-// W8-layer FFN at batch > 32 (f8d_gemm_mma_ks -> f8_gemm_lin_kt) on the
-// decode lane, the prefill span's W8 FFN and DeltaNet projections on the
-// main lane - so tile t of one launch read tile t's flag of the other and
-// proceeded before its own z0 had stored, and both launches' partials
-// interleaved in one plane: wrong GEMM outputs on both lanes (text probe
-// under the pump, sm_120: 30-60% of replies wrong once 33+ rows were live;
-// exact with the lanes serialized; exact with the decode moved off this
-// lane). A stream now owns its flags and plane. The pool is built at load
-// (pd_f8_repack_tiles), not on first use: the decode lane reaches this lane
-// only inside a graph capture, where nothing may be allocated. Streams
-// beyond the pool fall back to the process-wide copies (correct for a
-// single stream, as before).
-struct PdLinLane { cudaStream_t st; unsigned* flags; void* part; size_t cap; };
-#define PD_LIN_LANES 4
-static PdLinLane pd_lin_lanes[PD_LIN_LANES] = {};
-static int pd_lin_lanes_used = 0;
-static int pd_lin_pool_ready = 0;
+#include "f8_lin_state.cuh"  // the kt lane's partial planes and per-stream lanes
 static size_t pd_lin_plane_bytes() {
-    static size_t b = 0;
+    PD_DEV_STATIC(size_t, b, 0);
     if (!b) {
         int dev = 0, sms = 0;
         cudaGetDevice(&dev);
@@ -3669,7 +3644,7 @@ int pd_f8_gemm_lin_kt(const void* wlin, const void* xq, const void* xs,
         return e ? atoi(e) : 0;
     }();
     if (kt5 && !o16 && batch <= 256u && (out_dim & 63u) == 0u) {
-        static int sms5 = 0;
+        PD_DEV_STATIC(int, sms5, 0);
         if (!sms5) {
             int dev = 0;
             cudaGetDevice(&dev);
@@ -3681,7 +3656,7 @@ int pd_f8_gemm_lin_kt(const void* wlin, const void* xq, const void* xs,
             const uint32_t tiles = out_dim >> 6;
             const uint32_t colt = (batch + 63u) >> 6;
             const uint32_t nk5 = in_dim >> 7;
-            static int nz_env5 = -1;
+            PD_DEV_STATIC(int, nz_env5, -1);
             if (nz_env5 < 0) {
                 const char* e = pd_env("PD_LIN_KT5_NZ");
                 nz_env5 = e ? atoi(e) : 0;
@@ -3699,8 +3674,8 @@ int pd_f8_gemm_lin_kt(const void* wlin, const void* xq, const void* xs,
                 // partial planes: grow-only static scratch under ktz's graph
                 // rules - pre-size to the arm's ceiling, never free, never
                 // alloc mid-capture (fall to nz=1 there: correct, unsplit)
-                static void* part5 = nullptr;
-                static size_t cap5 = 0;
+                PD_DEV_STATIC(void*, part5, nullptr);
+                PD_DEV_STATIC(size_t, cap5, 0);
                 const size_t need = (size_t)out_dim * batch * 4u * nz;
                 cudaStreamCaptureStatus ccs = cudaStreamCaptureStatusNone;
                 cudaStreamIsCapturing((cudaStream_t)stream, &ccs);
@@ -3730,7 +3705,7 @@ int pd_f8_gemm_lin_kt(const void* wlin, const void* xq, const void* xs,
         }
     }
     const uint32_t smem = 67600u;
-    static bool alin = false;
+    PD_DEV_STATIC(bool, alin, false);
     if (!alin) {
         cudaFuncSetAttribute((const void*)pd_f8_gemm_lin_ktk<false, true>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
@@ -3756,7 +3731,7 @@ int pd_f8_gemm_lin_kt(const void* wlin, const void* xq, const void* xs,
         return e && atoi(e) != 0;
     }();
     if (ktp) {
-        static bool alinp = false;
+        PD_DEV_STATIC(bool, alinp, false);
         if (!alinp) {
             cudaFuncSetAttribute((const void*)pd_f8_gemm_lin_ktp<true>,
                 cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
@@ -3790,7 +3765,7 @@ int pd_f8_gemm_lin_kt(const void* wlin, const void* xq, const void* xs,
         CUtensorMap ym64;
         if (pd_tmap_2d(&ym64, xq, in_dim, batch)) {
             const uint32_t smem64 = 42256u;
-            static bool alin64 = false;
+            PD_DEV_STATIC(bool, alin64, false);
             if (!alin64) {
                 // opt into the max-shared carveout or the SM's default budget
                 // caps residency at one 33.8 KB CTA (occupancy_limit_
@@ -3815,9 +3790,9 @@ int pd_f8_gemm_lin_kt(const void* wlin, const void* xq, const void* xs,
     // elected by fit: pd_smem_fits counts the image's static bytes and leaves
     // no failed call behind - a die it does not fit falls through to the kt
     // tiles below instead of refusing the GEMM
-    static const bool kt2_fits = kt2
+    PD_DEV_ONCE(bool, kt2_fits, kt2
         && pd_smem_fits((const void*)pd_f8_gemm_lin_kt2<true>, PD_LIN_KT2_SMEM)
-        && pd_smem_fits((const void*)pd_f8_gemm_lin_kt2<false>, PD_LIN_KT2_SMEM);
+        && pd_smem_fits((const void*)pd_f8_gemm_lin_kt2<false>, PD_LIN_KT2_SMEM));
     if (kt2_fits && (out_dim & 255u) == 0u) {
         const uint32_t smem2 = PD_LIN_KT2_SMEM;
         const uint32_t nt2 = (out_dim >> 8) * (bp >> 7);
@@ -3840,7 +3815,7 @@ int pd_f8_gemm_lin_kt(const void* wlin, const void* xq, const void* xs,
     }();
     if (ktw) {
         const uint32_t smemw = 99864u;
-        static bool alinw2 = false;
+        PD_DEV_STATIC(bool, alinw2, false);
         if (!alinw2) {
             cudaFuncSetAttribute((const void*)pd_f8_gemm_lin_ktw<true>,
                 cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smemw);
@@ -3876,7 +3851,7 @@ int pd_f8_gemm_lin_kt(const void* wlin, const void* xq, const void* xs,
     }();
     if (kt3) {
         const uint32_t smem3 = 99864u;
-        static bool alin3 = false;
+        PD_DEV_STATIC(bool, alin3, false);
         if (!alin3) {
             cudaFuncSetAttribute((const void*)pd_f8_gemm_lin_kt3<true>,
                 cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem3);
@@ -3911,7 +3886,7 @@ int pd_f8_gemm_lin_kt(const void* wlin, const void* xq, const void* xs,
         const bool ktd_on = ktd && batch <= 128u;
         const uint32_t smemd = 100400u;
         if (ktd_on) {
-            static bool alind = false;
+            PD_DEV_STATIC(bool, alind, false);
             if (!alind) {
                 cudaFuncSetAttribute((const void*)pd_f8_gemm_lin_ktd<true>,
                     cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smemd);
@@ -3946,7 +3921,7 @@ int pd_f8_gemm_lin_kt(const void* wlin, const void* xq, const void* xs,
             return pd_dev_bs_sass();
         }();
         if (ktz && batch <= 1024u) {
-            static int sms = 0;
+            PD_DEV_STATIC(int, sms, 0);
             if (!sms) {
                 int dev = 0;
                 cudaGetDevice(&dev);
@@ -4019,7 +3994,7 @@ int pd_f8_gemm_lin_kt(const void* wlin, const void* xq, const void* xs,
                         if (nz > zmax) nz = zmax;
                     }
                 }
-                static int nzo = -1;
+                PD_DEV_STATIC(int, nzo, -1);
                 if (nzo < 0) {
                     const char* e = pd_env("PADDOCK_LIN_KTZ_NZ");
                     nzo = e ? atoi(e) : 0;
@@ -4043,7 +4018,7 @@ int pd_f8_gemm_lin_kt(const void* wlin, const void* xq, const void* xs,
                     return e && atoi(e) != 0;
                 }();
                 if (ktzf && !o16 && nt * nz <= (uint32_t)sms && nt <= 512u) {
-                    static bool alinzf = false;
+                    PD_DEV_STATIC(bool, alinzf, false);
                     if (!alinzf) {
                         cudaFuncSetAttribute((const void*)pd_f8_gemm_lin_kt3<false, true, true>,
                             cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem3);
@@ -4088,7 +4063,7 @@ int pd_f8_gemm_lin_kt(const void* wlin, const void* xq, const void* xs,
                     }
                 }
                 if (part && need <= cap) {
-                    static bool alinz = false;
+                    PD_DEV_STATIC(bool, alinz, false);
                     if (!alinz) {
                         cudaFuncSetAttribute((const void*)pd_f8_gemm_lin_kt3<false, true>,
                             cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem3);
@@ -4126,7 +4101,7 @@ int pd_f8_gemm_lin_kt(const void* wlin, const void* xq, const void* xs,
             return e == nullptr || atoi(e) != 0;
         }();
         if (kt3c) {
-            static int sms_c = 0;
+            PD_DEV_STATIC(int, sms_c, 0);
             if (!sms_c) {
                 int dev = 0;
                 cudaGetDevice(&dev);
@@ -4139,7 +4114,7 @@ int pd_f8_gemm_lin_kt(const void* wlin, const void* xq, const void* xs,
             // the short-K ring ramp paid 3.4x. nt=640 chains as tpc=4 on 160
             // CTAs, still <= 1 wave of chains.
             if (nt > (3u * s) / 2u && nt <= 4u * s) {
-                static bool alin3c = false;
+                PD_DEV_STATIC(bool, alin3c, false);
                 if (!alin3c) {
                     cudaFuncSetAttribute((const void*)pd_f8_gemm_lin_kt3c<true>,
                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem3);
@@ -4191,7 +4166,7 @@ int pd_f8_gemm_lin_kt(const void* wlin, const void* xq, const void* xs,
         return e && atoi(e) != 0;
     }();
     if (ktea) {
-        static bool alinw = false;
+        PD_DEV_STATIC(bool, alinw, false);
         if (!alinw) {
             cudaFuncSetAttribute((const void*)pd_f8_gemm_lin_ktk<true, true>,
                 cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
@@ -4262,7 +4237,7 @@ int pd_f8_gemm_lin_kt_split(const void* wlin, const void* xq, const void* xs,
     }();
     if (!tma || !kt3) return -2;
     const uint32_t smem3 = 99864u;
-    static bool asp = false;
+    PD_DEV_STATIC(bool, asp, false);
     if (!asp) {
         cudaFuncSetAttribute(
             (const void*)pd_f8_gemm_lin_kt3<false, false, false, false, true>,
@@ -4319,7 +4294,7 @@ static inline int pd_f8_gemm_lin_gu_launch(
     }();
     if (!tma || !kt3) return -2;
     const uint32_t smem3 = 99864u;
-    static bool alin3g = false;
+    PD_DEV_STATIC(bool, alin3g, false);
     if (!alin3g) {
         cudaFuncSetAttribute((const void*)pd_f8_gemm_lin_kt3g<false, ACT>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem3);
@@ -4381,7 +4356,7 @@ static inline int pd_f8_gemm_lin_gu_pc_launch(
     }();
     if (!tma) return -2;
     const uint32_t smem4 = 99864u;
-    static bool alin4a = false;
+    PD_DEV_STATIC(bool, alin4a, false);
     if (!alin4a) {
         cudaFuncSetAttribute((const void*)pd_f8_gemm_lin_kt4a<false, ACT>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem4);
@@ -4439,7 +4414,7 @@ int pd_f8_gemm_w8_pc(const void* wlin, uint32_t row_off, const void* xq,
     }();
     if (!tma) return -2;
     const uint32_t smem4 = 99864u;
-    static bool alin4 = false;
+    PD_DEV_STATIC(bool, alin4, false);
     if (!alin4) {
         cudaFuncSetAttribute((const void*)pd_f8_gemm_lin_kt4<false>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem4);
@@ -4491,7 +4466,7 @@ int pd_f8_gemm_w8_pcd(const void* wlin, uint32_t row_off, const void* xq,
     }();
     if (!tma) return -2;
     const uint32_t smem4 = 99864u;
-    static bool alin4d = false;
+    PD_DEV_STATIC(bool, alin4d, false);
     if (!alin4d) {
         cudaFuncSetAttribute((const void*)pd_f8_gemm_lin_kt4d<false>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem4);
@@ -4555,7 +4530,7 @@ static inline int pd_f8_gemm_lin_gu_r_launch(
     }();
     if (!tma || !kt3) return -2;
     const uint32_t smem3r = 98328u;
-    static bool alin3gr = false;
+    PD_DEV_STATIC(bool, alin3gr, false);
     if (!alin3gr) {
         cudaFuncSetAttribute((const void*)pd_f8_gemm_lin_kt3g<true, ACT>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem3r);
@@ -4621,7 +4596,7 @@ int pd_f8_gemm_lin_kt_r(const void* wlin, const void* wse, const void* xq,
     }();
     if (!tma || !kt3) return cudaErrorNotSupported;
     const uint32_t smem3r = 98328u;
-    static bool alin3r = false;
+    PD_DEV_STATIC(bool, alin3r, false);
     if (!alin3r) {
         cudaFuncSetAttribute((const void*)pd_f8_gemm_lin_kt3<false, false, false, true>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem3r);
@@ -4648,7 +4623,7 @@ int pd_f8_gemm_lin_kt_r(const void* wlin, const void* wse, const void* xq,
         return pd_dev_bs_sass();
     }();
     if (ktz && batch <= 1024u) {
-        static int sms = 0;
+        PD_DEV_STATIC(int, sms, 0);
         if (!sms) {
             int dev = 0;
             cudaGetDevice(&dev);
@@ -4677,7 +4652,7 @@ int pd_f8_gemm_lin_kt_r(const void* wlin, const void* wse, const void* xq,
                     if (nz > zmax) nz = zmax;
                 }
             }
-            static int nzo = -1;
+            PD_DEV_STATIC(int, nzo, -1);
             if (nzo < 0) {
                 const char* e = pd_env("PADDOCK_LIN_KTZ_NZ");
                 nzo = e ? atoi(e) : 0;
@@ -4691,7 +4666,7 @@ int pd_f8_gemm_lin_kt_r(const void* wlin, const void* wse, const void* xq,
                 return e && atoi(e) != 0;
             }();
             if (ktzf && !o16 && nt * nz <= (uint32_t)sms && nt <= 512u) {
-                static bool alinzfr = false;
+                PD_DEV_STATIC(bool, alinzfr, false);
                 if (!alinzfr) {
                     cudaFuncSetAttribute((const void*)pd_f8_gemm_lin_kt3<false, true, true, true>,
                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem3r);
@@ -4769,7 +4744,7 @@ static inline int pd_f8_gemm_lin_gu_pc_r_launch(
     }();
     if (!tma) return -2;
     const uint32_t smem4r = 98328u;
-    static bool alin4ar = false;
+    PD_DEV_STATIC(bool, alin4ar, false);
     if (!alin4ar) {
         cudaFuncSetAttribute((const void*)pd_f8_gemm_lin_kt4a<true, ACT>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem4r);
@@ -4827,7 +4802,7 @@ int pd_f8_gemm_w8_pc_r(const void* wlin, uint32_t row_off, const void* xq,
     }();
     if (!tma) return -2;
     const uint32_t smem4r = 98328u;
-    static bool alin4r = false;
+    PD_DEV_STATIC(bool, alin4r, false);
     if (!alin4r) {
         cudaFuncSetAttribute((const void*)pd_f8_gemm_lin_kt4<false, true>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem4r);
@@ -4879,7 +4854,7 @@ int pd_f8_gemm_w8_pcd_r(const void* wlin, uint32_t row_off, const void* xq,
     }();
     if (!tma) return -2;
     const uint32_t smem4r = 98328u;
-    static bool alin4dr = false;
+    PD_DEV_STATIC(bool, alin4dr, false);
     if (!alin4dr) {
         cudaFuncSetAttribute((const void*)pd_f8_gemm_lin_kt4d<false, true>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem4r);
@@ -4939,7 +4914,7 @@ static int pd_f8_gemm_w8_pc_qkv_impl(const void* wlin, const void* xq,
     }();
     if (!tma) return -2;
     const uint32_t smem4r = 98328u;
-    static bool alin4q = false;
+    PD_DEV_STATIC(bool, alin4q, false);
     if (!alin4q) {
         cudaFuncSetAttribute((const void*)pd_f8_gemm_lin_kt4<false, true, true>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem4r);

@@ -229,7 +229,7 @@ __global__ void pd_whisper_dec_attn_combine_kernel(const float* __restrict__ par
 // is a function of the PLANE stride, never of the live length, so a captured
 // graph keeps its launch shape while lengths grow.
 static uint32_t pd_whisper_splits(uint32_t batch, uint32_t n_heads, uint32_t kv_stride) {
-    static int sms = 0;
+    PD_DEV_STATIC(int, sms, 0);
     if (sms == 0) {
         int dev = 0, n = 0;
         cudaGetDevice(&dev);

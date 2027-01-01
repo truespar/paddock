@@ -53,6 +53,8 @@ pub(super) fn ple_pass(
     // just the prompt runs behind them
     lead: usize,
     row0: usize,
+    // a verify walk: every run is its slot's next few tokens
+    verify: bool,
     // in-walk prefix-cache checkpoints (Prefill): (row in the span, pool
     // index), where their blobs sit, and how many GDN layers precede the ring
     cuts: &[(usize, u32)],
@@ -166,6 +168,26 @@ pub(super) fn ple_pass(
                 }
             }
         }
+        // A verify walk steps the ring as the ticks it stands for do. A row
+        // reads what the row `PLE_DILATION` before it wrote, so a longer run
+        // takes more than one launch.
+        Phase::PrefillRuns if verify && lead == 0 => {
+            for (at, rows) in ring_windows(runs) {
+                e.q4x_conv_dil_step_ring(
+                    &sc.d_pkn,
+                    win,
+                    &ple.conv.buf,
+                    &mut sc.d_pconv,
+                    &sc.d_slots,
+                    &sc.d_pos,
+                    hw,
+                    c.ple_conv,
+                    PLE_DILATION,
+                    at,
+                    rows,
+                )?;
+            }
+        }
         Phase::PrefillRuns => {
             // A mixed walk's decode rows: the decode tick's one-launch ring
             // step over rows [0, lead), each at its own slot and position.
@@ -180,6 +202,7 @@ pub(super) fn ple_pass(
                     hw,
                     c.ple_conv,
                     PLE_DILATION,
+                    0,
                     lead,
                 )?;
             }
@@ -281,6 +304,7 @@ pub(super) fn ple_pass(
                 hw,
                 c.ple_conv,
                 PLE_DILATION,
+                0,
                 n,
             )?;
         }
@@ -293,4 +317,55 @@ pub(super) fn ple_pass(
         e.add(&mut sc.d_h, &sc.d_pconv, n * hw)?;
     }
     Ok(())
+}
+
+/// The launches a verify walk's ring step takes, as (first row, rows): one
+/// over every row while no run is longer than the dilation, else windows in
+/// which no run has two rows that far apart (a later row reads the ring row
+/// the earlier one writes).
+fn ring_windows(runs: &[Run]) -> Vec<(usize, usize)> {
+    let n: usize = runs.iter().map(|r| r.len).sum();
+    if runs.iter().all(|r| r.len <= PLE_DILATION) {
+        return vec![(0, n)];
+    }
+    let step = |at| (at, PLE_DILATION.min(n - at));
+    (0..n).step_by(PLE_DILATION).map(step).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn runs(lens: &[usize]) -> Vec<Run> {
+        let mut off = 0;
+        let run = |(slot, &len): (usize, &usize)| {
+            off += len;
+            Run {
+                slot,
+                off: off - len,
+                len,
+                row0: 100,
+            }
+        };
+        lens.iter().enumerate().map(run).collect()
+    }
+
+    #[test]
+    fn a_ring_window_never_holds_a_row_and_the_one_it_reads() {
+        assert_eq!(ring_windows(&runs(&[3, 1, 2])), [(0, 6)]);
+        for lens in [&[4][..], &[4, 4], &[1, 9, 2], &[3, 5, 1, 7]] {
+            let runs = runs(lens);
+            let got = ring_windows(&runs);
+            let mut at = 0;
+            for &(a, rows) in &got {
+                assert_eq!(a, at);
+                at += rows;
+                for r in &runs {
+                    let (lo, hi) = (a.max(r.off), at.min(r.off + r.len));
+                    assert!(hi.saturating_sub(lo) <= PLE_DILATION, "{lens:?}");
+                }
+            }
+            assert_eq!(at, lens.iter().sum::<usize>());
+        }
+    }
 }

@@ -624,7 +624,7 @@ static void pd_diar_gemm_go(const float* x, const uint8_t* w, const void* scale,
                             uint32_t mode, cudaStream_t s) {
     constexpr size_t smem = ST * (BM * (32u + 8u) * 4u + BN * (WT == PD_DIAR_W_BF16 ? 80u : 48u) +
                                   (WT == PD_DIAR_W_BF16 ? 0u : BN * (WT == PD_DIAR_W_Q8H ? 2u : 4u)));
-    static bool set = false;
+    PD_DEV_STATIC(bool, set, false);
     if (!set) {
         cudaFuncSetAttribute(pd_diar_gemm_kernel<BM, BN, WGM, WGN, ST, WT, P>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
@@ -649,7 +649,7 @@ template <uint32_t WT, uint32_t P = 3u>
 static void pd_diar_gemm_elect(const float* x, const uint8_t* w, const float* scale, const float* bias,
                                float* y, float* y2, const float2* rope, uint32_t K, uint32_t N,
                                uint32_t M, uint32_t mode, cudaStream_t s) {
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int d = 0;
         cudaGetDevice(&d);
@@ -990,7 +990,7 @@ int pd_diar_attention(const void* q, const void* k, const void* v, void* out, ui
     // four warps (64 queries) a CTA while that grid gives every SM one;
     // below it two warps, so a window under ~380 rows still fills the die
     // (probed on GB10, row-invariant: the same bits at any warp count)
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int d = 0;
         cudaGetDevice(&d);
@@ -1055,7 +1055,7 @@ int pd_diar_attention_b16(const void* q, const void* k, const void* v, void* out
     }
     if (rows == 0) return 0;
     if (klen == 0 || klen > rows) return (int)cudaErrorInvalidValue;
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int d = 0;
         cudaGetDevice(&d);

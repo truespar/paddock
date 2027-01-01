@@ -61,6 +61,8 @@ pub mod spec_policy;
 pub mod tabular;
 pub mod tick_calibration;
 pub mod tickseg;
+#[cfg(feature = "cuda")]
+pub mod tp_group;
 pub mod transcriber;
 pub mod whisper;
 

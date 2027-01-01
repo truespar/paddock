@@ -65,7 +65,7 @@ int pd_matvec_f32_batch(const void* w, const void* x, void* out, uint32_t in_dim
     // tiles 227 / 180 / 168. Exact f32 FMA in a fixed-order combine (the
     // regroup class the tile matvec itself ships under - the token gates
     // arbitrate); the big-die floors are untouched.
-    static int nsm_sk = 0;
+    PD_DEV_STATIC(int, nsm_sk, 0);
     if (nsm_sk == 0) { int d = 0; cudaGetDevice(&d); cudaDeviceGetAttribute(&nsm_sk, cudaDevAttrMultiProcessorCount, d); if (nsm_sk <= 0) nsm_sk = 148; }
     const bool ks_small = nsm_sk < 128 && batch >= 256u && pd_env("PADDOCK_NO_F32NT_KS") == nullptr;
     if ((nt_ks || ks_small) && (ks_small || batch >= rg_min) && out_dim <= 128u && (out_dim % 32u) == 0u &&
@@ -233,7 +233,7 @@ int pd_matvec_f32_batch(const void* w, const void* x, void* out, uint32_t in_dim
 // FMAs keep their ascending order at any U. It is the walk's latency knob - at
 // 2048 in, U 8 puts every load of a thread's walk in flight at once.
 //
-// The walk is a body so a fused launch can run it (slot 1179,
+// The walk is a body so a fused launch can run it (slot 1210,
 // moe/nvf4_expert.cuh). It reads an f32 plane or the bf16 plane that f32 one
 // widens: a checkpoint that stores the plane in bf16 loads it into f32 exactly,
 // so each bf16 weight widens to the f32 plane's value and every product - hence
@@ -342,7 +342,7 @@ int pd_matvec_f32_rows_exact(const void* w, const void* x, void* out, uint32_t i
                              uint32_t out_dim, uint32_t batch, void* stream) {
     if (out_dim == 0 || in_dim == 0 || batch == 0) return 0;
     if (batch <= 8u) return pd_matvec_f32_batch(w, x, out, in_dim, out_dim, batch, stream);
-    static uint32_t sms = 0;
+    PD_DEV_STATIC(uint32_t, sms, 0);
     if (sms == 0) {
         int dev = 0, c = 0;
         cudaGetDevice(&dev);

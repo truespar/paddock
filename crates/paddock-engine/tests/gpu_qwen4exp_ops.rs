@@ -668,7 +668,7 @@ fn moe_gu_grouped_lands_the_pair_bits() {
     );
 }
 
-/// A verify walk's routing front (slot 1179) is the three launches it stands
+/// A verify walk's routing front (slot 1210) is the three launches it stands
 /// for, bit for bit: the router's rows-exact logits (slot 1176), the top-k's
 /// picks and weights (`moe_topk_batch`), and the grouped gate|up's columns -
 /// those checked word for word against the columns the grouped launch lays
@@ -689,7 +689,7 @@ fn route_front_is_the_three_launches() {
         return;
     };
     if !exec.has_q4x_route_front() {
-        common::missing("pack has no q4x_route_front (slot 1179; rebuild packs/cuda)");
+        common::missing("pack has no q4x_route_front (slot 1210; rebuild packs/cuda)");
         return;
     }
     let (h, n_expert, k, ff) = (2048usize, 256usize, 8usize, 16usize);

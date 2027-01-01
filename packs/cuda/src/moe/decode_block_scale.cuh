@@ -303,8 +303,8 @@ int pd_mxfp4_moe_gate_up_bs(const void* gate_data, const void* gate_scale,
             (unsigned char*)fs, in_dim, ff, alpha, limit, up_add);
         return pd_launch_status();
     }
-    static int nsm_gu = 0;
-    static bool smem_gu = false, no_persist = false;
+    PD_DEV_STATIC(int, nsm_gu, 0);
+    PD_DEV_STATIC(bool, smem_gu, false); PD_DEV_STATIC(bool, no_persist, false);
     if (!smem_gu) {
         // the 256-deep K chunk puts the tile past the 48 KB default window
         cudaFuncSetAttribute((const void*)pd_mxfp4_moe_gate_up_bs_kernel<PD_BS_BM, 128u, 2u>,
@@ -390,8 +390,8 @@ int pd_mxfp4_moe_gate_up_bs64(const void* gate_data, const void* gate_scale,
 #else
     if (max_blocks == 0 || ff == 0) return 0;
     if ((in_dim & 31u) != 0 || (ff & 31u) != 0) return cudaErrorInvalidValue;
-    static int nsm_gu64 = 0;
-    static bool smem_gu64 = false, no_persist64 = false;
+    PD_DEV_STATIC(int, nsm_gu64, 0);
+    PD_DEV_STATIC(bool, smem_gu64, false); PD_DEV_STATIC(bool, no_persist64, false);
     if (!smem_gu64) {
         cudaFuncSetAttribute((const void*)pd_mxfp4_moe_gate_up_bs_kernel<64u, 64u, 4u>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, PD_BS64_GU_SMEM);
@@ -755,8 +755,8 @@ static int pd_mxfp4_moe_down_bs_impl(const void* down_data, const void* down_sca
             (float*)part, ff, embd, n_active);
         return pd_launch_status();
     }
-    static int nsm_dn = 0;
-    static bool smem_dn = false, no_persist_dn = false;
+    PD_DEV_STATIC(int, nsm_dn, 0);
+    PD_DEV_STATIC(bool, smem_dn, false); PD_DEV_STATIC(bool, no_persist_dn, false);
     if (!smem_dn) {
         cudaFuncSetAttribute((const void*)pd_mxfp4_moe_down_bs_kernel<PD_BS_BM, 128u, 2u>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, PD_BS_DN_SMEM);
@@ -890,8 +890,8 @@ int pd_mxfp4_moe_down_bs64(const void* down_data, const void* down_scale,
 #else
     if (max_blocks == 0 || embd == 0) return 0;
     if ((ff & 31u) != 0 || (embd & 31u) != 0) return cudaErrorInvalidValue;
-    static int nsm_dn64 = 0;
-    static bool smem_dn64 = false, no_persist_dn64 = false;
+    PD_DEV_STATIC(int, nsm_dn64, 0);
+    PD_DEV_STATIC(bool, smem_dn64, false); PD_DEV_STATIC(bool, no_persist_dn64, false);
     if (!smem_dn64) {
         cudaFuncSetAttribute((const void*)pd_mxfp4_moe_down_bs_kernel<64u, 64u, 4u>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, PD_BS64_DN_SMEM);

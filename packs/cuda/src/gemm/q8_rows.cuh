@@ -397,7 +397,7 @@ static void pd_q8_rows_xs_go(dim3 grid, uint32_t smem, cudaStream_t st, const vo
                              const void* scale, const void* bias, const void* x, void* y,
                              void* partials, void* counters, uint32_t in_dim, uint32_t out_dim,
                              uint32_t split, uint32_t batch, uint32_t rpw) {
-    static bool attr = false;
+    PD_DEV_STATIC(bool, attr, false);
     if (!attr) {
         cudaFuncSetAttribute((const void*)pd_q8_0_gemv_rows_xs_kernel<NB, R, CPL, SK>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, 98304);
@@ -432,7 +432,7 @@ int pd_q8_0_gemv_repacked_rows(const void* data, const void* scale, const void* 
     if ((batch >= 5u || (batch == 4u && out_dim >= 65536u)) && out_dim >= PD_Q8_XS_MIN_OUT &&
         nch >= 1u && nch <= 256u &&
         (in_dim & 15u) == 0u) {
-        static int sms = 0;   // the device the pack serves (single-device, as elsewhere)
+        PD_DEV_STATIC(int, sms, 0);   // the device the pack serves (single-device, as elsewhere)
         if (sms == 0) {
             int dev = 0;
             cudaGetDevice(&dev);

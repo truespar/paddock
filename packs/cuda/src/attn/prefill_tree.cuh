@@ -40,7 +40,7 @@ int pd_attn_prefill_tree(const void* q, const void* pool_k, const void* pool_v,
         {                                                                            \
             auto kern = pd_attn_prefill_pf7rp_kernel<GV, false, WHD, WTK, 2u, false,  \
                                                       false, false, true>;           \
-            static const bool fits = pd_smem_fits((const void*)kern, WSM);          \
+            PD_DEV_ONCE(bool, fits, pd_smem_fits((const void*)kern, WSM));          \
             if (!fits) return -2;                                                    \
             kern<<<gr, 128, WSM, st>>>(                                              \
                 (const float*)q, (const unsigned char*)pool_k,                       \
@@ -66,7 +66,7 @@ int pd_attn_prefill_tree(const void* q, const void* pool_k, const void* pool_v,
     {                                                                                \
         auto kern = pd_attn_prefill_pf7rp_kernel<GV, false, WHD, WTK, 2u, true,       \
                                                   false, false, true>;               \
-        static const bool fits = pd_smem_fits((const void*)kern, WSM16);            \
+        PD_DEV_ONCE(bool, fits, pd_smem_fits((const void*)kern, WSM16));            \
         if (!fits) return -2;                                                        \
         kern<<<gr, 128, WSM16, st>>>(                                                \
             (const float*)q, (const unsigned char*)pool_k,                           \

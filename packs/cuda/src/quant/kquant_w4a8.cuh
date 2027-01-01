@@ -675,9 +675,9 @@ int pd_kquant_gemm_w4a8(const void* data, const void* scales, const void* yq,
     // 62 KB dynamic shared > the default 48 KB window: opt in per instantiation
     #define PD_KW_LAUNCH(DTV)                                                     \
         do {                                                                      \
-            static cudaError_t attr = cudaFuncSetAttribute(                       \
+            PD_DEV_ONCE(cudaError_t, attr, cudaFuncSetAttribute(                       \
                 (const void*)pd_kquant_w4a8_kernel<DTV>,                          \
-                cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_KW_SMEM);    \
+                cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_KW_SMEM));    \
             if (attr != cudaSuccess) return attr;                                 \
             pd_kquant_w4a8_kernel<DTV><<<ntiles, 256, PD_KW_SMEM,                 \
                                          (cudaStream_t)stream>>>(                 \
@@ -1229,7 +1229,7 @@ __global__ void __launch_bounds__(NT) pd_kquant_gemv_w4a8_kernel(
 // Not PD_EXPORT: internal-linkage helper - MSVC refuses dllexport on a
 // static, and nothing resolves it by name (the Windows build gate)
 static inline uint32_t pd_kq_smem_per_sm() {
-    static int v = 0;
+    PD_DEV_STATIC(int, v, 0);
     if (v == 0) {
         int dev = 0;
         cudaGetDevice(&dev);
@@ -2374,7 +2374,7 @@ int pd_kquant_gemm_mma_ks(const void* data, const void* scales, const void* xq,
     if ((pd_kq_has_mu(dtype)) && xsums == nullptr)
         return cudaErrorInvalidValue;
     auto st = (cudaStream_t)stream;
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int dev = 0;
         cudaGetDevice(&dev);
@@ -2399,9 +2399,9 @@ int pd_kquant_gemm_mma_ks(const void* data, const void* scales, const void* xq,
         do {                                                                      \
             constexpr uint32_t smem = pd_km_smem_bytes(DTV, BNV, 2u);             \
             if (smem > 48u * 1024u) {                                             \
-                static cudaError_t attr = cudaFuncSetAttribute(                   \
+                PD_DEV_ONCE(cudaError_t, attr, cudaFuncSetAttribute(                   \
                     (const void*)pd_kquant_mma_ks_kernel<DTV, BNV, 2u>,           \
-                    cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);      \
+                    cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));      \
                 if (attr != cudaSuccess) return attr;                             \
             }                                                                     \
             pd_kquant_mma_ks_kernel<DTV, BNV, 2u>                                 \
@@ -2865,9 +2865,9 @@ int pd_kquant_gemm_w4a8_pipe(const void* data, const void* scales, const void* y
     #define PD_KWP_LAUNCH(DTV)                                                   \
         do {                                                                    \
             const uint32_t smem = pd_kwp_smem_bytes(DTV);                       \
-            static cudaError_t attr = cudaFuncSetAttribute(                     \
+            PD_DEV_ONCE(cudaError_t, attr, cudaFuncSetAttribute(                     \
                 (const void*)pd_kquant_w4a8_pipe_kernel<DTV>,                   \
-                cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);        \
+                cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));        \
             if (attr != cudaSuccess) return attr;                               \
             pd_kquant_w4a8_pipe_kernel<DTV><<<ntiles, 256, smem,                \
                                               (cudaStream_t)stream>>>(          \
@@ -3430,9 +3430,9 @@ int pd_kquant_gemm_w4a8_pipe2(const void* data, const void* scales, const void* 
     #define PD_KWH2_LAUNCH(DTV)                                                 \
         do {                                                                    \
             const uint32_t smem = pd_kwh2_smem_bytes(DTV);                      \
-            static cudaError_t attr = cudaFuncSetAttribute(                     \
+            PD_DEV_ONCE(cudaError_t, attr, cudaFuncSetAttribute(                     \
                 (const void*)pd_kquant_w4a8_pipe2_kernel<DTV>,                  \
-                cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);        \
+                cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));        \
             if (attr != cudaSuccess) return attr;                               \
             pd_kquant_w4a8_pipe2_kernel<DTV><<<ntiles, 256, smem,               \
                                               (cudaStream_t)stream>>>(          \

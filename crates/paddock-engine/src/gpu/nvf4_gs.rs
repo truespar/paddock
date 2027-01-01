@@ -551,4 +551,262 @@ impl GpuExecutor {
             )
         })
     }
+
+    /// The W4A4 pair on its rings (slots 1184 / 1185), with the block layout
+    /// and the fused f16 tail a prompt walk takes them with.
+    pub fn has_nvf4_moe_ring(&self) -> bool {
+        self.kernels.nvf4_moe_gu_swiglu_ring.is_some()
+            && self.kernels.nvf4_moe_down_ring.is_some()
+            && self.kernels.moe_align_bm.is_some()
+            && self.kernels.moe_slot_combine_gated_h16.is_some()
+    }
+
+    /// The ring gate|up (slot 1184) over `nb` blocks of `bm` rows, 32 or 64:
+    /// [`Self::nvf4_moe_gu_swiglu_bs_gs`]'s bytes with `cal` (`gate_s2`,
+    /// `up_s2`, `gs_out`), [`Self::nvf4_moe_gu_swiglu_bs`]'s without. False =
+    /// declined, by shape or die; nothing was launched then.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nvf4_moe_gu_swiglu_ring(
+        &self,
+        gate: &Nvf4MoePlane,
+        up: &Nvf4MoePlane,
+        cal: Option<(&CudaSlice<f32>, &CudaSlice<f32>, &CudaSlice<f32>)>,
+        (sorted_row, block_expert): (&CudaSlice<u32>, &CudaSlice<u32>),
+        (xq, xs): (&CudaSlice<i8>, &CudaSlice<u8>),
+        (fq, fs): (&mut CudaSlice<u8>, &mut CudaSlice<u8>),
+        (nb, bm): (usize, usize),
+        tok_off: usize,
+    ) -> Result<bool, GpuError> {
+        self.moe_gu_blocks(
+            (gate, up, cal),
+            (sorted_row, block_expert),
+            (xq, xs),
+            (fq, fs),
+            (nb, bm),
+            tok_off,
+            None,
+        )
+    }
+
+    /// Slot 1198 is in the pack.
+    pub fn has_nvf4_moe_gu_swiglu_lim(&self) -> bool {
+        self.kernels.nvf4_moe_gu_swiglu_lim.is_some()
+    }
+
+    /// The calibrated pair with a clamped SwiGLU, `silu(min(g, lim)) *
+    /// clamp(u, -lim, lim)` (slot 1198): [`Self::nvf4_moe_gu_swiglu_ring`]'s
+    /// launch, or without `ring` [`Self::nvf4_moe_gu_swiglu_bs_gs`]'s tiles
+    /// over the same blocks. `Ok(false)` = declined, nothing written.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nvf4_moe_gu_swiglu_lim(
+        &self,
+        (gate, up): (&Nvf4MoePlane, &Nvf4MoePlane),
+        cal: (&CudaSlice<f32>, &CudaSlice<f32>, &CudaSlice<f32>),
+        sorted: (&CudaSlice<u32>, &CudaSlice<u32>),
+        x: (&CudaSlice<i8>, &CudaSlice<u8>),
+        out: (&mut CudaSlice<u8>, &mut CudaSlice<u8>),
+        blocks: (usize, usize),
+        tok_off: usize,
+        (lim, ring): (f32, bool),
+    ) -> Result<bool, GpuError> {
+        self.moe_gu_blocks(
+            (gate, up, Some(cal)),
+            sorted,
+            x,
+            out,
+            blocks,
+            tok_off,
+            Some((lim, ring)),
+        )
+    }
+
+    /// Slot 1184, or with `lim` slot 1198: the same planes and blocks.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn moe_gu_blocks(
+        &self,
+        (gate, up, cal): (
+            &Nvf4MoePlane,
+            &Nvf4MoePlane,
+            Option<(&CudaSlice<f32>, &CudaSlice<f32>, &CudaSlice<f32>)>,
+        ),
+        (sorted_row, block_expert): (&CudaSlice<u32>, &CudaSlice<u32>),
+        (xq, xs): (&CudaSlice<i8>, &CudaSlice<u8>),
+        (fq, fs): (&mut CudaSlice<u8>, &mut CudaSlice<u8>),
+        (nb, bm): (usize, usize),
+        tok_off: usize,
+        lim: Option<(f32, bool)>,
+    ) -> Result<bool, GpuError> {
+        let name = if lim.is_some() {
+            "nvf4_moe_gu_swiglu_lim"
+        } else {
+            "nvf4_moe_gu_swiglu_ring"
+        };
+        Self::moe_layout_ok(gate, super::Nvf4MoeLayout::Row, name)?;
+        Self::moe_layout_ok(up, super::Nvf4MoeLayout::Row, name)?;
+        let (gate_s2, up_s2) = match cal {
+            Some((g, u, _)) => (g, u),
+            None => (&gate.scale2, &up.scale2),
+        };
+        if gate.ff != up.ff
+            || gate.in_dim != up.in_dim
+            || gate_s2.len() < gate.n_expert
+            || up_s2.len() < up.n_expert
+            || cal.is_some_and(|(_, _, gs)| gs.len() < gate.n_expert)
+        {
+            return Err(GpuError::Unsupported(format!(
+                "{name}: gate / up planes or their calibrated globals disagree"
+            )));
+        }
+        let (ff, k) = (gate.ff, gate.in_dim);
+        if tok_off * (k / 2) > xq.len()
+            || tok_off * (k / 16) > xs.len()
+            || sorted_row.len() < nb * bm
+            || block_expert.len() < nb
+            || fq.len() < nb * bm * (ff / 2)
+            || fs.len() < nb * bm * (ff / 16)
+        {
+            return Err(GpuError::Unsupported(format!(
+                "{name}: {nb} blocks of {bm} against undersized planes"
+            )));
+        }
+        let (gd, _a1) = gate.data.device_ptr(&self.stream);
+        let (gsp, _a2) = gate.scale.device_ptr(&self.stream);
+        let (g2, _a3) = gate_s2.device_ptr(&self.stream);
+        let (ud, _a4) = up.data.device_ptr(&self.stream);
+        let (us, _a5) = up.scale.device_ptr(&self.stream);
+        let (u2, _a6) = up_s2.device_ptr(&self.stream);
+        let (rp, _a7) = sorted_row.device_ptr(&self.stream);
+        let (bp, _a8) = block_expert.device_ptr(&self.stream);
+        let (xqp, _a9) = xq.device_ptr(&self.stream);
+        let xqp = xqp + (tok_off * (k / 2)) as u64;
+        let (xsp, _a10) = xs.device_ptr(&self.stream);
+        let xsp = xsp + (tok_off * (k / 16)) as u64;
+        let (fqp, _a11) = fq.device_ptr_mut(&self.stream);
+        let (fsp, _a12) = fs.device_ptr_mut(&self.stream);
+        let gop = cal.map(|(_, _, gs)| gs.device_ptr(&self.stream));
+        let gop = gop
+            .as_ref()
+            .map_or(std::ptr::null(), |(p, _)| *p as *const core::ffi::c_void);
+        macro_rules! launch {
+            ($slot:ident $(, $more:expr)*) => {{
+                let f = self.kernels.$slot.ok_or(GpuError::MissingOp(name))?;
+                // SAFETY: ABI contract (slots 1184 and 1198); shapes and sizes
+                // checked above
+                unsafe {
+                    f(
+                        gd as *const _,
+                        gsp as *const _,
+                        g2 as *const _,
+                        ud as *const _,
+                        us as *const _,
+                        u2 as *const _,
+                        rp as *const _,
+                        bp as *const _,
+                        xqp as *const _,
+                        xsp as *const _,
+                        fqp as *mut _,
+                        fsp as *mut _,
+                        k as u32,
+                        ff as u32,
+                        nb as u32,
+                        bm as u32,
+                        gop,
+                        $($more,)*
+                        self.stream_ptr(),
+                    )
+                }
+            }};
+        }
+        let rc = match lim {
+            None => launch!(nvf4_moe_gu_swiglu_ring),
+            Some((lim, ring)) => launch!(nvf4_moe_gu_swiglu_lim, lim, ring as u32),
+        };
+        if rc == -2 {
+            return Ok(false);
+        }
+        check(rc).map(|()| true)
+    }
+
+    /// Its down (slot 1185) into `np` = `kw` partials a token: f32 over
+    /// 32-row blocks ([`Self::nvf4_moe_down_bs_at`]'s bits), f16 (`half`; fold
+    /// with [`Self::moe_slot_combine_gated_h16`]) over blocks of 64 or 32, the
+    /// same bits. `s2`: the calibrated globals, None = the plane's own.
+    #[allow(clippy::too_many_arguments)]
+    pub fn nvf4_moe_down_ring(
+        &self,
+        w: &Nvf4MoePlane,
+        s2: Option<&CudaSlice<f32>>,
+        (sorted_row, sorted_slot, block_expert): (
+            &CudaSlice<u32>,
+            &CudaSlice<u32>,
+            &CudaSlice<u32>,
+        ),
+        topk_w: &CudaSlice<f32>,
+        (fq, fs): (&CudaSlice<u8>, &CudaSlice<u8>),
+        part: &mut CudaSlice<f32>,
+        kw: usize,
+        (nb, bm, half): (usize, usize, bool),
+        (tok_off, rows): (usize, usize),
+    ) -> Result<bool, GpuError> {
+        let name = "nvf4_moe_down_ring";
+        let f = self
+            .kernels
+            .nvf4_moe_down_ring
+            .ok_or(GpuError::MissingOp("nvf4_moe_down_ring"))?;
+        Self::moe_layout_ok(w, super::Nvf4MoeLayout::Row, name)?;
+        let s2 = s2.unwrap_or(&w.scale2);
+        let floats = rows * kw * w.ff;
+        if s2.len() < w.n_expert
+            || (tok_off + rows) * kw > topk_w.len()
+            || part.len() < if half { floats.div_ceil(2) } else { floats }
+            || sorted_row.len() < nb * bm
+            || sorted_slot.len() < nb * bm
+            || block_expert.len() < nb
+            || fq.len() < nb * bm * (w.in_dim / 2)
+            || fs.len() < nb * bm * (w.in_dim / 16)
+        {
+            return Err(GpuError::Unsupported(format!(
+                "{name}: {rows} rows in {nb} blocks of {bm} against undersized planes"
+            )));
+        }
+        let (dp, _g1) = w.data.device_ptr(&self.stream);
+        let (sp, _g2) = w.scale.device_ptr(&self.stream);
+        let (s2p, _g3) = s2.device_ptr(&self.stream);
+        let (rp, _g4) = sorted_row.device_ptr(&self.stream);
+        let (slp, _g5) = sorted_slot.device_ptr(&self.stream);
+        let (bp, _g6) = block_expert.device_ptr(&self.stream);
+        let (wp, _g7) = topk_w.device_ptr(&self.stream);
+        let wp = wp + (tok_off * kw * std::mem::size_of::<f32>()) as u64;
+        let (fqp, _g8) = fq.device_ptr(&self.stream);
+        let (fsp, _g9) = fs.device_ptr(&self.stream);
+        let (pp, _g10) = part.device_ptr_mut(&self.stream);
+        // SAFETY: ABI contract (slot 1185); sizes checked above
+        let rc = unsafe {
+            f(
+                dp as *const _,
+                sp as *const _,
+                s2p as *const _,
+                rp as *const _,
+                slp as *const _,
+                bp as *const _,
+                wp as *const _,
+                fqp as *const _,
+                fsp as *const _,
+                pp as *mut _,
+                w.in_dim as u32,
+                w.ff as u32,
+                kw as u32,
+                kw as u32,
+                0,
+                nb as u32,
+                bm as u32,
+                half as u32,
+                self.stream_ptr(),
+            )
+        };
+        if rc == -2 {
+            return Ok(false);
+        }
+        check(rc).map(|()| true)
+    }
 }

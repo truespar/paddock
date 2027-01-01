@@ -622,6 +622,10 @@ export interface CatalogArtifact {
     default_max_ctx?: number
     default_max_batch?: number
     default_spec?: string
+    /** graphics cards one server of it is dealt over; absent = one */
+    gpus?: number
+    /** bytes that stay in the machine's memory (lookup tables) */
+    host_bytes?: number
     memory?: { max_ctx: number; max_batch: number }
     note?: string
   }

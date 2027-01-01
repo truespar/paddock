@@ -11,6 +11,7 @@ pub mod artifacts;
 mod automatic_budget;
 pub mod backend_contract;
 pub mod batch;
+pub mod cards;
 pub mod cloud;
 pub mod cloud_loop;
 pub mod collector;

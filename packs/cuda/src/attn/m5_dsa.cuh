@@ -767,7 +767,7 @@ PD_EXPORT int pd_m5_mqa(const void* q, uint32_t q_stride, const void* groups, ui
         if (st) return st;
     }
     if (n_sparse) {
-        static bool once = false;
+        PD_DEV_STATIC(bool, once, false);
         if (!once) {
             cudaFuncSetAttribute(pd_m5_mqa_sparse_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                  (int)PD_M5_SPARSE_SMEM);

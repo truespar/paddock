@@ -919,7 +919,7 @@ int pd_attn_rows_partial_kh(const void* q, const void* kc, const void* vc, void*
         return cudaErrorInvalidValue;
     // ring + q planes; the fold's exchange (68 floats a lane a row) fits in it
     const uint32_t smem = PD_ROWS_KH_S * 2u * PD_ROWS_KH_T * PD_ROWS_KH_RS + max_rows * 8192u;
-    static bool optin = false;
+    PD_DEV_STATIC(bool, optin, false);
     if (!optin) {
         const cudaError_t e = cudaFuncSetAttribute(
             pd_attn_rows_kh_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,

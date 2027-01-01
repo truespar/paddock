@@ -55,8 +55,8 @@
 // share one multi-block scratch
 static uint32_t* pd_smp_scr(cudaStream_t st, bool make = false) {
     struct Ent { cudaStream_t st; uint32_t* p; };
-    static Ent live[8] = {};
-    static int used = 0;
+    PD_DEV_STATIC_ARR(Ent, live, 8);
+    PD_DEV_STATIC(int, used, 0);
     for (int i = 0; i < used; ++i)
         if (live[i].st == st) return live[i].p;
     if (!make || used >= 8) return nullptr;
@@ -352,7 +352,7 @@ __global__ void __launch_bounds__(1024) pd_topk_mb_fin_kernel(
 // The residual ~1.5% is four launch slots + PDL waits on the serial pipe's
 // critical path - recorded, not chased.
 static uint32_t* pd_topk_mb_scr(uint32_t rows, uint32_t n, void* stream) {
-    static int no_mb = -1;
+    PD_DEV_STATIC(int, no_mb, -1);
     if (no_mb < 0) no_mb = pd_env("PADDOCK_NO_TOPK_MB") ? 1 : 0;
     if (no_mb || rows == 0u || rows > PD_TOPK_MB_MAXR || n < 4096u)
         return nullptr;
@@ -362,7 +362,7 @@ static uint32_t* pd_topk_mb_scr(uint32_t rows, uint32_t n, void* stream) {
         cudaStreamIsCapturing((cudaStream_t)stream, &cs);
         if (cs == cudaStreamCaptureStatusNone) scr = pd_smp_scr((cudaStream_t)stream, true);
     }
-    static bool said = false;
+    PD_DEV_STATIC(bool, said, false);
     if (scr && !said) {
         said = true;
         puts("[topk-mb] engaged (multi-block head build, two-level)");
@@ -526,8 +526,8 @@ __global__ void __launch_bounds__(256) pd_topk_sg_fin_kernel(const float* __rest
 // capture; the process-wide one otherwise
 static unsigned long long* pd_topk_sg_scr(cudaStream_t st) {
     struct Ent { cudaStream_t st; unsigned long long* p; };
-    static Ent live[8] = {};
-    static int used = 0;
+    PD_DEV_STATIC_ARR(Ent, live, 8);
+    PD_DEV_STATIC(int, used, 0);
     for (int i = 0; i < used; ++i)
         if (live[i].st == st) return live[i].p;
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;

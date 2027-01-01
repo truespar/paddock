@@ -2258,8 +2258,12 @@ mod flash_next_mlx_tests;
 #[cfg(test)]
 mod flash_next_nvfp4_tests;
 #[cfg(test)]
+mod hy41_flash_tests;
+#[cfg(test)]
 mod kolibri_tests;
 #[cfg(test)]
 mod paddleocr_layout_tests;
 #[cfg(test)]
 mod qwen4_mlx_tests;
+#[cfg(test)]
+mod qwen4_nvfp4_tests;

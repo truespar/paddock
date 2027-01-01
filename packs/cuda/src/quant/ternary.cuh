@@ -749,7 +749,7 @@ int pd_ternary_gemm_nb(const void* d0, const void* r0, const void* d1, const voi
 #define PD_TRN_NBGO(G)                                                                      \
     do {                                                                                    \
         auto kern = pd_trn_nb_kernel<G>;                                                    \
-        static bool attr = false;                                                           \
+        PD_DEV_STATIC(bool, attr, false);                                                           \
         if (!attr) {                                                                        \
             cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize,         \
                                  99 * 1024);                                                \

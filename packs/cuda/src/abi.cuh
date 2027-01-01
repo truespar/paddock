@@ -20,6 +20,7 @@
 
 #include <cuda.h>  // CUtensorMap types only - encode fn comes via
                    // cudaGetDriverEntryPoint, no libcuda link needed
+#include "dev_state.cuh"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -5126,17 +5127,150 @@ struct KernelTableV1 {
     // cols, in_dim, ff, k, batch, stream) - q4x_moe_gu_swiglu's output with an expert's slots
     // walked by one CTA column off rows staged once (moe/nvf4_expert.cuh), each (slot, row) the
     // staged twin's bits; cols is scratch, 1 + batch * k uint2. 801 where that twin does not
-    // serve or batch * k > 256. idx == nullptr (a pack with slot 1179): cols already holds the
+    // serve or batch * k > 256. idx == nullptr (a pack with slot 1210): cols already holds the
     // routing's columns, as the routing front lays them out
     int (*q4x_moe_gu_swiglu_grp)(const void*, const void*, const void*, const void*,
                                  const void*, const void*, const void*, const void*, void*,
                                  void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
-    // 1178 bf16ks_lane: (stream, on) - give a stream that runs beside another a bf16 K-split
+    // 1178 tp_reduce_f32: (link, x, y, n, wire, stream) - the one-shot all-reduce of a tensor-
+    // parallel rank group: y = x_0 + x_1 + ... in rank order, the same bits on every rank; y may
+    // be x. wire 0 sends f32 (exact), 1 sends f16. `link` is a PdTpLink (comm/tp_link.cuh), read
+    // at the call
+    int (*tp_reduce_f32)(const void*, const void*, void*, uint32_t, uint32_t, void*);
+    // 1179 tp_gather_f32: (link, part, y, rows, widths, stream) - the ranks' [rows, widths[r]]
+    // parts side by side in y on every rank; widths is host memory, one a rank
+    int (*tp_gather_f32)(const void*, const void*, void*, uint32_t, const uint32_t*, void*);
+    // 1180 tp_scatter_f32: (link, x, y, at, len, wire, stream) - the all-reduce's first half: y
+    // [len[me]] = the ranks' x[at[me] ..] summed in rank order. at / len: host memory, one a rank,
+    // in values; a rank may have none. y is not x
+    int (*tp_scatter_f32)(const void*, const void*, void*, const uint32_t*, const uint32_t*, uint32_t, void*);
+    // 1181 tp_spread_f32: (link, part, y, at, len, wire, stream) - its second half: y[at[r] ..]
+    // = rank r's part, on every rank; wire 1 rounds a rank's own part as its peers receive it
+    int (*tp_spread_f32)(const void*, const void*, void*, const uint32_t*, const uint32_t*, uint32_t, void*);
+    // 1182 bf16_gemm_inv16: (w, bias, x16, ya, yb, in_dim, oq, ob, batch, stream) - ya [batch, oq]
+    // and yb [batch, ob] (null with ob 0) = x16 W^T + bias, W [oq + ob, in_dim] and x16 [batch,
+    // in_dim] bf16; a row's bits are the plane's shape's alone, whatever `batch`. No bias with two
+    // segments. -2 = declined, by shape
+    int (*bf16_gemm_inv16)(const void*, const void*, const void*, void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+    // 1183 gated_delta_recurrent_blk: (q, k, v, gp, state, out, run_off, run_len, run_slot, n_runs,
+    // rows, max_run, n_heads, head_dim, cut_row, cut_blob, snap, snap_stride, snap_off, cf, cf_len,
+    // stream) - slot 1078 in blocks of 16 tokens, f16 state; run_off null = one run of max_run rows
+    // against `state`. q is consumed. Cut rows: multiples of 16 or a run's end. cf: scratch of
+    // (rows / 16 + n_runs) * n_heads * 548 floats. out null = the chunks' coefficients alone, into cf;
+    // gp null = the walk alone, off them. -2 = declined, by state class or head
+    int (*gated_delta_recurrent_blk)(void*, const void*, const void*, const void*, void*, void*, const void*, const void*, const void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const void*, const void*, void*, uint64_t, uint64_t, void*, uint64_t, void*);
+    // 1184 nvf4_moe_gu_swiglu_ring: slot 1084's arguments with (nblocks, bm, gs_out, stream) at the
+    // end - the W4A4 gate|up on a ring over moe_align_bm(bm) blocks, bm 32 or 64, the same fq / fs
+    // a (token, slot). gs_out null = block scales alone (slot 631). in_dim % 256 == 0. -2 = declined
+    int (*nvf4_moe_gu_swiglu_ring)(const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, const void*, void*);
+    // 1185 nvf4_moe_down_ring: slot 408's arguments with (nb, bm, half, stream) at the end - its down:
+    // bm 32, half 0 = slot 408's f32 partials bit for bit; bm 64, half 1 = the same values in f16.
+    // ff % 256 == 0, <= 1024. -2 = declined
+    int (*nvf4_moe_down_ring)(const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, const void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void*);
+    // 1186 tp_fold_f16: (from, x, y, rank, ranks, n, stream) - y[n] = the ranks' values summed in rank
+    // order: mine f32 at x, rounded to f16 as the peers' were, rank p's f16 at from[p]. from: host
+    // memory. n a multiple of 8, planes 16-byte aligned. y may be x
+    int (*tp_fold_f16)(const void* const*, const void*, void*, uint32_t, uint32_t, uint32_t, void*);
+    // 1187 tp_land_f16: (from, y, y16, at, len, ranks, stream) - y[at[p] ..] = len[p] values of rank p,
+    // f16 at from[p]; y16 (or null) = y in bf16. at / len: multiples of 8, a rank may have none (I do:
+    // my own rows are in y already)
+    int (*tp_land_f16)(const void* const*, void*, void*, const uint32_t*, const uint32_t*, uint32_t, void*);
+    // 1188 q4x_hc_turn_h16: (h, block_out, inj, norm_w, down, up, scratch, out, out16, wire, rows,
+    // hidden, lowrank, eps, stream) - slots 1067, 1182, q4x_scale_silu, 1182 and q4x_hc_mix in one
+    // pass, their bits: block_out into the f16 state by the logits `inj`, then the next mix of it
+    // in out, its logits in inj. down [lowrank + 4, 4 * hidden]; up as bf16_hcmix_permute leaves it.
+    // out16 (or null) = out in bf16; wire (or null) = out in f16, and out rounded to it. scratch:
+    // rows * (8 * hidden + 2 * lowrank + 16) bytes. -2 = declined, by shape
+    int (*q4x_hc_turn_h16)(void*, const void*, void*, const void*, const void*, const void*, void*, void*, void*, void*, uint32_t, uint32_t, uint32_t, float, void*);
+    // 1189 gdn_commit_jobs: (jobs, n_jobs, n_heads, head_dim, stream) - slot 1087's commit alone for
+    // any (layer, slot) list in one launch. jobs: device memory, 6 u64 a job: k, v, g, beta at the
+    // job's first row, the slot's state, rows. -1 = declined, zero jobs probe it
+    int (*gdn_commit_jobs)(const void*, uint32_t, uint32_t, uint32_t, void*);
+    // 1190 mla_store: (y, stride, off, norm_w, eps, inv, pos3, row_sp, bt, bt_stride, pool, rows,
+    // stream) - latent-attention rows into the paged store: 656 B a token, attn/mla.cuh
+    int (*mla_store)(const void*, uint32_t, uint32_t, const void*, float, const void*,
+            const void*, const void*, const void*, uint32_t, void*, uint32_t, void*);
+    // 1191 mla_heads: (mode, in, side, stride, off, w, heads, out, inv, pos3, rows, stream) - every head's
+    // own projection: mode 0 a query into the latent, 1 a latent into the gated value, 2 the same in
+    // bf16. -2 = declined
+    int (*mla_heads)(uint32_t, const void*, const void*, uint32_t, uint32_t, const void*,
+            uint32_t, void*, const void*, const void*, uint32_t, void*);
+    // 1192 mla_attn: (q, heads, sink, list, row_sp, sel, sel_k, cnt, window, bt, bt_stride, pool, lat,
+    // rows, splits, span, part, stream) - the attention over the shared rows: causal, windowed or over
+    // picked 4-token groups; part holds rows * heads / 16 * splits * 8224 floats. -2 = declined
+    int (*mla_attn)(const void*, uint32_t, const void*, const void*, const void*, const void*,
+            uint32_t, const void*, uint32_t, const void*, uint32_t, const void*, void*, uint32_t,
+            uint32_t, uint32_t, void*, void*);
+    // 1193 ipool_keys: (y, stride, off, tok_w, value, gate, ape, key_w, eps, inv, pos3, row_sp, run_of,
+    // run_len, bt, bt_stride, ring, pool, rows, stream) - a pooled index's group keys and raw-key ring
+    int (*ipool_keys)(const void*, uint32_t, uint32_t, const void*, const void*, const void*,
+            const void*, const void*, float, const void*, const void*, const void*, const void*,
+            const void*, const void*, uint32_t, void*, void*, uint32_t, void*);
+    // 1194 ipool_scores: (y, ys, qoff, x, xs, woff, inv, pos3, list, row_sp, bt, bt_stride, pool, scores,
+    // lmax, rows, stream) - its scores, [rows][lmax]
+    int (*ipool_scores)(const void*, uint32_t, uint32_t, const void*, uint32_t, uint32_t,
+            const void*, const void*, const void*, const void*, const void*, uint32_t, const void*, void*,
+            uint32_t, uint32_t, void*);
+    // 1195 hy4_turn: (h, y, post_w, fn, sb, g, hc_eps, mag, eps, read_w, gates, x, x16, wire, part,
+    // rows, flags, stream) - the four-stream state from a sublayer's output to the next one's input;
+    // flags 1 write, 2 init, 4 read, 8 the input through f16 (and that to `wire`, if given); x or x16
+    // may be null; sb: 10 floats of host memory; part [rows][72] f32 takes the form for a tick's few
+    // rows, null a prompt's
+    int (*hy4_turn)(void*, const void*, const void*, const void*, const float*, uint32_t, float,
+            float, float, const void*, void*, void*, void*, void*, void*, uint32_t, uint32_t, void*);
+    // 1196 hy4_engram_in: (raw, w, eps, out, rows, stream) - looked-up rows, each to its head's norm
+    int (*hy4_engram_in)(const void*, const void*, float, void*, uint32_t, void*);
+    // 1197 hy4_engram: (h, kv, col, eps, at, rows, stream) - the Engram's update of the state
+    int (*hy4_engram)(void*, const void*, const void*, float, const void*, uint32_t, void*);
+    // 1198 nvf4_moe_gu_swiglu_lim: slot 1184's arguments with (lim, ring, stream) at the end - its and
+    // slot 1084's launches with a clamped SwiGLU. -2 = declined
+    int (*nvf4_moe_gu_swiglu_lim)(const void*, const void*, const void*, const void*, const void*,
+            const void*, const void*, const void*, const void*, const void*, void*, void*, uint32_t,
+            uint32_t, uint32_t, uint32_t, const void*, float, uint32_t, void*);
+    // 1199 moe_route_at: (logits, stride, off, bias, ids, wts, rows, n_exp, k, scale, stream) - slot
+    // 1127 over columns of a wider plane. -2 = declined
+    int (*moe_route_at)(const void*, uint32_t, uint32_t, const void*, void*, void*, uint32_t,
+            uint32_t, uint32_t, float, void*);
+    // 1200 quantize_nvf4_gs_at: (x, stride, off, width, q, scale, rows, gs, stream) - slot 971 over
+    // columns of a wider plane, codes and scales packed
+    int (*quantize_nvf4_gs_at)(const void*, uint32_t, uint32_t, uint32_t, void*, void*, uint32_t,
+            float, void*);
+    // 1201 rmsnorm_at: (x, stride, off, w, width, eps, y, y16, rows, stream) - w * rms(columns of a
+    // wider plane), f32 and / or bf16 out
+    int (*rmsnorm_at)(const void*, uint32_t, uint32_t, const void*, uint32_t, float, void*, void*,
+            uint32_t, void*);
+    // 1202 moe_fold_gated: (part, half, k, width, gu, stride, off, ff, y, y16, rows, stream) - a row's k
+    // partials summed, then silu(g) * u of columns [off, off + 2 ff), f32 and / or bf16 out
+    int (*moe_fold_gated)(const void*, uint32_t, uint32_t, uint32_t, const void*, uint32_t, uint32_t,
+            uint32_t, void*, void*, uint32_t, void*);
+    // 1203 hy4d_seed: (embed, ids, kept, seat, enorm, hnorm, eps, x, x16, blocks, stream) - a draft
+    // block's fusion input, [the next token | the target's last hidden], each normed (hyv4_draft.cuh)
+    int (*hy4d_seed)(const void*, const void*, const void*, const void*, const void*, const void*, float, void*,
+            void*, uint32_t, void*);
+    // 1204 hy4d_open: (embed, ids, mask, fused, gates, q, h, blocks, stream) - a block's first state
+    int (*hy4d_open)(const void*, const void*, uint32_t, const void*, const void*, uint32_t, void*, uint32_t,
+            void*);
+    // 1205 hy4d_turn: (h, y, post, w, eps, x, x16, rows, stream) - h += [post * rms] y; x = w * rms(h)
+    int (*hy4d_turn)(void*, const void*, const void*, const void*, float, void*, void*, uint32_t, void*);
+    // 1206 hy4d_keep: (x, x16, sel, sel_rows, layers, k, src, seat, kept, kept_sel, seats, n, stream) -
+    // target rows a later block starts from: their final hidden and the groups they picked
+    int (*hy4d_keep)(const void*, const void*, const void*, uint32_t, uint32_t, uint32_t, const void*,
+            const void*, void*, void*, uint32_t, uint32_t, void*);
+    // 1207 hy4d_sel: (kept_sel, seats, layers, k, more, q, seat, from, out, blocks, stream) - the groups
+    // a block's rows attend
+    int (*hy4d_sel)(const void*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const void*, const void*,
+            void*, uint32_t, void*);
+    // 1208 hy4d_step: (embed, ids, prev, ranks, norm, eps, gu, pre, down, scale, base, up, vocab, v0, x, ch,
+    // cb, q, step, blocks, work, conf, top, stream) - every block's next token over a rank's vocabulary
+    int (*hy4d_step)(const void*, const void*, const void*, uint32_t, const void*, float, const void*,
+            const void*, const void*, float, const void*, const void*, uint32_t, uint32_t, const void*,
+            const void*, float, uint32_t, uint32_t, uint32_t, void*, void*, void*, void*);
+    // 1209 bf16ks_lane: (stream, on) - give a stream that runs beside another a bf16 K-split
     // partial plane of its own (on != 0, never mid-capture; -1: eight streams have one), or
     // free it (on == 0; the stream drained, its graphs dropped). Streams without one share the
     // process plane (gemm/bf16_dense.cuh, pd_bf16ks_lanes).
     int (*bf16ks_lane)(void*, int);
-    // 1179 q4x_route_front: (w, w_bf16, x, logits, bias, in_dim, n_expert, k, batch, out_idx,
+    // 1210 q4x_route_front: (w, w_bf16, x, logits, bias, in_dim, n_expert, k, batch, out_idx,
     // out_w, cols, tickets, stream) - a verify walk's MoE routing in one launch: slot 1176's
     // router logits (w the f32 plane, or with w_bf16 != 0 the bf16 plane it widens), then
     // moe_topk_batch's picks and weights, then slot 1177's columns into cols (nullptr: none)
@@ -5145,82 +5279,82 @@ struct KernelTableV1 {
     // batch * k 256 with cols
     int (*q4x_route_front)(const void*, int, const void*, void*, const void*, uint32_t,
                            uint32_t, uint32_t, uint32_t, void*, void*, void*, void*, void*);
-    // 1180 lane_share: (stream, sms, stay) - what the launches on `stream` that ask for it
+    // 1211 lane_share: (stream, sms, stay) - what the launches on `stream` that ask for it
     // (lanes.cuh) leave to other streams' from here on: those the memory paces have `sms` blocks,
     // and the blocks of those the products pace, a prompt walk's long ones, end after `stay`
     // tasks. 0 and 0: the device to itself, as a stream has of which nothing was said. No value
     // depends on either. -1: too many streams
     int (*lane_share)(const void*, uint32_t, uint32_t);
-    // 1181 nvf4_hc_chain_size: (what, hc, hidden, lr, bits) - what slot 1183 wants: 0 the bytes of
-    // a mix's planes (slot 1182), 1 the 32-bit words of its scratch, 2 the rows a launch takes at
+    // 1212 nvf4_hc_chain_size: (what, hc, hidden, lr, bits) - what slot 1214 wants: 0 the bytes of
+    // a mix's planes (slot 1213), 1 the 32-bit words of its scratch, 2 the rows a launch takes at
     // most, 3 the parts of a block's output it sums. bits: the images' format, 4 NVFP4 or 8 B8
     // (gemm/b8.cuh). 0 where the device does not elect it or the shape is not its own (hc 4,
     // hidden 2048, lr 256)
     unsigned long long (*nvf4_hc_chain_size)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-    // 1182 nvf4_hc_chain_pack: (down, down_scale, inject, up, up_scale, norm_w, plane, hc, hidden,
-    // lr, bits, stream) - a mix's planes in the order slot 1183 reads them, out of its images (the
-    // down [lr][hc * hidden], the up [hc * hidden][lr]; bits as slot 1181's), its inject rows in
+    // 1213 nvf4_hc_chain_pack: (down, down_scale, inject, up, up_scale, norm_w, plane, hc, hidden,
+    // lr, bits, stream) - a mix's planes in the order slot 1214 reads them, out of its images (the
+    // down [lr][hc * hidden], the up [hc * hidden][lr]; bits as slot 1212's), its inject rows in
     // f16 (null: it injects nothing) and its grouped norm's f32 weight. Once, at load
     int (*nvf4_hc_chain_pack)(const void*, const void*, const void*, const void*, const void*,
                               const void*, void*, uint32_t, uint32_t, uint32_t, uint32_t, void*);
-    // 1183 nvf4_hc_chain: (h, out, more, open, open_stride, inj, plane, scale_down, scale_up, ws,
+    // 1214 nvf4_hc_chain: (h, out, more, open, open_stride, inj, plane, scale_down, scale_up, ws,
     // turn, inj_out, bi, eps, rows, hc, hidden, lr, bits, stream) - a decode walk's
     // hyper-connection mix in one launch (gemm/nvf4_hc_chain.cuh): the block's output `out` (null:
     // none) added to the f32 state by the logits `inj`, the grouped norm, the down with the mix's
     // own logits into inj_out (null: dropped), the silu, the up and the gated mix into bi. With
-    // `more` the output is yet to be summed: out [rows][slot 1181's parts][hidden] in order, and
+    // `more` the output is yet to be summed: out [rows][slot 1212's parts][hidden] in order, and
     // more [rows][hidden] times the sigmoid of open[row * open_stride] on top - slots 485's init
     // twin and 595's bits. A row's bits do not depend on the rows beside it: one class for the
-    // tick, a verify row and a batch. ws: slot 1181's words, zero between launches; `turn` counts
-    // the launches over it, which may overlap by one. -1 as slot 1181's 0, or above its rows
+    // tick, a verify row and a batch. ws: slot 1212's words, zero between launches; `turn` counts
+    // the launches over it, which may overlap by one. -1 as slot 1212's 0, or above its rows
     int (*nvf4_hc_chain)(void*, const void*, const void*, const void*, uint32_t, const void*,
                          const void*, float, float, void*, uint32_t, void*, void*, float, uint32_t,
                          uint32_t, uint32_t, uint32_t, uint32_t, void*);
-    // 1184 nvf4_gemm_stream_takes: (in, out) - the rows a launch of slot 1185 takes at most over a
+    // 1215 nvf4_gemm_stream_takes: (in, out) - the rows a launch of slot 1216 takes at most over a
     // plane of this shape, 0 where the device does not elect it or the plane is not its own: too
     // small for a stream, K not 512, 1024, 2048 or 4096, or no whole tiles of 16 outputs
     uint32_t (*nvf4_gemm_stream_takes)(uint32_t, uint32_t);
-    // 1185 nvf4_gemm_stream: (d0, s0, f0, y0, n0, d1, .. n1, d2, .. n2, x, in, rows, bits, room,
+    // 1216 nvf4_gemm_stream: (d0, s0, f0, y0, n0, d1, .. n1, d2, .. n2, x, in, rows, bits, room,
     // turn, stream) - y_p[rows][n_p] = x[rows][in] * W_p^T for up to three row-major planes over
     // the same f32 rows (gemm/nvf4_stream.cuh; n_p 0: none), all NVFP4 (bits 4) or all B8 (8,
     // gemm/b8.cuh), n_p a whole plane's rows or its first ones, a multiple of 16. A row's bits do
     // not depend on the rows beside it: one class for the tick, a verify row and a batch. `room`:
-    // slot 1186's bytes, zero at first, then this stream's launches'; `turn`: one more from launch
+    // slot 1217's bytes, zero at first, then this stream's launches'; `turn`: one more from launch
     // to launch. -1: declined, nothing touched
     int (*nvf4_gemm_stream)(const void*, const void*, float, void*, uint32_t, const void*,
                             const void*, float, void*, uint32_t, const void*, const void*, float,
                             void*, uint32_t, const void*, uint32_t, uint32_t, uint32_t, void*,
                             uint32_t, void*);
-    // 1186 nvf4_gemm_stream_room: the bytes of the room slot 1185's launches on one stream share
+    // 1217 nvf4_gemm_stream_room: the bytes of the room slot 1216's launches on one stream share
     unsigned long long (*nvf4_gemm_stream_room)(void);
-    // 1187 moe_band_room: (embd, ff, experts, k) - the bytes of the room slots 1188 and 1189 work
+    // 1218 moe_band_room: (embd, ff, experts, k) - the bytes of the room slots 1219 and 1220 work
     // in, 0 where the device does not elect them or the experts' shape is not their own
     unsigned long long (*moe_band_room)(uint32_t, uint32_t, uint32_t, uint32_t);
-    // 1188 nvf4_moe_band: (gate, gate_scale, gate_scale2, up, up_scale, up_scale2, down,
+    // 1219 nvf4_moe_band: (gate, gate_scale, gate_scale2, up, up_scale, up_scale2, down,
     // down_scale, down_scale2, idx, topk_w, x, rows, act, part, room, turn, stream) - a decode
     // walk's routed experts in one launch (moe/band.cuh): part[rows k][embd] = topk_w * (silu(gate
     // x) * up x) down^T for 1 to 64 f32 rows x[rows][embd] and their picks idx[rows][k], each
     // expert read once for up to eight of them; the sum over a row's picks is the caller's (slot
     // 485). act[rows k][ff]: what lies between, in an order of its own. A pick's bits depend
-    // neither on the rows beside it nor on their number. `room`: slot 1187's bytes, zero at first,
-    // then this slot's and slot 1189's alone; `turn`: one more from launch to launch. The experts'
-    // shape is the one slot 1187 was asked with: the launch takes none. -1: declined, nothing
+    // neither on the rows beside it nor on their number. `room`: slot 1218's bytes, zero at first,
+    // then this slot's and slot 1220's alone; `turn`: one more from launch to launch. The experts'
+    // shape is the one slot 1218 was asked with: the launch takes none. -1: declined, nothing
     // touched
     int (*nvf4_moe_band)(const void*, const void*, const void*, const void*, const void*,
                          const void*, const void*, const void*, const void*, const void*,
                          const void*, const void*, uint32_t, void*, void*, void*, uint32_t, void*);
-    // 1189 f8g_moe_band: (gate, gate_scale, up, up_scale, down, down_scale, idx, topk_w, x, rows,
-    // act, part, room, turn, stream) - slot 1188 over FP8 experts as slots 1056-1058 take them:
+    // 1220 f8g_moe_band: (gate, gate_scale, up, up_scale, down, down_scale, idx, topk_w, x, rows,
+    // act, part, room, turn, stream) - slot 1219 over FP8 experts as slots 1056-1058 take them:
     // e4m3 codes [expert][output][K], an f32 scale a 128 x 128. The rows stay in f16, where those
     // take them to e4m3
     int (*f8g_moe_band)(const void*, const void*, const void*, const void*, const void*,
                         const void*, const void*, const void*, const void*, uint32_t, void*, void*,
                         void*, uint32_t, void*);
-    // 1190 gdn_band_slot: (hk, hv, d, taps, run) - the bytes a slot of slots 1191 and 1192 has of a
+    // 1221 gdn_band_slot: (hk, hv, d, taps, run) - the bytes a slot of slots 1222 and 1223 has of a
     // GDN layer with hk key and hv value heads of d, a conv of `taps` and runs of up to `run` rows;
     // 0 where the device does not elect the launch or the layer is not its own
     unsigned long long (*gdn_band_slot)(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-    // 1191 gdn_band: (x, qkv, z, ab, ssm_a, dt, conv, norm_w, state, win, band, out, runs, n_runs,
+    // 1222 gdn_band: (x, qkv, z, ab, ssm_a, dt, conv, norm_w, state, win, band, out, runs, n_runs,
     // eps, h, hk, hv, tiled, stream) - the linear attention of a decode walk from its projections
     // to the out projection's rows out[n][hv d], in one launch (deltanet/band.cuh): the gates, the
     // conv, the unit norms, the recurrence and the gated norm. Runs {slot, off, len, pos, base,
@@ -5232,14 +5366,14 @@ struct KernelTableV1 {
     int (*gdn_band)(const void*, const void*, const void*, const void*, const void*, const void*,
                     const void*, const void*, const void*, const void*, void*, void*, const void*,
                     uint32_t, float, uint32_t, uint32_t, uint32_t, uint32_t, void*);
-    // 1192 gdn_band_leave: (win, band, runs, n_runs, to_state, to_win, hk, hv, tiled, stream) -
-    // what slot 1191's slots stand for: each run's state at its `pos`, in the state class, and the
+    // 1223 gdn_band_leave: (win, band, runs, n_runs, to_state, to_win, hk, hv, tiled, stream) -
+    // what slot 1222's slots stand for: each run's state at its `pos`, in the state class, and the
     // conv's last inputs, in f32, into slot `to` of to_state and to_win (which may be win). No run
     // is `fresh`: the launch has no state to take one from. The band stays as it is. -1: declined,
     // nothing touched
     int (*gdn_band_leave)(const void*, const void*, const void*, uint32_t, void*, void*, uint32_t,
                           uint32_t, uint32_t, void*);
-    // 1193 q4x_qsa_append: (k, v, iqk, k_norm, iq_norm, ik_norm, pos, mpos, bpos, slots,
+    // 1224 q4x_qsa_append: (k, v, iqk, k_norm, iq_norm, ik_norm, pos, mpos, bpos, slots,
     // block_tables, blocks_per_slot, pool_k, pool_v, keys, ring, ring_len, idx_q, rows, run, nkv,
     // hd, idx_heads, idx_hd, block, n_rot, theta_scale, s0, s1, s2, eps, kv_dtype, stream) - what a
     // decode walk's rows leave in an attention layer's caches and what their indexer asks with, in
@@ -5256,30 +5390,30 @@ struct KernelTableV1 {
                           const void*, uint32_t, void*, void*, void*, void*, uint32_t, void*,
                           uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
                           uint32_t, float, uint32_t, uint32_t, uint32_t, float, uint32_t, void*);
-    // 1194 q4x_qsa_row_room: (k) - the bytes the launches of slot 1195 on one stream share, for
+    // 1225 q4x_qsa_row_room: (k) - the bytes the launches of slot 1226 on one stream share, for
     // rows of up to k picks; 0 where k is not a multiple of 4 from 4 to 512, or the device is
     // another than GB10
     uint32_t (*q4x_qsa_row_room)(uint32_t);
-    // 1195 q4x_qsa_row: (qg, q_norm, pool_k, pool_v, pos, mpos, slots, block_tables,
+    // 1226 q4x_qsa_row: (qg, q_norm, pool_k, pool_v, pos, mpos, slots, block_tables,
     // blocks_per_slot, sel, cnt, out, room, rows, nh, nkv, hd, k, n_rot, theta_scale, s0, s1, s2,
     // eps, scale, kv_dtype, stream) - the attention of a decode walk's rows over their picks
     // sel[rows][k], ascending, and the tokens of the block each stands in (attn/qsa_row.cuh), from
     // the q | gate projection's rows qg[rows][16][512] to out[rows][4096], gated: the norm and the
     // turn of q, the 8-bit products, the softmax and the gate. The turn is pd_imrope's at
     // freq_scale 1, ext_factor 0 and mscale 1: the launch takes none of the three. A row's bits
-    // depend neither on the rows beside it nor on their number. `room`: slot 1194's bytes, zero at
+    // depend neither on the rows beside it nor on their number. `room`: slot 1225's bytes, zero at
     // first, one stream's. -1: declined, nothing touched
     int (*q4x_qsa_row)(const void*, const void*, const void*, const void*, const void*, const void*,
                        const void*, const void*, uint32_t, const void*, const void*, void*, void*,
                        uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, uint32_t,
                        uint32_t, uint32_t, float, float, uint32_t, void*);
-    // 1196 head_pick_room: (in_dim, vocab) - the bytes of the room slot 1197 works in over output
+    // 1227 head_pick_room: (in_dim, vocab) - the bytes of the room slot 1228 works in over output
     // heads of up to `vocab` rows; 0 where the device does not elect it or the head is not its own
     unsigned long long (*head_pick_room)(uint32_t, uint32_t);
-    // 1197 head_pick: (image, data, scale, scale2, bits, x, in_dim, vocab, rows, margin, out, room,
+    // 1228 head_pick: (image, data, scale, scale2, bits, x, in_dim, vocab, rows, margin, out, room,
     // stream) - the 64 best of the ids it reads of each of 1 to 32 f32 rows x[rows][in_dim] over
     // the first `vocab` outputs of a head in NVFP4 (bits 4) or B8 (bits 8), in slot 434's order of
-    // slot 1185's logits: out[rows][64][2] = (id, the logit's bits), here best first, ids up among
+    // slot 1216's logits: out[rows][64][2] = (id, the logit's bits), here best first, ids up among
     // equals. No logits are made: `image`, the head's copy in two bits a weight
     // (gemm/head_pick.cuh), tells which ids lie within margin[row] logits of a row's best, 64 at
     // least and 1024 at most, and the head is read for those. An id the copy puts lower than that
@@ -5288,10 +5422,10 @@ struct KernelTableV1 {
     // each. A row the copy cannot tell - fewer than 64 ids it counts, more than 1024 to read, or a
     // margin that reaches under the ids it counts - is 0xFFFFFFFF and -inf throughout: nothing is
     // trimmed. A row's result depends neither on the rows beside it nor on their number. `room`:
-    // slot 1196's bytes, zero at first, one stream's. -1: declined, nothing touched
+    // slot 1227's bytes, zero at first, one stream's. -1: declined, nothing touched
     int (*head_pick)(const void*, const void*, const void*, float, uint32_t, const void*, uint32_t,
                      uint32_t, uint32_t, const uint8_t*, void*, void*, void*);
-    // 1198 f16_gemm_inv: f16_gemm's arguments (w, x, y, beta, in_dim, out_dim, batch, stream) in
+    // 1229 f16_gemm_inv: f16_gemm's arguments (w, x, y, beta, in_dim, out_dim, batch, stream) in
     // one association at every row count: the unsplit tiles only, as slot 1091; -2 declines
     int (*f16_gemm_inv)(const void*, const void*, void*, float, unsigned int, unsigned int,
                         unsigned int, void*);
@@ -5301,14 +5435,19 @@ struct KernelTableV1 {
 
 // dim-major twin V pool base, registered per layer by the engine
 // (pd_vdim_register in f32_qkv.cuh); append kernels and the v9q VD launcher
-// capture it at launch-enqueue time. Single pack TU -> one static.
-static void* pd_vdim_base = nullptr;
+// capture it at launch-enqueue time. One a device: ranks of a group register
+// and launch concurrently, each its own layer.
+static PdDevState<void*> pd_vdim_base_dev{nullptr};
+#define pd_vdim_base (pd_vdim_base_dev.v[pd_dev()])
 //  batched-runs prefill attention: per-pass run table (device
 // prefix array of n+1 row offsets). Armed by pd_pf_runs_register before a
 // coalesced pass, cleared after; pf5 reads it at launch-enqueue.
-static const void* pd_pf_runs_offs = nullptr;
-static unsigned int pd_pf_runs_n = 0;
-static unsigned int pd_pf_runs_maxn = 0;
+static PdDevState<const void*> pd_pf_runs_offs_dev{nullptr};
+#define pd_pf_runs_offs (pd_pf_runs_offs_dev.v[pd_dev()])
+static PdDevState<unsigned int> pd_pf_runs_n_dev{0u};
+#define pd_pf_runs_n (pd_pf_runs_n_dev.v[pd_dev()])
+static PdDevState<unsigned int> pd_pf_runs_maxn_dev{0u};
+#define pd_pf_runs_maxn (pd_pf_runs_maxn_dev.v[pd_dev()])
 
 #define PD_PACK_MAGIC 0x504b4450u
 #define PD_ABI_VERSION 2u
@@ -5479,7 +5618,7 @@ __device__ __forceinline__ float pd_glu_act(float g) {
 // Changing it regroups the reduction -- the sanctioned near-tie class, so a
 // default change needs the PPL gate.
 static inline uint32_t pd_norm_decode_nth() {
-    static uint32_t nth = 0;
+    PD_DEV_STATIC(uint32_t, nth, 0);
     if (nth == 0) {
         const char* e = pd_env("PADDOCK_NORM_NTH");
         long v = e ? atol(e) : 1024;
@@ -5513,8 +5652,8 @@ static inline uint32_t pd_norm_decode_nth() {
 // Like pd_norm_decode_nth this regroups the reduction, and the PPL gate
 // REFUSED it - PADDOCK_NORM_WIDE_NTH=auto stays opt-in.
 static inline uint32_t pd_norm_wide_nth(uint32_t rows) {
-    static int mode = -1;                      // -1 unread, 0 fixed, 1 auto
-    static uint32_t fixed = 256, nsm = 0;
+    PD_DEV_STATIC(int, mode, -1);                      // -1 unread, 0 fixed, 1 auto
+    PD_DEV_STATIC(uint32_t, fixed, 256); PD_DEV_STATIC(uint32_t, nsm, 0);
     if (mode < 0) {
         const char* e = pd_env("PADDOCK_NORM_WIDE_NTH");
         if (e && (e[0] == 'a' || e[0] == 'A')) {
@@ -5600,7 +5739,7 @@ __device__ __forceinline__ pd_df pd_df_merge(pd_df a, pd_df b) {
 // mode: a run with it set is not width-invariant and must not be used to
 // stamp a number that a differently-batched run has to reproduce.
 static inline int pd_norm_acc_mode() {
-    static int mode = -1;
+    PD_DEV_STATIC(int, mode, -1);
     if (mode < 0) {
         const char* e = pd_env("PADDOCK_NORM_ACC");
         mode = PD_ACC_DF;
@@ -5619,8 +5758,8 @@ static inline int pd_norm_acc_mode() {
 }
 
 static inline uint32_t pd_norm_wide_nth_ws(uint32_t rows) {
-    static int mode = -1;
-    static uint32_t fixed = 256, nsm = 0;
+    PD_DEV_STATIC(int, mode, -1);
+    PD_DEV_STATIC(uint32_t, fixed, 256); PD_DEV_STATIC(uint32_t, nsm, 0);
     if (mode < 0) {
         const char* e = pd_env("PADDOCK_NORM_WIDE_NTH");
         if (!e || (e[0] == 'a' || e[0] == 'A')) {
@@ -5647,7 +5786,7 @@ static inline bool pd_pdl_off() {
     return off;
 }
 static inline bool pd_pdl_dev_ok() {
-    static int ok = -1;
+    PD_DEV_STATIC(int, ok, -1);
     if (ok < 0) {
         int dev = 0, major = 0;
         cudaGetDevice(&dev);

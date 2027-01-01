@@ -33,8 +33,10 @@
 //! checkpoint a decode tick takes there (`reply_after_spec`), at the exact
 //! closing row: when the round ends on the boundary the committed state is
 //! the checkpoint's, and when it runs past it the state at the boundary is
-//! rebuilt from the same planes a rollback reads (`reply_snapshot_mid`). The
-//! band gives a GDN layer's off its rows in either case.
+//! rebuilt from the same planes a rollback reads - a folding round stops its
+//! commit there and files every due slot at once (`reply_file_round`), the
+//! others rebuild it slot by slot (`reply_snapshot_mid`). The band gives a GDN
+//! layer's off its rows in either case.
 //!
 //! Rows are decode-exact on the GGUF lane (`verify_exact_on`): every
 //! row-count-sensitive op that lane runs - its `Kq` planes and attention -
@@ -57,6 +59,14 @@
 //! computes a row as the one-row tick's kernel does (`DenseStage::exact_rows`),
 //! so a verify row is that tick's - with NVFP4 experts in walks of up to
 //! `VERIFY_BAND_ROWS` rows (`gpu_qwen4_verify_exact`).
+//!
+//! That is the one-row tick, and past one stream nothing beside the walk runs
+//! it: a batched tick's planes are on the tiles. So on a die wide enough for
+//! the exact twins to run out of compute, the NVFP4 lane's walks over two
+//! streams or more take the batched tick's kernels (`verify_wide_from`) and
+//! carry the logits of a tick as wide as the walk, experts in the W4A4 class
+//! the checkpoint is calibrated for from 8 rows on. The same gate holds them to
+//! that tick's distance from the one-row one.
 //!
 //! Why hold-and-advance and not per-row state snapshots inside the walk (an
 //! intermediate-state cache, as serving stacks keep for mamba layers): the
@@ -146,6 +156,8 @@ pub(crate) struct Verify {
     pub(crate) active: bool,
     rows_cap: usize,
     pub(crate) logits: CudaSlice<f32>,
+    /// as the scratch's `d_hpart`, for a round's rows
+    pub(super) head_part: Option<CudaSlice<f32>>,
     picks: CudaSlice<u32>,
     /// Per-row sampler planes for the DEVICE-SAMPLED round (`verify_round`
     /// with plans): `[rows, 4]` each, the same words the dense tick packs -
@@ -169,16 +181,17 @@ pub(crate) struct Verify {
     /// not tell
     off_copy: (u64, u64),
     // per GDN layer, [rows_cap, width]: what a rejecting commit replays
-    cap_q: Vec<Option<CudaSlice<f32>>>,
-    cap_k: Vec<Option<CudaSlice<f32>>>,
-    cap_v: Vec<Option<CudaSlice<f32>>>,
-    cap_g: Vec<Option<CudaSlice<f32>>>,
-    cap_b: Vec<Option<CudaSlice<f32>>>,
-    cap_qkv: Vec<Option<CudaSlice<f32>>>,
-    // pre-round carried state, per slot region
+    pub(super) cap_q: Vec<Option<CudaSlice<f32>>>,
+    pub(super) cap_k: Vec<Option<CudaSlice<f32>>>,
+    pub(super) cap_v: Vec<Option<CudaSlice<f32>>>,
+    pub(super) cap_g: Vec<Option<CudaSlice<f32>>>,
+    pub(super) cap_b: Vec<Option<CudaSlice<f32>>>,
+    pub(super) cap_qkv: Vec<Option<CudaSlice<f32>>>,
+    // pre-round carried state, per slot region (the recurrence only where no
+    // fold keeps it in the arena)
     sh_state: Vec<Option<CudaSlice<f32>>>,
-    sh_win: Vec<Option<CudaSlice<f32>>>,
-    sh_ring: Option<CudaSlice<f32>>,
+    pub(super) sh_win: Vec<Option<CudaSlice<f32>>>,
+    pub(super) sh_ring: Option<CudaSlice<f32>>,
     /// the batched save / rollback copies' descriptors (`Copies`)
     desc: CudaSlice<u64>,
     /// The walk's captures, every GDN layer's in one list staged before the
@@ -201,20 +214,19 @@ pub(crate) struct Verify {
     /// rows) in the `cap_*` planes - and the next verify walk replays them
     /// before its own rows, so the state crosses DRAM once a round instead of
     /// in a walk read plus a commit pass. Every other reader of the state
-    /// settles first (`gdn_settle`). The walk captures into `cap_*` after
-    /// swapping them with `prev_*`, where the carries it replays then sit.
+    /// settles first (`gdn_settle`). The walk replays a layer's carries and
+    /// then captures that layer's rows over them, in stream order: one set of
+    /// planes does for both.
     pub(crate) fold: bool,
     pub(crate) carry: Vec<(u32, u32)>,
-    prev_q: Vec<Option<CudaSlice<f32>>>,
-    prev_k: Vec<Option<CudaSlice<f32>>>,
-    prev_v: Vec<Option<CudaSlice<f32>>>,
-    prev_g: Vec<Option<CudaSlice<f32>>>,
-    prev_b: Vec<Option<CudaSlice<f32>>>,
     /// the settle's tables: slots, their carries, and the zero row counts
-    s_slot: CudaSlice<u32>,
-    s_coff: CudaSlice<u32>,
-    s_clen: CudaSlice<u32>,
-    s_zero: CudaSlice<u32>,
+    pub(super) s_slot: CudaSlice<u32>,
+    pub(super) s_coff: CudaSlice<u32>,
+    pub(super) s_clen: CudaSlice<u32>,
+    pub(super) s_zero: CudaSlice<u32>,
+    /// slot 1189's job table, and whether the pack runs it (`reply.rs`)
+    pub(super) jobs: CudaSlice<u64>,
+    pub(super) jobs_ok: bool,
 }
 
 /// One GDN layer's view of the round's carries for the verify walk (slot
@@ -226,11 +238,16 @@ pub(crate) struct GdnCarry<'a> {
     pub(crate) c_len: &'a CudaSlice<u32>,
 }
 
-/// `PADDOCK_Q4X_NO_GDN_FOLD` keeps the separate commit (A/B).
+/// `PADDOCK_Q4X_NO_GDN_FOLD` keeps the separate commit, and with it the
+/// per-slot reply checkpoints (A/B; read at every build, so a gate can hold
+/// one model of each against the other).
 fn gdn_fold_enabled() -> bool {
-    use std::sync::OnceLock;
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| paddock_models::dev_var_os!("PADDOCK_Q4X_NO_GDN_FOLD").is_none())
+    paddock_models::dev_var_os!("PADDOCK_Q4X_NO_GDN_FOLD").is_none()
+}
+
+/// `PADDOCK_Q4X_NO_GDN_JOBS` keeps the commits a launch a layer (A/B).
+fn gdn_jobs_enabled() -> bool {
+    paddock_models::dev_var_os!("PADDOCK_Q4X_NO_GDN_JOBS").is_none()
 }
 
 impl Verify {
@@ -259,6 +276,7 @@ impl Verify {
             active: false,
             rows_cap: rows,
             logits: e.alloc(rows * c.vocab)?,
+            head_part: inv::head_part(e, c.vocab, rows)?,
             picks: e.alloc_u32(rows)?,
             samp_par: e.alloc_u32(rows * 4)?,
             samp_tpar: e.alloc_u32(rows * 4)?,
@@ -279,7 +297,8 @@ impl Verify {
             } else {
                 Some(e.alloc(slots * (c.ple_conv - 1) * PLE_DILATION * c.hc_width())?)
             },
-            // per slot: state + window a layer, the ring, a rollback's ring rows
+            // per slot: state + window a layer, the ring or the drafter's rows,
+            // a rollback's ring rows
             desc: e.alloc_u64(3 * slots * (2 * c.n_layer + VERIFY_MAX_CHUNK + 1))?,
             cap_desc: e.alloc_u64(3 * CAP_COPIES * c.n_layer)?,
             cap_at: vec![None; c.n_layer],
@@ -310,15 +329,12 @@ impl Verify {
             },
             fold: false,
             carry: vec![(0, 0); slots],
-            prev_q: Vec::with_capacity(c.n_layer),
-            prev_k: Vec::with_capacity(c.n_layer),
-            prev_v: Vec::with_capacity(c.n_layer),
-            prev_g: Vec::with_capacity(c.n_layer),
-            prev_b: Vec::with_capacity(c.n_layer),
             s_slot: e.alloc_u32(slots)?,
             s_coff: e.alloc_u32(slots)?,
             s_clen: e.alloc_u32(slots)?,
             s_zero: e.alloc_u32(slots)?,
+            jobs: e.alloc_u64(reply::job_words(slots, c.n_layer))?,
+            jobs_ok: gdn_jobs_enabled() && e.gdn_commit_jobs_ok(hv, c.gdn_k_dim),
         };
         v.fold = v.rows.hold && gdn_fold_enabled() && e.runs_slots_carry_ok(hv, c.gdn_k_dim);
         e.upload_u32(&vec![0u32; slots], &mut v.s_zero)?;
@@ -330,14 +346,9 @@ impl Verify {
             v.cap_g.push(per(rows * hv, g)?);
             v.cap_b.push(per(rows * hv, g)?);
             v.cap_qkv.push(per(rows * qr, g)?);
-            v.sh_state.push(per(slots * st, g)?);
+            // a folding round leaves the arena on the pre-round state
+            v.sh_state.push(per(slots * st, g && !v.fold)?);
             v.sh_win.push(per(slots * wl, g)?);
-            let f = g && v.fold;
-            v.prev_q.push(per(rows * kdim, f)?);
-            v.prev_k.push(per(rows * kdim, f)?);
-            v.prev_v.push(per(rows * vdim, f)?);
-            v.prev_g.push(per(rows * hv, f)?);
-            v.prev_b.push(per(rows * hv, f)?);
         }
         Ok(v)
     }
@@ -345,13 +356,13 @@ impl Verify {
     /// What GDN layer `li` of the verify walk takes: the one-row staging and,
     /// when folding, the layer's carry view (`GdnCarry`).
     pub(crate) fn walk_parts(&mut self, li: usize) -> (&mut VerifyRows, Option<GdnCarry<'_>>) {
-        let carry = (self.fold && self.prev_q[li].is_some()).then(|| GdnCarry {
+        let carry = (self.fold && self.cap_q[li].is_some()).then(|| GdnCarry {
             planes: [
-                gdn_plane(&self.prev_q, li),
-                gdn_plane(&self.prev_k, li),
-                gdn_plane(&self.prev_v, li),
-                gdn_plane(&self.prev_g, li),
-                gdn_plane(&self.prev_b, li),
+                gdn_plane(&self.cap_q, li),
+                gdn_plane(&self.cap_k, li),
+                gdn_plane(&self.cap_v, li),
+                gdn_plane(&self.cap_g, li),
+                gdn_plane(&self.cap_b, li),
             ],
             c_off: &self.c_off,
             c_len: &self.c_len,
@@ -379,8 +390,8 @@ impl Verify {
     /// copies into one descriptor list, uploaded once, so a layer's capture
     /// is one launch of the batched copy instead of six memcpys (on GB10 the
     /// six, with the gaps between them, held the GPU ~16 us a layer - 0.5 ms
-    /// of a one-slot round). Called after `gdn_fold_begin`, which decides
-    /// which planes this walk captures into. Without the batched copy, or
+    /// of a one-slot round). Called after `gdn_fold_begin`, which settles
+    /// what these copies would overwrite unread. Without the batched copy, or
     /// for a span off its 16-byte grid, the captures stay per copy. The
     /// launch takes its planes by address, so each span is held to both of
     /// its planes here, as `copy_region` held it.
@@ -446,6 +457,12 @@ impl Verify {
         Ok(())
     }
 
+    /// Whether a walk of `n` rows takes everything about its slots from
+    /// device tables: the held recurrence, and the captures staged for it.
+    pub(super) fn host_free(&self, n: usize) -> bool {
+        self.rows.hold && self.cap_rows == Some(n)
+    }
+
     /// The walk is over: what `stage_captures` staged no longer applies.
     pub(crate) fn unstage_captures(&mut self) {
         self.cap_rows = None;
@@ -489,7 +506,7 @@ impl Verify {
 const CAP_COPIES: usize = 6;
 
 /// A per-layer plane that exists on GDN layers only.
-fn gdn_plane(v: &[Option<CudaSlice<f32>>], li: usize) -> &CudaSlice<f32> {
+pub(super) fn gdn_plane(v: &[Option<CudaSlice<f32>>], li: usize) -> &CudaSlice<f32> {
     v[li].as_ref().expect("GDN layer verify plane")
 }
 
@@ -503,18 +520,18 @@ fn gdn_plane_mut(v: &mut [Option<CudaSlice<f32>>], li: usize) -> &mut CudaSlice<
 /// regions must not overlap. A round's save and rollback were one
 /// `copy_region` per slot per layer - ~270 launches at 8 slots, 0.9 ms of
 /// the round in launch gaps alone.
-struct Copies {
+pub(super) struct Copies {
     descs: Option<Vec<u64>>,
 }
 
 impl Copies {
-    fn new(e: &GpuExecutor) -> Self {
+    pub(super) fn new(e: &GpuExecutor) -> Self {
         Self {
             descs: e.has_batched_copy().then(Vec::new),
         }
     }
 
-    fn add(
+    pub(super) fn add(
         &mut self,
         e: &GpuExecutor,
         src: &CudaSlice<f32>,
@@ -535,7 +552,7 @@ impl Copies {
         }
     }
 
-    fn run(self, e: &GpuExecutor, scratch: &mut CudaSlice<u64>) -> Result<(), GpuError> {
+    pub(super) fn run(self, e: &GpuExecutor, scratch: &mut CudaSlice<u64>) -> Result<(), GpuError> {
         match self.descs {
             Some(d) => e.batched_copy_upload(scratch, &d),
             None => Ok(()),
@@ -1062,7 +1079,7 @@ impl Qwen4ExpGpu {
         vf.stage_captures(&self.exec, &self.cfg, &self.sc, total)?;
         vf.margins = margins;
         vf.active = true;
-        let walked = self.device_walk(total, Phase::PrefillRuns);
+        let walked = self.verify_walk_run(&runs);
         let vf = self.verify.as_mut().expect("built");
         vf.active = false;
         vf.unstage_captures();
@@ -1076,21 +1093,26 @@ impl Qwen4ExpGpu {
     /// run that did not keep every row rolls the rest of its carried state
     /// back to the state after them.
     fn verify_commit(&mut self, runs: &[Run], counts: &[usize]) -> Result<(), GpuModelError> {
+        // one launch for the drafter's stream rows and every rollback
+        let mut cp = Copies::new(&self.exec);
         for (r, &c) in runs.iter().zip(counts) {
-            self.mtp_note_verify(r.slot, r.off, r.row0, c)?;
+            self.mtp_note_verify(r.slot, r.off, r.row0, c, &mut cp)?;
         }
         if self.verify.as_ref().is_some_and(|v| v.rows.hold) {
+            let fold = self.verify.as_ref().is_some_and(|v| v.fold);
             // a reply checkpoint inside the round is rebuilt from the
-            // pre-round state, which the advance below moves on
+            // pre-round state, which the advance below moves on (a folding
+            // round files it on the way there, `reply_file_round`)
             let every = self.reply_ckpt_every();
             for (r, &c) in runs.iter().zip(counts) {
-                if self.reply_track[r.slot]
+                if !fold
+                    && self.reply_track[r.slot]
                     && reply_cut(r.row0, c, every).is_some_and(|cut| cut != r.row0 + c)
                 {
                     self.save_gdn_state(r.slot)?;
                 }
             }
-            if self.verify.as_ref().is_some_and(|v| v.fold) {
+            if fold {
                 // the next walk replays them (`gdn_fold_begin`), or the next
                 // other reader of the state settles them (`gdn_settle`)
                 let vf = self.verify.as_mut().expect("built");
@@ -1101,7 +1123,6 @@ impl Qwen4ExpGpu {
                 self.verify_advance(runs, counts)?;
             }
         }
-        let mut cp = Copies::new(&self.exec);
         for (r, &c) in runs.iter().zip(counts) {
             if c < r.len {
                 self.verify_rollback(r.slot, r.off, r.row0, c, r.len, &mut cp)?;
@@ -1115,8 +1136,7 @@ impl Qwen4ExpGpu {
 
     /// Before a folding verify walk: settle the carries of slots this round
     /// does not walk (their rows sit in `cap_*`, which the walk is about to
-    /// reuse), move the rest to `prev_*` by swapping the plane sets, and stage
-    /// the walk's run-ordered carry table.
+    /// reuse) and stage the walk's run-ordered table of the others.
     fn gdn_fold_begin(&mut self, runs: &[Run]) -> Result<(), GpuModelError> {
         if !self.verify.as_ref().is_some_and(|v| v.fold) {
             return Ok(());
@@ -1127,11 +1147,6 @@ impl Qwen4ExpGpu {
         }
         self.gdn_settle_where(|s| !walking[s])?;
         let vf = self.verify.as_mut().expect("built");
-        std::mem::swap(&mut vf.cap_q, &mut vf.prev_q);
-        std::mem::swap(&mut vf.cap_k, &mut vf.prev_k);
-        std::mem::swap(&mut vf.cap_v, &mut vf.prev_v);
-        std::mem::swap(&mut vf.cap_g, &mut vf.prev_g);
-        std::mem::swap(&mut vf.cap_b, &mut vf.prev_b);
         let offs: Vec<u32> = runs.iter().map(|r| vf.carry[r.slot].0).collect();
         let lens: Vec<u32> = runs.iter().map(|r| vf.carry[r.slot].1).collect();
         for r in runs {
@@ -1139,86 +1154,6 @@ impl Qwen4ExpGpu {
         }
         self.exec.upload_u32(&offs, &mut vf.c_off)?;
         self.exec.upload_u32(&lens, &mut vf.c_len)?;
-        Ok(())
-    }
-
-    /// Advance every slot with a pending carry over its kept rows (slot 1087
-    /// with no rows of its own: the commit the fold deferred). Every reader
-    /// of the GDN state other than the verify walk calls this first.
-    pub(super) fn gdn_settle(&mut self) -> Result<(), GpuModelError> {
-        self.gdn_settle_where(|_| true)
-    }
-
-    /// `gdn_settle` for one slot: the per-slot readers (a reply checkpoint, a
-    /// prefix publish or resume, a slot reset), which must not land the
-    /// other slots' carries a verify round is about to fold.
-    pub(super) fn gdn_settle_slot(&mut self, slot: usize) -> Result<(), GpuModelError> {
-        self.gdn_settle_where(|s| s == slot)
-    }
-
-    fn gdn_settle_where(&mut self, pick: impl Fn(usize) -> bool) -> Result<(), GpuModelError> {
-        if self.band_settle(&pick)? {
-            return Ok(());
-        }
-        let Self {
-            exec: e,
-            cfg: c,
-            recur,
-            sc,
-            verify,
-            ..
-        } = self;
-        let Some(vf) = verify.as_mut().filter(|v| v.fold) else {
-            return Ok(());
-        };
-        let due: Vec<usize> = (0..vf.carry.len())
-            .filter(|&s| vf.carry[s].1 > 0 && pick(s))
-            .collect();
-        if due.is_empty() {
-            return Ok(());
-        }
-        let slots: Vec<u32> = due.iter().map(|&s| s as u32).collect();
-        let offs: Vec<u32> = due.iter().map(|&s| vf.carry[s].0).collect();
-        let lens: Vec<u32> = due.iter().map(|&s| vf.carry[s].1).collect();
-        e.upload_u32(&slots, &mut vf.s_slot)?;
-        e.upload_u32(&offs, &mut vf.s_coff)?;
-        e.upload_u32(&lens, &mut vf.s_clen)?;
-        for (li, state) in recur.iter_mut().enumerate().take(c.n_layer) {
-            let Some(state) = state.as_mut() else {
-                continue;
-            };
-            if vf.cap_q[li].is_none() {
-                continue;
-            }
-            let carry = [
-                gdn_plane(&vf.cap_q, li),
-                gdn_plane(&vf.cap_k, li),
-                gdn_plane(&vf.cap_v, li),
-                gdn_plane(&vf.cap_g, li),
-                gdn_plane(&vf.cap_b, li),
-            ];
-            let walked = e.gated_delta_recurrent_runs_slots_hold_carry(
-                carry,
-                carry,
-                state,
-                &mut sc.d_dattn,
-                (&vf.s_zero, &vf.s_zero, &vf.s_slot),
-                &vf.s_coff,
-                &vf.s_clen,
-                None,
-                due.len(),
-                c.gdn_v_heads,
-                c.gdn_k_dim,
-            )?;
-            if !walked {
-                return Err(GpuModelError::Unsupported(
-                    "verify: the GDN settle declined after its probe".into(),
-                ));
-            }
-        }
-        for &s in &due {
-            vf.carry[s] = (0, 0);
-        }
         Ok(())
     }
 
@@ -1287,6 +1222,8 @@ impl Qwen4ExpGpu {
     /// on, next to never - and the next turn re-prefilled the whole reply.
     fn reply_after_spec(&mut self, runs: &[Run], counts: &[usize]) -> Result<(), GpuModelError> {
         let every = self.reply_ckpt_every();
+        let fold = self.verify.as_ref().is_some_and(|v| v.fold);
+        let mut due: Vec<(Run, usize)> = Vec::new();
         for (r, &c) in runs.iter().zip(counts) {
             self.qsa_dense_guard(r.slot);
             if !self.reply_track[r.slot] {
@@ -1295,13 +1232,24 @@ impl Qwen4ExpGpu {
             let Some(cut) = reply_cut(r.row0, c, every) else {
                 continue;
             };
-            if cut == r.row0 + c {
+            if fold {
+                let (have, end) = (self.stream[r.slot].len(), r.row0 + c);
+                if have < cut + 2 || (cut == end && have != cut + 2) {
+                    // the stream and the position parted, as `reply_snapshot`
+                    self.reply_track[r.slot] = false;
+                } else {
+                    due.push((*r, cut));
+                }
+            } else if cut == r.row0 + c {
                 self.reply_snapshot(r.slot)?;
             } else {
                 self.reply_snapshot_mid(r, cut)?;
             }
         }
-        Ok(())
+        if due.is_empty() {
+            return Ok(());
+        }
+        self.reply_file_round(&due)
     }
 
     /// The reply checkpoint at `cut`, a boundary run `r` committed

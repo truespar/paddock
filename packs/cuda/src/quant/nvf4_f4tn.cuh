@@ -229,7 +229,7 @@ static bool pd_tmap_2d_rows(CUtensorMap* map, const void* base, uint64_t inner,
 template <uint32_t YR>
 static inline bool pd_f4tn_ymaps(const void* xq, const void* xs, uint32_t in_dim, uint32_t batch,
                                  CUtensorMap** ydm, CUtensorMap** ysm) {
-    static PdF4tYEnt yc[64]; static uint32_t yn = 0;
+    PD_DEV_STATIC_ARR(PdF4tYEnt, yc, 64); PD_DEV_STATIC(uint32_t, yn, 0);
     *ydm = nullptr; *ysm = nullptr;
     for (uint32_t i = 0; i < yn; ++i)
         if (yc[i].p == xq && yc[i].s == xs && yc[i].rows == batch && yc[i].k == in_dim) { *ydm = &yc[i].dm; *ysm = &yc[i].sm; return true; }
@@ -254,7 +254,7 @@ static inline int pd_f4tn_launch(const void* data, const void* scale, const void
         return cudaErrorNotSupported;
     if (!pd_f4tn_ymaps<YR>(xq, xs, in_dim, batch, &ydm, &ysm)) return cudaErrorNotSupported;
     const uint32_t ntiles = (out_dim + 127u) / 128u;
-    static int smem_set = 0;
+    PD_DEV_STATIC(int, smem_set, 0);
     if (!smem_set) {
         cudaFuncSetAttribute(pd_nvf4_gemm_f4tn_kernel<ST, PF, YR>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize,

@@ -5026,14 +5026,14 @@ revision = "2026-12-05"
 
   # unsloth's Q8_0 (Qwen ships no GGUF): two files, the second the n-gram
   # table, which the engine reads from the mapped file rather than holding
-  # it on the device.
+  # it on the device. Unmarked so the NVFP4 below can be GB10's default:
+  # listed first and floorless, this is the default on every other card.
   [[model.artifact]]
   id = "q8"
   kind = "weights"
   format = "gguf"
   label = "Full quality"
   quant = "Q8_0"
-  default = true
   # 256K for four sessions, the agent envelope: retrieval checked on the
   # registry pull at 112K / 216K / 256K prompt tokens (needles at 20-85%
   # depth, all found; 256K TTFT 106 s), ~56 GB of the box free once warm
@@ -5444,6 +5444,207 @@ revision = "2026-12-05"
     sha256 = "af00aa80af1c7596b813f6f4123ffc70791aeafcf903f66dc5506cf8d93b7b42"
     size = 6970804
 
+  # NVIDIA's official NVFP4 export (Model Optimizer): the routed experts
+  # NVFP4 at group 16 with static input scales, BF16 everywhere else - the
+  # MTP layer and the picture tower too (the tower bit for bit the FP8
+  # checkpoint's, 333 tensors) - and the n-gram table FP8, which stays in
+  # the mapped files like the other artifacts'. On GB10 this is the NVFP4
+  # lane: experts W4A4 on prompt walks and W4A16 below, the lane's deeper
+  # MTP drafting, and the verify reading lossless 12-bit copies of the deep
+  # bf16 planes (made after the KV pool, where 4 GiB stay free). Served
+  # unchanged at the pinned revision: every file sha256-pinned, the shards
+  # equal to NVIDIA's LFS ids and the rest equal byte for byte;
+  # `.gitattributes`, `configuration.json` and the remote-code `.py` files
+  # left out, as for the FP8. Its tiktoken.model has CRLF line ends; the
+  # engine reads tokenizer-compat/, which is Qwen's own.
+  # GB10's default (2026-12-30): decode tok/s a stream on a 20K-token
+  # coding-agent request with tools, sampled at the model's defaults, up to
+  # 512 tokens, the median stream, the mean of 3 runs on each of 2 servers:
+  # 80.0 / 47.8 / 26.1 at 1 / 4 / 8 streams, against the Q8_0's 62.6 / 41.4
+  # / 21.7 on the same build. Verify rows bit for bit the decode tick's at
+  # widths 1:2 to 16:1, batch-invariant, picture reply checkpoints exact.
+  [[model.artifact]]
+  id = "nvfp4"
+  kind = "weights"
+  format = "safetensors"
+  label = "Compact (Blackwell)"
+  quant = "NVFP4"
+  default = true
+  # GB10's default and GB10's alone: cc 12.1 is where the NVFP4 lane's
+  # elections were made and measured (the engine's own gate for them), and
+  # a cc 12.0 card was never measured on it - those keep the Q8_0.
+  min_cc = [12, 1]
+
+  [model.artifact.runtime]
+  backends = ["cuda"]
+  checkpoint_dir = true
+  # the Q8_0's envelope, checked on the registry pull: 51.3 GB resident at
+  # 262144 x 4; needles in 111K and 233K tokens of source found (233K TTFT
+  # 105 s)
+  default_max_ctx = 262144
+  default_max_batch = 4
+  companions = []
+
+  # the FP8 checkpoint's tower, the same tensors: the same measured bytes
+  [model.artifact.runtime.optional_towers.vision]
+  weight_bytes = 888646592
+  workspace_bytes = 1073741824
+  default = true
+
+  [model.artifact.source]
+  repo = "nvidia/Qwen4-35B-A3B-NVFP4"
+  revision = "00b1f612ea8c24739c2fc38d010d92ce54349e22"
+  base_model = "Qwen/Qwen4-35B-A3B"
+  license = "apache-2.0"
+  license_url = "https://huggingface.co/nvidia/Qwen4-35B-A3B-NVFP4/resolve/00b1f612ea8c24739c2fc38d010d92ce54349e22/LICENSE"
+
+  # weight_bytes: the engine's own count serving the registry pull at 2048
+  # x 1 on GB10, as the Q8_0's and FP8's (device-resident; the n-gram table
+  # stays mapped); nextn_bytes is the checkpoint's mtp.* tensors, BF16 here.
+  [model.artifact.shape]
+  weight_bytes = 29192683776
+  kind = "generative"
+  vocab = 248320
+  max_ctx = 1048576
+  nextn_bytes = 1717249536
+  source = "measured"
+  kv_layers = [
+    { k_dim = 512, v_dim = 512, count = 10 },
+  ]
+
+    [model.artifact.shape.recurrent]
+    layers = 30
+    state_elems = 524288
+    conv_elems = 24576
+    conv_dim = 8192
+    elem_bytes = 4
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/nvidia/00b1f612ea8c24739c2fc38d010d92ce54349e22/Qwen4-35B-A3B-NVFP4/model-00001-of-00004.safetensors"
+    dest = "Qwen4-35B-A3B-NVFP4/model-00001-of-00004.safetensors"
+    sha256 = "18e032207305f8b8c5f544c29edc2d9d239d0aa043a46d50b7ce3529690307d7"
+    size = 20480479940
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/nvidia/00b1f612ea8c24739c2fc38d010d92ce54349e22/Qwen4-35B-A3B-NVFP4/model-00002-of-00004.safetensors"
+    dest = "Qwen4-35B-A3B-NVFP4/model-00002-of-00004.safetensors"
+    sha256 = "861eff72c0a56f389155d972b44a24337f25bff458db29ab03739c0a418c2d27"
+    size = 10006116632
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/nvidia/00b1f612ea8c24739c2fc38d010d92ce54349e22/Qwen4-35B-A3B-NVFP4/model-00003-of-00004.safetensors"
+    dest = "Qwen4-35B-A3B-NVFP4/model-00003-of-00004.safetensors"
+    sha256 = "b5ae34bb832c9dce29e84f21fff93959dbf67bb6e5c7e595cecbca303c625a7e"
+    size = 10007327728
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/nvidia/00b1f612ea8c24739c2fc38d010d92ce54349e22/Qwen4-35B-A3B-NVFP4/model-00004-of-00004.safetensors"
+    dest = "Qwen4-35B-A3B-NVFP4/model-00004-of-00004.safetensors"
+    sha256 = "0fb81e2c2937cf96bd6a0a45b764cd842b9db8c413aeb9cacd5d773e724a8b33"
+    size = 6384025288
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/nvidia/00b1f612ea8c24739c2fc38d010d92ce54349e22/Qwen4-35B-A3B-NVFP4/LICENSE"
+    dest = "Qwen4-35B-A3B-NVFP4/LICENSE"
+    sha256 = "bbedc3fda3305820b977265f01b8619d87570a6739de3a5582c3464840f1e57a"
+    size = 11544
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/nvidia/00b1f612ea8c24739c2fc38d010d92ce54349e22/Qwen4-35B-A3B-NVFP4/README-tokenizer.md"
+    dest = "Qwen4-35B-A3B-NVFP4/README-tokenizer.md"
+    sha256 = "2470b1f6cfb53ba6315270c97cf290e8cd5458a491cc5cd5a47c64709428df75"
+    size = 7431
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/nvidia/00b1f612ea8c24739c2fc38d010d92ce54349e22/Qwen4-35B-A3B-NVFP4/README.md"
+    dest = "Qwen4-35B-A3B-NVFP4/README.md"
+    sha256 = "6567f9d072eb43e107e0bcd7eae5e9e960a1627886e688b47f19541e3f4af576"
+    size = 6349
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/nvidia/00b1f612ea8c24739c2fc38d010d92ce54349e22/Qwen4-35B-A3B-NVFP4/config.json"
+    dest = "Qwen4-35B-A3B-NVFP4/config.json"
+    sha256 = "1066b73057d266cc59c722ba2c0372f79c9928e9a0b95d15c91bdf78e9ad4e79"
+    size = 26082
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/nvidia/00b1f612ea8c24739c2fc38d010d92ce54349e22/Qwen4-35B-A3B-NVFP4/generation_config.json"
+    dest = "Qwen4-35B-A3B-NVFP4/generation_config.json"
+    sha256 = "fd7aeda4b1c5c23c80381ab32a06bde66a1da9a0266a3ae75eff7395c83a09fc"
+    size = 201
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/nvidia/00b1f612ea8c24739c2fc38d010d92ce54349e22/Qwen4-35B-A3B-NVFP4/hf_quant_config.json"
+    dest = "Qwen4-35B-A3B-NVFP4/hf_quant_config.json"
+    sha256 = "0748e1791d339962c1654745ac25544bb17528fe63f47b8a0dbd48dc2c3ff87e"
+    size = 21944
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/nvidia/00b1f612ea8c24739c2fc38d010d92ce54349e22/Qwen4-35B-A3B-NVFP4/model.safetensors.index.json"
+    dest = "Qwen4-35B-A3B-NVFP4/model.safetensors.index.json"
+    sha256 = "9e6f00c4c192b22d7afefff639fd8cbe6d55d4f8d7585aad53f8759778c01b52"
+    size = 13708861
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/nvidia/00b1f612ea8c24739c2fc38d010d92ce54349e22/Qwen4-35B-A3B-NVFP4/preprocessor_config.json"
+    dest = "Qwen4-35B-A3B-NVFP4/preprocessor_config.json"
+    sha256 = "87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b"
+    size = 476
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/nvidia/00b1f612ea8c24739c2fc38d010d92ce54349e22/Qwen4-35B-A3B-NVFP4/processor_config.json"
+    dest = "Qwen4-35B-A3B-NVFP4/processor_config.json"
+    sha256 = "7d9a7834fe6f1b1510142f99002d51cef1654761976925642f08997b4dc276af"
+    size = 132
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/nvidia/00b1f612ea8c24739c2fc38d010d92ce54349e22/Qwen4-35B-A3B-NVFP4/tiktoken.model"
+    dest = "Qwen4-35B-A3B-NVFP4/tiktoken.model"
+    sha256 = "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315"
+    size = 4827458
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/nvidia/00b1f612ea8c24739c2fc38d010d92ce54349e22/Qwen4-35B-A3B-NVFP4/tokenizer_config.json"
+    dest = "Qwen4-35B-A3B-NVFP4/tokenizer_config.json"
+    sha256 = "905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15"
+    size = 7334
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/nvidia/00b1f612ea8c24739c2fc38d010d92ce54349e22/Qwen4-35B-A3B-NVFP4/video_preprocessor_config.json"
+    dest = "Qwen4-35B-A3B-NVFP4/video_preprocessor_config.json"
+    sha256 = "c84e9c5e79d3d05b7cdd19362a03d9b41cc1cc1af4c41b7ddabe399c1628a85a"
+    size = 471
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/nvidia/00b1f612ea8c24739c2fc38d010d92ce54349e22/Qwen4-35B-A3B-NVFP4/tokenizer-compat/chat_template.jinja"
+    dest = "Qwen4-35B-A3B-NVFP4/tokenizer-compat/chat_template.jinja"
+    sha256 = "33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0"
+    size = 11897
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/nvidia/00b1f612ea8c24739c2fc38d010d92ce54349e22/Qwen4-35B-A3B-NVFP4/tokenizer-compat/merges.txt"
+    dest = "Qwen4-35B-A3B-NVFP4/tokenizer-compat/merges.txt"
+    sha256 = "c816d8f77053cf52c4e3f7eca130460b3f6cc72c1eac31bb0251db38a86a75dd"
+    size = 3600846
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/nvidia/00b1f612ea8c24739c2fc38d010d92ce54349e22/Qwen4-35B-A3B-NVFP4/tokenizer-compat/tokenizer.json"
+    dest = "Qwen4-35B-A3B-NVFP4/tokenizer-compat/tokenizer.json"
+    sha256 = "acfb8b5f1aefe5b6705cb33f4bd82e0525efcd6c26658f26a15397696983262e"
+    size = 13305274
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/nvidia/00b1f612ea8c24739c2fc38d010d92ce54349e22/Qwen4-35B-A3B-NVFP4/tokenizer-compat/tokenizer_config.json"
+    dest = "Qwen4-35B-A3B-NVFP4/tokenizer-compat/tokenizer_config.json"
+    sha256 = "316eca8075beddb07a7b31357de252d0a208b9e550d44ec723459e46c8dafda9"
+    size = 8645
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/nvidia/00b1f612ea8c24739c2fc38d010d92ce54349e22/Qwen4-35B-A3B-NVFP4/tokenizer-compat/vocab.json"
+    dest = "Qwen4-35B-A3B-NVFP4/tokenizer-compat/vocab.json"
+    sha256 = "af00aa80af1c7596b813f6f4123ffc70791aeafcf903f66dc5506cf8d93b7b42"
+    size = 6970804
+
   # mlx-community's MLX build, the Mac lane: a named exception to the
   # sourcing rule (requested 2026-12-11 - Qwen 4 downloadable in the native
   # macOS app, pictures included). Qwen ships no MLX package, and this is the
@@ -5656,6 +5857,330 @@ revision = "2026-12-05"
     dest = "Qwen4-35B-A3B-GGUF/mmproj-BF16.gguf"
     sha256 = "db3ccef727493272bd338ca87a3e186caaf5fe442118de1c561f7e07ac15a70e"
     size = 902822144
+
+[[model]]
+id = "hy4.1-flash"
+kv_default = "fp8_e4m3"
+# the release's own block drafter (DFly2.1, model.dfly_layers.*)
+mtp_in_file = true
+vendor = "Tencent"
+display = "Hy4.1 Flash"
+family = "hy4.1"
+capability = ["chat", "vision", "tools", "reasoning", "speculative"]
+license = "tencent-hy"
+revision = "2026-12-24"
+
+  [model.specs]
+  params = "155B · 12B active (+63.5B n-gram)"
+  context = "1M"
+  published_at = "2026-12-22"
+  published_source = "https://huggingface.co/tencent/Hy4.1-flash/commit/e08355106a4203e212bc512c809912a28d2509ff"
+  homepage = "https://huggingface.co/tencent/Hy4.1-flash"
+  about = "Tencent's large sparse model for agent work - it runs 12B of itself per token, reads pictures and thinks when asked. One server takes two 96 GB graphics cards."
+  strengths = [
+    "Large-model answers at a small model's pace - 16 of 512 experts run per token, with its own draft model for extra decode speed",
+    "1M context; most layers look only at the last 512 tokens, so a long session stays cheap to hold",
+    "Reads pictures, screenshots and documents",
+    "Agent work: tool calls, several at once; thinking on or off per request (reasoning_effort)",
+  ]
+  tradeoffs = [
+    "Needs two RTX PRO 6000 Blackwell cards, about 52 GB on each before the context",
+    "127 GB of n-gram tables stay in system memory - with less than that free they are read from disk, so keep the weights on fast local storage",
+    "227 GB download",
+    "Tencent's own licence: a company that lets others use the model needs a separate agreement above US$50M yearly revenue or 100M monthly users",
+    "Pictures only - the vendor's video input is not served yet",
+  ]
+
+  # RadixArk's Model Optimizer export: the routed experts NVFP4 at group 16
+  # with static input scales, every other tensor Tencent's bytes unchanged
+  # (Engram tables, attention, drafter, picture tower). Tencent ships BF16 and
+  # its own INT4; no official or unsloth NVFP4 exists - a named sourcing
+  # exception. LICENSE is Tencent's, byte for byte.
+  [[model.artifact]]
+  id = "nvfp4"
+  kind = "weights"
+  format = "safetensors"
+  label = "NVFP4"
+  quant = "NVFP4"
+  default = true
+  # the experts are fp4 x fp4 on tensor cores that start at cc 12.0
+  min_cc = [12, 0]
+  # a card's pass buffers (1.12 GB) and the window layers' prefix checkpoints
+  # at 8 sessions (128 of 10 MB)
+  workspace = 2410000000
+
+  [model.artifact.runtime]
+  backends = ["cuda"]
+  checkpoint_dir = true
+  kv_cache_dtype = "fp8_e4m3"
+  # tensor parallelism: each card holds half of every layer's experts and heads
+  gpus = 2
+  # the four Engram tables, read from the mapped files
+  host_bytes = 126723164960
+  # facts hidden in 28K / 100K / 210K / 252K tokens of source, 8 of 8 found at
+  # each; 69 GiB a card once warm
+  default_max_ctx = 262144
+  default_max_batch = 8
+  companions = []
+
+  # Each card holds the whole tower (`vit.*`, as it ships); the workspace is
+  # the pass over the largest pictures and the store of read ones.
+  [model.artifact.runtime.optional_towers.vision]
+  weight_bytes = 933258720
+  workspace_bytes = 1492501135
+  default = true
+
+  [model.artifact.source]
+  repo = "RadixArk/Hy4.1-flash-NVFP4"
+  revision = "1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9"
+  base_model = "tencent/Hy4.1-flash"
+  license = "tencent-hy"
+  license_url = "https://huggingface.co/RadixArk/Hy4.1-flash-NVFP4/resolve/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/LICENSE"
+
+  # Of ONE card. weight_bytes: the engine's own count at 2048 x 1 on a pair of
+  # RTX PRO 6000 Max-Q, less the tower; nextn_bytes is the drafter's share.
+  # KV: the 12 sparse layers keep a 656-byte latent row and a 64-byte pooled
+  # index key a token, the 30 window layers the latent row of 512 tokens. The
+  # two cards hold the same rows, so nothing of it halves.
+  [model.artifact.shape]
+  weight_bytes = 50897992384
+  kind = "generative"
+  vocab = 120832
+  max_ctx = 1048576
+  nextn_bytes = 929555392
+  source = "measured"
+  kv_layers = [
+    { k_dim = 656, v_dim = 64, count = 12 },
+    { k_dim = 656, v_dim = 0, window = 512, count = 30 },
+  ]
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/model-00001-of-00028.safetensors"
+    dest = "Hy4.1-flash-NVFP4/model-00001-of-00028.safetensors"
+    sha256 = "b6d03dab94c06042dfd5a06389cb3465c91e545a2488b198b6c0f2a0a11a145a"
+    size = 31681717016
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/model-00002-of-00028.safetensors"
+    dest = "Hy4.1-flash-NVFP4/model-00002-of-00028.safetensors"
+    sha256 = "bc164473397460c9c946a2de78b2a36af2a3edfdd851e41a0da01880c001b10b"
+    size = 4792771684
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/model-00003-of-00028.safetensors"
+    dest = "Hy4.1-flash-NVFP4/model-00003-of-00028.safetensors"
+    sha256 = "a5f5146bf6d5d2b9d94af7e2808fd1bea5de51e48855f4b4e9e410adca45c8fd"
+    size = 170565128
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/model-00004-of-00028.safetensors"
+    dest = "Hy4.1-flash-NVFP4/model-00004-of-00028.safetensors"
+    sha256 = "52cb7a7910fd1b2195404d08c51c091c2dfcf99828a92277684d0c7deb35936b"
+    size = 31680784664
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/model-00005-of-00028.safetensors"
+    dest = "Hy4.1-flash-NVFP4/model-00005-of-00028.safetensors"
+    sha256 = "cbd19d0dfb17b60c1cbdcb011799bc56627153c550189c17edd38c6625d927eb"
+    size = 4795244080
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/model-00006-of-00028.safetensors"
+    dest = "Hy4.1-flash-NVFP4/model-00006-of-00028.safetensors"
+    sha256 = "093ba5266cf690367ad1a9e654066164a6429e58995bf0462d94dbc05fdc85a5"
+    size = 67614960
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/model-00007-of-00028.safetensors"
+    dest = "Hy4.1-flash-NVFP4/model-00007-of-00028.safetensors"
+    sha256 = "41465ab1dcb2013f5cfd680391f80b64fc8c00912c36f2cfb382d1f9c62f1da0"
+    size = 31679809688
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/model-00008-of-00028.safetensors"
+    dest = "Hy4.1-flash-NVFP4/model-00008-of-00028.safetensors"
+    sha256 = "73ea79abde9489361fb8dfdb64f7de918534ab8f385a69735c162760cfe4eb60"
+    size = 2536855592
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/model-00009-of-00028.safetensors"
+    dest = "Hy4.1-flash-NVFP4/model-00009-of-00028.safetensors"
+    sha256 = "eaa46c6446f4074bdc1ad58e7740579706231c0923e0ca5f0ea243af16dcbd1b"
+    size = 31678921112
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/model-00010-of-00028.safetensors"
+    dest = "Hy4.1-flash-NVFP4/model-00010-of-00028.safetensors"
+    sha256 = "a9c61369c2c92fde6b46f66be5622816d2c7417661ea2b8db4b5988f993dd8f9"
+    size = 4800049748
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/model-00011-of-00028.safetensors"
+    dest = "Hy4.1-flash-NVFP4/model-00011-of-00028.safetensors"
+    sha256 = "5de5ce6d58a47bcf43815d1fa73ae58cee7a802ac4d7b5fb2081cb5c34938307"
+    size = 4800548720
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/model-00012-of-00028.safetensors"
+    dest = "Hy4.1-flash-NVFP4/model-00012-of-00028.safetensors"
+    sha256 = "e780b8701cfeb381c78ec7455f417f0811dc66d65ca772fc21e17793e54d934c"
+    size = 4800548328
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/model-00013-of-00028.safetensors"
+    dest = "Hy4.1-flash-NVFP4/model-00013-of-00028.safetensors"
+    sha256 = "301661824ee9e82ec421b46c4287e83fba0ca5daa2f0032528bca89d190a2fba"
+    size = 4800548408
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/model-00014-of-00028.safetensors"
+    dest = "Hy4.1-flash-NVFP4/model-00014-of-00028.safetensors"
+    sha256 = "d1234d2b94b90e0a4d80968c95e9ecb38fc02d1d7d906a68520378ff2970165d"
+    size = 4800552792
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/model-00015-of-00028.safetensors"
+    dest = "Hy4.1-flash-NVFP4/model-00015-of-00028.safetensors"
+    sha256 = "ed200f4214f0d98ca915dcbc3ffabb2af8c804676f0cf1d6e54560bf996ef9da"
+    size = 4800562520
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/model-00016-of-00028.safetensors"
+    dest = "Hy4.1-flash-NVFP4/model-00016-of-00028.safetensors"
+    sha256 = "3274036e31b3789350f4f9cf2acbc4e0b218ae32dff608f58bb0da5059cdc5a9"
+    size = 4800563176
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/model-00017-of-00028.safetensors"
+    dest = "Hy4.1-flash-NVFP4/model-00017-of-00028.safetensors"
+    sha256 = "9c2d1adcb543a8df4a416f6ee28095917c81ac59c45aa662e0f36f8acee080d0"
+    size = 4800563160
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/model-00018-of-00028.safetensors"
+    dest = "Hy4.1-flash-NVFP4/model-00018-of-00028.safetensors"
+    sha256 = "206913aef8befac6611c744f97d4eccf5029d5c70e92fdb55600197616036a62"
+    size = 4800562520
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/model-00019-of-00028.safetensors"
+    dest = "Hy4.1-flash-NVFP4/model-00019-of-00028.safetensors"
+    sha256 = "918c26352ea31654e13234cc98d74c1ab1ca0ac0ac474d67dd08417c70530482"
+    size = 4800563168
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/model-00020-of-00028.safetensors"
+    dest = "Hy4.1-flash-NVFP4/model-00020-of-00028.safetensors"
+    sha256 = "a6f4015fa7e5348609e462d7cd9e8a98f49e3c5f6bb1f986a2334ea20b603f1f"
+    size = 4800563168
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/model-00021-of-00028.safetensors"
+    dest = "Hy4.1-flash-NVFP4/model-00021-of-00028.safetensors"
+    sha256 = "a01dba72fa807c4ad6e2e7f13c579aa481744d1198ff9c18630b6fe4cad23957"
+    size = 4800562520
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/model-00022-of-00028.safetensors"
+    dest = "Hy4.1-flash-NVFP4/model-00022-of-00028.safetensors"
+    sha256 = "9d9bad814dc6c212d28259e2fea9582e13b1fbd791d0bb9b11f767efebeb19d7"
+    size = 4800563160
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/model-00023-of-00028.safetensors"
+    dest = "Hy4.1-flash-NVFP4/model-00023-of-00028.safetensors"
+    sha256 = "da868dab44476d7ff54d2e44c6914d0f241a4ec5ce75e4c602084a3d1773b1a1"
+    size = 4800563168
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/model-00024-of-00028.safetensors"
+    dest = "Hy4.1-flash-NVFP4/model-00024-of-00028.safetensors"
+    sha256 = "c66da94e223d6b2821ec9045ebfe47c3f4340f69119551df24f191ffc83df4fd"
+    size = 4800562520
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/model-00025-of-00028.safetensors"
+    dest = "Hy4.1-flash-NVFP4/model-00025-of-00028.safetensors"
+    sha256 = "baf0c1805de3d836278e964308e3565975f75416708f5f3a6ba183b205db1b40"
+    size = 4800563160
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/model-00026-of-00028.safetensors"
+    dest = "Hy4.1-flash-NVFP4/model-00026-of-00028.safetensors"
+    sha256 = "918c92ca7953125e341605b7cf839f2a1cbefe6684b7a4b901a581eaea5680ee"
+    size = 4800563040
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/model-00027-of-00028.safetensors"
+    dest = "Hy4.1-flash-NVFP4/model-00027-of-00028.safetensors"
+    sha256 = "f6a0a09703660dde1572cabce7e9a461212b524c983d8ff5b654a7e5497a64f7"
+    size = 4800562624
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/model-00028-of-00028.safetensors"
+    dest = "Hy4.1-flash-NVFP4/model-00028-of-00028.safetensors"
+    sha256 = "8db0c21f5c2d981fcc075e15944f72e6d261dcce279a7a3094f5f1ef640c7409"
+    size = 1488221852
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/LICENSE"
+    dest = "Hy4.1-flash-NVFP4/LICENSE"
+    sha256 = "52755a6786f2f4b83b48cd7246aa9e34f7aac98563e4e60808ab02390799fdbd"
+    size = 13942
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/README.md"
+    dest = "Hy4.1-flash-NVFP4/README.md"
+    sha256 = "d3d68053a345d7d6db8815a713d32d19d7648ffafc666fadd299127f9a6f806c"
+    size = 7717
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/chat_template.jinja"
+    dest = "Hy4.1-flash-NVFP4/chat_template.jinja"
+    sha256 = "11b12531403da5726b7e1f6003f479043b05999e6746d39af949cbcdfd715c35"
+    size = 17235
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/config.json"
+    dest = "Hy4.1-flash-NVFP4/config.json"
+    sha256 = "6cad4a67b0643a502e40c739256cb03be516b7ebddd650e2b0757c7b42abd932"
+    size = 12804
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/generation_config.json"
+    dest = "Hy4.1-flash-NVFP4/generation_config.json"
+    sha256 = "38dbc352f8019bb74b69a3c95a32e3baf54cf636358505e2045cbef62643327a"
+    size = 189
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/hf_quant_config.json"
+    dest = "Hy4.1-flash-NVFP4/hf_quant_config.json"
+    sha256 = "bee04e8ed2d5d91877b0e33b0256ad0b1de1cbb13f6764b6e7867bfbc3aaa917"
+    size = 1054
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/model.safetensors.index.json"
+    dest = "Hy4.1-flash-NVFP4/model.safetensors.index.json"
+    sha256 = "e265b35f878e277c8820a9c7986248296d1914e99c53be9ded808f0998137bc8"
+    size = 24261212
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/processor_config.json"
+    dest = "Hy4.1-flash-NVFP4/processor_config.json"
+    sha256 = "bed717e31ba958715337179ea9439bc6ff5591ca3a01b01b7e772cfdad0f766b"
+    size = 1877
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/tokenizer.json"
+    dest = "Hy4.1-flash-NVFP4/tokenizer.json"
+    sha256 = "2e3f3d22065c2be5765ce99ab2410411ae338b32ce809ea20dcdb61d00198e83"
+    size = 9359191
+
+    [[model.artifact.file]]
+    url = "https://models.truespar.io/models/RadixArk/1e84bce5843fd80cb48d9bc0c8cfe9bc1b543be9/Hy4.1-flash-NVFP4/tokenizer_config.json"
+    dest = "Hy4.1-flash-NVFP4/tokenizer_config.json"
+    sha256 = "99454b593e1f893db010ab3d8968d32ff886e3711051e3e52243f0f6fc3b92dc"
+    size = 1277
 
 [[model]]
 id = "laguna-xs-2.1"

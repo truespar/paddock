@@ -18,6 +18,7 @@
 #include "src/attn/dash.cuh"        // Unlimited-OCR-2 SR-SWA: page-2D rope, router summaries + route/select, sparse attention, page guard
 #include "src/gemm/f32_mv_staged.cuh"  // the f32 tile matvec with K staged in smem (cc 10, bit-identical); f32_mv_batch's launcher tries it first
 #include "src/gemm/f32_qkv.cuh"
+#include "src/moe/topk.cuh"        // the MoE router's batched top-k launchers + slot map (needs f32_qkv's pd_launch_status, decode.cuh's kernels)
 #include "src/attn/lagd_rows.cuh"   // lagd for a spec verify chunk: R rows of a slot a CTA, the KV tile staged once (slot 1113; needs lagd + f32_qkv's pd_launch_status)
 #include "src/l2_prefetch.cuh"  // weight ranges staged into L2 from a stream beside the critical path (slot 1095)
 #include "src/gemm/f32_mv_batch.cuh"  // pd_matvec_f32_batch: the batch matvec launcher over f32_qkv.cuh's kernels
@@ -31,12 +32,16 @@
 #include "src/attn/qsa.cuh"        // QSA (Flash-Next sparse attention) part 1: indexer query norm, compressed-key pool/store + raw-key ring; plain CUDA, needs f32_qkv's pd_launch_status
 #include "src/attn/qsa_pair.cuh"   // QSA prefill attention over the selection on row pairs, raw e4m3 tiles (slot 1055); needs decode's cpa/ldm/mma helpers + qsa.cuh
 #include "src/gemm/bf16_dense.cuh"
+#include "src/gemm/bf16_inv_tma.cuh" // its wide launches on a TMA-fed tile (needs bf16_dense, tma_desc)
+#include "src/gemm/bf16_inv.cuh"     // slot 1182: a prompt walk's bf16 GEMM off narrowed activations, one association at every width
+#include "src/gemm/bf16_hc.cuh"      // slot 1188: a prompt walk's hyper-connection pass over an f16 state (needs qwen4exp's PdH, bf16_inv)
 #include "src/gemm/bf16_b12.cuh"     // bf16 planes in 12 bits, losslessly: the packer and the decode GEMV over them (needs bf16_dense's staging helpers)
 #include "src/gemm/dense_w16.cuh"   // batch-invariant bf16/e4m3 x 16-bit dense GEMM over rows (the W16 decode class's dense half)
 #include "src/gemm/exp_lt.cuh"
 #include "src/gemm/lowm.cuh"  // bf16 weight planes (mixed UD files); abi.cuh helpers only
 #include "src/attn/fmha16.cuh"      // Q16xKv128 tensor-core decode attention, muse hd128/G16 (needs bf16_dense's pd_bf16m_ldm/mma)
 #include "src/deltanet/core.cuh"
+#include "src/deltanet/seg_blk.cuh"   // the prompt walk in blocks of 16 tokens on tensor cores (slot 1183; needs core.cuh's staging helper)
 #include "src/vision_tc5.cuh"  // tcgen05 picture-tower attention (sm_100a, hd 72); abi + tma_desc only, pd_vision_attn_h tries it first
 #include "src/vision.cuh"
 #include "src/attn/varlen.cuh"     // packed variable-length bidirectional attention (text encoders: ModernBERT / Laya); needs decode_spec's pd_fa_mma16 + f32_qkv's launch helpers
@@ -57,8 +62,8 @@
 #include "src/deltanet/spec_rs.cuh"   // canonical spec rejection sampling (sampled drafts + full-q verify)
 #include "src/deltanet/slots_runs.cuh"  // row-exact verify GDN walk: slot 564's decode body over a run's rows (needs stage2_sample's slots env + abi's state helpers)
 #include "src/gemm/q8_rows.cuh"        // row-exact multi-row twins of the batch-1 Q8_0 GEMVs + the K-split Q8_0 GEMV (abi.cuh helpers only)
-#include "src/lanes.cuh"                 // what a launch on one stream leaves the other's, of two walks side by side (1180)
-#include "src/deltanet/band.cuh"        // a decode walk's GDN from the projections to the out projection's rows in one launch, its state written once in sixteen tokens (1190-1192; needs f16_dense's product and device test)
+#include "src/lanes.cuh"                 // what a launch on one stream leaves the other's, of two walks side by side (1211)
+#include "src/deltanet/band.cuh"        // a decode walk's GDN from the projections to the out projection's rows in one launch, its state written once in sixteen tokens (1221-1223; needs f16_dense's product and device test)
 #include "src/mamba/core.cuh"       // Mamba-2 SSD lane (nemotron_h_moe): conv step w/ bias, seq scan, grouped gated norm, f8r GEMV (needs deltanet core's PD_CONV_K_MAX)
 #include"src/mamba/ssd.cuh"        // chunked SSD prefill scan: defines pd_mamba2_ssd_run, elected by core.cuh's seq launchers for long segments
 #include "src/gemm/mmq.cuh"
@@ -102,17 +107,17 @@
 #include "src/moe/nvf4_w16r.cuh"   // the same pair over row-major planes, SwiGLU gate|up (needs nvf4_w16's tile + mma helpers)
 #include "src/gemm/nvf4_pf.cuh"    // W4A16 prefill tile: NVFP4 row planes x bf16 rows, dense + MoE (needs decode.cuh's PD_MOE_PAD; helpers its own)
 #include "src/gemm/b8.cuh"            // B8: a dense plane in eight bits a weight, exact in bf16 and f16; read by the two below
-#include "src/gemm/nvf4_hc_chain.cuh"  // a decode walk's hyper-connection mix in one launch, a warp of each block bringing the NVFP4 or B8 planes' words for the others (1181-1183; needs qwen4exp's sigmoid, f16_dense's product)
-#include "src/gemm/nvf4_stream.cuh"  // the dense NVFP4 and B8 planes of a decode walk at the rate the memory brings them, 1 to 64 rows a launch (1184-1186; needs nvf4_hc_chain's PdStream)
-#include "src/gemm/head_pick.cuh"    // the best tokens of a decode walk's rows: the output head's copy in two bits finds them, the head itself is read for those alone (1196-1197; needs nvf4_stream's rows and products, nvf4_hc_chain's PdStream, stage2_sample's order of logits)
-#include "src/moe/band.cuh"           // a decode walk's routed experts, NVFP4 or FP8, in one launch, an expert read once for up to eight picks (1187-1189; needs nvf4_stream's codes and copies, nvf4_hc_chain's PdStream, f16_dense's device election)
+#include "src/gemm/nvf4_hc_chain.cuh"  // a decode walk's hyper-connection mix in one launch, a warp of each block bringing the NVFP4 or B8 planes' words for the others (1212-1214; needs qwen4exp's sigmoid, f16_dense's product)
+#include "src/gemm/nvf4_stream.cuh"  // the dense NVFP4 and B8 planes of a decode walk at the rate the memory brings them, 1 to 64 rows a launch (1215-1217; needs nvf4_hc_chain's PdStream)
+#include "src/gemm/head_pick.cuh"    // the best tokens of a decode walk's rows: the output head's copy in two bits finds them, the head itself is read for those alone (1227-1228; needs nvf4_stream's rows and products, nvf4_hc_chain's PdStream, stage2_sample's order of logits)
+#include "src/moe/band.cuh"           // a decode walk's routed experts, NVFP4 or FP8, in one launch, an expert read once for up to eight picks (1218-1220; needs nvf4_stream's codes and copies, nvf4_hc_chain's PdStream, f16_dense's device election)
 #include "src/moe/q8.cuh"
 #include "src/moe/q8_pf.cuh"   // the sorted Q8_0 pair's prefill bodies (async-staged gate|up, resident-activation down) and its exported launchers that route wide walks to them; needs moe/q8
 #include "src/moe/q8_xm.cuh"   // expert-major twins of the token-batched Q8_0 routed pair (1050-1051): per-pair math verbatim, each expert read once a block (the row-exact verify); needs moe/q8 + decode's PD_MOE_PAD
 #include "src/moe/q8_pm.cuh"   // the sorted Q8_0 pair at prefill widths on the dense mmq_pipe tile (1053-1054): 128-row expert blocks gathered from the mmq-layout activations, the pipe's 32x64 warp tiles; needs gemm/mmq + moe/q8 + decode's PD_MOE_PAD
 #include "src/moe/f8g.cuh"   // routed experts of a 128x128 block-scaled FP8 checkpoint, W8A8 with per-token 128-wide groups (1056-1058): one e4m3 mma.sync tile at every width (decode / verify / prefill bit-identical per token); needs gemm/mmq (pd_cpa16p) + decode's PD_MOE_PAD
-#include "src/attn/qsa_append.cuh" // what a decode walk's rows leave in an attention layer's caches and what their indexer asks with, in one launch off the projections (1193; needs attn/qsa's rounding)
-#include "src/attn/qsa_row.cuh"    // a decode walk's sparse attention, a row and a kv head a task, from the q | gate rows to the out projection's (1194-1195; needs decode_spec's tensor-core helpers, f16_dense's copies and lanes)
+#include "src/attn/qsa_append.cuh" // what a decode walk's rows leave in an attention layer's caches and what their indexer asks with, in one launch off the projections (1224; needs attn/qsa's rounding)
+#include "src/attn/qsa_row.cuh"    // a decode walk's sparse attention, a row and a kv head a task, from the q | gate rows to the out projection's (1225-1226; needs decode_spec's tensor-core helpers, f16_dense's copies and lanes)
 #include "src/norm/add_rmsnorm.cuh"     // fused residual add + RMSNorm rows (pd_add_rmsnorm_batch; moved from moe/q8.cuh)
 #include "src/norm/add_norm16.cuh"      // prefill residual tails + next norm with bf16 rows (slot 924; elementwise + abi helpers)
 #include "src/moe/q8_relu2.cuh"
@@ -191,4 +196,8 @@
 #include "src/attn/m5_dsa.cuh"      // Mistral 5's DSA: fp8 MQA KV rows, lightning indexer keys / queries / scores / top-k, sparse MQA attention on bf16 mma (slots 1135-1140; needs mistral5.cuh's pd_m5_bf)
 #include "src/moe/m5_experts.cuh"   // Mistral 5's routed experts: MXFP4 x MXFP8 over the 768 latent, grouped by expert (slots 1141-1145; needs mistral5.cuh's pd_m5_bf)
 #include "src/moe/m5_experts_tc.cuh"  // Mistral 5's routed experts on the block-scale tensor cores: split-order repack, MXFP8 codes, expert tiles, the grouped GEMM with the relu^2 + MXFP8 epilogue (slots 1146-1149; needs block_scale_quant's pd_bs_mma)
+#include "src/comm/tp_link.cuh"    // a tensor-parallel group's all-reduce and all-gather over peer memory (slots 1178-1179; needs abi only)
+#include "src/attn/mla.cuh"         // multi-head latent attention over paged FP8 rows, its per-head projections, the pooled index (slots 1190-1194; needs attn/decode's cp.async helpers, m5_dsa's bf16 mma, f32_qkv's pd_launch_status)
+#include "src/hyv4.cuh"             // Hy4.1-flash glue: the four-stream state's turn between sublayers, the Engram's rows and update (slots 1195-1197; needs attn/mla)
+#include "src/hyv4_draft.cuh"       // Hy4.1-flash's block drafter: its state, the target rows it starts from, its chain of picks (slots 1203-1208; needs hyv4)
 #include "src/exports.cuh"

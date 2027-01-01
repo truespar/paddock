@@ -460,7 +460,7 @@ pd_dnc_walk_rs_kernel(const __nv_bfloat16* __restrict__ qb,
 // One launch helper for the three launch sites: the small-die shape is a
 // per-die election, PADDOCK_NO_DNRS_ONEWAVE=1 pins the big-die shape.
 static inline bool pd_dnrs_small_die() {
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) { int d = 0; cudaGetDevice(&d); cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, d); if (nsm <= 0) nsm = 148; }
     static const bool off = pd_env("PADDOCK_NO_DNRS_ONEWAVE") != nullptr;
     return nsm < 128 && !off;

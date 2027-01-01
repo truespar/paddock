@@ -382,13 +382,24 @@ fn checkpoint_picture_reply_checkpoint_is_where_the_next_turn_resumes() {
     let (depth, mut mid, mut accepted) = (3usize, 0usize, 0usize);
     for _ in 0..384 {
         let pos0 = m.slot_position(0);
+        // a head that drafts this cycled log almost perfectly moves every
+        // round depth + 1 rows, and with a cadence that is a multiple of
+        // that it only ever reaches a boundary at a round's end (NVIDIA's
+        // NVFP4 export: 6 drafts of 1152 missed, no mid-round pass in 384
+        // rounds). A round that would land on a boundary drafts one fewer,
+        // so the next one straddles it.
+        let k = if every - pos0 % every == depth + 1 {
+            depth - 1
+        } else {
+            depth
+        };
         let d = m
-            .spec_draft_batch(&[(0, pend)], depth)
+            .spec_draft_batch(&[(0, pend)], k)
             .expect("draft")
             .map(|mut d| d.remove(0))
             .unwrap_or_default();
         let mut chunk = vec![pend];
-        chunk.extend(d.iter().copied().take(depth));
+        chunk.extend(d.iter().copied().take(k));
         let picks = m
             .forward_spec_batch(&[(0, pos0, chunk.clone())])
             .expect("round")
@@ -432,4 +443,173 @@ fn checkpoint_picture_reply_checkpoint_is_where_the_next_turn_resumes() {
         end / every * every,
         "the next turn does not resume at the reply's last boundary"
     );
+}
+
+/// Eight streams' reply checkpoints out of shared rounds, filed three ways:
+/// off the folding commit in one launch, off it a layer a launch, and rebuilt
+/// a slot at a time beside a separate commit (`PADDOCK_Q4X_NO_GDN_FOLD`). Each
+/// next turn must resume at the reply's last boundary and on the same logits,
+/// bit for bit, whichever way filed it.
+///
+/// The rounds take decode ticks' tokens as drafts, some of them spoiled, so
+/// streams keep 2 to 4 rows a round and cross their boundaries on a round's
+/// last row and inside it, several in one round. A prompt walks in another
+/// slot halfway, between a round and the one that folds its commits: the
+/// eight states it does not read stay pending. (Not held to the ticks' own
+/// checkpoints: a round past one stream picks a tick's tokens - 24 more
+/// streams fill the ticks to its 32 rows - but not on its last bits.)
+#[test]
+fn checkpoint_rounds_file_a_reply_the_same_bits_every_way() {
+    const LIVE: usize = 8;
+    const WIDE: usize = 4 * LIVE;
+    // rows a stream keeps, round by round; every stream starts elsewhere in it
+    const KEEP: [usize; 4] = [4, 2, 4, 3];
+    const ROUNDS: usize = 12 * KEEP.len();
+    if !common::heavy() {
+        return;
+    }
+    let Some(dir) = std::env::var_os("QWEN4_FP8_DIR").map(std::path::PathBuf::from) else {
+        common::missing("QWEN4_FP8_DIR");
+        return;
+    };
+    let Some(exec) = common::gpu_arc() else {
+        return;
+    };
+    let tok = GgufTokenizer::from_hf_dir(&dir).expect("tokenizer");
+    let base = tok
+        .encode(
+            "The dispatcher's log lists each courier, the parcels they carried, the depot \
+             they left from and the time they signed the handover sheet. ",
+        )
+        .expect("encode");
+    let msg = tok
+        .encode(" Now add the next courier to the log.")
+        .expect("encode");
+    let prompts: Vec<Vec<u32>> = (0..=WIDE)
+        .map(|s| {
+            let n = 700 + 3 * s;
+            base.iter().copied().cycle().skip(s).take(n).collect()
+        })
+        .collect();
+    let len: usize = ROUNDS / KEEP.len() * KEEP.iter().sum::<usize>();
+    let load = || {
+        common::qwen4exp_exact_kv();
+        let mut m = Qwen4ExpGpu::load_with_slots(&exec, &dir, 4096, WIDE + 1).expect("load");
+        m.attach_mtp_in_file().expect("attach the in-file MTP head");
+        m
+    };
+    let start = |m: &mut Qwen4ExpGpu, n: usize| -> Vec<u32> {
+        (0..n)
+            .map(|s| argmax(&m.prefill_slot(s, &prompts[s]).expect("prefill")) as u32)
+            .collect()
+    };
+    // every stream's next turn: where it resumes, and its logits
+    let turn2 = |m: &mut Qwen4ExpGpu, replies: &[Vec<u32>]| -> Vec<(usize, Vec<f32>)> {
+        m.release_inactive_slots(&[false; WIDE + 1]);
+        (0..LIVE)
+            .map(|s| {
+                let t2 = [&prompts[s][..], &replies[s][..], &msg[..]].concat();
+                let l = m.prefill_slot(s, &t2).expect("turn 2");
+                (m.take_prefill_reused(s), l)
+            })
+            .collect()
+    };
+
+    // the ticks: replies[s][i] is the token fed at reply row i, then the one
+    // pending after them
+    let (replies, last) = {
+        let mut m = load();
+        let mut pend = start(&mut m, WIDE);
+        let mut replies = vec![Vec::new(); WIDE];
+        for _ in 0..len {
+            let rows: Vec<(usize, u32)> = pend.iter().copied().enumerate().collect();
+            for (r, &t) in replies.iter_mut().zip(&pend) {
+                r.push(t);
+            }
+            let out = m.decode_step_batch(&rows).expect("tick");
+            pend = out.iter().map(|l| argmax(l) as u32).collect();
+        }
+        (replies, pend)
+    };
+
+    // the rounds, one model a way; `ways` = the switch that elects it
+    let rounds = |way: Option<&str>| -> Vec<(usize, Vec<f32>)> {
+        if let Some(v) = way {
+            // SAFETY: the one test of this process that runs, no other thread up
+            unsafe { std::env::set_var(v, "1") };
+        }
+        let mut m = load();
+        let every = m.reply_ckpt_every();
+        let first = start(&mut m, LIVE);
+        assert!((0..LIVE).all(|s| first[s] == replies[s][0]));
+        let mut fed = [0usize; LIVE];
+        let (mut inside, mut on_end, mut shared) = (0usize, 0usize, 0usize);
+        for round in 0..ROUNDS {
+            let keep: Vec<usize> = (0..LIVE).map(|s| KEEP[(round + s) % KEEP.len()]).collect();
+            let at = |s: usize, i: usize| replies[s].get(i).copied().unwrap_or(last[s]);
+            let reqs: Vec<(usize, usize, Vec<u32>)> = (0..LIVE)
+                .map(|s| {
+                    let mut chunk: Vec<u32> = (0..4).map(|j| at(s, fed[s] + j)).collect();
+                    if keep[s] < 4 {
+                        chunk[keep[s]] ^= 1; // the draft the round has to refuse
+                    }
+                    (s, prompts[s].len() + fed[s], chunk)
+                })
+                .collect();
+            let picks = m
+                .forward_spec_batch(&reqs)
+                .expect("round")
+                .expect("the round declined");
+            let (mut off, mut due) = (0usize, 0usize);
+            for (s, pos, chunk) in &reqs {
+                let p = &picks[off..off + chunk.len()];
+                off += chunk.len();
+                let mut a = 0usize;
+                while a + 1 < chunk.len() && chunk[a + 1] == p[a] {
+                    a += 1;
+                }
+                assert_eq!(a + 1, keep[*s], "round {round}, stream {s}: rows kept");
+                fed[*s] += a + 1;
+                assert_eq!(p[a], at(*s, fed[*s]), "round {round}, stream {s}: the pick");
+                let end = pos + a + 1;
+                if end / every > pos / every {
+                    due += 1;
+                    if end.is_multiple_of(every) {
+                        on_end += 1;
+                    } else {
+                        inside += 1;
+                    }
+                }
+            }
+            shared += usize::from(due > 1);
+            if round == ROUNDS / 2 {
+                m.prefill_slot(WIDE, &prompts[WIDE]).expect("a new prompt");
+            }
+        }
+        eprintln!(
+            "ROUND REPLY CKPTS ({way:?}): {inside} boundaries inside a round, {on_end} on its last row, \
+         {shared} rounds with several"
+        );
+        assert!(
+            inside > 0 && on_end > 0 && shared > 0,
+            "a case did not come up"
+        );
+        let t2 = turn2(&mut m, &replies);
+        for (s, t) in t2.iter().enumerate() {
+            let end = prompts[s].len() + len;
+            assert_eq!(t.0, end / every * every, "stream {s}: resume ({way:?})");
+        }
+        if let Some(v) = way {
+            // SAFETY: as above
+            unsafe { std::env::remove_var(v) };
+        }
+        t2
+    };
+    let one = rounds(None);
+    for way in ["PADDOCK_Q4X_NO_GDN_JOBS", "PADDOCK_Q4X_NO_GDN_FOLD"] {
+        for (s, (a, b)) in one.iter().zip(&rounds(Some(way))).enumerate() {
+            let off = a.1.iter().zip(&b.1).filter(|(a, b)| a != b).count();
+            assert_eq!(off, 0, "stream {s}: {off} next-turn logits off with {way}");
+        }
+    }
 }

@@ -39,7 +39,7 @@ static int pd_gdc_rs_vl_go(
         const uint32_t v = e ? (uint32_t)atoi(e) : 3u;
         return v == 1u ? 1u : 3u;
     }();
-    static bool vl_attr = false;
+    PD_DEV_STATIC(bool, vl_attr, false);
     if (!vl_attr) {
         cudaFuncSetAttribute(
             (const void*)pd_dnc_stage1_v2_kernel<1u, float, __nv_bfloat16,

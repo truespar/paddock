@@ -430,7 +430,7 @@ int pd_nasr_attention(const void* qkv, const void* segs, uint32_t nseg, uint32_t
                       const void* rel, const void* bu, const void* bv, void* out, float scale, void* stream) {
     if (nseg == 0 || chunks == 0) return 0;
     if (layer >= 24u) return (int)cudaErrorInvalidValue;
-    static bool set = false;
+    PD_DEV_STATIC(bool, set, false);
     if (!set) {
         cudaFuncSetAttribute(pd_nasr_attention_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              (int)PD_NASR_ATT_SMEM);
@@ -992,7 +992,7 @@ int pd_nasr_greedy(const void* const* w, const void* proj, void* jobs, uint32_t 
     W.embed = (const __half*)w[18];
     for (uint32_t i = 0; i < 19u; ++i)
         if (!w[i] || ((uintptr_t)w[i] & 15u)) return (int)cudaErrorInvalidValue;
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         cudaFuncSetAttribute(pd_nasr_greedy_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              (int)PD_NASR_DEC_SMEM);

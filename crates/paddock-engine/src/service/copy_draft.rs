@@ -280,7 +280,7 @@ impl Census {
 
     fn report(&self, total: u64) {
         let mut buckets = String::new();
-        for b in 0..BUCKETS {
+        for (b, floor) in BUCKET_FLOOR.iter().enumerate() {
             let (c, d, a) = (
                 self.chunks[b].load(Relaxed),
                 self.drafted[b].load(Relaxed),
@@ -289,7 +289,7 @@ impl Census {
             if c > 0 {
                 buckets.push_str(&format!(
                     " | >={}: {c} chunks, {:.2} drafted, {:.2} accepted",
-                    BUCKET_FLOOR[b],
+                    floor,
                     d as f64 / c as f64,
                     a as f64 / c as f64
                 ));

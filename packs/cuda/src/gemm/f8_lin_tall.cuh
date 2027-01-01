@@ -399,7 +399,7 @@ static bool pd_f8_lin_kt3t_try(const void* wlin, const CUtensorMap& ym, const vo
     const uint32_t nct = ((batch + 127u) & ~127u) >> 7;
     const uint32_t nbox = shape == 0 ? 2u : 1u;
     const uint32_t nt = ((out_dim + 128u * nbox - 1u) / (128u * nbox)) * nct;
-    static bool attr = false;
+    PD_DEV_STATIC(bool, attr, false);
     if (!attr) {
         cudaFuncSetAttribute((const void*)pd_f8_gemm_lin_kt3t<true, 2u, 2u>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_KT3T_SMEM(2u, 2u));

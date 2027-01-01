@@ -1,5 +1,5 @@
 // gemm/nvf4_hc_chain.cuh - a decode walk's hyper-connection mix in one launch
-// (slots 1181-1183), the combine in front of it included.
+// (slots 1212-1214), the combine in front of it included.
 // Textually-included segment of the single pack translation unit.
 // Not standalone-compilable: include order is defined by ../pack.cu.
 //
@@ -37,7 +37,7 @@
 // go over both planes side by side, each for half of the rows.
 //
 // Both planes are read in the order the products take them, off one buffer
-// (PdHcdPlanes, written once at load by slot 1182). An NVFP4 weight times its
+// (PdHcdPlanes, written once at load by slot 1213). An NVFP4 weight times its
 // scale has six significant bits: its f16 image is exact.
 //
 // A block's own task is the one of its number, or, in a launch of half the
@@ -335,7 +335,7 @@ struct PdStream {
 // holds alike in every launch, a captured one replayed too, whatever ran before.
 #define PD_GATE_STAY 50000u  // cycles a block stays at most: nothing but time hangs on it
 struct PdGate {
-    static constexpr uint32_t ALL = 48u, OUT = 1u << 16;
+    static constexpr uint32_t ALL = 48u, DONE = 1u << 16;
     uint32_t* const n;
     __device__ __forceinline__ uint32_t now() const {
         uint32_t v;
@@ -357,10 +357,10 @@ struct PdGate {
         asm volatile("mov.u32 %0, %clock;" : "=r"(c0));
         do {
             asm volatile("mov.u32 %0, %clock;" : "=r"(c1));
-        } while (now() % OUT < ALL && c1 - c0 < PD_GATE_STAY);
+        } while (now() % DONE < ALL && c1 - c0 < PD_GATE_STAY);
         // (one word, so its adds are in one order: a block's let-go is in
         // before it leaves, and every block's before the last one leaves)
-        if (atomicAdd(n, OUT) / OUT == gridDim.x - 1u) atomicExch(n, 0u);
+        if (atomicAdd(n, DONE) / DONE == gridDim.x - 1u) atomicExch(n, 0u);
     }
 };
 
@@ -1261,10 +1261,10 @@ static bool pd_nvf4_hc_chain_run(PdHcdArgs a, cudaStream_t st) {
 }
 #endif
 
-// 1181: what the launch needs: with what = 0 the bytes of a mix's planes, with
+// 1212: what the launch needs: with what = 0 the bytes of a mix's planes, with
 // 1 the u32 words of its scratch (zeroed by the caller once; two of them, for
 // `turn` 0 and 1), with 2 the rows it takes at most, with 3 the parts of a
-// block's output it sums (slot 1183's `more`). bits: 4, images in NVFP4; 8, in
+// block's output it sums (slot 1214's `more`). bits: 4, images in NVFP4; 8, in
 // B8 (gemm/b8.cuh). 0: not this device's, or not this shape.
 PD_EXPORT unsigned long long pd_nvf4_hc_chain_size(uint32_t what, uint32_t hc, uint32_t hidden,
                                                    uint32_t lr, uint32_t bits) {
@@ -1282,7 +1282,7 @@ PD_EXPORT unsigned long long pd_nvf4_hc_chain_size(uint32_t what, uint32_t hc, u
 #endif
 }
 
-// 1182: those planes out of a mix's images (the down [lr][hc * hidden], the up
+// 1213: those planes out of a mix's images (the down [lr][hc * hidden], the up
 // [hc * hidden][lr], row-major: `bits` 4, NVFP4, or 8, B8) and its f16 inject
 // rows [hc][hc * hidden] (null: a mix that injects nothing), with the
 // grouped norm's f32 weight [hc][hidden] of the mix. Once, at load.
@@ -1315,14 +1315,14 @@ PD_EXPORT int pd_nvf4_hc_chain_pack(const void* down, const void* down_scale, co
 #endif
 }
 
-// 1183: the mix. h [rows][hc][hidden] f32 takes the block's output `out`
+// 1214: the mix. h [rows][hc][hidden] f32 takes the block's output `out`
 // [rows][hidden] (null: none is added) weighed by the logits `inj` [rows][hc];
 // this mix's go to inj_out (may be `inj`, or null), its output to bi
 // [rows][hidden]. With `more` the output is yet to be summed: `out`
 // [rows][8][hidden] the parts of it, `more` [rows][hidden] what comes on top of
 // them times the sigmoid of open[row * open_stride].
-// plane: slot 1182's of `bits`; scale_down, scale_up the images' global scales;
-// ws slot 1181's scratch, zero, and `turn` how many launches it has had:
+// plane: slot 1213's of `bits`; scale_down, scale_up the images' global scales;
+// ws slot 1212's scratch, zero, and `turn` how many launches it has had:
 // launches one apart take turns with its halves. Only whether it is odd
 // counts, so a captured launch replays as it is. -1: declined, nothing touched.
 PD_EXPORT int pd_nvf4_hc_chain(void* h, const void* out, const void* more, const void* open,

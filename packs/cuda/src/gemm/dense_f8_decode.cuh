@@ -527,7 +527,7 @@ static inline void pd_tc5q_launch(bool ef, uint32_t grid, cudaStream_t st,
                                   uint32_t nzq, uint32_t* qctr) {
 #if defined(PD_BS_HOST) && defined(PD_TC5_HOST)
     const uint32_t sm_ = S_ * 24576u + 2u * S_ * 8u + 16u;
-    static bool at = false;
+    PD_DEV_STATIC(bool, at, false);
     if (!at) {
         cudaFuncSetAttribute((const void*)pd_f8row_gemm_tc5q_kt<S_, true>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm_);
@@ -572,7 +572,7 @@ static inline void pd_tc5p_launch(bool ef, bool pdl, uint32_t tiles, uint32_t nz
 #if defined(PD_BS_HOST) && defined(PD_TC5_HOST)
     constexpr uint32_t D_ = S_ - 1u;
     const uint32_t smem = S_ * 24576u + 2u * S_ * 8u;
-    static bool at = false;
+    PD_DEV_STATIC(bool, at, false);
     if (!at) {
         cudaFuncSetAttribute((const void*)pd_f8row_gemm_tc5p_kt<S_, true>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
@@ -620,7 +620,7 @@ static inline void pd_tc5p_launch(bool ef, bool pdl, uint32_t tiles, uint32_t nz
 // Both K-split elections (wmma here, tc5p/tc5q below) price the partial planes
 // the split creates, a term that scales with batch. Shared kill switch.
 static inline int pd_nzbatch_on() {
-    static int v = -1;
+    PD_DEV_STATIC(int, v, -1);
     if (v < 0) v = pd_env("PADDOCK_NO_NZBATCH") ? 0 : 1;
     return v;
 }
@@ -647,7 +647,7 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
         // slightly better, i.e. pure accumulation-order noise). Only reachable
         // on sm_100 anyway: the tile plane and this launcher are both behind
         // PD_TC5_HOST. Kill: PADDOCK_NO_F8T_WMMA.
-        static int wm_on = -1;
+        PD_DEV_STATIC(int, wm_on, -1);
         if (wm_on < 0) wm_on = pd_env("PADDOCK_NO_F8T_WMMA") ? 0 : 1;
         // Shape gate, profiled on qwen3.6-27b c1: this route beats tc5q on the big
         // fused plane (gate_up, 272 tiles: dram 40.7% vs tc5q's 37.5%) but
@@ -663,7 +663,7 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
         //   c1: 256 -> 122.66, 40 -> 120.66
         //   c4:  40 -> 405.11, 112 -> 393.93, 256 -> 398.17
         // PADDOCK_F8T_WMMA_MINTILES overrides both.
-        static int wm_mint_env = -2;
+        PD_DEV_STATIC(int, wm_mint_env, -2);
         if (wm_mint_env == -2) {
             const char* e = pd_env("PADDOCK_F8T_WMMA_MINTILES");
             wm_mint_env = e ? atoi(e) : -1;
@@ -687,7 +687,7 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
         // tc5q's tcgen05 mma wins even pinned at 1 CTA/SM by its TMEM claim.
         // NT=4 is kept compiled and reachable (PADDOCK_F8T_WMMA_BMAX=32) as the
         // measured counterexample, the same way MODE 2 is.
-        static int wm_bmax = -2;
+        PD_DEV_STATIC(int, wm_bmax, -2);
         if (wm_bmax == -2) {
             const char* e = pd_env("PADDOCK_F8T_WMMA_BMAX");
             wm_bmax = e ? atoi(e) : -1;
@@ -696,7 +696,7 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
         const uint32_t wm_bm = wm_bmax >= 0 ? (uint32_t)wm_bmax : 24u;
         if (wm_on && batch <= wm_bm && (out_dim >> 7) >= wm_mint) {
             constexpr uint32_t WARPS = 4u;         // 64 output rows per CTA
-            static int nsm_w = 0;
+            PD_DEV_STATIC(int, nsm_w, 0);
             if (nsm_w == 0) {
                 int d = 0;
                 cudaGetDevice(&d);
@@ -705,7 +705,7 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
             }
             const uint32_t ctas = (out_dim + WARPS * 16u - 1u) / (WARPS * 16u);
             const uint32_t nkt = in_dim >> 7;
-            static int wnz = -2;
+            PD_DEV_STATIC(int, wnz, -2);
             if (wnz == -2) {
                 const char* e = pd_env("PADDOCK_F8T_WMMA_NZ");
                 wnz = e ? atoi(e) : 0;
@@ -713,7 +713,7 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
             // n-tiles, needed here because occupancy (smem-limited) depends on it
             uint32_t ntn = (batch + 7u) >> 3;                      // 1..4
             {
-                static int nt_pin = -2;
+                PD_DEV_STATIC(int, nt_pin, -2);
                 if (nt_pin == -2) {
                     const char* e = pd_env("PADDOCK_F8T_WMMA_NT");
                     nt_pin = e ? atoi(e) : 0;
@@ -750,7 +750,7 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
             // Pipelining mode, all three in one binary so the A/B is clean:
             // 0 = single buffer, 1 = cp.async two-stage, 2 = register-prefetch
             // two-stage on plain loads. PADDOCK_F8T_WMMA_DB selects.
-            static int wm_db = -1;
+            PD_DEV_STATIC(int, wm_db, -1);
             if (wm_db < 0) {
                 const char* e = pd_env("PADDOCK_F8T_WMMA_DB");
                 wm_db = e ? atoi(e) : 1;
@@ -796,9 +796,9 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
     // ~2 flops/byte, for the CTA count the die needs to saturate HBM.
     // Opt-in during bring-up: PADDOCK_F8T_GEMV=1.
     {
-        static int gemv_on = -1;
+        PD_DEV_STATIC(int, gemv_on, -1);
         if (gemv_on < 0) gemv_on = pd_env("PADDOCK_F8T_GEMV") ? 1 : 0;
-        static int gemv_bmax = -1;
+        PD_DEV_STATIC(int, gemv_bmax, -1);
         if (gemv_bmax < 0) {
             const char* e = pd_env("PADDOCK_F8T_GEMV_BMAX");
             gemv_bmax = e ? atoi(e) : 4;
@@ -806,7 +806,7 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
         }
         if (gemv_on && batch <= (uint32_t)gemv_bmax) {
             constexpr uint32_t WARPS = 8u;
-            static int nsm_g = 0;
+            PD_DEV_STATIC(int, nsm_g, 0);
             if (nsm_g == 0) {
                 int d = 0;
                 cudaGetDevice(&d);
@@ -818,7 +818,7 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
             // K-split only when one z-plane cannot put 8 CTAs on every SM.
             // Capped at 4: `part` is documented as out_dim*batch*8 floats, so
             // 4 keeps a 2x margin on the caller's scratch.
-            static int nzf = -2;
+            PD_DEV_STATIC(int, nzf, -2);
             if (nzf == -2) {
                 const char* e = pd_env("PADDOCK_F8T_GEMV_NZ");
                 nzf = e ? atoi(e) : 0;
@@ -851,7 +851,7 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
     // Opt-in while the P46 probe decides: PADDOCK_TC5T=1. Declines fall
     // through to tc5r unchanged.
     if (batch >= 65u && batch <= 128u && !(out_dim & 255u)) {
-        static int t_on = -1;
+        PD_DEV_STATIC(int, t_on, -1);
         if (t_on < 0) {
             const char* e = pd_env("PADDOCK_TC5T");
             t_on = e && atoi(e) != 0 ? 1 : 0;
@@ -859,7 +859,7 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
         const uint32_t nk_t = (in_dim + 127u) / 128u;
         if (t_on && nk_t >= 8u && pd_tc5q_ctr(st)) {
             uint32_t* qctr = pd_tc5q_ctr(st);
-            static int nsm_t = 0;
+            PD_DEV_STATIC(int, nsm_t, 0);
             if (nsm_t == 0) {
                 int d = 0;
                 cudaGetDevice(&d);
@@ -868,8 +868,8 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
             }
             // 128-row-box ymap, own cache (the tc5r block stays independent)
             struct YMapT { const void* ptr; uint32_t in; CUtensorMap m; };
-            static YMapT tcache[16];
-            static uint32_t tn = 0;
+            PD_DEV_STATIC_ARR(YMapT, tcache, 16);
+            PD_DEV_STATIC(uint32_t, tn, 0);
             CUtensorMap* ymt = nullptr;
             for (uint32_t i = 0; i < tn; ++i)
                 if (tcache[i].ptr == xq && tcache[i].in == in_dim) {
@@ -891,13 +891,13 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
                 // `part`). P46 ledger elections at m<=128: qkv nz3, o/down
                 // nz8, gu/lmh nz1 (>=148 items already).
                 const uint32_t ntt = out_dim >> 8;
-                static long tbud = -1;
+                PD_DEV_STATIC(long, tbud, -1);
                 if (tbud < 0) {
                     const char* e = pd_env("PADDOCK_TC5R_NZ_BUDGET");
                     tbud = e ? atol(e) : 0;
                     if (tbud < 0) tbud = 0;
                 }
-                static int tnzf = -2;
+                PD_DEV_STATIC(int, tnzf, -2);
                 if (tnzf == -2) {
                     const char* e = pd_env("PADDOCK_TC5T_NZ");
                     tnzf = e ? atoi(e) : 0;
@@ -918,9 +918,9 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
                 }
                 constexpr uint32_t TS_ = 4u;
                 const uint32_t tsmem = TS_ * 49152u + (2u * TS_ + 2u) * 8u;
-                static int no_eft = -1;
+                PD_DEV_STATIC(int, no_eft, -1);
                 if (no_eft < 0) no_eft = pd_env("PADDOCK_NO_L2EF") ? 1 : 0;
-                static bool tattr = false;
+                PD_DEV_STATIC(bool, tattr, false);
                 if (!tattr) {
                     cudaFuncSetAttribute((const void*)pd_f8row_gemm_tc5t_kt<TS_, true>,
                                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)tsmem);
@@ -951,7 +951,7 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
     // the <=64 tc5p/tc5q rungs; partial clusters at 65..255 pad to 256).
     // Kill PADDOCK_NO_TC5R falls back to the caller's f8w arm via the error.
     if (batch >= 65u) {
-        static int no_r = -1;
+        PD_DEV_STATIC(int, no_r, -1);
         if (no_r < 0) no_r = pd_env("PADDOCK_NO_TC5R") ? 1 : 0;
         const uint32_t tiles_r = out_dim >> 7;
         if (no_r || (tiles_r & 1u)) return cudaErrorInvalidValue;
@@ -959,8 +959,8 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
         // bound is loose - the accessed rows stay inside the caller's
         // >=batch_pad activation buffer
         struct YMapR { const void* ptr; uint32_t in; CUtensorMap m; };
-        static YMapR rcache[16];
-        static uint32_t rn = 0;
+        PD_DEV_STATIC_ARR(YMapR, rcache, 16);
+        PD_DEV_STATIC(uint32_t, rn, 0);
         CUtensorMap* ymr = nullptr;
         for (uint32_t i = 0; i < rn; ++i)
             if (rcache[i].ptr == xq && rcache[i].in == in_dim) { ymr = &rcache[i].m; break; }
@@ -987,7 +987,7 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
         // cap. PADDOCK_TC5R_S=7 selects it for A/B; default 6 (ship parity)
         // until the battery decides. Same k order either way - bit-identical.
         constexpr uint32_t RNT = 1u;
-        static int rsdep = 0;
+        PD_DEV_STATIC(int, rsdep, 0);
         if (rsdep == 0) {
             const char* e = pd_env("PADDOCK_TC5R_S");
             rsdep = e && atoi(e) == 7 ? 7 : 6;
@@ -1001,7 +1001,7 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
         // narrow-N tiles - 128x64x256, 128x32x128 - on these same shapes).
         // The NW arm runs N=128: half the mma time per k-tile, same k order,
         // bit-identical real cols. PADDOCK_TC5R_N128=1 selects it for A/B.
-        static int rn128 = -1;
+        PD_DEV_STATIC(int, rn128, -1);
         if (rn128 < 0) {
             const char* e = pd_env("PADDOCK_TC5R_N128");
             rn128 = e ? atoi(e) : 0;
@@ -1014,7 +1014,7 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
         // gu barely moved when the mma halved. KT=2 at S=3 keeps the same 6
         // k-tiles in flight and halves the round-trips. PADDOCK_TC5R_K2=1
         // selects it for A/B (cutlass runs K=256 mainloops on these shapes).
-        static int rk2 = -1;
+        PD_DEV_STATIC(int, rk2, -1);
         if (rk2 < 0) {
             const char* e = pd_env("PADDOCK_TC5R_K2");
             rk2 = e ? atoi(e) : 0;
@@ -1024,7 +1024,7 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
         // the narrow mma reads. A pd_tmap_2d_h64 64-col box fetches exactly
         // this rank's real cols (8KB/k-tile) - halves B traffic AND frees
         // smem for S=9 (9 k-tiles in flight vs 6). PADDOCK_TC5R_B64=1 + NW.
-        static int rb64 = -1;
+        PD_DEV_STATIC(int, rb64, -1);
         if (rb64 < 0) {
             const char* e = pd_env("PADDOCK_TC5R_B64");
             rb64 = e ? atoi(e) : 0;
@@ -1034,7 +1034,7 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
         // out_dim the loader publishes (o/down = n_embd; their consumer's
         // p16 twin ships). Chunk widths only (batch >= 129 -> classic arm,
         // nz never fires). Absent env = arm dead, bit-identical build.
-        static long ro16d = -1;
+        PD_DEV_STATIC(long, ro16d, -1);
         if (ro16d < 0) {
             const char* e = pd_env("PADDOCK_TC5R_O16_DIM");
             ro16d = e ? atol(e) : 0;
@@ -1043,7 +1043,7 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
         // O16_IN narrows the election to one plane (wo: in = n_head*hd) so
         // the down plane - whose pipelined consumers cross pass iterations -
         // stays f32 until its own wiring lands.
-        static long ro16i = -1;
+        PD_DEV_STATIC(long, ro16i, -1);
         if (ro16i < 0) {
             const char* e = pd_env("PADDOCK_TC5R_O16_IN");
             ro16i = e ? atol(e) : 0;
@@ -1054,8 +1054,8 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
                               && batch >= 129u) ? 1u : 0u;
         CUtensorMap* ym64 = nullptr;
         if (b64) {
-            static YMapR r64cache[16];
-            static uint32_t r64n = 0;
+            PD_DEV_STATIC_ARR(YMapR, r64cache, 16);
+            PD_DEV_STATIC(uint32_t, r64n, 0);
             for (uint32_t i = 0; i < r64n; ++i)
                 if (r64cache[i].ptr == xq && r64cache[i].in == in_dim) {
                     ym64 = &r64cache[i].m;
@@ -1070,7 +1070,7 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
                 ym64 = &r64cache[r64n++].m;
             }
         }
-        static bool rattr = false;
+        PD_DEV_STATIC(bool, rattr, false);
         if (!rattr) {
             const int sm6 = (int)((1u + RNT) * 6u * 16384u + 3u * 6u * 8u);
             const int sm7 = (int)((1u + RNT) * 7u * 16384u + 3u * 7u * 8u);
@@ -1118,18 +1118,18 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
         // (floats) - scratch is per-model (qwen35's ks_part is a batch<=64
         // contract; gemma4's pf_skfix holds 12M). PADDOCK_TC5R_NZ forces
         // (1 = off) for A/B.
-        static long rbud = -1;
+        PD_DEV_STATIC(long, rbud, -1);
         if (rbud < 0) {
             const char* e = pd_env("PADDOCK_TC5R_NZ_BUDGET");
             rbud = e ? atol(e) : 0;
             if (rbud < 0) rbud = 0;
         }
-        static int rnzf = -2;
+        PD_DEV_STATIC(int, rnzf, -2);
         if (rnzf == -2) {
             const char* e = pd_env("PADDOCK_TC5R_NZ");
             rnzf = e ? atoi(e) : 0;
         }
-        static int nsm_r = 0;
+        PD_DEV_STATIC(int, nsm_r, 0);
         if (nsm_r == 0) {
             int d = 0;
             cudaGetDevice(&d);
@@ -1167,7 +1167,7 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
         const uint32_t rsmem_k2 = (1u + RNT) * 3u * 2u * 16384u + 3u * 3u * 8u;
         const uint32_t rsmem_b64 = 9u * (16384u + RNT * 8192u) + 3u * 9u * 8u;
         if (o16 && nzr == 1u) {
-            static bool o16attr = false;
+            PD_DEV_STATIC(bool, o16attr, false);
             if (!o16attr) {
                 cudaFuncSetAttribute(
                     (const void*)pd_f8t_gemm_tc5r_kt<6u, RNT, 0u, 1u, 16384u, 1u>,
@@ -1226,7 +1226,7 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
 #endif
     }
     if (batch > 64u) return cudaErrorInvalidValue;
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int dev = 0;
         cudaGetDevice(&dev);
@@ -1238,8 +1238,8 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
     // cache kills the ~2 us/encode that would otherwise recur per launch.
     // Maps use 64-row boxes: the activation buffer must be >= 64 rows.
     struct YMapEnt { const void* ptr; uint32_t in; CUtensorMap m; };
-    static YMapEnt cache[16];
-    static uint32_t ncache = 0;
+    PD_DEV_STATIC_ARR(YMapEnt, cache, 16);
+    PD_DEV_STATIC(uint32_t, ncache, 0);
     CUtensorMap* ym = nullptr;
     for (uint32_t i = 0; i < ncache; ++i)
         if (cache[i].ptr == xq && cache[i].in == in_dim) { ym = &cache[i].m; break; }
@@ -1257,15 +1257,15 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
     // ship tc5p/tc5q routes. PADDOCK_TC5M_S picks the ring: 4 (3 CTAs/SM,
     // default) or 6 (2/SM). Output is final: no partials, no combine.
     {
-        static int m64 = -1;
+        PD_DEV_STATIC(int, m64, -1);
         if (m64 < 0) {
             const char* e = pd_env("PADDOCK_TC5M");
             m64 = e ? atoi(e) : 0;
         }
         if (m64 > 0 && !(out_dim & 63u) && nk_all >= 4u) {
             struct YM64 { const void* ptr; uint32_t in; CUtensorMap m; };
-            static YM64 m64c[16];
-            static uint32_t m64n = 0;
+            PD_DEV_STATIC_ARR(YM64, m64c, 16);
+            PD_DEV_STATIC(uint32_t, m64n, 0);
             CUtensorMap* ym64 = nullptr;
             for (uint32_t i = 0; i < m64n; ++i)
                 if (m64c[i].ptr == xq && m64c[i].in == in_dim) {
@@ -1284,13 +1284,13 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
             // (MainloopSm100TmaUmmaWarpSpecialized<13,2,4>, 64x64x128
             // tiles, 1 CTA/SM at 208KB) - tc5m shares the tile geometry and
             // its S=4->6 probe trend was strongly positive (-23.5 -> -17.6).
-            static int ms = -2;
+            PD_DEV_STATIC(int, ms, -2);
             if (ms == -2) {
                 const char* e = pd_env("PADDOCK_TC5M_S");
                 const int v = e ? atoi(e) : 4;
                 ms = (v == 6 || v == 10 || v == 13) ? v : 4;
             }
-            static bool mattr = false;
+            PD_DEV_STATIC(bool, mattr, false);
             if (!mattr) {
                 #define PD_M_ATTR(SS)                                            \
                     cudaFuncSetAttribute((const void*)pd_f8row_gemm_tc5m_kt<SS>, \
@@ -1325,9 +1325,9 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
     // constant - qwen3.5-9b's gu plane is 192 tiles and missed the route by
     // threshold alone, riding tc5p_m2 at 3.3 TB/s where tc5q clocks 4.37 on
     // the same die (b200-batch-gate doc; 9B c32 A/B below).
-    static int no_q = -1;
+    PD_DEV_STATIC(int, no_q, -1);
     if (no_q < 0) no_q = pd_env("PADDOCK_NO_TC5Q") ? 1 : 0;
-    static int q_min = -2;
+    PD_DEV_STATIC(int, q_min, -2);
     if (q_min == -2) {
         const char* e = pd_env("PADDOCK_TC5Q_MINTILES");
         q_min = e ? atoi(e) : 0;
@@ -1337,9 +1337,9 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
         uint32_t* qctr = pd_tc5q_ctr(st);
         constexpr uint32_t QS = 6u, QD = 5u;
         const uint32_t qsmem = QS * 24576u + 2u * QS * 8u + 16u;
-        static int no_efq = -1;
+        PD_DEV_STATIC(int, no_efq, -1);
         if (no_efq < 0) no_efq = pd_env("PADDOCK_NO_L2EF") ? 1 : 0;
-        static bool qattr = false;
+        PD_DEV_STATIC(bool, qattr, false);
         if (!qattr) {
             cudaFuncSetAttribute((const void*)pd_f8row_gemm_tc5q_kt<QS, true>,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)qsmem);
@@ -1357,7 +1357,7 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
         // ms/step, and tc5q's fixed nzq=2 was 65 of them.
         // Split only while the batch is narrow enough that the partials are
         // cheap; above that write y directly and skip the combine entirely.
-        static int nzq_env = -2;
+        PD_DEV_STATIC(int, nzq_env, -2);
         if (nzq_env == -2) {
             const char* e = pd_env("PADDOCK_TC5Q_NZ");
             nzq_env = e ? atoi(e) : 0;
@@ -1381,13 +1381,13 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
         // internal accumulation differently (maxabs 2.4e-4 @ signal rms 140,
         // few-ULP class). PADDOCK_TC5Q_N256=1 enables; even tile counts only
         // (items span 2 tiles). 40 KB slots cap the ring at S=5.
-        static int n256 = -1;
+        PD_DEV_STATIC(int, n256, -1);
         if (n256 < 0) n256 = pd_env("PADDOCK_TC5Q_N256") ? 1 : 0;
         if (n256 && !(tiles & 1u) && batch <= 8u) {
             constexpr uint32_t NS = 5u;
             // + 8448: the [64][33] f32 epilogue bounce tile after the barriers
             const uint32_t nsmem = NS * 40960u + 2u * NS * 8u + 16u + 8448u;
-            static bool nattr = false;
+            PD_DEV_STATIC(bool, nattr, false);
             if (!nattr) {
                 cudaFuncSetAttribute((const void*)pd_f8row_gemm_tc5q_kt<NS, true, true>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)nsmem);
@@ -1425,13 +1425,13 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
             // The +42% is real work the die can do, so the claim loop is worth
             // fixing  -- but until it is, CTA stays 1. Left selectable
             // only for that debugging.
-            static int qs_env = -2;
+            PD_DEV_STATIC(int, qs_env, -2);
             if (qs_env == -2) {
                 const char* e = pd_env("PADDOCK_TC5Q_S");
                 qs_env = e ? atoi(e) : 6;
                 if (qs_env < 3 || qs_env > 9) qs_env = 6;
             }
-            static int qcta = -2;
+            PD_DEV_STATIC(int, qcta, -2);
             if (qcta == -2) {
                 const char* e = pd_env("PADDOCK_TC5Q_CTA");
                 qcta = e ? atoi(e) : 1;
@@ -1487,7 +1487,7 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
     // 2.27 waves left a 40-CTA third wave streaming at 27% of the die:
     // nz=7 lands 294 = 1.99 clean waves (tc5p_stall: wo -9%, down -15%).
     // Kill: PADDOCK_NO_NZOPT restores the ceil.
-    static int no_nzopt = -1;
+    PD_DEV_STATIC(int, no_nzopt, -1);
     if (no_nzopt < 0) no_nzopt = pd_env("PADDOCK_NO_NZOPT") ? 1 : 0;
     uint32_t nz = ((uint32_t)nsm * 2u + tiles - 1u) / tiles;
     if (nz > 8u) nz = 8u;
@@ -1531,7 +1531,7 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
     // right nz falls as batch rises, and at c32 the election is still picking
     // the b=1 answer -- a combine after every one of the 192.7 GEMM
     // launches per step, 0.79 ms/step or 7.3% of the tick.
-    static int nz_pin = -2;
+    PD_DEV_STATIC(int, nz_pin, -2);
     if (nz_pin == -2) {
         const char* e = pd_env("PADDOCK_F8T_NZ");
         nz_pin = e ? atoi(e) : 0;
@@ -1546,13 +1546,13 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
     // Ring depth: PADDOCK_TC5P_S, else elected by batch. See pd_tc5p_launch.
     // Only worth shrinking when the grid (tiles*nz) actually exceeds nsm, which
     // at narrow out_dim it does once the batch is wide.
-    static int p_s_env = -2;
+    PD_DEV_STATIC(int, p_s_env, -2);
     if (p_s_env == -2) {
         const char* e = pd_env("PADDOCK_TC5P_S");
         p_s_env = e ? atoi(e) : 0;
         if (p_s_env && (p_s_env < 3 || p_s_env > 6)) p_s_env = 6;
     }
-    static int no_ef = -1;
+    PD_DEV_STATIC(int, no_ef, -1);
     if (no_ef < 0) no_ef = pd_env("PADDOCK_NO_L2EF") ? 1 : 0;
     //  arm (PADDOCK_C2COL=1): no-K-split cluster col-split for the M2
     // band - the probe showed M2's stream already rides the DRAM
@@ -1561,7 +1561,7 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
     // multicast once per cluster, full-K streams, final y direct. Batch > 8
     // only (the fold path owns b<=8); 2 CTAs/tile must fit one wave; stream
     // long enough to amortize fill. Reorder class -> coherence gate.
-    static int c2c = -1;
+    PD_DEV_STATIC(int, c2c, -1);
     if (c2c < 0) c2c = pd_env("PADDOCK_C2COL") ? 1 : 0;
     if (c2c && batch > 8u && tiles * 2u <= (uint32_t)nsm && nk_all >= 32u) {
 // c2col kernel definition is compiled out below sm_90 (its __cluster_dims__
@@ -1570,7 +1570,7 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
 #if !defined(__CUDA_ARCH__) || (__CUDA_ARCH__ >= 900)
         constexpr uint32_t CS = 6u;
         const uint32_t csmem = CS * 24576u + 3u * CS * 8u;
-        static bool cattr = false;
+        PD_DEV_STATIC(bool, cattr, false);
         if (!cattr) {
             cudaFuncSetAttribute((const void*)pd_f8row_gemm_c2col_kt<CS, true>,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)csmem);
@@ -1598,7 +1598,7 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
     // at b=33/64 the fold loses to the grid-parallel combine kernel even
     // with 8-chain ILP (wo 26.7/34.9 vs 20.5/24.6 us).
     // Kill: PADDOCK_NO_KSFOLD restores the separate combine everywhere.
-    static int no_fold = -1;
+    PD_DEV_STATIC(int, no_fold, -1);
     if (no_fold < 0) no_fold = pd_env("PADDOCK_NO_KSFOLD") ? 1 : 0;
     const bool want_fold = !no_fold && batch <= 8u && tiles <= 256u;
     //  (wo_ts_probe): the wave-cost model omits the launch fill-storm
@@ -1606,7 +1606,7 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
     // wave-2 refill - wo b=1 measured nz=3 at 11.3 us vs the model's nz=7
     // at 15.2. On the fold path prefer the largest z that still fits one
     // wave: longest streams, no refill. Kill: PADDOCK_NO_NZ1W.
-    static int no_nz1w = -1;
+    PD_DEV_STATIC(int, no_nz1w, -1);
     if (no_nz1w < 0) no_nz1w = pd_env("PADDOCK_NO_NZ1W") ? 1 : 0;
     if (!no_nz1w && want_fold && tiles <= (uint32_t)nsm) {
         uint32_t z1 = (uint32_t)nsm / tiles;
@@ -1649,7 +1649,7 @@ static int pd_f8t_gemm_impl(const void* wtiles, const void* wrs, const void* xq,
         && (tiles / 2u) * nz * 4u >= (uint32_t)nsm * 3u) {
         constexpr uint32_t SM2 = 4u;
         const uint32_t smem2 = SM2 * 40960u + 2u * SM2 * 8u;
-        static bool attr2 = false;
+        PD_DEV_STATIC(bool, attr2, false);
         if (!attr2) {
             cudaFuncSetAttribute((const void*)pd_f8row_gemm_tc5p_m2_kt<SM2, true, true>,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem2);
@@ -1832,7 +1832,7 @@ int pd_f8_gemm_w8(const void* data, const void* scale, const void* xq,
                     constexpr uint32_t S4 = 4u;
                     const uint32_t ssm4 = 2u * S4 * 16384u + 2u * S4 * 1024u
                         + (3u * S4 + 4u) * 8u + 64u;
-                    static bool sattr = false;
+                    PD_DEV_STATIC(bool, sattr, false);
                     if (!sattr) {
                         cudaFuncSetAttribute((const void*)pd_f8bs_gemm_tc5s_kt<SS, false>,
                             cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ssm);
@@ -1905,7 +1905,7 @@ int pd_f8_gemm_w8(const void* data, const void* scale, const void* xq,
                         constexpr uint32_t VS = 3u;
                         const uint32_t smem = (1u + NT) * VS * 16384u
                             + VS * (512u + NT * 512u) + 2u * VS * 8u;
-                        static bool atv3 = false;
+                        PD_DEV_STATIC(bool, atv3, false);
                         if (!atv3) {
                             cudaFuncSetAttribute((const void*)pd_f8bs_gemm_tc5v_kt<VS, NT>,
                                 cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
@@ -1921,7 +1921,7 @@ int pd_f8_gemm_w8(const void* data, const void* scale, const void* xq,
                     constexpr uint32_t WS = 2u;
                     const uint32_t smem = (1u + NT) * WS * 16384u
                         + WS * (512u + NT * 512u) + 2u * WS * 8u;
-                    static bool atw3 = false;
+                    PD_DEV_STATIC(bool, atw3, false);
                     if (!atw3) {
                         cudaFuncSetAttribute((const void*)pd_f8bs_gemm_tc5w_kt<WS, NT>,
                             cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
@@ -1940,7 +1940,7 @@ int pd_f8_gemm_w8(const void* data, const void* scale, const void* xq,
                 const uint32_t bp = (batch + NT * 128u - 1u) / (NT * 128u) * (NT * 128u);
                 const uint32_t nt = ((out_dim + 127u) / 128u) * (bp / (NT * 128u));
                 if (!no_v) {
-                    static bool atv = false;
+                    PD_DEV_STATIC(bool, atv, false);
                     if (!atv) {
                         cudaFuncSetAttribute((const void*)pd_f8bs_gemm_tc5v_kt<WS, NT>,
                             cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
@@ -1951,7 +1951,7 @@ int pd_f8_gemm_w8(const void* data, const void* scale, const void* xq,
                         (float*)y, in_dim, out_dim, batch);
                     return pd_launch_status();
                 }
-                static bool atw = false;
+                PD_DEV_STATIC(bool, atw, false);
                 if (!atw) {
                     cudaFuncSetAttribute((const void*)pd_f8bs_gemm_tc5w_kt<WS, NT>,
                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
@@ -1964,7 +1964,7 @@ int pd_f8_gemm_w8(const void* data, const void* scale, const void* xq,
             }
             constexpr uint32_t TS = 3u;
             const uint32_t smem = 2u * TS * 16384u + TS * 1024u + 2u * TS * 8u;
-            static bool at = false;
+            PD_DEV_STATIC(bool, at, false);
             if (!at) {
                 cudaFuncSetAttribute((const void*)pd_f8bs_gemm_tc5_kt<TS>,
                     cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
@@ -2015,7 +2015,7 @@ int pd_f8_gemm_w8(const void* data, const void* scale, const void* xq,
     static const bool fres = sm120a && pd_env("PADDOCK_F8W8_RES") != nullptr;
     if (tma && fres && pd_tmap_encode() != nullptr) {
         const uint32_t smemR = 67600u;
-        static bool ares = false;
+        PD_DEV_STATIC(bool, ares, false);
         if (!ares) {
             cudaFuncSetAttribute((const void*)pd_f8_gemm_w8_res_kt,
                 cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smemR);
@@ -2037,7 +2037,7 @@ int pd_f8_gemm_w8(const void* data, const void* scale, const void* xq,
     static const bool wy23 = sm120a && pd_env("PADDOCK_F8W8_WY23") != nullptr;
     if (tma && wy23 && pd_tmap_encode() != nullptr) {
         const uint32_t smemW = 84544u;
-        static bool awy = false;
+        PD_DEV_STATIC(bool, awy, false);
         if (!awy) {
             cudaFuncSetAttribute((const void*)pd_f8_gemm_w8_wy23_kt,
                 cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smemW);
@@ -2058,7 +2058,7 @@ int pd_f8_gemm_w8(const void* data, const void* scale, const void* xq,
     static const bool tsplit = sm120a && pd_env("PADDOCK_F8W8_SPLIT") != nullptr;
     if (tma && tsplit && pd_tmap_encode() != nullptr) {
         const uint32_t smemS = 67648u;
-        static bool asplit = false;
+        PD_DEV_STATIC(bool, asplit, false);
         if (!asplit) {
             cudaFuncSetAttribute((const void*)pd_f8_gemm_w8_tma2s_kt,
                 cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smemS);
@@ -2080,7 +2080,7 @@ int pd_f8_gemm_w8(const void* data, const void* scale, const void* xq,
     static const bool tma16 = sm120a && pd_env("PADDOCK_F8W8_TMA16") != nullptr;
     if (tma && tma16 && pd_tmap_encode() != nullptr) {
         const uint32_t smem16 = 67600u;
-        static bool atma16 = false;
+        PD_DEV_STATIC(bool, atma16, false);
         if (!atma16) {
             cudaFuncSetAttribute((const void*)pd_f8_gemm_w8_tma16_kt,
                 cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem16);
@@ -2102,7 +2102,7 @@ int pd_f8_gemm_w8(const void* data, const void* scale, const void* xq,
     static const bool tma4 = sm120a && pd_env("PADDOCK_F8W8_TMA4") != nullptr;
     if (tma && tma4 && pd_tmap_encode() != nullptr) {
         const uint32_t smem4 = 67600u;
-        static bool atma4 = false;
+        PD_DEV_STATIC(bool, atma4, false);
         if (!atma4) {
             cudaFuncSetAttribute((const void*)pd_f8_gemm_w8_tma4_kt,
                 cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem4);
@@ -2124,7 +2124,7 @@ int pd_f8_gemm_w8(const void* data, const void* scale, const void* xq,
         // gate/2048 - see the kernel comment; opt-in for re-testing only
         static const bool twin = sm120a && pd_env("PADDOCK_F8W8_WIN") != nullptr;
         const uint32_t smem = 67600u;
-        static bool atma = false;
+        PD_DEV_STATIC(bool, atma, false);
         if (!atma) {
             cudaFuncSetAttribute((const void*)pd_f8_gemm_w8_tma_kt<false>,
                 cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
@@ -2153,7 +2153,7 @@ int pd_f8_gemm_w8(const void* data, const void* scale, const void* xq,
     static const bool ws = sm120a && pd_env("PADDOCK_F8W8_WS") != nullptr;
     if (ws) {
         const uint32_t smem = 2u * 4u * 128u * PD_BS_W8_ROW;  // 2 planes x 4 slabs
-        static bool aws = false;
+        PD_DEV_STATIC(bool, aws, false);
         if (!aws) {
             cudaFuncSetAttribute((const void*)pd_f8_gemm_w8_ws_kt,
                 cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
@@ -2170,7 +2170,7 @@ int pd_f8_gemm_w8(const void* data, const void* scale, const void* xq,
     static const bool n2 = sm120a && pd_env("PADDOCK_F8W8_N2") != nullptr;
     if (n2) {
         const uint32_t smem = stages * (128u + 256u) * PD_BS_W8_ROW;
-        static bool a2 = false;
+        PD_DEV_STATIC(bool, a2, false);
         if (!a2) {
             cudaFuncSetAttribute((const void*)pd_f8_gemm_w8_n2_kt<2u>,
                 cudaFuncAttributeMaxDynamicSharedMemorySize, (int)(2u * (128u + 256u) * PD_BS_W8_ROW));
@@ -2190,7 +2190,7 @@ int pd_f8_gemm_w8(const void* data, const void* scale, const void* xq,
         return pd_launch_status();
     }
     const uint32_t smem = 2u * stages * 128u * PD_BS_W8_ROW;
-    static bool attr_done = false;
+    PD_DEV_STATIC(bool, attr_done, false);
     if (!attr_done) {
         cudaFuncSetAttribute((const void*)pd_f8_gemm_w8_kt<2u>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, (int)(2u * 2u * 128u * PD_BS_W8_ROW));
@@ -2356,7 +2356,7 @@ int pd_f8_gemm_w8_o16(const void* data, const void* scale, const void* xq,
                         + (3u * S6 + 4u) * 8u + 64u;
                     const uint32_t ssm4 = 2u * S4 * 16384u + 2u * S4 * 1024u
                         + (3u * S4 + 4u) * 8u + 64u;
-                    static bool so16 = false;
+                    PD_DEV_STATIC(bool, so16, false);
                     if (!so16) {
                         cudaFuncSetAttribute((const void*)pd_f8bs_gemm_tc5s_kt<S6, false, true>,
                             cudaFuncAttributeMaxDynamicSharedMemorySize, (int)ssm6);
@@ -2388,7 +2388,7 @@ int pd_f8_gemm_w8_o16(const void* data, const void* scale, const void* xq,
                     constexpr uint32_t VS = 3u, NT = 3u;
                     const uint32_t smem = (1u + NT) * VS * 16384u
                         + VS * (512u + NT * 512u) + 2u * VS * 8u;
-                    static bool vo3 = false;
+                    PD_DEV_STATIC(bool, vo3, false);
                     if (!vo3) {
                         cudaFuncSetAttribute((const void*)pd_f8bs_gemm_tc5v_kt<VS, NT, true>,
                             cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
@@ -2404,7 +2404,7 @@ int pd_f8_gemm_w8_o16(const void* data, const void* scale, const void* xq,
                 constexpr uint32_t VS = 3u, NT = 2u;
                 const uint32_t smem = (1u + NT) * VS * 16384u
                     + VS * (512u + NT * 512u) + 2u * VS * 8u;
-                static bool vo2 = false;
+                PD_DEV_STATIC(bool, vo2, false);
                 if (!vo2) {
                     cudaFuncSetAttribute((const void*)pd_f8bs_gemm_tc5v_kt<VS, NT, true>,
                         cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
@@ -2431,7 +2431,7 @@ int pd_f8_gemm_w8_o16(const void* data, const void* scale, const void* xq,
     }();
     if (!tma || (in_dim & 127u) != 0u) return cudaErrorNotSupported;
     const uint32_t smem = 67600u;
-    static bool ao16 = false;
+    PD_DEV_STATIC(bool, ao16, false);
     if (!ao16) {
         cudaFuncSetAttribute((const void*)pd_f8_gemm_w8_tma_kt<false, true>,
             cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
@@ -2988,7 +2988,7 @@ int pd_fp4_gemm_mma_ks(const void* data, const void* scale, const void* xq,
     if ((out_dim & 15u) || (in_dim & 31u)) return cudaErrorInvalidValue;
     if (batch > 64u) return cudaErrorInvalidValue;
     auto st = (cudaStream_t)stream;
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int dev = 0;
         cudaGetDevice(&dev);
@@ -3051,7 +3051,7 @@ int pd_f8_gemm_mma_ks(const void* data, const void* scale, const void* xq,
     if ((out_dim & 15u) || (in_dim & 31u)) return cudaErrorInvalidValue;
     if (batch > 64u) return cudaErrorInvalidValue;
     auto st = (cudaStream_t)stream;
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int dev = 0;
         cudaGetDevice(&dev);
@@ -3379,7 +3379,7 @@ __global__ void __launch_bounds__(1024) pd_quantize_e4m3_row1pc_kernel(
 template <typename TI>
 static inline bool pd_rowq_1p(const void* x, void* q, void* rscale,
                               uint32_t n_dim, uint32_t batch, cudaStream_t st) {
-    static int off = -1;
+    PD_DEV_STATIC(int, off, -1);
     if (off < 0) off = pd_env("PADDOCK_NO_ROWQ1P") ? 1 : 0;
     if (off) return false;
     const uint32_t need = ((n_dim >> 2) + 1023u) / 1024u;
@@ -3388,9 +3388,9 @@ static inline bool pd_rowq_1p(const void* x, void* q, void* rscale,
     // grid = rows starves the die at serving widths (b=4 -> 4 CTAs of 148).
     // Split the WRITE across C blocks per row, each recomputing the exact max.
     // Kill: PADDOCK_NO_ROWQ1PC.
-    static int nochunk = -1;
+    PD_DEV_STATIC(int, nochunk, -1);
     if (nochunk < 0) nochunk = pd_env("PADDOCK_NO_ROWQ1PC") ? 1 : 0;
-    static int nsm_q = 0;
+    PD_DEV_STATIC(int, nsm_q, 0);
     if (nsm_q == 0) {
         int d = 0;
         cudaGetDevice(&d);
@@ -3412,7 +3412,7 @@ static inline bool pd_rowq_1p(const void* x, void* q, void* rscale,
         // Same exact-max recipe, bit-identical. Default on since P44 ship
         // (gemma c32-spec verify -0.4ms; grid-shape only). Truthy gate:
         // PADDOCK_ROWQ_VSLICE=0 reverts to the one-CTA-per-row form.
-        static int vslice = -1;
+        PD_DEV_STATIC(int, vslice, -1);
         if (vslice < 0) {
             const char* e = pd_env("PADDOCK_ROWQ_VSLICE");
             vslice = e ? (atoi(e) != 0) : 1;
@@ -3427,7 +3427,7 @@ static inline bool pd_rowq_1p(const void* x, void* q, void* rscale,
             // still covers the row, sliced to ~4 CTAs/SM. Max stays
             // exact and order-free => BIT-IDENTICAL. Truthy opt-in:
             // PADDOCK_ROWQ_VS256.
-            static int vs2 = -1;
+            PD_DEV_STATIC(int, vs2, -1);
             if (vs2 < 0) {
                 const char* e = pd_env("PADDOCK_ROWQ_VS256");
                 vs2 = e ? (atoi(e) != 0) : 0;
@@ -3459,7 +3459,7 @@ static inline bool pd_rowq_1p(const void* x, void* q, void* rscale,
     // with the same V*4-element register walk. Max is exact under the
     // changed element partition, so the narrow form is BIT-IDENTICAL.
     // Kill: PADDOCK_NO_ROWQ_NARROW.
-    static int nonarrow = -1;
+    PD_DEV_STATIC(int, nonarrow, -1);
     if (nonarrow < 0) nonarrow = pd_env("PADDOCK_NO_ROWQ_NARROW") ? 1 : 0;
     const uint32_t need256 = ((n_dim >> 2) + 255u) / 256u;
     if (!nonarrow && C == 1u && batch >= (uint32_t)nsm_q * 2u && need256 <= 8u) {
@@ -4151,7 +4151,7 @@ __global__ void __launch_bounds__(544) pd_f8row_gemm_tw5_kernel(
 struct PdTmapEntry { const void* base; uint64_t inner, outer; CUtensorMap map; };
 #if defined(PD_BS_HOST) || defined(PD_TC5_HOST)  // pd_tmap_2d_h64 (tma_desc.cuh) exists only on those builds; so does the one caller
 static bool pd_tmap_2d_h64_cached(CUtensorMap* out, const void* base, uint64_t inner, uint64_t outer) {
-    static PdTmapEntry* tab = nullptr;
+    PD_DEV_STATIC(PdTmapEntry*, tab, nullptr);
     static const uint32_t N = 2048u;
     if (!tab) { tab = new PdTmapEntry[N]; for (uint32_t i = 0; i < N; ++i) tab[i].base = nullptr; }
     uint64_t h = ((uint64_t)(uintptr_t)base >> 8) * 0x9E3779B97F4A7C15ull ^ (inner * 31u + outer);
@@ -4325,7 +4325,7 @@ static bool pd_tmap_2d_hN(CUtensorMap* map, const void* base, uint64_t inner, ui
                CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS;
 }
 static bool pd_tmap_2d_hN_cached(CUtensorMap* out, const void* base, uint64_t inner, uint64_t outer, uint32_t h) {
-    static PdTmapEntry* tab = nullptr;
+    PD_DEV_STATIC(PdTmapEntry*, tab, nullptr);
     static const uint32_t N = 1024u;
     if (!tab) { tab = new PdTmapEntry[N]; for (uint32_t i = 0; i < N; ++i) tab[i].base = nullptr; }
     const uint64_t okey = outer * 256u + h;   // h < 256 folded into the outer key
@@ -4610,7 +4610,7 @@ int pd_f8row_gemm2(const void* d0, const void* w0, const void* d1, const void* w
     // r > 16 only when the two-plane grid covers >= 2 CTAs per SM.
     // Kill for the band: PADDOCK_NO_F8R_GEMM2_FILL.
     if (batch > 16u) {
-        static int nsm2 = 0;
+        PD_DEV_STATIC(int, nsm2, 0);
         if (nsm2 == 0) { int d = 0; cudaGetDevice(&d); cudaDeviceGetAttribute(&nsm2, cudaDevAttrMultiProcessorCount, d); if (nsm2 <= 0) nsm2 = 148; }
         static const bool fill_off = pd_env("PADDOCK_NO_F8R_GEMM2_FILL") != nullptr;
         if (fill_off || 2u * ((out_dim + 63u) / 64u) < 2u * (uint32_t)nsm2) return 100;
@@ -4664,7 +4664,7 @@ int pd_f8row_gemm(const void* data, const void* w_rowscale, const void* xq,
             pd_tmap_2d(&ym, xq, in_dim, batch)) {
             constexpr uint32_t TS = 3u;
             const uint32_t smem = 2u * TS * 16384u + 2u * TS * 8u;
-            static bool at = false;
+            PD_DEV_STATIC(bool, at, false);
             if (!at) {
                 cudaFuncSetAttribute((const void*)pd_f8row_gemm_tc5_kt<TS>,
                     cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
@@ -4672,7 +4672,7 @@ int pd_f8row_gemm(const void* data, const void* w_rowscale, const void* xq,
             }
             const uint32_t bp = (batch + 127u) & ~127u;
             const uint32_t nt = ((out_dim + 127u) / 128u) * (bp >> 7);
-            static int nsm = 0;
+            PD_DEV_STATIC(int, nsm, 0);
             if (nsm == 0) {
                 int dev = 0;
                 cudaGetDevice(&dev);
@@ -4723,7 +4723,7 @@ int pd_f8row_gemm(const void* data, const void* w_rowscale, const void* xq,
         uint32_t s = e ? (uint32_t)atoi(e) : 2u;
         return s < 2u ? 2u : (s > 4u ? 4u : s);
     }();
-    static bool attr_done = false;
+    PD_DEV_STATIC(bool, attr_done, false);
     if (!attr_done) {
         cudaFuncSetAttribute((const void*)pd_f8row_gemm_kt<2u>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, (int)(2u * 2u * 128u * PD_BS_W8_ROW));
@@ -4819,7 +4819,7 @@ int pd_f8row_gemm(const void* data, const void* w_rowscale, const void* xq,
         // tw at 1727 us (106 TF/s) beside gate/up on tw5 at 149 TF/s. The
         // band closes there: tw5 from 384 rows (40 x 3 = 120 CTAs = 2.5
         // waves). Same kill switch as the 1024-row rule.
-        static int nsm_tw = 0;
+        PD_DEV_STATIC(int, nsm_tw, 0);
         if (nsm_tw == 0) { int d = 0; cudaGetDevice(&d); cudaDeviceGetAttribute(&nsm_tw, cudaDevAttrMultiProcessorCount, d); if (nsm_tw <= 0) nsm_tw = 148; }
         const bool small_die = nsm_tw < 128;
         const bool tw5_want = !tw5_off
@@ -4838,7 +4838,7 @@ int pd_f8row_gemm(const void* data, const void* w_rowscale, const void* xq,
                 && pd_tmap_2d_h64_cached(&xm, xq, in_dim, batch)) {
                 constexpr uint32_t TW_SMEM = 2u * 3u * 64u * 128u + 1024u;
                 constexpr uint32_t TW45_SMEM = 2u * 6u * 64u * 128u + 1024u;
-                static int tw_attr = 0;
+                PD_DEV_STATIC(int, tw_attr, 0);
                 if (!tw_attr) {
                     cudaFuncSetAttribute((const void*)pd_f8row_gemm_tw_kernel<3u>,
                                          cudaFuncAttributeMaxDynamicSharedMemorySize,
@@ -4861,7 +4861,7 @@ int pd_f8row_gemm(const void* data, const void* w_rowscale, const void* xq,
                 // blocks/SM x SMs (tw5: 1/SM, tw: 2/SM). PADDOCK_F8R_RASTER_ALL
                 // restores the unconditional raster (A/B).
                 static const bool raster_all = pd_env("PADDOCK_F8R_RASTER_ALL") != nullptr;
-                static int nsm_r = 0;
+                PD_DEV_STATIC(int, nsm_r, 0);
                 if (nsm_r == 0) { int d = 0; cudaGetDevice(&d); cudaDeviceGetAttribute(&nsm_r, cudaDevAttrMultiProcessorCount, d); if (nsm_r <= 0) nsm_r = 148; }
                 if (tw5_want) {
                     const uint32_t nr5 = (out_dim + 127u) / 128u, nc5 = (batch + 127u) / 128u;
@@ -4898,7 +4898,7 @@ int pd_f8row_gemm(const void* data, const void* w_rowscale, const void* xq,
         const uint32_t mtiles0 = (out_dim + 63u) / 64u;
         if (!mcol_off && batch >= 65u && batch <= 192u && (out_dim & 15u) == 0u
             && ((in_dim >> 5) & 1u) == 0u && !(mtiles0 >= 160u && batch <= 128u)) {
-            static int nsm2 = 0;
+            PD_DEV_STATIC(int, nsm2, 0);
             if (nsm2 == 0) {
                 int dev = 0;
                 cudaGetDevice(&dev);
@@ -4919,7 +4919,7 @@ int pd_f8row_gemm(const void* data, const void* w_rowscale, const void* xq,
             constexpr uint32_t KPADm = PD_MMA_KT + 16u;
             constexpr uint32_t SM2 = 2u * ((64u * KPADm + 2u * 64u * KPADm + 15u) & ~15u);
             constexpr uint32_t SM3 = 2u * ((64u * KPADm + 3u * 64u * KPADm + 15u) & ~15u);
-            static int mcol_attr = 0;
+            PD_DEV_STATIC(int, mcol_attr, 0);
             if (!mcol_attr) {
                 cudaFuncSetAttribute((const void*)pd_f8row_gemm_mcol_kernel<2u>,
                                      cudaFuncAttributeMaxDynamicSharedMemorySize, (int)SM2);
@@ -4950,7 +4950,7 @@ int pd_f8row_gemm(const void* data, const void* w_rowscale, const void* xq,
     {
         float* part = nullptr;
         size_t part_sz = 0;
-        static int nsm = 0;
+        PD_DEV_STATIC(int, nsm, 0);
         if (nsm == 0) {
             int dev = 0;
             cudaGetDevice(&dev);
@@ -4984,7 +4984,7 @@ int pd_f8row_gemm(const void* data, const void* w_rowscale, const void* xq,
                 && (out_dim & 63u) == 0u && (in_dim & 127u) == 0u) {
                 constexpr uint32_t T4_S = 6u, T4_BN = 32u;
                 constexpr uint32_t T4_SMEM = T4_S * (64u * 128u + T4_BN * 128u) + 1024u;
-                static int t4_attr = 0;
+                PD_DEV_STATIC(int, t4_attr, 0);
                 if (!t4_attr) {
                     cudaFuncSetAttribute((const void*)pd_f8row_gemm_tw4d_kernel<T4_S, T4_BN>,
                                          cudaFuncAttributeMaxDynamicSharedMemorySize, (int)T4_SMEM);
@@ -5272,7 +5272,7 @@ int pd_f8row_gemm_mma_qkv_norm_paged(
     }();
     if (!cc_ok) return cudaErrorNotSupported;
     auto st = (cudaStream_t)stream;
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int dev = 0;
         cudaGetDevice(&dev);

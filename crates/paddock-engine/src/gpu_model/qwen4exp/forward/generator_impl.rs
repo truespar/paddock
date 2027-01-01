@@ -659,16 +659,27 @@ impl crate::generator::Generator for Qwen4ExpGpu {
 
     /// The NVFP4 lane's drafts a round by the slots it decodes (a prompt read
     /// beside them does not count), as measured (`spec_depth_cap`): three up
-    /// to 2, two up to 5, one from 6 on. An A/B depth
+    /// to 2, two up to 5, one from 6 on. Where a verify walk runs on the
+    /// batched tick's kernels three pay at every width the round's 96 rows
+    /// hold them (3 at 24 slots, 2 at 32: `elect_spec_width`). An A/B depth
     /// (`PADDOCK_Q38FN_SPEC_DEPTH`) holds at every width.
     fn spec_batch_draft_budget(&self, live: usize) -> Option<usize> {
         let by_width =
             self.cfg.qwen4 && self.nvf4_lane && super::super::spec_depth_override().is_none();
         by_width.then_some(match live {
+            _ if self.verify_wide(live, 0) => 3,
             0..=2 => 3,
             3..=5 => 2,
             _ => 1,
         })
+    }
+
+    /// Where a verify walk runs on the batched tick's kernels, a slot keeps its
+    /// three drafts after a miss: a row more costs little there (8 slots, 16 ->
+    /// 32 rows, +24 % of the walk), and rounds of one row count replay one
+    /// capture where uneven ones each launch by hand.
+    fn spec_k_miss_floor(&self) -> Option<usize> {
+        self.verify_wide(usize::MAX, 0).then_some(3)
     }
 
     /// The host-sampled round, which every live slot rides when one of them has

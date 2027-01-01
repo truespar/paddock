@@ -1,6 +1,6 @@
 // attn/qsa_append.cuh - what a decode walk's rows leave in an attention layer's
 // caches, and what their indexer asks with, in one launch off the k | v | index
-// projections (slot 1193).
+// projections (slot 1224).
 // Textually-included segment of the single pack translation unit.
 // Not standalone-compilable: include order is defined by ../pack.cu.
 //
@@ -154,7 +154,7 @@ __global__ void __launch_bounds__(PdQsaAppend::WARPS * 32u)
     for (uint32_t i = 0; i < N; ++i) to[32u * i] = __float2bfloat16_rn(y[i]);
 }
 
-// slot 1193: see above. `k`, `v` [rows][512] and `iqk` [rows][640] are the
+// slot 1224: see above. `k`, `v` [rows][512] and `iqk` [rows][640] are the
 // projections' rows; `k_norm` [256] carries its one, `iq_norm` and `ik_norm`
 // [128] do not; `mpos` [4][rows] the rows' rotary positions by axis, `bpos`
 // [4][rows] those of the first token of the block each row stands in. Rows of

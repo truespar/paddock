@@ -12,7 +12,10 @@ use paddock_models::mapped::MappedGguf;
 use paddock_tokenizer::GgufTokenizer;
 
 mod calib;
+mod hyv4flash;
 mod mistral5;
+mod qwen4exp;
+mod split;
 pub use calib::{CalibCache, calib_corpus, calib_rerank_corpus};
 use mistral5::{load_mistral5_dir, load_mistral5_gguf};
 
@@ -2587,6 +2590,11 @@ fn load_hf_dir(
                 .map_err(|e| ServeError::Open(dir.to_path_buf(), e.to_string()))?;
             "qwen4exp".to_owned()
         }
+        "hy_v4_flash" => {
+            paddock_models::hyv4flash::HyV4FlashConfig::read(dir)
+                .map_err(|e| ServeError::Open(dir.to_path_buf(), e.to_string()))?;
+            model_type.clone()
+        }
         other => {
             return Err(ServeError::Open(
                 dir.to_path_buf(),
@@ -2602,7 +2610,10 @@ fn load_hf_dir(
         .map_err(|e| ServeError::Tokenizer(e.to_string()))?;
     let bos = tokenizer.add_bos.then_some(tokenizer.bos_id).flatten();
     let stop_tokens = tokenizer.stop_ids();
-    let chat_template = tokenizer.chat_template.clone();
+    let chat_template = match (&tokenizer.chat_template, arch.as_str()) {
+        (Some(t), "hy_v4_flash") => Some(crate::chat_template::hunyuan(t)),
+        (t, _) => t.clone(),
+    };
     let task_tags = chat_template
         .as_deref()
         .map(crate::chat_template::task_tags)
@@ -2662,6 +2673,9 @@ fn load_hf_dir(
     // Muse Glimmer 1.5's NVFP4 release: its tower is the BF16 mmproj
     // companion (the release's own is a PTQ cut)
     let muse_vision = arch == "muse-glimmer" && device == "cuda" && mmproj.is_some();
+    // Hy4.1-flash ships its tower in the checkpoint (`vit.*`), loaded unless
+    // `vision = false`
+    let hy_vision = arch == "hy_v4_flash" && device == "cuda";
     if mmproj.is_some() && !qwen4_vision && !muse_vision {
         tracing::warn!(
             arch,
@@ -2673,6 +2687,7 @@ fn load_hf_dir(
         || inkling_vision
         || qwen4_vision
         || muse_vision
+        || hy_vision
         || device == "metal"
             && (splash
                 || bonsai
@@ -2687,6 +2702,8 @@ fn load_hf_dir(
         // one per picture in the render; the engine expands it a cell at a
         // time
         tokenizer.token_to_id("<|unused_200054|>")
+    } else if hy_vision {
+        tokenizer.token_to_id(hyv4flash::IMAGE_PAD)
     } else if supports_vision {
         tokenizer.token_to_id(if splash || bonsai || small_mlx_vision || qwen4_vision {
             "<|image_pad|>"
@@ -2737,6 +2754,9 @@ fn load_hf_dir(
             heads: false,
             drafter: if splash {
                 Some("DFlash2".into())
+            } else if arch == "hy_v4_flash" {
+                // the release's own block drafter, in its shards
+                Some("DFly2.1".into())
             } else {
                 mtp.and_then(|m| m.file_stem().map(|f| f.to_string_lossy().into_owned()))
             },
@@ -3379,6 +3399,26 @@ fn build_generator(
         if device != "cuda" {
             return Err(format!("{arch} needs cuda (got {device:?})"));
         }
+        let ranks = paddock_engine::gpu::tp_gpus();
+        // both families' drafters ship in their own shards
+        if mtp.is_some() && matches!(arch, "qwen4exp" | "hy_v4_flash") {
+            return Err(format!("{arch}: `mtp` has nothing to attach"));
+        }
+        let dir = path.to_path_buf();
+        match arch {
+            "qwen4exp" if !ranks.is_empty() => {
+                let mmproj = mmproj.map(Path::to_path_buf);
+                return split::load_ranks(ranks, pack, vram_budget, move |e| {
+                    qwen4exp::load_dir(e, &dir, mmproj.as_deref(), max_ctx, max_batch)
+                });
+            }
+            "hy_v4_flash" if !ranks.is_empty() => {
+                return split::load_ranks(ranks, pack, vram_budget, move |e| {
+                    hyv4flash::load_dir(e, &dir, max_ctx)
+                });
+            }
+            _ => {}
+        }
         let exec = make_exec(pack)?;
         // Only nemotron and Ripple consume a sideloaded drafter in this lane;
         // granite has none and qwen4exp's head ships in its own shards.
@@ -3472,62 +3512,8 @@ fn build_generator(
                 apply_kv_dtype(|d| model.set_kv_dtype(d));
                 Ok(Box::new(model) as Box<dyn Generator>)
             }
-            "qwen4exp" => {
-                let mut model = paddock_engine::gpu_model::qwen4exp::Qwen4ExpGpu::load_with_slots(
-                    &exec,
-                    path,
-                    max_ctx,
-                    max_batch.max(1),
-                )
-                .map_err(|e| e.to_string())?;
-                // The head this checkpoint ships (`mtp.*`). The GGUF lane needs
-                // `--mtp` because the UD export strips the block; here the
-                // weights are in the shards and an operator should not have to
-                // know that. Declining is not fatal - a checkpoint without the
-                // block, or a pack missing the chain's entries, still serves,
-                // just without speculation - but it is said out loud, because
-                // a drafter that is present and unused looks exactly like one
-                // that is working badly.
-                // Qwen4's checkpoints attach it by default: the verify is the
-                // decode tick (the exact band + the bf16 row twins) and on the
-                // FP8 release the head accepts ~80% (c1 35 -> 43 tok/s).
-                // Elsewhere opt-in (PADDOCK_Q4X_INFILE_MTP=1; `=0` turns it off
-                // everywhere): its drafts were noise on NVIDIA's Flash-Next
-                // NVFP4 export (2026-09-19: 128 drafted, 0 accepted) because
-                // the head's FP8 experts rode a Q8_0 seat whose int8 scratch
-                // was a 1-element stub on that lane - sized off the seats now,
-                // not re-measured there.
-                let infile = std::env::var("PADDOCK_Q4X_INFILE_MTP").ok();
-                let want_head = match infile.as_deref() {
-                    Some("0") => false,
-                    Some(_) => true,
-                    None => model.config().qwen4,
-                };
-                if model.has_in_file_mtp() && want_head {
-                    match model.attach_mtp_in_file() {
-                        Ok(()) => {}
-                        Err(e) => eprintln!(
-                            "[q4x-mtp] in-file head NOT attached ({e}) - serving without \
-                             speculation"
-                        ),
-                    }
-                }
-                // the picture tower: Qwen4's FP8 release keeps `model.visual.*`
-                // in BF16, bit for bit the mmproj companion's tensors - a
-                // configured mmproj wins, else the checkpoint's own loads
-                // unless `vision = false`
-                if let Some(mp) = mmproj {
-                    let mmap = MappedGguf::open(mp).map_err(|e| e.to_string())?;
-                    model.attach_vision(&mmap).map_err(|e| e.to_string())?;
-                } else if model.config().qwen4
-                    && qwen4_checkpoint_tower(path)
-                    && std::env::var_os("PADDOCK_NO_VISION").is_none()
-                {
-                    model.attach_vision_hf(path).map_err(|e| e.to_string())?;
-                }
-                model.settle_host_mapping();
-                Ok(Box::new(model) as Box<dyn Generator>)
-            }
+            "qwen4exp" => qwen4exp::load_dir(&exec, path, mmproj, max_ctx, max_batch),
+            "hy_v4_flash" => hyv4flash::load_dir(&exec, path, max_ctx),
             other => Err(format!("{other}: no safetensors-primary lane")),
         };
     }

@@ -27,7 +27,7 @@ use paddock_models::ggml_type::GgmlType;
 use paddock_models::gguf::Value;
 use paddock_models::mapped::MappedGguf;
 
-use super::vision_src::{Src, TowerMeta};
+use super::vision_src::{Fit, PosGrid, Seams, Src, TowerMeta};
 use crate::gpu::{GpuExecutor, HalfTensor};
 use crate::gpu_model::gpt_oss::GpuModelError;
 
@@ -82,7 +82,8 @@ pub(crate) const TOWER_PASS_ROWS: usize = 8192;
 pub struct VisionOutput {
     /// [n_tokens, llm_embd] device-resident image embeddings.
     pub embd: CudaSlice<f32>,
-    /// Output grid (post 2×2 merge): the LLM M-RoPE h/w extents.
+    /// Output grid (post 2×2 merge): the LLM M-RoPE h/w extents. A tower's
+    /// newline is a column of it.
     pub nx: usize,
     pub ny: usize,
     /// DeepStack streams, one `[n_tokens, llm_embd]` plane per tap in tap
@@ -114,8 +115,8 @@ pub struct VisionModel {
     /// until this (B200: most of the encode's 5.5 ms upload, engine thread).
     /// Bounded at `PE_DEV_ENTRIES`, oldest out; off with the host cache.
     pe_dev: std::sync::Mutex<Vec<((usize, usize, usize), Arc<CudaSlice<f32>>)>>,
-    /// Resize the pos-embd grid with `align_corners` (on) or half-pixel
-    /// centres (off). On since 2026-10-09, because that is the reference:
+    /// What this family does its own way. `positions` is the corner-aligned
+    /// resize for the Qwen line since 2026-10-09, because that is the reference:
     /// transformers' Qwen3.5 tower samples `linspace(0, side - 1, n)`
     /// (`vision_utils::get_vision_bilinear_indices_and_weights`) and
     /// llama.cpp's qwen3vl graph resizes with `GGML_SCALE_FLAG_ALIGN_CORNERS`.
@@ -123,7 +124,7 @@ pub struct VisionModel {
     /// (contiguous instead of interleaved sections, see the loader), and plain
     /// answers hid both; LightOnOCR-3's grounding boxes exposed them - with
     /// both fixed its box streams agree with llama.cpp to near-tie flips.
-    align_corners: bool,
+    seams: Seams,
     /// (tower block index the tap follows, its merger), in tap order
     deepstack: Vec<(usize, Merger)>,
     pub image_mean: [f32; 3],
@@ -133,11 +134,14 @@ pub struct VisionModel {
     budget: PixelBudget,
 
     patch_w0: HalfTensor,
-    patch_w1: HalfTensor,
+    patch_w1: Option<HalfTensor>,
     patch_bias: CudaSlice<f32>,
     blocks: Vec<VBlock>,
     post_ln_w: CudaSlice<f32>,
-    post_ln_b: CudaSlice<f32>,
+    /// None = the norm is an RMS norm
+    post_ln_b: Option<CudaSlice<f32>>,
+    /// stands behind every merged row
+    newline: Option<CudaSlice<f32>>,
     mm0: HalfTensor,
     mm0_b: CudaSlice<f32>,
     mm2: HalfTensor,
@@ -212,6 +216,16 @@ impl VisionModel {
         Self::load_from(exec, &Src::Hf(st), TowerMeta::from_hf(dir)?)
     }
 
+    /// Hy4's tower from its checkpoint's `vit.*` (`dir` holds its
+    /// `config.json` and `processor_config.json`).
+    pub fn load_hy(
+        exec: Arc<GpuExecutor>,
+        st: &dyn paddock_models::safetensors::TensorSource,
+        dir: &std::path::Path,
+    ) -> Result<Self, GpuModelError> {
+        Self::load_from(exec, &Src::Hy(st), TowerMeta::from_hy(dir)?)
+    }
+
     fn load_from(
         exec: Arc<GpuExecutor>,
         src: &Src<'_>,
@@ -227,6 +241,7 @@ impl VisionModel {
             image_std,
             budget,
             deepstack: taps,
+            seams,
         } = meta;
         let head_dim = embd / n_heads;
 
@@ -246,8 +261,12 @@ impl VisionModel {
         // order this module builds (c-major, then ky, kx... see encode()).
         let mut patch_w0 = dt("v.patch_embd.weight")?;
         patch_w0.dims = vec![patch * patch * 3, embd];
-        let mut patch_w1 = dt("v.patch_embd.weight.1")?;
-        patch_w1.dims = vec![patch * patch * 3, embd];
+        let mut patch_w1 = None;
+        if seams.two_convs {
+            let mut w = dt("v.patch_embd.weight.1")?;
+            w.dims = vec![patch * patch * 3, embd];
+            patch_w1 = Some(w);
+        }
 
         let (pos_host, pos_dims) = src.host("v.position_embd.weight")?;
         let n_side = (pos_dims[1] as f64).sqrt() as usize;
@@ -324,7 +343,7 @@ impl VisionModel {
             n_side,
             pe_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             pe_dev: std::sync::Mutex::new(Vec::new()),
-            align_corners: true,
+            seams,
             deepstack,
             image_mean,
             image_std,
@@ -334,7 +353,10 @@ impl VisionModel {
             patch_bias: vec1("v.patch_embd.bias")?,
             blocks,
             post_ln_w: vec1("v.post_ln.weight")?,
-            post_ln_b: vec1("v.post_ln.bias")?,
+            post_ln_b: (!seams.rms_merger)
+                .then(|| vec1("v.post_ln.bias"))
+                .transpose()?,
+            newline: seams.newline.then(|| vec1("v.newline")).transpose()?,
             mm0: dt("mm.0.weight")?,
             mm0_b: vec1("mm.0.bias")?,
             mm2: dt("mm.2.weight")?,
@@ -348,7 +370,7 @@ impl VisionModel {
             } else {
                 "checkpoint"
             },
-            "qwen35 picture tower resident at f16 (f32 accumulate)"
+            "picture tower resident at f16 (f32 accumulate)"
         );
         Ok(me)
     }
@@ -356,7 +378,11 @@ impl VisionModel {
     /// Resize the learned pos-embd grid with `align_corners` from now on
     /// (Qwen3-VL's tower; see the field).
     pub fn set_align_corners(&mut self, on: bool) {
-        self.align_corners = on;
+        self.seams.positions = if on {
+            PosGrid::Corners
+        } else {
+            PosGrid::Centres { more: 0.0 }
+        };
         self.pe_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -395,7 +421,7 @@ impl VisionModel {
             .map(|(_, m)| m.fc1.bytes() + m.fc2.bytes())
             .sum();
         blk + self.patch_w0.bytes()
-            + self.patch_w1.bytes()
+            + self.patch_w1.as_ref().map_or(0, HalfTensor::bytes)
             + self.mm0.bytes()
             + self.mm2.bytes()
             + taps
@@ -467,20 +493,22 @@ impl VisionModel {
             &self.pos_embd[idx * e..(idx + 1) * e]
         };
         let mut grid = vec![0f32; ph * pw * e];
-        if pw == s && ph == s {
+        // a grid sampled at its own size is itself, unless the scale says more
+        let whole = matches!(
+            self.seams.positions,
+            PosGrid::Corners | PosGrid::Centres { more: 0.0 }
+        );
+        if whole && pw == s && ph == s {
             grid.copy_from_slice(&self.pos_embd);
         } else {
-            // bilinear: half-pixel centers (ggml_interpolate bilinear
-            // semantics), or corner-aligned when the tower says so
             let src = |i: usize, n: usize| -> f32 {
-                if self.align_corners {
-                    if n > 1 {
-                        i as f32 * (s - 1) as f32 / (n - 1) as f32
-                    } else {
-                        0.0
+                match self.seams.positions {
+                    PosGrid::Corners if n > 1 => i as f32 * (s - 1) as f32 / (n - 1) as f32,
+                    PosGrid::Corners => 0.0,
+                    PosGrid::Centres { more } => {
+                        let cells = (s as f64 / (n as f64 + more)) as f32;
+                        ((i as f32 + 0.5) * cells - 0.5).clamp(0.0, (s - 1) as f32)
                     }
-                } else {
-                    ((i as f32 + 0.5) * s as f32 / n as f32 - 0.5).clamp(0.0, (s - 1) as f32)
                 }
             };
             for y in 0..ph {
@@ -612,7 +640,8 @@ impl VisionModel {
         // positions: axis-major over the whole batch ([4, rows]) - the mrope
         // kernel reads y at [row] and x at [rows+row] with the call's total row
         // count as the stride
-        for bi in 0..b {
+        let turned = self.seams.turned || paddock_models::dev_var_os!("PADDOCK_VIT_TURN").is_some();
+        for bi in (0..b).filter(|_| turned) {
             let mut ptr = bi * n;
             for yb in (0..ph).step_by(2) {
                 for xb in (0..pw).step_by(2) {
@@ -709,10 +738,12 @@ impl VisionModel {
 
         // dual patch conv (still image: both convs on the same pixels, summed)
         let mut d_x = exec.alloc(rows * e)?;
-        let mut d_t = exec.alloc(rows * e)?;
         exec.matvec_batch_f16(&self.patch_w0, &s16, &mut d_x, rows)?;
-        exec.matvec_batch_f16(&self.patch_w1, &s16, &mut d_t, rows)?;
-        exec.add(&mut d_x, &d_t, rows * e)?;
+        if let Some(w1) = &self.patch_w1 {
+            let mut d_t = exec.alloc(rows * e)?;
+            exec.matvec_batch_f16(w1, &s16, &mut d_t, rows)?;
+            exec.add(&mut d_x, &d_t, rows * e)?;
+        }
         exec.bias_add(&mut d_x, &self.patch_bias, rows, e)?;
         exec.add(&mut d_x, &*d_pe, rows * e)?;
 
@@ -744,7 +775,9 @@ impl VisionModel {
         // bit-identical, d_up / d_n staying only as the pack's fallback scratch.
         // LN2 then stages into the attention's q plane, free until the next
         // layer's rope, because the up GEMM writes the staging plane.
-        let fused_ffn = matches!(attn, AttnPlanes::Half(_)) && exec.has_tower_ffn_fused();
+        let fused_ffn = matches!(attn, AttnPlanes::Half(_))
+            && exec.has_tower_ffn_fused()
+            && (!self.seams.exact_gelu || exec.has_f16_gemm_h_gelu());
         let scale = 1.0 / (self.head_dim as f32).sqrt();
         // Head dim 72 (the SigLIP-class towers - Qwen3.5 / 3.6 / 3.8 / 4)
         // takes Nemotron Parse's exact-hd72 FA2 attention: the generic
@@ -893,10 +926,14 @@ impl VisionModel {
                     )?;
                     mark!(4);
                     exec.layernorm_f16(&d_x, &blk.ln2_w, &blk.ln2_b, ln16, rows, e, self.eps)?;
-                    // gelu_pytorch_tanh
-                    exec.matvec_batch_f16_gelu_tanh(
-                        &blk.up_w, ln16, &mut s16, &blk.up_b, &mut d_up, rows,
-                    )?;
+                    if self.seams.exact_gelu {
+                        exec.matvec_batch_f16_h_gelu(&blk.up_w, ln16, &mut s16, &blk.up_b, rows)?;
+                    } else {
+                        // gelu_pytorch_tanh
+                        exec.matvec_batch_f16_gelu_tanh(
+                            &blk.up_w, ln16, &mut s16, &blk.up_b, &mut d_up, rows,
+                        )?;
+                    }
                     exec.matvec_batch_f16_bias_res(
                         &blk.down_w,
                         &s16,
@@ -912,7 +949,11 @@ impl VisionModel {
                     mark!(4);
                     exec.layernorm_f16(&d_x, &blk.ln2_w, &blk.ln2_b, &mut s16, rows, e, self.eps)?;
                     exec.matvec_batch_f16(&blk.up_w, &s16, &mut d_up, rows)?;
-                    exec.gelu_bias_f16(&d_up, &blk.up_b, &mut s16, rows, ffn)?; // gelu_pytorch_tanh
+                    if self.seams.exact_gelu {
+                        exec.gelu_erf_bias_f16(&d_up, &blk.up_b, &mut s16, rows, ffn)?;
+                    } else {
+                        exec.gelu_bias_f16(&d_up, &blk.up_b, &mut s16, rows, ffn)?; // gelu_pytorch_tanh
+                    }
                     exec.matvec_batch_f16(&blk.down_w, &s16, &mut d_n, rows)?;
                     exec.add_bias_res(&mut d_x, &d_n, &blk.down_b, rows, e)?;
                 }
@@ -955,35 +996,50 @@ impl VisionModel {
         // merger: consecutive 2x2-block rows are contiguous -> [rows/4, 4e] is a
         // view, and image boundaries land on 4-row multiples (n % 4 == 0); the
         // post-LN lands in the f16 staging plane directly (n4 x 4e == rows x e)
-        exec.layernorm_f16(
-            &d_x,
-            &self.post_ln_w,
-            &self.post_ln_b,
-            &mut s16,
-            rows,
-            e,
-            self.eps,
-        )?;
+        match &self.post_ln_b {
+            Some(b) => exec.layernorm_f16(&d_x, &self.post_ln_w, b, &mut s16, rows, e, self.eps)?,
+            None => {
+                exec.rmsnorm_batch(&d_x, &self.post_ln_w, &mut d_n, e, self.eps, rows)?;
+                exec.convert_f32_f16(&d_n, &mut s16, rows * e)?;
+            }
+        }
         let n4 = rows / 4;
         let mid = self.mm0.dims[1];
         let mut d_m = exec.alloc(n4 * mid)?;
         exec.matvec_batch_f16(&self.mm0, &s16, &mut d_m, n4)?;
-        exec.gelu_bias_f16(&d_m, &self.mm0_b, &mut s16, n4, mid)?;
+        if self.seams.exact_gelu {
+            exec.gelu_erf_bias_f16(&d_m, &self.mm0_b, &mut s16, n4, mid)?;
+        } else {
+            exec.gelu_bias_f16(&d_m, &self.mm0_b, &mut s16, n4, mid)?;
+        }
         let out_dim = self.mm2.dims[1];
         let mut d_out = exec.alloc(n4 * out_dim)?;
         exec.matvec_batch_f16(&self.mm2, &s16, &mut d_out, n4)?;
         exec.bias_add(&mut d_out, &self.mm2_b, n4, out_dim)?;
 
-        // split into per-image owned outputs
+        // split into per-image owned outputs, a newline behind every row where
+        // the tower has one
+        let (nx, ny) = (pw / 2, ph / 2);
+        let wide = nx + usize::from(self.newline.is_some());
         let per = (n / 4) * out_dim;
         let mut outs = Vec::with_capacity(b);
         for (bi, deepstack) in ds_per_image.into_iter().enumerate() {
-            let mut embd = exec.alloc(per)?;
-            exec.copy_region(&d_out, bi * per, &mut embd, 0, per)?;
+            let mut embd = exec.alloc(ny * wide * out_dim)?;
+            match &self.newline {
+                None => exec.copy_region(&d_out, bi * per, &mut embd, 0, per)?,
+                Some(newline) => {
+                    let row = nx * out_dim;
+                    for y in 0..ny {
+                        let to = y * wide * out_dim;
+                        exec.copy_region(&d_out, bi * per + y * row, &mut embd, to, row)?;
+                        exec.copy_region(newline, 0, &mut embd, to + row, out_dim)?;
+                    }
+                }
+            }
             outs.push(VisionOutput {
                 embd,
-                nx: pw / 2,
-                ny: ph / 2,
+                nx: wide,
+                ny,
                 deepstack,
             });
         }
@@ -1054,9 +1110,17 @@ impl VisionModel {
     /// `encode` will report, known from the resize target alone, so a prompt's
     /// layout can be built before any of its pictures is encoded.
     pub fn merged_grid(&self, w: usize, h: usize) -> (usize, usize) {
-        let (tw, th) = smart_resize_target(w, h, self.patch, self.budget);
+        let (tw, th) = self.canvas(w, h);
         let (pw, ph) = self.patch_grid(tw, th);
-        (pw / 2, ph / 2)
+        (pw / 2 + usize::from(self.newline.is_some()), ph / 2)
+    }
+
+    /// The size a `w`x`h` picture is brought to.
+    fn canvas(&self, w: usize, h: usize) -> (usize, usize) {
+        match self.seams.fit {
+            Fit::Letterbox => smart_resize_target(w, h, self.patch, self.budget),
+            Fit::Stretch => stretch_target(w, h, self.patch, self.budget),
+        }
     }
 
     /// Device bytes one `encode_batch` pass over `rows` patch rows allocates,
@@ -1155,9 +1219,12 @@ impl VisionModel {
         h: usize,
     ) -> (std::borrow::Cow<'a, [u8]>, usize, usize) {
         let t0 = std::time::Instant::now();
-        let (tw, th) = smart_resize_target(w, h, self.patch, self.budget);
+        let (tw, th) = self.canvas(w, h);
         let canvas = if (tw, th) == (w, h) {
             std::borrow::Cow::Borrowed(rgb)
+        } else if self.seams.fit == Fit::Stretch {
+            use crate::pillow::{Filter, resize_rgb8};
+            std::borrow::Cow::Owned(resize_rgb8(rgb, w, h, tw, th, Filter::Bicubic))
         } else {
             std::borrow::Cow::Owned(resize_pad_black(rgb, w, h, tw, th))
         };
@@ -1263,6 +1330,36 @@ pub fn smart_resize_target(
         w_bar = ceil_by(w as f32 * beta);
     }
     (w_bar, h_bar)
+}
+
+/// Transformers' `smart_resize` as Hy4's processor has it: the halves of the
+/// rounding go to the even multiple, and an edge that rounds to nothing counts
+/// as nothing until the budget is settled.
+pub fn stretch_target(w: usize, h: usize, patch: usize, budget: PixelBudget) -> (usize, usize) {
+    let align = 2 * patch;
+    let f = align as f64;
+    let (wf, hf) = (w as f64, h as f64);
+    let to = |x: f64| x as usize * align;
+    let (mut tw, mut th) = (
+        to((wf / f).round_ties_even()),
+        to((hf / f).round_ties_even()),
+    );
+    if tw * th > budget.max_pixels {
+        let beta = (hf * wf / budget.max_pixels as f64).sqrt();
+        (tw, th) = (to((wf / beta / f).floor()), to((hf / beta / f).floor()));
+    } else if tw * th < budget.min_pixels {
+        let beta = (budget.min_pixels as f64 / (hf * wf)).sqrt();
+        (tw, th) = (to((wf * beta / f).ceil()), to((hf * beta / f).ceil()));
+    }
+    // an edge lifted to its one block can leave a strip over the budget, which
+    // the processor turns away: here its length gives
+    let (tw, th) = (tw.max(align), th.max(align));
+    let most = |short: usize| budget.max_pixels / short / align * align;
+    if tw >= th {
+        (tw.min(most(th)), th)
+    } else {
+        (tw, th.min(most(tw)))
+    }
 }
 
 /// llama.cpp's `img_tool::resize` with the qwen3vl settings (b11516:
@@ -1406,6 +1503,26 @@ mod tests {
             PixelBudget::LLAMACPP.max_pixels as u64,
             "auto must reproduce the cap clients already had, not merely approximate it"
         );
+    }
+
+    /// Against Python's `round` and the processor's own budget.
+    #[test]
+    fn stretch_follows_the_processor() {
+        let b = PixelBudget {
+            min_pixels: 4096,
+            max_pixels: 4_194_304,
+        };
+        let t = |w, h| stretch_target(w, h, 16, b);
+        assert_eq!(t(768, 768), (768, 768));
+        // 2.5 and 1.5 multiples of 32 both round to two
+        assert_eq!(t(80, 48), (64, 64));
+        assert_eq!(t(3000, 2000), (2496, 1664));
+        // 10 / 32 rounds to nothing, so the budget lifts the picture
+        assert_eq!(t(1000, 10), (640, 32));
+        assert_eq!(t(1, 1), (64, 64));
+        // a strip whose short edge the budget would round away
+        assert_eq!(t(40_000, 200), (28_960, 128));
+        assert_eq!(t(1_000_000, 20), (131_072, 32));
     }
 
     #[test]

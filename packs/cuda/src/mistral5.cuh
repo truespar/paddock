@@ -198,15 +198,15 @@ PD_EXPORT int pd_m5_act(const void* x, void* y, uint64_t n, float clamp, int rou
 // One warp a row over E <= 1024 experts: keys = sigmoid(l) + bias (NaN -> +inf),
 // the top k by key (ties to the lower id), weights = sigmoid(l) of the chosen,
 // renormalized, times `scale`. Ids in descending key order.
+template <uint32_t PER>  // experts a lane: E <= 32 PER
 __global__ void pd_m5_route_kernel(const float* __restrict__ logits,
                                    const float* __restrict__ bias, uint32_t* __restrict__ ids,
                                    float* __restrict__ wts, uint32_t rows, uint32_t n_exp,
-                                   uint32_t k, float scale) {
+                                   uint32_t k, float scale, uint32_t stride) {
     const uint32_t warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     const uint32_t lane = threadIdx.x & 31u;
     if (warp >= rows) return;
-    constexpr uint32_t PER = 32;  // E <= 1024
-    const float* l = logits + (size_t)warp * n_exp;
+    const float* l = logits + (size_t)warp * stride;
     float key[PER];
 #pragma unroll
     for (uint32_t j = 0; j < PER; ++j) {
@@ -259,15 +259,92 @@ __global__ void pd_m5_route_kernel(const float* __restrict__ logits,
     }
 }
 
+// The same picks and weights for a tick's few rows, a block each: a thread an
+// expert ranks its own key - among its warp's, then against the other warps'
+// best k, which lie sorted - where the warp above walks its keys once a pick.
+// RTX PRO 6000 (cc 12.0), 512 experts, 16 picks, 1 to 32 rows: 18.7 us there,
+// 5.6 here.
+template <uint32_t NT>
+__global__ void __launch_bounds__(NT) pd_m5_route_tick_kernel(
+    const float* __restrict__ logits, const float* __restrict__ bias, uint32_t* __restrict__ ids,
+    float* __restrict__ wts, uint32_t n_exp, uint32_t k, float scale, uint32_t stride) {
+    __shared__ uint64_t best[NT / 32u][16];
+    __shared__ uint32_t pick[16];
+    __shared__ float pw[16];
+    const uint32_t e = threadIdx.x, lane = e & 31u, warp = e >> 5;
+    const float* l = logits + (size_t)blockIdx.x * stride;
+    // greater = picked earlier: the key's order as an integer's, then the lower
+    // id. A thread past the experts has a key below every real one, and its own.
+    uint64_t key = 0xffffffffu - e;
+    if (e < n_exp) {
+        float v = pd_m5_sigmoid(l[e]) + bias[e];
+        if (v != v) v = INFINITY;
+        const uint32_t b = __float_as_uint(v + 0.0f);
+        key = (uint64_t)((b >> 31) ? ~b : (b | 0x80000000u)) << 32 | (0xffffffffu - e);
+    }
+    uint32_t rank = 0u;
+#pragma unroll
+    for (uint32_t o = 1; o < 32u; ++o)
+        rank += __shfl_sync(0xffffffffu, key, (lane + o) & 31u) > key ? 1u : 0u;
+    // (a warp has 32 keys and k is at most 16: every place is written)
+    if (rank < k) best[warp][rank] = key;
+    __syncthreads();
+    if (rank < k) {
+#pragma unroll 1
+        for (uint32_t w = 0; w < NT / 32u && rank < k; ++w) {
+            if (w == warp) continue;
+            uint32_t above = 0u;  // of warp w's k, how many beat this one
+#pragma unroll
+            for (uint32_t s = 16u; s > 0u; s >>= 1)
+                if (above + s <= k && best[w][above + s - 1u] > key) above += s;
+            rank += above;
+        }
+        if (rank < k) pick[rank] = e;
+    }
+    __syncthreads();
+    if (e >= k) {
+        __syncthreads();
+        return;
+    }
+    const float w = pd_m5_sigmoid(l[pick[e]]);
+    pw[e] = w;
+    __syncthreads();
+    float sum = 0.0f;
+#pragma unroll 1
+    for (uint32_t t = 0; t < k; ++t) sum += pw[t];
+    ids[(size_t)blockIdx.x * k + e] = pick[e];
+    wts[(size_t)blockIdx.x * k + e] = w / sum * scale;
+}
+
+static int pd_m5_route_go(const float* logits, const void* bias, void* ids, void* wts, uint32_t rows,
+                          uint32_t n_exp, uint32_t k, float scale, uint32_t stride, void* stream) {
+    const cudaStream_t st = (cudaStream_t)stream;
+    if (rows <= 128u && n_exp <= 512u && n_exp >= k) {
+        const uint32_t nt = n_exp <= 256u ? 256u : 512u;
+        auto f = nt == 256u ? pd_m5_route_tick_kernel<256u> : pd_m5_route_tick_kernel<512u>;
+        f<<<rows, nt, 0, st>>>(logits, (const float*)bias, (uint32_t*)ids, (float*)wts, n_exp, k, scale, stride);
+    } else {
+        auto f = n_exp <= 256u ? pd_m5_route_kernel<8u> : n_exp <= 512u ? pd_m5_route_kernel<16u> : pd_m5_route_kernel<32u>;
+        f<<<(rows + 3u) / 4u, 128u, 0, st>>>(logits, (const float*)bias, (uint32_t*)ids, (float*)wts, rows, n_exp, k,
+                                             scale, stride);
+    }
+    return pd_launch_status();
+}
+
 PD_EXPORT int pd_m5_route(const void* logits, const void* bias, void* ids, void* wts,
                           uint32_t rows, uint32_t n_exp, uint32_t k, float scale, void* stream) {
     if (rows == 0) return 0;
     if (n_exp > 1024u || k > 16u || k == 0) return -2;
-    const uint32_t warps = 4;
-    pd_m5_route_kernel<<<(rows + warps - 1) / warps, warps * 32u, 0, (cudaStream_t)stream>>>(
-        (const float*)logits, (const float*)bias, (uint32_t*)ids, (float*)wts, rows, n_exp, k,
-        scale);
-    return pd_launch_status();
+    return pd_m5_route_go((const float*)logits, bias, ids, wts, rows, n_exp, k, scale, n_exp, stream);
+}
+
+// ---- slot 1199: 1127 over columns [off, off + n_exp) of a wider plane -----------------
+PD_EXPORT int pd_moe_route_at(const void* logits, uint32_t stride, uint32_t off, const void* bias,
+                              void* ids, void* wts, uint32_t rows, uint32_t n_exp, uint32_t k,
+                              float scale, void* stream) {
+    if (rows == 0) return 0;
+    if (n_exp > 1024u || k > 16u || k == 0 || off + n_exp > stride) return -2;
+    return pd_m5_route_go((const float*)logits + off, bias, ids, wts, rows, n_exp, k, scale, stride, stream);
 }
 
 // ---- slot 1128: load-time MXFP8 fold -------------------------------------------------

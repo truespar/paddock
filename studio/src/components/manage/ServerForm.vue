@@ -47,6 +47,7 @@ import MenuTrigger from '@/components/ui/MenuTrigger.vue'
 import MenuContent from '@/components/ui/MenuContent.vue'
 import MenuItem from '@/components/ui/MenuItem.vue'
 import FitChart from '@/components/manage/FitChart.vue'
+import { ANY_CARD, cardChoices, cardsIn, pickOf, splitNote, type Card } from '@/lib/gpu-pick'
 import VendorLogo from '@/components/manage/VendorLogo.vue'
 import SearchLogo from '@/components/manage/SearchLogo.vue'
 
@@ -125,7 +126,9 @@ const withAudio = ref(false)
 // Scaling up is a visible choice on this same screen.
 const batch = ref(1)
 const ctx = ref(32768)
-const gpuIndex = ref<number | null>(null)
+/** The cards picked, or ANY_CARD. */
+const gpuPick = ref(ANY_CARD)
+const pickedCards = computed(() => (gpuPick.value === ANY_CARD ? undefined : gpuPick.value))
 const port = ref(0)
 const kvDtype = ref<string>('f16')
 const specPolicy = ref<string>('on')
@@ -838,17 +841,15 @@ function mcpRowFrom(e: {
   }
 }
 
-const gpus = ref<{ index: number; name: string; mem_total: number | null; uuid: string | null }[]>([])
+const gpus = ref<Card[]>([])
 /** The as-deployed pin (a UUID or ordinal) waiting for the GPU list to load
  *  so the Simple picker can show the right card. */
 const pendingPin = ref<string | null>(null)
 function applyPendingPin(): void {
   if (pendingPin.value === null) return
-  const hit = gpus.value.find(
-    (g) => g.uuid === pendingPin.value || String(g.index) === pendingPin.value,
-  )
+  const hit = cardsIn(pendingPin.value, gpus.value)
   if (hit) {
-    gpuIndex.value = hit.index
+    gpuPick.value = pickOf(hit)
     pendingPin.value = null
   }
 }
@@ -890,18 +891,13 @@ const ctxSelectOptions = computed(() =>
     gb,
   ),
 )
-// -1 = driver default (Select values are string|number, not null)
-const gpuOptions = computed(() => [
-  { value: -1, label: 'Driver default' },
-  ...gpus.value.map((g) => ({
-    value: g.index,
-    label: `${g.index} - ${g.name}`,
-    hint: g.mem_total ? gb(g.mem_total) : undefined,
-  })),
-])
-const gpuSel = computed({
-  get: () => gpuIndex.value ?? -1,
-  set: (v: string | number) => (gpuIndex.value = Number(v) < 0 ? null : Number(v)),
+/** Cards one server of these weights takes. */
+const gpusNeeded = computed(() => selectedWeights.value?.runtime?.gpus ?? 1)
+const gpuOptions = computed(() => cardChoices(gpus.value, gpusNeeded.value, gpuPick.value, gb))
+const split = computed(() => est.value?.split ?? null)
+// other weights may take another number of cards
+watch(gpusNeeded, (n) => {
+  if (pickedCards.value && pickedCards.value.split(',').length !== n) gpuPick.value = ANY_CARD
 })
 // The Advanced gpu field: a dropdown of the box's real GPUs, pinned by UUID
 // (what the file stores; enumeration-order-proof). '__unset' sentinel because
@@ -977,7 +973,8 @@ const VRAM_MODES = [
 /** Free VRAM in MiB - what "take all of it" resolves to. Concrete deliberately:
  *  the config file gets a real number, not a sentinel the runner would have to
  *  interpret, so the Advanced editor and the file both stay readable. */
-const freeMib = computed(() => Math.floor((reg.estDevice?.free ?? 0) / (1024 * 1024)))
+const estDevice = computed(() => split.value?.device ?? reg.estDevice)
+const freeMib = computed(() => Math.floor((estDevice.value?.free ?? 0) / (1024 * 1024)))
 /** The ceiling this form will write, or null for "let the manager grant one"
  *  (which is the pre-existing behaviour and stays the default). */
 const vramBudgetMib = computed<number | null>(() => {
@@ -1518,7 +1515,7 @@ watch(ctxCap, (cap) => {
 // estimate by the whole tower (0.9 GB on qwen3.8-27b). `cc` rides
 // along so the server can price the KV width this CARD will serve rather than
 // the one the control asked for.
-watch([batch, kvDtype, specPolicy, withVision, withAudio, vramBudgetMib, gpuIndex, kvOn, cacheRam, editPort, selectedWeights], () =>
+watch([batch, kvDtype, specPolicy, withVision, withAudio, vramBudgetMib, gpuPick, kvOn, cacheRam, editPort, selectedWeights], () =>
   void reg.estimate({
     freeingPort: editPort.value,
     batch: batch.value,
@@ -1528,7 +1525,7 @@ watch([batch, kvDtype, specPolicy, withVision, withAudio, vramBudgetMib, gpuInde
     audio: hasOptionalAudio.value ? withAudio.value : undefined,
     cc: ready.info?.cc,
     budget: vramBudgetMib.value,
-    gpu: gpuIndex.value ?? undefined,
+    gpu: pickedCards.value,
     offloadRamGb: kvOn.value ? cacheRam.value : undefined,
   }),
 )
@@ -1813,12 +1810,13 @@ onUnmounted(() => release?.())
 // ── the proposal ─────────────────────────────────────────────────────────────
 const proposal = computed(() => {
   const e = est.value
-  const free = reg.estDevice?.free ?? 0
+  const free = estDevice.value?.free ?? 0
   if (model.value === '__custom')
     return {
       tone: 'dim',
       text: 'No measurement for a hand-typed model - the will-it-fit check the runner runs still guards the load.',
     }
+  if (e?.split && e.split.have < e.split.need) return { tone: 'bad', text: splitNote(e, gb) ?? '' }
   if (!e?.estimate)
     return {
       tone: 'dim',
@@ -1858,7 +1856,7 @@ const proposal = computed(() => {
 // v-if narrows both the estimate and the device at once
 const fitData = computed(() => {
   const e = est.value?.estimate
-  const d = reg.estDevice
+  const d = estDevice.value
   return e && d && d.total ? { e, d } : null
 })
 
@@ -1868,7 +1866,7 @@ const fitData = computed(() => {
 // is off or the model can't serve it.
 const fitForensics = computed(() => {
   if (!forensicsOn.value || !visionServed.value) return null
-  const modelDev = gpuIndex.value ?? 0
+  const modelDev = Number(pickedCards.value?.split(',')[0] ?? 0)
   const dev = forensicsExtra.value.device
   const shared = dev == null || dev === modelDev
   return { shared, device: dev ?? null }
@@ -1929,7 +1927,7 @@ function buildSpec(): DeploySpec {
   // said both ways: absent would follow the catalog default
   if (hasOptionalAudio.value) spec.audio = withAudio.value
   if (apiKey.value.trim()) spec.api_key = apiKey.value.trim()
-  if (gpuIndex.value !== null) spec.gpu = gpuIndex.value
+  if (pickedCards.value) spec.gpu = pickedCards.value
   // Absent = the manager computes a grant, which is what it has always done.
   // Present = an explicit ceiling, and admission then honours it verbatim
   // rather than computing a new one.
@@ -2320,8 +2318,8 @@ function start(): void {
         <!-- model: picked on /servers/new for a deploy (fixed here, one link
              back); still a Select on edit - a takeover can swap the model -->
         <template v-if="gpus.length > 1">
-          <label class="sf__lbl">Graphics card</label>
-          <Select v-model="gpuSel" :options="gpuOptions" block />
+          <label class="sf__lbl">{{ gpusNeeded > 1 ? 'Graphics cards' : 'Graphics card' }}</label>
+          <Select v-model="gpuPick" :options="gpuOptions" block />
         </template>
 
         <label class="sf__lbl">Model</label>
@@ -3075,6 +3073,7 @@ function start(): void {
             :forensics="fitForensics"
           />
           <p v-else class="sf__prop-txt">{{ proposal.text }}</p>
+          <p v-if="fitData && splitNote(est, gb)" class="sf__prop-txt">{{ splitNote(est, gb) }}</p>
         </div>
       </aside>
     </div>

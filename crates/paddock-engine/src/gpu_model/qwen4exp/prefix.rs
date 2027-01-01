@@ -878,7 +878,31 @@ impl PrefixCache {
         self.run_descs(exec, &descs)
     }
 
-    fn run_descs(&mut self, exec: &GpuExecutor, descs: &[u64]) -> Result<(), GpuModelError> {
+    /// Checkpoint `idx`'s pages.
+    pub(super) fn ckpt_pages<'p>(&self, pages: &'p KvPages, idx: u32) -> &'p [BlockId] {
+        let radix = pages.radix.as_ref().expect("radix present");
+        radix.state_pages(idx)
+    }
+
+    /// Queue `len` bytes at `flat` as bytes `[off, off + len)` of the record
+    /// in pages `ck`, for [`Self::run_descs`].
+    pub(super) fn push_part(
+        &self,
+        ck: &[BlockId],
+        off: u64,
+        flat: u64,
+        len: u64,
+        descs: &mut Vec<u64>,
+    ) {
+        self.layout
+            .push_copy(ck, off, flat, len, Dir::ToPages, descs);
+    }
+
+    pub(super) fn run_descs(
+        &mut self,
+        exec: &GpuExecutor,
+        descs: &[u64],
+    ) -> Result<(), GpuModelError> {
         run_descs(exec, &mut self.descs, self.max_descs, descs)
     }
 }

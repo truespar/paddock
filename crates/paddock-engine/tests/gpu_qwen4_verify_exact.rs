@@ -6,7 +6,9 @@
 //! past the first rejected draft are not the plain stream's context and are
 //! skipped). Three widths: 1 slot at depth 3 (2..4-row walks), 8 slots at
 //! depth 1 (16-row walks - the decode-band arms) and 32 at depth 1 (64-row
-//! walks - the widest round the serve runs).
+//! walks - the widest round the serve runs). Where a width takes the batched
+//! tick's kernels (`Qwen4ExpGpu::verify_wide`) its rows are held to that tick
+//! instead (`wide_gate`).
 //!
 //! A width can also verify COPY chunks (`slots:depth:copies:len`): the serve
 //! lengthens a copying slot's chunk with the tokens that followed the same
@@ -428,6 +430,15 @@ fn text_gate(m: &mut Qwen4ExpGpu, n: usize, p: &[u32], widths: &[Width]) -> Vec<
             n - 1
         );
         let ss: Vec<usize> = (1..=slots).collect();
+        // the batched tick's gate knows the head's drafts only: a width
+        // with copy chunks walks the per-slot rounds below
+        if copies == 0 && m.verify_wide(slots, slots * (depth + 1)) {
+            let parted = wide_gate(m, (n, &ss), depth, p, &plain, &logits, N);
+            if parted > 0 {
+                fails.push((w, parted));
+            }
+            continue;
+        }
         for &s in &ss {
             let l = prefill(m, s, p.to_vec());
             assert!(
@@ -551,6 +562,107 @@ fn text_gate(m: &mut Qwen4ExpGpu, n: usize, p: &[u32], widths: &[Width]) -> Vec<
         m.release_inactive_slots(&keep);
     }
     fails
+}
+
+/// The last prompt row's logits of `toks`, prefilled into `slot`.
+fn prefill(m: &mut Qwen4ExpGpu, slot: usize, toks: Vec<u32>) -> Vec<f32> {
+    m.prefill_begin(slot, toks).expect("prefill_begin");
+    loop {
+        let (_, fin) = m.forward_mixed(&[], 4096).expect("mixed tick");
+        if let Some((_, l, _)) = fin.into_iter().find(|f| f.0 == slot) {
+            return l;
+        }
+    }
+}
+
+/// A width whose verify walks take the batched tick's kernels, fed the plain
+/// stream's tokens. Which kernels a batched tick runs follows its row count,
+/// so a verify row carries the bits of a tick as wide as the walk, not of the
+/// one at its own slots. It is held to what such a tick is held to, one over
+/// 8 slots at least (the NVFP4 experts' W4A4 class starts there): on average
+/// over the stream it lies no further from the one-row tick than that tick
+/// does, within a tenth, and no place in the chunk lies further off than the
+/// others (numerics do not know the place, a wrong state would). Returns what
+/// broke.
+fn wide_gate(
+    m: &mut Qwen4ExpGpu,
+    (n, ss): (usize, &[usize]),
+    depth: usize,
+    p: &[u32],
+    plain: &[u32],
+    one: &[Vec<f32>],
+    upto: usize,
+) -> usize {
+    let vocab = m.config().vocab;
+    let far = |a: &[f32], b: &[f32]| {
+        let gaps = a.iter().zip(b).map(|(x, y)| (x - y).abs());
+        gaps.fold(0f32, f32::max)
+    };
+    let only_plain: Vec<bool> = (0..n).map(|s| s == 0).collect();
+    // the last slot's rows on both sides: a tile's far column
+    let last = ss.len() - 1;
+    let beside: Vec<usize> = (1..=ss.len().max(8)).collect();
+    for &s in &beside {
+        prefill(m, s, p.to_vec());
+    }
+    let mut ticks = vec![one[0].clone()];
+    for &t in &plain[..upto - 1] {
+        let rows: Vec<(usize, u32)> = beside.iter().map(|&s| (s, t)).collect();
+        ticks.push(m.decode_step_batch(&rows).expect("tick").swap_remove(last));
+    }
+    m.release_inactive_slots(&only_plain);
+    for &s in ss {
+        prefill(m, s, p.to_vec());
+    }
+    let mut wide = vec![one[0].clone()];
+    while wide.len() < upto {
+        // the plain stream's own tokens as drafts: every row is in context
+        let at = wide.len() - 1;
+        let chunk = &plain[at..(at + depth + 1).min(upto - 1)];
+        let reqs: Vec<_> = ss
+            .iter()
+            .map(|&s| (s, m.slot_position(s), chunk.to_vec()))
+            .collect();
+        let lv = m
+            .forward_spec_verify(&reqs)
+            .expect("verify round")
+            .expect("the verify round declined");
+        let rows = &lv[last * chunk.len() * vocab..];
+        wide.extend(rows.chunks(vocab).map(<[f32]>::to_vec));
+        m.spec_commit(&vec![chunk.len() as u32; ss.len()])
+            .expect("commit");
+    }
+    m.release_inactive_slots(&only_plain);
+    let mean = |d: &[f32]| d.iter().sum::<f32>() / d.len().max(1) as f32;
+    let off = |v: &[Vec<f32>], by: &[Vec<f32>]| -> (Vec<f32>, usize) {
+        let d = (1..upto).map(|i| far(&v[i], &by[i])).collect();
+        let picks = (1..upto).filter(|&i| argmax(&v[i]) != argmax(&by[i]));
+        (d, picks.count())
+    };
+    let ((tick, tick_picks), (row, row_picks)) = (off(&ticks, one), off(&wide, one));
+    let (apart, apart_picks) = off(&wide, &ticks);
+    let places: Vec<f32> = (0..=depth)
+        .map(|r| {
+            mean(
+                &row.iter()
+                    .skip(r)
+                    .step_by(depth + 1)
+                    .copied()
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    let by = |d: &[f32], picks: usize| format!("{:.2} ({picks} of {} picks)", mean(d), upto - 1);
+    eprintln!(
+        "  {} slots, depth {depth}, batched kernels, mean distance: the tick to the one-row tick \
+         {}, the verify rows to it {}, to the tick {}; by place in the chunk {places:.2?}",
+        ss.len(),
+        by(&tick, tick_picks),
+        by(&row, row_picks),
+        by(&apart, apart_picks),
+    );
+    usize::from(mean(&row) > 1.1 * mean(&tick))
+        + places.iter().filter(|&&p| p > 1.25 * mean(&row)).count()
 }
 
 /// A deterministic synthetic page: gradients, bars and noise - content only

@@ -25,10 +25,10 @@
 struct PdPartPlane { cudaStream_t st; float* p; size_t sz; };
 
 static float* pd_part_scratch(cudaStream_t st, size_t want, size_t* have) {
-    static PdPartPlane live[8] = {};
-    static int used = 0;
-    static float* retired[64] = {};
-    static int n_retired = 0;
+    PD_DEV_STATIC_ARR(PdPartPlane, live, 8);
+    PD_DEV_STATIC(int, used, 0);
+    PD_DEV_STATIC_ARR(float*, retired, 64);
+    PD_DEV_STATIC(int, n_retired, 0);
     int i = 0;
     for (; i < used; ++i)
         if (live[i].st == st) break;
@@ -52,3 +52,49 @@ static float* pd_part_scratch(cudaStream_t st, size_t want, size_t* have) {
     *have = live[i].sz;
     return live[i].p;
 }
+
+// Fixed-size partial planes a stream owns, for launchers whose first call on a
+// stream may sit inside a graph capture, where nothing can be allocated: one
+// spare plane is kept ready ahead (`ready`, called from eager launches too),
+// and the next new stream takes it. The first stream takes the caller's own
+// `first` plane. Null = none to be had now: stay unsplit, which is correct.
+// The table is keyed by live stream handles, so two streams never share a
+// plane; a handle the driver hands out again finds its old plane.
+struct PdPlanePool {
+    struct Own { cudaStream_t st; float* p; };
+    std::mutex m;
+    Own own[8];
+    int used;
+    float* spare;
+    bool dry;   // an allocation failed: do not ask the driver every launch
+
+    void fill(cudaStream_t st, size_t bytes) {
+        if (spare || dry || used >= 8) return;
+        cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
+        if (cudaStreamIsCapturing(st, &cs) != cudaSuccess || cs != cudaStreamCaptureStatusNone)
+            return;
+        if (cudaMalloc(&spare, bytes) != cudaSuccess) {
+            cudaGetLastError();
+            spare = nullptr;
+            dry = true;
+        }
+    }
+    void ready(cudaStream_t st, size_t bytes) {
+        std::lock_guard<std::mutex> g(m);
+        fill(st, bytes);
+    }
+    float* of(cudaStream_t st, float* first, size_t bytes) {
+        std::lock_guard<std::mutex> g(m);
+        for (int i = 0; i < used; ++i)
+            if (own[i].st == st) return own[i].p;
+        if (used >= 8) return nullptr;
+        float* p = used == 0 ? first : nullptr;
+        if (!p) {
+            fill(st, bytes);
+            p = spare;
+            spare = nullptr;
+        }
+        if (p) own[used++] = Own{st, p};
+        return p;
+    }
+};

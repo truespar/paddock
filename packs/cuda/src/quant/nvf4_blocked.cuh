@@ -21,8 +21,10 @@
 // rows.
 
 struct PdNvf4Blk { const void* d; const void* s; uint32_t out, in; };
-static PdNvf4Blk pd_nvf4_blk_reg[1024];
-static uint32_t pd_nvf4_blk_n = 0;
+static PdNvf4Blk pd_nvf4_blk_reg_dev[PD_MAX_DEV][1024];
+#define pd_nvf4_blk_reg (pd_nvf4_blk_reg_dev[pd_dev()])
+static PdDevState<uint32_t> pd_nvf4_blk_n_dev{0u};
+#define pd_nvf4_blk_n (pd_nvf4_blk_n_dev.v[pd_dev()])
 
 // is (data, scale) a plane the engine uploaded blocked?
 static inline bool pd_nvf4_blocked(const void* data, const void* scale) {

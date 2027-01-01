@@ -75,7 +75,7 @@ pub(crate) enum Out<'o> {
 /// Pack per-row sampling plans into the device param words (the shared
 /// `pd_sample_rows` codes: 1 greedy, 2 temperature-categorical, 5 / 6
 /// truncation - 5 when top-k fits the 64-wide head the device selects).
-fn pack_plans(plans: &[crate::generator::RowSample]) -> (Vec<u32>, Option<Vec<u32>>) {
+pub(crate) fn pack_plans(plans: &[crate::generator::RowSample]) -> (Vec<u32>, Option<Vec<u32>>) {
     use crate::generator::RowSample;
     use crate::sampler::DevicePlan;
     let mut par = vec![0u32; plans.len() * 4];

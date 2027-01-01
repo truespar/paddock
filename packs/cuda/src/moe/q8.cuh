@@ -888,7 +888,7 @@ static int pd_launch_qmma_gu(const int8_t* gd, const __half* gs, const int8_t* u
                              int8_t* fq, float* fs, uint32_t in_dim, uint32_t ff,
                              uint32_t max_blocks, cudaStream_t stream) {
     constexpr uint32_t smem = pd_qmma_smem<BM, DB>();
-    static bool attr = false;   // per-instantiation (template statics)
+    PD_DEV_STATIC(bool, attr, false);   // per-instantiation (template statics)
     if (!attr) {
         cudaFuncSetAttribute((const void*)pd_q8_0_moe_gate_up_mma_kernel<BM, DB, GELU, RELU2>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
@@ -1383,7 +1383,7 @@ int pd_q8_0_moe_gate_up_mma2g_geglu(const void* gate_data, const void* gate_scal
     if ((in_dim & 255u) != 0 || (ff & 31u) != 0) return cudaErrorInvalidValue;
     constexpr uint32_t S = (uint32_t)PD_QMMA2_S;
     constexpr uint32_t smem = PD_QMMA2_SMEM_INT32 * 4u;
-    static bool attr = false;
+    PD_DEV_STATIC(bool, attr, false);
     if (!attr) {
         cudaFuncSetAttribute((const void*)pd_q8_0_moe_gate_up_mma2g_kernel<S, true>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
@@ -2165,7 +2165,7 @@ static int pd_launch_qmma2_gu(const int8_t* gd, const __half* gs, const int8_t* 
                               uint32_t max_blocks, cudaStream_t stream) {
     constexpr uint32_t S = (uint32_t)PD_QMMA2_S;
     constexpr uint32_t smem = PD_QMMA2_SMEM_INT32 * 4u;
-    static bool attr = false;
+    PD_DEV_STATIC(bool, attr, false);
     if (!attr) {
         cudaFuncSetAttribute((const void*)pd_q8_0_moe_gate_up_mma2_kernel<S, GELU>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
@@ -2213,7 +2213,7 @@ int pd_q8_0_moe_down_mma2(const void* down_data, const void* down_scale,
     constexpr uint32_t NT = (uint32_t)PD_QMMA2_DN_NT;
     const uint32_t nk = (ff + 255u) >> 8;
     const uint32_t smem = (S * PD_QMMA2_DNNT_WSTAGE + nk * PD_MOEQ_Y_INT32) * 4u;
-    static bool attr = false;
+    PD_DEV_STATIC(bool, attr, false);
     if (!attr) {
         cudaFuncSetAttribute((const void*)pd_q8_0_moe_down_mma2nt_kernel<S, NT>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
@@ -2223,7 +2223,7 @@ int pd_q8_0_moe_down_mma2(const void* down_data, const void* down_scale,
     pd_q8_0_moe_down_mma2nt_kernel<S, NT><<<grid, 256, smem, (cudaStream_t)stream>>>(
 #else
     constexpr uint32_t smem = PD_QMMA2_DN_SMEM_INT32 * 4u;
-    static bool attr = false;
+    PD_DEV_STATIC(bool, attr, false);
     if (!attr) {
         cudaFuncSetAttribute((const void*)pd_q8_0_moe_down_mma2_kernel<S>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
@@ -2254,7 +2254,7 @@ int pd_q8_0_moe_down_mma2_pbf16(const void* down_data, const void* down_scale,
     if ((ff & 63u) != 0 || (embd & 31u) != 0) return cudaErrorInvalidValue;
     constexpr uint32_t S = (uint32_t)PD_QMMA2_DN_S;
     constexpr uint32_t smem = PD_QMMA2_DN_SMEM_INT32 * 4u;
-    static bool attr = false;
+    PD_DEV_STATIC(bool, attr, false);
     if (!attr) {
         cudaFuncSetAttribute((const void*)pd_q8_0_moe_down_mma2_kernel<S, true>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
@@ -2284,7 +2284,7 @@ int pd_q8_0_moe_gate_up_mma2g_y64_geglu(const void* gate_data, const void* gate_
     if ((in_dim & 255u) != 0 || (ff & 63u) != 0) return cudaErrorInvalidValue;
     constexpr uint32_t S = (uint32_t)PD_QMMA2_S;
     constexpr uint32_t smem = PD_QMMA2_SMEM_INT32 * 4u;
-    static bool attr = false;
+    PD_DEV_STATIC(bool, attr, false);
     if (!attr) {
         cudaFuncSetAttribute((const void*)pd_q8_0_moe_gate_up_mma2g_kernel<S, true, true>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
@@ -2322,7 +2322,7 @@ int pd_q8_0_moe_down_mma2_fs64(const void* down_data, const void* down_scale,
     if ((ff & 63u) != 0 || (embd & 31u) != 0) return cudaErrorInvalidValue;
     constexpr uint32_t S = (uint32_t)PD_QMMA2_DN_S;
     constexpr uint32_t smem = PD_QMMA2_DN_SMEM_INT32 * 4u;
-    static bool attr = false;
+    PD_DEV_STATIC(bool, attr, false);
     if (!attr) {
         cudaFuncSetAttribute((const void*)pd_q8_0_moe_down_mma2_kernel<S, false, true>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
@@ -2619,7 +2619,7 @@ int pd_q8_0_moe_gate_up_mma3_geglu(const void* gate_data, const void* gate_scale
     if ((in_dim & 255u) != 0 || (ff & 63u) != 0) return cudaErrorInvalidValue;
     constexpr uint32_t S = (uint32_t)PD_QMMA3_S;
     constexpr uint32_t smem = S * PD_QMMA3_STAGE_INT32 * 4u;
-    static bool attr = false;
+    PD_DEV_STATIC(bool, attr, false);
     if (!attr) {
         cudaFuncSetAttribute((const void*)pd_q8_0_moe_gate_up_mma3_kernel<S, true>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
@@ -3661,7 +3661,7 @@ __global__ void __launch_bounds__(320, 2) pd_q8_0_moe_down_mma2w_kernel(
 // exports resolver NULLs the slots below cc 9.
 #if defined(PD_BS_HOST) || defined(PD_TC5_HOST)
 static inline int pd_q2t_rb(void) {
-    static int rb = -1;
+    PD_DEV_STATIC(int, rb, -1);
     if (rb < 0) {
         const char* e = pd_env("PADDOCK_Q2T_RB");
         rb = (e && e[0] == '3') ? 32 : 64;
@@ -3669,7 +3669,7 @@ static inline int pd_q2t_rb(void) {
     return rb;
 }
 static inline int pd_q2t_ws(void) {
-    static int ws = -1;
+    PD_DEV_STATIC(int, ws, -1);
     if (ws < 0) {
         const char* e = pd_env("PADDOCK_Q2T_WS");
         ws = (e && e[0] == '1') ? 1 : 0;
@@ -3700,7 +3700,7 @@ int pd_q8_0_moe_gate_up_mma2t_geglu(const void* gate_data, const void* gate_scal
     constexpr uint32_t S = 2u;
     if (pd_q2t_ws()) {
         constexpr uint32_t smem = pd_q2t_gu_stride(64u) * S;
-        static bool attr = false;
+        PD_DEV_STATIC(bool, attr, false);
         if (!attr) {
             cudaFuncSetAttribute((const void*)pd_q8_0_moe_gate_up_mma2w_kernel<S, true>,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
@@ -3714,7 +3714,7 @@ int pd_q8_0_moe_gate_up_mma2t_geglu(const void* gate_data, const void* gate_scal
             (const int8_t*)xq, (const float*)xs, (int8_t*)fq, (float*)fs, in_dim, ff);
     } else if (rb == 32) {
         constexpr uint32_t smem = pd_q2t_gu_stride(32u) * S;
-        static bool attr = false;
+        PD_DEV_STATIC(bool, attr, false);
         if (!attr) {
             cudaFuncSetAttribute((const void*)pd_q8_0_moe_gate_up_mma2t_kernel<S, true, 32u>,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
@@ -3728,7 +3728,7 @@ int pd_q8_0_moe_gate_up_mma2t_geglu(const void* gate_data, const void* gate_scal
             (const int8_t*)xq, (const float*)xs, (int8_t*)fq, (float*)fs, in_dim, ff);
     } else {
         constexpr uint32_t smem = pd_q2t_gu_stride(64u) * S;
-        static bool attr = false;
+        PD_DEV_STATIC(bool, attr, false);
         if (!attr) {
             cudaFuncSetAttribute((const void*)pd_q8_0_moe_gate_up_mma2t_kernel<S, true, 64u>,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
@@ -3770,7 +3770,7 @@ int pd_q8_0_moe_down_mma2t(const void* down_data, const void* down_scale,
     constexpr uint32_t S = (uint32_t)PD_QMMA2_DN_S;
     if (pd_q2t_ws()) {
         constexpr uint32_t smem = pd_q2t_dn_stride(64u) * S;
-        static bool attr = false;
+        PD_DEV_STATIC(bool, attr, false);
         if (!attr) {
             cudaFuncSetAttribute((const void*)pd_q8_0_moe_down_mma2w_kernel<S>,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
@@ -3784,7 +3784,7 @@ int pd_q8_0_moe_down_mma2t(const void* down_data, const void* down_scale,
             embd, n_active);
     } else if (rb == 32) {
         constexpr uint32_t smem = pd_q2t_dn_stride(32u) * S;
-        static bool attr = false;
+        PD_DEV_STATIC(bool, attr, false);
         if (!attr) {
             cudaFuncSetAttribute((const void*)pd_q8_0_moe_down_mma2t_kernel<S, 32u>,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
@@ -3798,7 +3798,7 @@ int pd_q8_0_moe_down_mma2t(const void* down_data, const void* down_scale,
             embd, n_active);
     } else {
         constexpr uint32_t smem = pd_q2t_dn_stride(64u) * S;
-        static bool attr = false;
+        PD_DEV_STATIC(bool, attr, false);
         if (!attr) {
             cudaFuncSetAttribute((const void*)pd_q8_0_moe_down_mma2t_kernel<S, 64u>,
                                  cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
@@ -4095,7 +4095,7 @@ int pd_q8_0_moe_gate_up_g2_geglu(const void* gate_data, const void* gate_scale,
         return cudaErrorNotSupported;
     constexpr uint32_t S = 2u;
     constexpr uint32_t smem = PD_G2_STRIDE * S;
-    static bool attr = false;
+    PD_DEV_STATIC(bool, attr, false);
     if (!attr) {
         cudaFuncSetAttribute((const void*)pd_q8_0_moe_gate_up_g2_kernel<S, true>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);

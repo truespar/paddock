@@ -15,9 +15,11 @@
 //! proven by the shard audit: the ple.* tensors live under
 //! `model.language_model.layers.1.`).
 
+use std::ops::Range;
 use std::path::Path;
 
 use crate::safetensors::StError;
+use crate::tp::{Cut, TpRank};
 
 /// One decoder layer's mixer kind, from `layer_types`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -108,9 +110,119 @@ pub struct Qwen4ExpConfig {
     /// Qwen3.8-Flash-Next preview: the same graph, with serving elections of
     /// its own (the MTP head's norm and draft depth).
     pub qwen4: bool,
+    /// Set on the config of one tensor-parallel rank ([`Self::for_rank`]):
+    /// the head counts and feed-forward widths are then the rank's own, and
+    /// this is which rank, of which model.
+    pub tp: Option<Box<(TpRank, Qwen4ExpConfig)>>,
 }
 
 impl Qwen4ExpConfig {
+    /// The model one tensor-parallel rank serves: its share of the attention
+    /// and GDN heads, and of every feed-forward's inner width - each expert
+    /// cut in two rather than the experts dealt out, so a token's experts
+    /// cost every rank the same whichever ones it routes to. The indexer
+    /// stays whole: every rank has to pick the same blocks.
+    pub fn for_rank(&self, tp: TpRank) -> Result<Self, StError> {
+        if self.tp.is_some() {
+            return Err(StError::Header("already one rank's config".into()));
+        }
+        // the key heads a value head repeats must land on its rank
+        let k = tp.part(self.gdn_k_heads, "GDN key heads")?;
+        let v = tp.part(self.gdn_v_heads, "GDN value heads")?;
+        Ok(Self {
+            n_heads: tp.part(self.n_heads, "attention heads")?.len(),
+            n_kv_heads: tp.kv_part(self.n_kv_heads)?.len(),
+            gdn_k_heads: k.len(),
+            gdn_v_heads: v.len(),
+            // whole 16-wide NVFP4 blocks
+            moe_ff: 16 * tp.part(self.moe_ff / 16, "expert blocks")?.len(),
+            shared_ff: tp.part(self.shared_ff, "shared-expert columns")?.len(),
+            tp: Some(Box::new((tp, self.clone()))),
+            ..self.clone()
+        })
+    }
+
+    /// What this rank holds of the checkpoint tensor `name`, for
+    /// [`crate::safetensors::ShardedSafetensors::cut_view`]; `None` = all of
+    /// it.
+    pub fn tp_cut(&self, name: &str) -> Result<Option<Cut>, StError> {
+        match self.tp.as_deref() {
+            Some((tp, whole)) => whole.cut_for(*tp, name),
+            None => Ok(None),
+        }
+    }
+
+    fn cut_for(&self, tp: TpRank, name: &str) -> Result<Option<Cut>, StError> {
+        let has = |m: &str| name.contains(m);
+        // the rank's heads of consecutive planes, `(heads, rows a head)` each
+        let heads = |planes: &[(Range<usize>, usize, usize)]| {
+            let (mut at, mut keep) = (0, Vec::new());
+            for (r, n, d) in planes {
+                keep.push(at + r.start * d..at + r.end * d);
+                at += n * d;
+            }
+            Cut::new(0, at, keep)
+        };
+        if has(".linear_attn.") {
+            let k = tp.part(self.gdn_k_heads, "GDN key heads")?;
+            let v = tp.part(self.gdn_v_heads, "GDN value heads")?;
+            let (kh, vh) = (self.gdn_k_heads, self.gdn_v_heads);
+            let (kd, vd) = (self.gdn_k_dim, self.gdn_v_dim);
+            return Ok(if has(".in_proj_qkv.") || has(".conv1d.") {
+                Some(heads(&[(k.clone(), kh, kd), (k, kh, kd), (v, vh, vd)]))
+            } else if has(".in_proj_z.") {
+                Some(heads(&[(v, vh, vd)]))
+            } else if has(".in_proj_a.")
+                || has(".in_proj_b.")
+                || name.ends_with(".A_log")
+                || name.ends_with(".dt_bias")
+            {
+                Some(heads(&[(v, vh, 1)]))
+            } else if has(".out_proj.") {
+                Some(Cut::one(1, vh * vd, v.start * vd..v.end * vd))
+            } else {
+                None // the per-head norm
+            });
+        }
+        if has(".self_attn.") && !has(".indexer.") {
+            let q = tp.part(self.n_heads, "attention heads")?;
+            let (n, d) = (self.n_heads, self.head_dim);
+            return Ok(if has(".q_proj.") {
+                Some(heads(&[(q, n, 2 * d)])) // each head's query, then its gate
+            } else if has(".k_proj.") || has(".v_proj.") {
+                Some(heads(&[(tp.kv_part(self.n_kv_heads)?, self.n_kv_heads, d)]))
+            } else if has(".o_proj.") {
+                Some(Cut::one(1, n * d, q.start * d..q.end * d))
+            } else {
+                None
+            });
+        }
+        let ff = if has(".mlp.experts.") {
+            self.moe_ff
+        } else if has(".mlp.shared_expert.") {
+            self.shared_ff
+        } else {
+            return Ok(None); // router, gates, norms, hyper-connections, PLE
+        };
+        let r = tp.part(ff, "feed-forward columns")?;
+        Ok(if has(".experts.gate_up_proj") {
+            // every expert in one tensor: [experts, gate | up, hidden]
+            Some(Cut::new(
+                1,
+                2 * ff,
+                vec![r.clone(), ff + r.start..ff + r.end],
+            ))
+        } else if has(".experts.down_proj") {
+            Some(Cut::one(2, ff, r))
+        } else if has(".gate_proj.") || has(".up_proj.") {
+            Some(Cut::one(0, ff, r))
+        } else if has(".down_proj.") {
+            Some(Cut::one(1, ff, r))
+        } else {
+            None
+        })
+    }
+
     /// GDN in_proj_qkv rows: q 2048 | k 2048 | v 6144 = 10240.
     pub fn gdn_qkv_rows(&self) -> usize {
         2 * self.gdn_k_heads * self.gdn_k_dim + self.gdn_v_heads * self.gdn_v_dim
@@ -119,7 +231,8 @@ impl Qwen4ExpConfig {
     pub fn gdn_z_rows(&self) -> usize {
         self.gdn_v_heads * self.gdn_v_dim
     }
-    /// attention q_proj rows: q 6144 | output gate 6144 = 12288.
+    /// attention q_proj rows: a head's query then that head's output gate,
+    /// head after head (24 x 2 x 256 = 12288).
     pub fn attn_q_rows(&self) -> usize {
         2 * self.n_heads * self.head_dim
     }
@@ -316,6 +429,7 @@ impl Qwen4ExpConfig {
                 .and_then(|x| x.as_u64())
                 .map(|x| x as u32),
             qwen4: v.get("model_type").and_then(|x| x.as_str()) == Some("qwen4_moe"),
+            tp: None,
         })
     }
 }
@@ -543,6 +657,7 @@ impl Qwen4ExpConfig {
                 .and_then(Value::as_u64)
                 .map(|x| x as u32),
             qwen4: g.metadata.get("tokenizer.ggml.pre").and_then(Value::as_str) == Some("qwen4"),
+            tp: None,
         })
     }
 
@@ -589,6 +704,80 @@ pub(super) mod tests {
             }
         }
         None
+    }
+
+    /// Qwen4-35B-A3B's text config, two layers of it.
+    const SMALL: &str = r#"{"model_type": "qwen4_moe", "text_config": {
+        "num_hidden_layers": 2, "layer_types": ["linear_attention", "full_attention"],
+        "rope_parameters": {"rope_theta": 10000000, "partial_rotary_factor": 0.25},
+        "output_gate_type": "sigmoid", "ple_layer_ids": [2], "mtp_num_hidden_layers": 1,
+        "bos_token_id": 248044, "hidden_size": 2048, "vocab_size": 248320,
+        "max_position_embeddings": 1048576, "rms_norm_eps": 1e-06,
+        "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 256,
+        "indexer_n_heads": 4, "indexer_kv_heads": 1, "indexer_head_dim": 128,
+        "indexer_budget": 2048, "indexer_compress_ratio": 4,
+        "linear_num_key_heads": 16, "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128, "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4, "num_experts": 256, "num_experts_per_tok": 8,
+        "moe_intermediate_size": 512, "shared_expert_intermediate_size": 512,
+        "hc_count": 4, "hc_lowrank": 256, "ple_embed_dim": 2048,
+        "ple_conv_kernel_size": 4, "ngram_size": 3, "heads_per_ngram": 8,
+        "ngram_vocab_size_base": 10000000, "split_ngram_parts": 128}}"#;
+
+    #[test]
+    fn a_ranks_part_of_each_plane() {
+        let dir = std::env::temp_dir().join(format!("qwen4exp-cut-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), SMALL).unwrap();
+        std::fs::write(
+            dir.join("generation_config.json"),
+            r#"{"eos_token_id": 248044}"#,
+        )
+        .unwrap();
+        let whole = Qwen4ExpConfig::read(&dir).expect("config parses");
+        std::fs::remove_dir_all(&dir).unwrap();
+        let c = whole.for_rank(TpRank { rank: 1, ranks: 2 }).unwrap();
+        assert_eq!((c.n_heads, c.n_kv_heads, c.moe_ff), (8, 1, 256));
+        assert!(whole.for_rank(TpRank { rank: 0, ranks: 3 }).is_err());
+
+        let cut = |n: &str| c.tp_cut(&format!("model.layers.1.{n}")).unwrap();
+        let keeps = |n: &str| {
+            let c = cut(n).unwrap();
+            let runs: Vec<_> = c.keep.iter().map(|r| (r.start, r.end)).collect();
+            (c.axis, c.extent, runs)
+        };
+        // q_proj lays a head's gate behind that head's query, so a rank's
+        // heads are ONE run; two runs would hand it other heads' gates
+        assert_eq!(
+            keeps("self_attn.q_proj.weight"),
+            (0, 8192, vec![(4096, 8192)])
+        );
+        assert_eq!(keeps("self_attn.k_proj.weight"), (0, 512, vec![(256, 512)]));
+        assert_eq!(
+            keeps("self_attn.o_proj.weight"),
+            (1, 4096, vec![(2048, 4096)])
+        );
+        // qkv is three planes one behind another, so its part is three runs
+        assert_eq!(
+            keeps("linear_attn.in_proj_qkv.weight"),
+            (0, 8192, vec![(1024, 2048), (3072, 4096), (6144, 8192)])
+        );
+        assert_eq!(
+            keeps("linear_attn.out_proj.weight"),
+            (1, 4096, vec![(2048, 4096)])
+        );
+        assert_eq!(
+            keeps("mlp.experts.7.down_proj.weight"),
+            (1, 512, vec![(256, 512)])
+        );
+        for all in [
+            "self_attn.indexer.q_proj.weight",
+            "self_attn.q_norm.weight",
+            "mlp.gate.weight",
+            "input_layernorm.weight",
+        ] {
+            assert_eq!(cut(all), None, "{all} is held whole");
+        }
     }
 
     #[test]

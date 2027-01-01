@@ -16,6 +16,12 @@ pub(super) fn inpass_pinned_off() -> bool {
     paddock_models::dev_var_os!("PADDOCK_Q4X_NO_GDN_INPASS").is_some()
 }
 
+/// The shapes slots 1060 and 1077 are written for: four taps, and one, two or
+/// four value heads to a key head. The conv / split / prep chain takes any.
+pub(super) fn inpass_shape(c: &Qwen4ExpConfig) -> bool {
+    c.gdn_conv == 4 && [1, 2, 4].iter().any(|g| c.gdn_v_heads == g * c.gdn_k_heads)
+}
+
 /// Whether the single-sequence walk's GDN inputs take slot 1060: the
 /// segment walk serves the layer (128-wide heads, more than one row) and
 /// the pack carries the pass and its walk. Must match the recurrence's own
@@ -32,6 +38,7 @@ pub(super) fn inpass_route(
         && !forked
         && c.gdn_k_dim == 128
         && c.gdn_v_dim == c.gdn_k_dim
+        && inpass_shape(c)
         && super::super::gdn_seg_enabled()
         && e.has_gated_delta_recurrent_seg()
         && e.has_q4x_gdn_inpass()

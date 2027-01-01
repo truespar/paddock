@@ -383,7 +383,7 @@ static bool pd_vtc5_map(CUtensorMap* m, const void* base, uint32_t hd, uint32_t 
 static int pd_vision_attn_tc5(const void* q, const void* k, const void* v, void* out, uint32_t nq,
                               uint32_t nkv, uint32_t n_heads, uint32_t head_dim, uint32_t batch,
                               cudaStream_t st) {
-    static int ok = -1;
+    PD_DEV_STATIC(int, ok, -1);
     if (ok < 0) {
         int dev = 0, ccM = 0, ccm = 0;
         cudaGetDevice(&dev);
@@ -398,7 +398,7 @@ static int pd_vision_attn_tc5(const void* q, const void* k, const void* v, void*
         !pd_vtc5_map(&km, k, head_dim, n_heads, nkv, batch) ||
         !pd_vtc5_map(&vm, v, head_dim, n_heads, nkv, batch))
         return cudaErrorNotSupported;
-    static bool attr = false;
+    PD_DEV_STATIC(bool, attr, false);
     if (!attr) {
         cudaFuncSetAttribute((const void*)pd_vision_attn_tc5_kernel,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_VTC5_SMEM);

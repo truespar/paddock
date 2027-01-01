@@ -40,6 +40,12 @@ so like KBLab it keeps its original luminance rather than an alpha template.
 Source: https://www.lighton.ai/icon.svg
 The mark remains LightOn's property.
 
+Tencent (2027-01-01, the Hy4.1 Flash maker) is the Hy emblem of Tencent's own
+model site, an exact copy of `studio/src/assets/tencent-hy.svg`. Full color
+(four blues and a light grey), so it keeps its colors natively.
+Source: https://cdn-front.hy.tencent.com/logo.svg
+The mark remains Tencent's property.
+
 The Intelligence Company's mark became its square tile on 2026-11-30: the
 light-theme variant tic.io serves in its header (a #1f1f1f tile, the glyph in
 white), path geometry and the 61 x 61 frame unchanged, the clip trimming the

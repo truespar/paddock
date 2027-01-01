@@ -455,7 +455,7 @@ impl GpuExecutor {
         })
     }
 
-    /// [`Self::f16_gemm`] in ONE association at every row count (slot 1198):
+    /// [`Self::f16_gemm`] in ONE association at every row count (slot 1229):
     /// the unsplit tiles only, at one row as at thousands, so a row's bits do
     /// not depend on the rows beside it. `first_row`: the product of the
     /// plane's rows `[first_row, first_row + out_dim)`. `Ok(false)` where the
@@ -488,7 +488,7 @@ impl GpuExecutor {
         let wp = wp + (first_row * in_dim * std::mem::size_of::<f16>()) as u64;
         let (xp, _g2) = x16.device_ptr(&self.stream);
         let (yp, _g3) = y.device_ptr_mut(&self.stream);
-        // SAFETY: ABI contract (slot 1198); sizes checked above; -2 = declined
+        // SAFETY: ABI contract (slot 1229); sizes checked above; -2 = declined
         let rc = unsafe {
             f(
                 wp as *const _,

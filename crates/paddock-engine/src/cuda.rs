@@ -16,6 +16,9 @@ pub enum CudaError {
     Unavailable(String),
     #[error("CUDA driver call failed: {0}")]
     Driver(String),
+    /// the `gpu` setting names no one device; the text says why
+    #[error("{0}")]
+    Selector(String),
 }
 
 pub struct CudaBackend {
@@ -47,6 +50,31 @@ pub fn driver_present() -> bool {
 /// nvidia-smi spelling; case-insensitive, a unique prefix is enough) and
 /// matches it against cuDeviceGetUuid across all devices.
 pub fn resolve_device(selector: &str) -> Result<usize, CudaError> {
+    match resolve_devices(selector)?[..] {
+        [one] => Ok(one),
+        _ => Err(CudaError::Selector(format!(
+            "gpu selector {selector:?} names several GPUs where one is wanted"
+        ))),
+    }
+}
+
+/// [`resolve_device`] for a comma-separated list: the GPUs one model is split
+/// over, rank by rank. Never empty, never the same GPU twice.
+pub fn resolve_devices(selector: &str) -> Result<Vec<usize>, CudaError> {
+    let mut all = Vec::new();
+    for s in selector.split(',') {
+        let one = resolve_one(s)?;
+        if all.contains(&one) {
+            return Err(CudaError::Selector(format!(
+                "gpu selector {selector:?} names device {one} twice"
+            )));
+        }
+        all.push(one);
+    }
+    Ok(all)
+}
+
+fn resolve_one(selector: &str) -> Result<usize, CudaError> {
     let s = selector.trim();
     if s.is_empty() {
         return Ok(0);
@@ -60,7 +88,7 @@ pub fn resolve_device(selector: &str) -> Result<usize, CudaError> {
         .replace('-', "")
         .to_lowercase();
     if want.is_empty() || !want.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(CudaError::Driver(format!(
+        return Err(CudaError::Selector(format!(
             "gpu selector {selector:?} is neither a device ordinal nor a GPU-<uuid>"
         )));
     }
@@ -98,7 +126,7 @@ pub fn resolve_device(selector: &str) -> Result<usize, CudaError> {
     }
     match hits.as_slice() {
         [one] => Ok(*one),
-        [] => Err(CudaError::Driver(format!(
+        [] => Err(CudaError::Selector(format!(
             "no CUDA device matches {selector:?} (devices here: {})",
             if seen.is_empty() {
                 "none".to_string()
@@ -106,7 +134,7 @@ pub fn resolve_device(selector: &str) -> Result<usize, CudaError> {
                 seen.join(", ")
             }
         ))),
-        _ => Err(CudaError::Driver(format!(
+        _ => Err(CudaError::Selector(format!(
             "gpu selector {selector:?} matches {} devices - give more of the UUID",
             hits.len()
         ))),

@@ -566,9 +566,9 @@ int pd_mxfp4_moe_gate_up_mmq(const void* gate_data, const void* gate_scale,
                              float alpha, float limit, float up_add, void* stream) {
     if (ff == 0 || max_blocks == 0) return 0;
     if ((in_dim & 31u) || (ff & 31u)) return cudaErrorInvalidValue;
-    static cudaError_t attr = cudaFuncSetAttribute(
+    PD_DEV_ONCE(cudaError_t, attr, cudaFuncSetAttribute(
         (const void*)pd_mxfp4_moe_gate_up_mmq_kernel,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_MOEQ_GU_SMEM);
+        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_MOEQ_GU_SMEM));
     if (attr != cudaSuccess) return attr;
     dim3 grid(max_blocks, (ff + 127u) / 128u);
     pd_mxfp4_moe_gate_up_mmq_kernel<<<grid, 256, PD_MOEQ_GU_SMEM, (cudaStream_t)stream>>>(
@@ -621,9 +621,9 @@ int pd_mxfp4_moe_down_mmq(const void* down_data, const void* down_scale,
                           uint32_t n_active, uint32_t max_blocks, void* stream) {
     if (embd == 0 || max_blocks == 0) return 0;
     if (ff & 31u) return cudaErrorInvalidValue;
-    static cudaError_t attr = cudaFuncSetAttribute(
+    PD_DEV_ONCE(cudaError_t, attr, cudaFuncSetAttribute(
         (const void*)pd_mxfp4_moe_down_mmq_kernel,
-        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_MOEQ_DN_SMEM);
+        cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_MOEQ_DN_SMEM));
     if (attr != cudaSuccess) return attr;
     dim3 grid(max_blocks, (embd + 127u) / 128u);
     pd_mxfp4_moe_down_mmq_kernel<<<grid, 256, PD_MOEQ_DN_SMEM, (cudaStream_t)stream>>>(

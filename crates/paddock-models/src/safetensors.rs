@@ -24,6 +24,8 @@ pub enum StDtype {
     /// int64 buffers - qwen4_exp ships its PLE n-gram hash constants
     /// (layer_multipliers, per-head vocab sizes/offsets) as I64.
     I64,
+    /// hy_v4_flash's Engram token map.
+    I32,
     /// Opaque byte tensors - modelopt NVFP4 exports pack two e2m1 nibbles per
     /// byte under dtype "U8" (the [N, K/2] `weight` of the fp4 triple).
     U8,
@@ -43,6 +45,7 @@ impl StDtype {
             "U8" => StDtype::U8,
             "U32" => StDtype::U32,
             "I64" => StDtype::I64,
+            "I32" => StDtype::I32,
             _ => StDtype::Other,
         }
     }
@@ -52,7 +55,7 @@ impl StDtype {
         match self {
             StDtype::F8E4m3 | StDtype::U8 => 1,
             StDtype::Bf16 | StDtype::F16 => 2,
-            StDtype::F32 | StDtype::U32 => 4,
+            StDtype::F32 | StDtype::U32 | StDtype::I32 => 4,
             StDtype::I64 => 8,
             StDtype::Other => 0,
         }
@@ -271,9 +274,12 @@ impl TensorFileReader {
 /// A sharded checkpoint directory (model.safetensors.index.json + shards).
 /// Single-file checkpoints (model.safetensors, no index) also load.
 pub struct ShardedSafetensors {
-    shards: Vec<SafetensorsFile>,
+    shards: std::sync::Arc<Vec<SafetensorsFile>>,
     /// tensor name -> shard index
-    index: HashMap<String, usize>,
+    index: std::sync::Arc<HashMap<String, usize>>,
+    /// Tensors this view holds a part of ([`Self::cut_view`]); empty for the
+    /// checkpoint itself.
+    cuts: HashMap<String, (StTensor, Vec<u8>)>,
 }
 
 impl ShardedSafetensors {
@@ -352,10 +358,7 @@ impl ShardedSafetensors {
             let single = dir.join("model.safetensors");
             let f = SafetensorsFile::open(&single)?;
             let index = f.tensors().keys().map(|k| (k.clone(), 0usize)).collect();
-            return Ok(Self {
-                shards: vec![f],
-                index,
-            });
+            return Ok(Self::new(vec![f], index));
         }
         let idx: serde_json::Value = serde_json::from_slice(&std::fs::read(&idx_path)?)
             .map_err(|e| StError::Header(e.to_string()))?;
@@ -392,16 +395,47 @@ impl ShardedSafetensors {
                 .ok_or_else(|| StError::Header("weight_map value".into()))?;
             index.insert(name.clone(), pos[sid]);
         }
-        Ok(Self { shards, index })
+        Ok(Self::new(shards, index))
+    }
+
+    fn new(shards: Vec<SafetensorsFile>, index: HashMap<String, usize>) -> Self {
+        Self {
+            shards: shards.into(),
+            index: index.into(),
+            cuts: HashMap::new(),
+        }
+    }
+
+    /// The same checkpoint with the tensors under `prefix` cut to one
+    /// tensor-parallel rank's part, as `cut` says by name (`None` = whole).
+    /// The cut bytes are copies that live as long as the view, so take one
+    /// view a layer and drop it once the layer is on the device.
+    pub fn cut_view(
+        &self,
+        prefix: &str,
+        cut: impl Fn(&str) -> Result<Option<crate::tp::Cut>, StError>,
+    ) -> Result<Self, StError> {
+        let mut cuts = HashMap::new();
+        for name in self.index.keys().filter(|n| n.starts_with(prefix)) {
+            let Some(c) = cut(name)? else { continue };
+            let Some((t, b)) = self.bytes(name) else {
+                return Err(StError::Header(format!("missing tensor {name}")));
+            };
+            if let Some(part) = c.apply(name, t, b)? {
+                cuts.insert(name.clone(), part);
+            }
+        }
+        Ok(Self {
+            shards: self.shards.clone(),
+            index: self.index.clone(),
+            cuts,
+        })
     }
 
     /// One file as a single-shard set (a companion file beside a GGUF, say).
     pub fn from_file(f: SafetensorsFile) -> Self {
         let index = f.tensors().keys().map(|k| (k.clone(), 0usize)).collect();
-        Self {
-            shards: vec![f],
-            index,
-        }
+        Self::new(vec![f], index)
     }
 
     pub fn names(&self) -> impl Iterator<Item = &String> {
@@ -414,6 +448,9 @@ impl ShardedSafetensors {
     }
 
     pub fn bytes(&self, name: &str) -> Option<(&StTensor, &[u8])> {
+        if let Some((t, b)) = self.cuts.get(name) {
+            return Some((t, b));
+        }
         self.shards[*self.index.get(name)?].bytes(name)
     }
 }
@@ -442,7 +479,7 @@ impl ShardedSafetensors {
             // SAFETY: sysconf has no preconditions
             let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
             let mut total = 0u64;
-            for f in &self.shards {
+            for f in self.shards.iter() {
                 let len = f.map.len();
                 let mut kept: Vec<(usize, usize)> = f
                     .tensors

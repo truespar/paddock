@@ -660,7 +660,7 @@ int pd_kolibri11_sparse_attn(const void* q, const void* kpool, const void* vpool
         sel_stride > PD_K11_ATTN_KEYS - PD_K11_SINK - PD_K11_RECENT + 1u ||
         (n_splits > 1u && (!part_o || !part_ml)) || (n_splits == 1u && !out))
         return cudaErrorInvalidValue;
-    static bool attr = false;
+    PD_DEV_STATIC(bool, attr, false);
     if (!attr) {
         cudaFuncSetAttribute(pd_kolibri11_sparse_attn_kernel,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, PD_K11_ATTN_SMEM);
@@ -780,7 +780,7 @@ int pd_kolibri11_index_scores_rows(const void* qr, const void* kpool, const void
     const dim3 grid((rows + PD_K11_RG - 1u) / PD_K11_RG, (max_c + span - 1u) / span);
     if (grid.y > 65535u) return cudaErrorInvalidValue;
     const uint32_t smem = (PD_K11_RG * 16u + PD_K11_KT) * PD_K11_KS * 2u;
-    static bool attr = false;
+    PD_DEV_STATIC(bool, attr, false);
     if (!attr) {
         cudaFuncSetAttribute(pd_kolibri11_index_scores_rows_kernel,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, smem);
@@ -1041,7 +1041,7 @@ int pd_kolibri11_union_attn(const void* q, const void* kpool, const void* vpool,
                             uint32_t n_kv, float scale, uint32_t rows, void* out, void* stream) {
     if (rows == 0) return 0;
     if (nh != n_kv * PD_K11_ROUTE || kv_dim != n_kv * PD_K11_HD) return cudaErrorInvalidValue;
-    static bool attr = false;
+    PD_DEV_STATIC(bool, attr, false);
     if (!attr) {
         cudaFuncSetAttribute(pd_kolibri11_union_attn_kernel,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, PD_K11_UATTN_SMEM);

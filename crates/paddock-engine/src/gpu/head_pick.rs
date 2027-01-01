@@ -1,5 +1,5 @@
 //! The best tokens of a decode walk's rows without their logits (pack slots
-//! 1196 and 1197, gemm/head_pick.cuh): a copy of the output head in two bits a
+//! 1227 and 1228, gemm/head_pick.cuh): a copy of the output head in two bits a
 //! weight finds them, and the head itself is read for those alone.
 
 use cudarc::driver::{CudaSlice, DevicePtr, DevicePtrMut};
@@ -108,7 +108,7 @@ fn encode(row: &[[u8; 2]], mean: &[f32], o: usize, task: &mut [u8]) {
     }
 }
 
-/// A bf16 `[vocab, k]` output head (little-endian pairs) as slot 1197's copy of
+/// A bf16 `[vocab, k]` output head (little-endian pairs) as slot 1228's copy of
 /// it: an output less the mean one is a row's distance above its mean logit,
 /// its weights -3, -1, 1 or 3 over a block's scale of 1 to 42 over its own.
 /// Host-side load-time work, shared by the host's cores as `bf16_to_b8`.
@@ -164,7 +164,7 @@ impl GpuExecutor {
     /// where the pack or the device does not offer it.
     fn head_pick_bytes(&self, in_dim: usize, vocab: usize) -> usize {
         match (self.kernels.head_pick, self.kernels.head_pick_room) {
-            // SAFETY: ABI contract (slot 1196): a pure function of its arguments
+            // SAFETY: ABI contract (slot 1227): a pure function of its arguments
             (Some(_), Some(f)) => (unsafe { f(in_dim as u32, vocab as u32) }) as usize,
             _ => 0,
         }
@@ -207,7 +207,7 @@ impl GpuExecutor {
 
     /// The [`HEAD_PICKS`] best of the ids it reads of rows `x` `[rows,
     /// in_dim]` over the first `vocab` outputs of `head`, whose copy `c` is
-    /// (slot 1197): `out [rows, HEAD_PICKS, 2]`, each (id, logit bits) in
+    /// (slot 1228): `out [rows, HEAD_PICKS, 2]`, each (id, logit bits) in
     /// [`Self::topk_rows`]' order of [`Self::nvf4_gemm_stream`]'s logits - the
     /// same bits - but best first. `margins`, one a row: how many logits below
     /// the row's best by the copy an id may lie and be read; the 64 nearest
@@ -262,7 +262,7 @@ impl GpuExecutor {
         let (rp, _g6) = room.device_ptr_mut(st);
         for (i, m) in margins.chunks(ROWS).enumerate() {
             let r0 = i * ROWS;
-            // SAFETY: ABI contract (slot 1197); the planes are a whole head's and
+            // SAFETY: ABI contract (slot 1228); the planes are a whole head's and
             // its copy's, x and out hold this launch's rows, m a margin for each
             check(unsafe {
                 f(

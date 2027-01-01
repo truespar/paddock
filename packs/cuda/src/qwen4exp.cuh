@@ -904,106 +904,139 @@ int pd_q4x_gdn_split_widen_tiled(const void* conv, void* q, void* k, void* v,
 // continues a sequence, its recompute of the first k-1 rows over
 // [window ; rows]), pd_q4x_gdn_split_widen and the segment walk's prep pass:
 // the same taps ascending into one `acc += w * x`, the same SiLU, the same
-// 128-thread smem tree for both norms. The chain moved the qkv plane through
+// 128-wide tree for both norms. The chain moved the qkv plane through
 // three passes (conv out, the widened split, the prep's re-read of q / k);
 // this reads it once and writes the walk's operands.
-// grid (k_heads, rows), 128 threads (k_dim = v_dim = 128): a block owns one
-// key head's q and k channels and the v channels of the value heads it
-// serves (TILED: vh % hk == kh, the GGUF order; else vh / (hv / hk) == kh).
-// `win`: the k-1 pre-conv rows before the span, oldest first, or null for a
-// fresh one (zero left padding).
-// One block's row: `t` indexes the span's rows of `qkv` (the conv taps) and
-// `to` the walk row the outputs land on - slot 1060 has the two equal, slot
-// 1077 a run's local row and its walk row. The same expressions either way.
-template <bool TILED>
-__device__ __forceinline__ void pd_q4x_gdn_inpass_row(
-    const float* __restrict__ qkv, const float* __restrict__ w, const float* __restrict__ win,
-    const float* __restrict__ g, const float* __restrict__ beta, float* __restrict__ q,
-    float* __restrict__ k, float* __restrict__ v, float* __restrict__ gp, uint32_t taps,
-    uint32_t hk, uint32_t hv, uint32_t t, uint32_t to) {
-    constexpr uint32_t D = 128u;
-    const uint32_t kh = blockIdx.x, j = threadIdx.x;
-    const uint32_t kdim = hk * D, R = 2u * kdim + hv * D;
-    const uint32_t km1 = taps - 1u;
-    __shared__ float q_sh[D], k_sh[D];
-    // one channel's conv + SiLU at row t: causal_conv1d_silu's expression
-    // (and its recompute over [window ; rows] where the span continues). The
-    // operand is selected first and fed to ONE explicit fma - the reference's
-    // contracted `acc += w * x`; two branches each with their own `+=` were
-    // merged into an unfused multiply and add (an ulp off on every row).
-    auto conv = [&](uint32_t c) {
-        float acc = 0.0f;
-        for (uint32_t kk = 0; kk < taps; ++kk) {
-            const int64_t ti = (int64_t)t - (int64_t)km1 + (int64_t)kk;
-            const float* src = ti >= 0 ? qkv + (size_t)ti * R
-                               : win != nullptr ? win + (size_t)(ti + (int64_t)km1) * R
-                                                : nullptr;
-            if (src != nullptr) acc = __fmaf_rn(w[(size_t)c * taps + kk], src[c], acc);
-        }
-        return acc / (1.0f + expf(-acc));
-    };
-    const float qj = conv(kh * D + j);
-    const float kj = conv(kdim + kh * D + j);
-    // the prep pass's tree, once for the value heads sharing the key head
-    q_sh[j] = qj * qj;
-    k_sh[j] = kj * kj;
-    __syncthreads();
-    for (uint32_t s = D >> 1; s > 0; s >>= 1) {
-        if (j < s) {
-            q_sh[j] += q_sh[j + s];
-            k_sh[j] += k_sh[j + s];
-        }
-        __syncthreads();
-    }
-    const float rq = rsqrtf(q_sh[0] + 1e-6f) * rsqrtf((float)D);
-    const float rk = rsqrtf(k_sh[0] + 1e-6f);
-    const uint32_t G = hv / hk;
-    for (uint32_t m = 0; m < G; ++m) {
-        const uint32_t vh = TILED ? kh + m * hk : kh * G + m;
-        const size_t th = (size_t)to * hv + vh;
-        q[th * D + j] = qj;
-        k[th * D + j] = kj;
-        v[th * D + j] = conv(2u * kdim + vh * D + j);
-        if (j == 0) {
-            gp[th * 4u] = expf(g[th]);
-            gp[th * 4u + 1u] = beta[th];
-            gp[th * 4u + 2u] = rq;
-            gp[th * 4u + 3u] = rk;
-        }
-    }
-}
+// A block owns one key head's q and k channels and the v channels of the
+// value heads it serves (TILED: vh % hk == kh, the GGUF order; else
+// vh / (hv / hk) == kh) over `per` rows, one after another, 128 threads
+// (k_dim = v_dim = 128): a channel's last taps stay in registers, so a row is
+// read once and not once a tap (RTX PRO 6000 Max-Q, 2048 rows, us against a
+// block a row: 8 key heads 50 -> 32, 16 77 -> 42). `win`: the k-1 pre-conv rows before
+// the span, oldest first, or null for a fresh one (zero left padding).
+// slot 1077: slot 1060 over a RUNS walk's rows (`n_runs` > 0) - each run its
+// own sequence: a row's taps read its run's rows and, before them, the run's
+// slot window (`win` [slots][k-1][qkv row]) where `run_cont[r]` says the run
+// continues a sequence, else the zero left padding. Bit for bit slot 1060
+// over each run alone. Runs are contiguous and ascending from row 0.
+#define PD_GDN_IN_TAPS 4u
 
-template <bool TILED>
+template <bool TILED, uint32_t G>
 __global__ __launch_bounds__(128) void pd_q4x_gdn_inpass_kernel(
-    const float* __restrict__ qkv, const float* __restrict__ w, const float* __restrict__ win,
-    const float* __restrict__ g, const float* __restrict__ beta, float* __restrict__ q,
-    float* __restrict__ k, float* __restrict__ v, float* __restrict__ gp, uint32_t taps,
-    uint32_t hk, uint32_t hv) {
-    pd_q4x_gdn_inpass_row<TILED>(qkv, w, win, g, beta, q, k, v, gp, taps, hk, hv, blockIdx.y,
-                                 blockIdx.y);
-}
-
-// slot 1077: slot 1060 over a RUNS walk's rows - each run its own sequence:
-// a row's taps read its run's rows and, before them, the run's slot window
-// (`win` [slots][k-1][qkv row]) where `run_cont[r]` says the run continues a
-// sequence, else the zero left padding. Bit for bit slot 1060 over each run
-// alone. grid (k_heads, rows): runs are contiguous and ascending from row 0.
-template <bool TILED>
-__global__ __launch_bounds__(128) void pd_q4x_gdn_inpass_runs_kernel(
     const float* __restrict__ qkv, const float* __restrict__ w, const float* __restrict__ win,
     const uint32_t* __restrict__ run_off, const uint32_t* __restrict__ run_slot,
     const uint32_t* __restrict__ run_cont, uint32_t n_runs, const float* __restrict__ g,
     const float* __restrict__ beta, float* __restrict__ q, float* __restrict__ k,
-    float* __restrict__ v, float* __restrict__ gp, uint32_t taps, uint32_t hk, uint32_t hv) {
-    const uint32_t t = blockIdx.y;
+    float* __restrict__ v, float* __restrict__ gp, uint32_t rows, uint32_t per, uint32_t hk, uint32_t hv) {
+    constexpr uint32_t D = 128u, T = PD_GDN_IN_TAPS, C = 2u + G;   // channels a thread: q, k, G of v
+    const uint32_t kh = blockIdx.x, j = threadIdx.x;
+    const uint32_t kdim = hk * D;
+    const size_t R = 2u * kdim + hv * D;
+    // two rows' squares: a row's are read while the next one's are written
+    __shared__ float sq[2][2][D];
+    uint32_t ch[C], vh[G];
+    ch[0] = kh * D + j;
+    ch[1] = kdim + ch[0];
+    #pragma unroll
+    for (uint32_t m = 0; m < G; ++m) {
+        vh[m] = TILED ? kh + m * hk : kh * G + m;
+        ch[2u + m] = 2u * kdim + vh[m] * D + j;
+    }
+    float tap[C][T], x[C][T];   // x[.][i]: the row i - (T - 1) from the one under way
+    #pragma unroll
+    for (uint32_t c = 0; c < C; ++c)
+        #pragma unroll
+        for (uint32_t i = 0; i < T; ++i) tap[c][i] = w[(size_t)ch[c] * T + i];
+    const uint32_t first = blockIdx.y * per, end = min(rows, first + per);
     uint32_t r = 0;
-    while (r + 1u < n_runs && run_off[r + 1u] <= t) ++r;
-    const uint32_t base = run_off[r];
-    const size_t R = (size_t)(2u * hk + hv) * 128u;
-    const float* rwin =
-        run_cont[r] != 0u ? win + (size_t)run_slot[r] * (taps - 1u) * R : nullptr;
-    pd_q4x_gdn_inpass_row<TILED>(qkv + (size_t)base * R, w, rwin, g, beta, q, k, v, gp, taps,
-                                 hk, hv, t - base, t);
+    for (uint32_t t = first; t < end; ++t) {
+        uint32_t next = r;
+        while (next + 1u < n_runs && run_off[next + 1u] <= t) ++next;
+        if (t == first || next != r) {   // the rows before this one, out of its own run
+            r = next;
+            const uint32_t base = n_runs ? run_off[r] : 0u;
+            const float* before = win;
+            if (n_runs) before = run_cont[r] != 0u ? win + (size_t)run_slot[r] * (T - 1u) * R : nullptr;
+            #pragma unroll
+            for (uint32_t i = 0; i < T - 1u; ++i) {
+                const int64_t at = (int64_t)(t - base) - (int64_t)(T - 1u) + (int64_t)i;
+                const float* src = at >= 0 ? qkv + (size_t)(base + (uint32_t)at) * R
+                                   : before != nullptr ? before + (size_t)(at + (int64_t)(T - 1u)) * R
+                                                       : nullptr;
+                #pragma unroll
+                for (uint32_t c = 0; c < C; ++c) x[c][i] = src != nullptr ? src[ch[c]] : 0.0f;
+            }
+        }
+        float o[C];
+        #pragma unroll
+        for (uint32_t c = 0; c < C; ++c) {
+            x[c][T - 1u] = qkv[(size_t)t * R + ch[c]];
+            // causal_conv1d_silu's expression (a zero row adds nothing to it)
+            float acc = 0.0f;
+            #pragma unroll
+            for (uint32_t i = 0; i < T; ++i) acc = __fmaf_rn(tap[c][i], x[c][i], acc);
+            o[c] = acc / (1.0f + expf(-acc));
+            #pragma unroll
+            for (uint32_t i = 0; i + 1u < T; ++i) x[c][i] = x[c][i + 1u];
+        }
+        auto& s = sq[t & 1u];
+        s[0][j] = o[0] * o[0];
+        s[1][j] = o[1] * o[1];
+        __syncthreads();
+        if (j < 32u) {   // the prep pass's tree: halves onto halves, the last five in a warp
+            float n[2];
+            #pragma unroll
+            for (uint32_t i = 0; i < 2u; ++i) {
+                float a = (s[i][j] + s[i][j + 64u]) + (s[i][j + 32u] + s[i][j + 96u]);
+                #pragma unroll
+                for (uint32_t d = 16u; d > 0u; d >>= 1) a += __shfl_down_sync(0xffffffffu, a, d);
+                n[i] = a;
+            }
+            if (j == 0u) {
+                const float rq = rsqrtf(n[0] + 1e-6f) * rsqrtf((float)D);
+                const float rk = rsqrtf(n[1] + 1e-6f);
+                #pragma unroll
+                for (uint32_t m = 0; m < G; ++m) {
+                    const size_t th = (size_t)t * hv + vh[m];
+                    *reinterpret_cast<float4*>(gp + th * 4u) = make_float4(expf(g[th]), beta[th], rq, rk);
+                }
+            }
+        }
+        #pragma unroll
+        for (uint32_t m = 0; m < G; ++m) {
+            const size_t th = (size_t)t * hv + vh[m];
+            q[th * D + j] = o[0];
+            k[th * D + j] = o[1];
+            v[th * D + j] = o[2u + m];
+        }
+    }
+}
+
+template <uint32_t G>
+static void pd_q4x_gdn_inpass_go(bool tiled, const void* qkv, const void* w, const void* win, const void* run_off,
+                                 const void* run_slot, const void* run_cont, uint32_t n_runs, const void* g,
+                                 const void* beta, void* q, void* k, void* v, void* gp, uint32_t rows, uint32_t hk,
+                                 uint32_t hv, cudaStream_t st) {
+    // few blocks run side by side whatever they hold: a long one only waits
+    const uint32_t n = hk * rows, per = n >= 4096u ? 4u : n >= 512u ? 2u : 1u;
+    const dim3 grid(hk, (rows + per - 1u) / per);
+    (tiled ? pd_q4x_gdn_inpass_kernel<true, G> : pd_q4x_gdn_inpass_kernel<false, G>)<<<grid, 128, 0, st>>>(
+        (const float*)qkv, (const float*)w, (const float*)win, (const uint32_t*)run_off, (const uint32_t*)run_slot,
+        (const uint32_t*)run_cont, n_runs, (const float*)g, (const float*)beta, (float*)q, (float*)k, (float*)v,
+        (float*)gp, rows, per, hk, hv);
+}
+// (value heads a key head serves: the family has 1, 2 and 4)
+static int pd_q4x_gdn_inpass_any(const void* qkv, const void* w, const void* win, const void* run_off,
+                                 const void* run_slot, const void* run_cont, uint32_t n_runs, const void* g,
+                                 const void* beta, void* q, void* k, void* v, void* gp, uint32_t rows, uint32_t taps,
+                                 uint32_t hk, uint32_t hv, uint32_t k_dim, uint32_t v_dim, uint32_t tiled,
+                                 void* stream) {
+    if (k_dim != 128u || v_dim != 128u || taps != PD_GDN_IN_TAPS || hk == 0 || hv % hk != 0) return -1;
+    auto go = hv == hk ? pd_q4x_gdn_inpass_go<1u> : hv == 2u * hk ? pd_q4x_gdn_inpass_go<2u> : pd_q4x_gdn_inpass_go<4u>;
+    if (hv / hk != 1u && hv / hk != 2u && hv / hk != 4u) return -1;
+    go(tiled != 0u, qkv, w, win, run_off, run_slot, run_cont, n_runs, g, beta, q, k, v, gp, rows, hk, hv,
+       (cudaStream_t)stream);
+    return pd_launch_status();
 }
 
 PD_EXPORT
@@ -1012,21 +1045,8 @@ int pd_q4x_gdn_inpass(const void* qkv, const void* w, const void* win, const voi
                       uint32_t taps, uint32_t k_heads, uint32_t v_heads, uint32_t k_dim,
                       uint32_t v_dim, uint32_t tiled, void* stream) {
     if (rows == 0) return 0;
-    if (k_dim != 128u || v_dim != 128u || taps == 0 || k_heads == 0 || v_heads % k_heads != 0)
-        return -1;
-    const dim3 grid(k_heads, rows);
-    const cudaStream_t st = (cudaStream_t)stream;
-    if (tiled)
-        pd_q4x_gdn_inpass_kernel<true><<<grid, 128, 0, st>>>(
-            (const float*)qkv, (const float*)w, (const float*)win, (const float*)g,
-            (const float*)beta, (float*)q, (float*)k, (float*)v, (float*)gp, taps, k_heads,
-            v_heads);
-    else
-        pd_q4x_gdn_inpass_kernel<false><<<grid, 128, 0, st>>>(
-            (const float*)qkv, (const float*)w, (const float*)win, (const float*)g,
-            (const float*)beta, (float*)q, (float*)k, (float*)v, (float*)gp, taps, k_heads,
-            v_heads);
-    return pd_launch_status();
+    return pd_q4x_gdn_inpass_any(qkv, w, win, nullptr, nullptr, nullptr, 0u, g, beta, q, k, v, gp, rows, taps,
+                                 k_heads, v_heads, k_dim, v_dim, tiled, stream);
 }
 
 // slot 1077: see the kernel - `rows` the runs' total, `win` the slots' conv
@@ -1038,23 +1058,8 @@ int pd_q4x_gdn_inpass_runs(const void* qkv, const void* w, const void* win, cons
                            uint32_t rows, uint32_t taps, uint32_t k_heads, uint32_t v_heads,
                            uint32_t k_dim, uint32_t v_dim, uint32_t tiled, void* stream) {
     if (rows == 0 || n_runs == 0) return 0;
-    if (k_dim != 128u || v_dim != 128u || taps == 0 || k_heads == 0 || v_heads % k_heads != 0)
-        return -1;
-    const dim3 grid(k_heads, rows);
-    const cudaStream_t st = (cudaStream_t)stream;
-    if (tiled)
-        pd_q4x_gdn_inpass_runs_kernel<true><<<grid, 128, 0, st>>>(
-            (const float*)qkv, (const float*)w, (const float*)win, (const uint32_t*)run_off,
-            (const uint32_t*)run_slot, (const uint32_t*)run_cont, n_runs, (const float*)g,
-            (const float*)beta, (float*)q, (float*)k, (float*)v, (float*)gp, taps, k_heads,
-            v_heads);
-    else
-        pd_q4x_gdn_inpass_runs_kernel<false><<<grid, 128, 0, st>>>(
-            (const float*)qkv, (const float*)w, (const float*)win, (const uint32_t*)run_off,
-            (const uint32_t*)run_slot, (const uint32_t*)run_cont, n_runs, (const float*)g,
-            (const float*)beta, (float*)q, (float*)k, (float*)v, (float*)gp, taps, k_heads,
-            v_heads);
-    return pd_launch_status();
+    return pd_q4x_gdn_inpass_any(qkv, w, win, run_off, run_slot, run_cont, n_runs, g, beta, q, k, v, gp, rows, taps,
+                                 k_heads, v_heads, k_dim, v_dim, tiled, stream);
 }
 
 // ------------------------------------------------------- shared-expert fold
@@ -1257,7 +1262,7 @@ extern "C" int pd_q4x_combine_norm_moe(void* h, const void* cdn, const void* ids
         nth = ((hidden + 31u) / 32u) * 32u;
         if (nth > 1024u) nth = 1024u;
     }
-    static int nth_env2 = -1;
+    PD_DEV_STATIC(int, nth_env2, -1);
     if (nth_env2 < 0) {
         const char* e = getenv("PADDOCK_Q4X_CNM_THREADS");
         nth_env2 = (e && *e) ? atoi(e) : 0;
@@ -1453,7 +1458,7 @@ static int pd_q4x_combine_norm_go(void* h, const void* block_out, const void* in
         if (nth > 1024u) nth = 1024u;
         if (nth < 64u) nth = 64u;
     }
-    static int nth_env = -1;
+    PD_DEV_STATIC(int, nth_env, -1);
     if (nth_env < 0) {
         const char* e = getenv("PADDOCK_Q4X_CN_THREADS");
         nth_env = (e && *e) ? atoi(e) : 0;

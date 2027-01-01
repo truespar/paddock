@@ -69,11 +69,11 @@ int pd_gemm_f32(const void* w, const void* x, void* out, uint32_t in_dim,
     // the shipped default stays PREC 3.
     static const bool wide_off = pd_env("PADDOCK_GEMMF32_WIDE") &&
                                  pd_env("PADDOCK_GEMMF32_WIDE")[0] == '0';
-    static int nsm_w = 0;
+    PD_DEV_STATIC(int, nsm_w, 0);
     if (nsm_w == 0) { int d = 0; cudaGetDevice(&d); cudaDeviceGetAttribute(&nsm_w, cudaDevAttrMultiProcessorCount, d); if (nsm_w <= 0) nsm_w = 148; }
     if (gf_tf32 && !wide_off && (out_dim % 128u) == 0u && (in_dim % PD_RGEMM_BK) == 0u &&
         2u * ((batch + 127u) / 128u) * (out_dim / 128u) >= 3u * (uint32_t)nsm_w) {
-        static bool attr1 = false, attr3 = false;
+        PD_DEV_STATIC(bool, attr1, false); PD_DEV_STATIC(bool, attr3, false);
         dim3 grid(((batch + 127u) / 128u) * (out_dim / 128u));   // grouped raster inside
         if (gf_tf32 == 1) {
             if (!attr1) { cudaFuncSetAttribute(pd_gemm_tf32_nt_wide_kernel<1u>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_TFW_SMEM); attr1 = true; }
@@ -139,7 +139,7 @@ int pd_gemm_f32_tiled(const void* w, const void* x, void* out, uint32_t in_dim,
                       uint32_t out_dim, uint32_t batch, void* stream) {
     if (out_dim == 0 || batch == 0) return 0;
     if ((out_dim % 32u) != 0u || (in_dim % PD_RGEMM_BK) != 0u) return cudaErrorInvalidValue;
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) { int d = 0; cudaGetDevice(&d); cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, d); if (nsm <= 0) nsm = 148; }
     cudaStream_t st = (cudaStream_t)stream;
     const uint32_t b88 = ((batch + 127u) / 128u) * (out_dim / 128u);

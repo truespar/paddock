@@ -76,6 +76,16 @@ pub(super) fn moe_pass(
     mut wide: Option<&mut Q8Wide>,
 ) -> Result<Option<GateAt>, GpuModelError> {
     let (h, k, sff) = (c.hidden, c.n_active, c.shared_ff);
+    // the router and the shared expert's gate|up on this rank's rows
+    let mine = hc::arrive(e, sc, stage, |sc, stage, rows| {
+        let Some(r) = w.router16.as_ref().filter(|_| fork_ok) else {
+            return Ok(false);
+        };
+        let (logits, gate) = (&mut sc.d_logits, &mut sc.d_shgate);
+        Ok(stage.router_rows(e, r, logits, gate, rows.clone())?
+            && stage.input_rows(e, &w.sh_gate, &mut sc.d_shg, rows.clone())?
+            && stage.input_rows(e, &w.sh_up, &mut sc.d_shu, rows)?)
+    })?;
     // Router: softmax over all experts, top-k, renormalized over the picks -
     // which is exactly moe_topk_batch's local softmax over the selected logits
     // (the global denominator cancels). Bias is zero for this family.
@@ -93,38 +103,37 @@ pub(super) fn moe_pass(
     // here does; the plain 512-row arm does not).
     let mut router_rs = c.n_expert + 1;
     let mut router_folded = false;
+    // the shared expert's scalar gate is in `d_shgate` already
+    let mut gate_done = false;
     // the routing front ran in the verify arm below: Some(whether it laid out
     // the grouped gate|up's columns)
     let mut routed = None;
-    if let Some(stride) = fronted {
+    if let (Some(mine), Some(r)) = (&mine, &w.router16) {
+        for rows in hc::others(n, mine) {
+            let (logits, gate) = (&mut sc.d_logits, &mut sc.d_shgate);
+            if !stage.router_rows(e, r, logits, gate, rows)? {
+                return Err(GpuModelError::Unsupported(
+                    "the router took this rank's rows and not its peers'".into(),
+                ));
+            }
+        }
+        gate_done = true;
+    } else if let Some(stride) = fronted {
         (router_rs, router_folded) = (stride, true);
     } else if fused_router {
         {
-            // TGV lane (slot 547) on the bf16 router twin, fed by the
-            // d_bi mirror (already fresh at n==1 - zero extra launches).
-            // block-per-row gemv first: TGV's 64-row tiles grid only 9 CTAs
-            // for a 513-row router (0.49 TB/s), and the gemv reads d_bi in
-            // f32 directly, so it needs no bf16 mirror either.
-            let gemv_done = match &w.router16 {
-                Some(r16) if super::super::router_gemv_on() => {
-                    e.bf16_gemv_bytes(r16, &sc.d_bi, &mut sc.d_logits, h, c.n_expert + 1)?
-                }
-                _ => false,
-            };
-            let tgv_done = gemv_done;
             let sp = sk_split();
-            let done = tgv_done
-                || (sp >= 2
-                    && e.matvec_f32_sk(
-                        &w.router.buf,
-                        h,
-                        c.n_expert + 1,
-                        &sc.d_bi,
-                        &mut sc.d_logits,
-                        &mut sc.d_skp,
-                        &mut sc.d_skc,
-                        sp,
-                    )?);
+            let done = sp >= 2
+                && e.matvec_f32_sk(
+                    &w.router.buf,
+                    h,
+                    c.n_expert + 1,
+                    &sc.d_bi,
+                    &mut sc.d_logits,
+                    &mut sc.d_skp,
+                    &mut sc.d_skc,
+                    sp,
+                )?;
             if !done {
                 e.matvec_f32_raw(
                     &w.router.buf,
@@ -159,6 +168,11 @@ pub(super) fn moe_pass(
             n,
         )?;
         router_folded = true;
+    } else if let Some(r) = &w.router16
+        && stage.router_gemm(e, r, &mut sc.d_logits, &mut sc.d_shgate, n)?
+    {
+        // a prompt walk on narrowed activations: the shared gate came with it
+        gate_done = true;
     } else if super::inv::f32_rows(
         e,
         &w.router.buf,
@@ -239,9 +253,10 @@ pub(super) fn moe_pass(
     // until the join no plane may stage rows one at a time (`DenseStage::forked`)
     stage.forked = moe_forked;
     // whether the gate's logits are there, in either place, and whether in
-    // `d_shgate`, the one place the plain gated add reads them
-    let mut gated = !own_gate;
-    let mut shgate = false;
+    // `d_shgate`, the one place the plain gated add reads them (a rank's
+    // router rows and a prompt walk's narrowed router put them there)
+    let mut gated = !own_gate || gate_done;
+    let mut shgate = gate_done;
     if moe_forked {
         // shared expert: swiglu, then a per-token sigmoid scalar gate.
         // gate|up ride one 2-segment launch when the fused plane is loaded
@@ -274,10 +289,13 @@ pub(super) fn moe_pass(
                 None => false,
             };
         if !sh2 && !sh_fused {
+            let (bi, mine) = (&sc.d_bi, mine.as_ref());
+            // a tensor-parallel rank's peers' rows; else both planes in one
+            // launch where a stream takes them
             let pair = &mut [(&w.sh_gate, &mut sc.d_shg), (&w.sh_up, &mut sc.d_shu)];
-            if !DensePlane::matmul_together(e, pair, &sc.d_bi, n, stage)? {
-                w.sh_gate.matmul(e, &sc.d_bi, &mut sc.d_shg, n, stage)?;
-                w.sh_up.matmul(e, &sc.d_bi, &mut sc.d_shu, n, stage)?;
+            if mine.is_some() || !DensePlane::matmul_together(e, pair, bi, n, stage)? {
+                bi_rest(e, &w.sh_gate, bi, &mut sc.d_shg, n, mine, stage)?;
+                bi_rest(e, &w.sh_up, bi, &mut sc.d_shu, n, mine, stage)?;
             }
         }
         if !sh2 {
@@ -287,8 +305,9 @@ pub(super) fn moe_pass(
         // its scalar gate too, where the router did not fold it (a verify
         // walk, an unfolded batch) and the board is GB10, where that was
         // measured: one more latency-bound launch the routed chain no longer
-        // waits behind. Another board runs it on the walk's stream, below
-        if !gated && e.compute_capability() == (12, 1) {
+        // waits behind. Another board runs it on the walk's stream, below -
+        // but for a prompt walk, which forks where measured
+        if !gated && (stage.inv || super::super::elected_on(e, "fork")) {
             shared_gate(e, c, w, sc, n)?;
             (gated, shgate) = (true, true);
         }
@@ -328,6 +347,8 @@ pub(super) fn moe_pass(
     let mut left = false;
     // the Q8_0 pair left its partials in f16 for the fused tail below
     let mut tail16 = false;
+    // the NVFP4 pair did, in its own plane
+    let mut part16 = false;
     // the block input's int8 rows once for the shared expert and the routed
     // pair (bi_q.rs)
     let bq = !moe_forked && bi_preq(e, sc, &[&w.sh_gate, &w.sh_up], h, n, stage)?;
@@ -353,25 +374,7 @@ pub(super) fn moe_pass(
             // 32-wide block is ~7.5% live (measured for the _st arm), which is
             // why the width gate is here and the decode tick keeps the GEMV
             // until the BM=8 tiled twin exists.
-            // `nvf4_moe_down_bs` lands per-(token, slot) partials at
-            // part[(tok*np + slot)*embd], so a wave needs wave * (k+1) * hidden
-            // floats. `d_moe_part` is a DECODE-BAND buffer (64 rows x the
-            // z-split's halved slots) and a 128-token prefill overruns it 4x -
-            // measured as CUDA_ERROR_ILLEGAL_ADDRESS on the first serve where
-            // this arm actually ran - so the pair has its own plane, sized for
-            // a whole walk up to NVF4_BS_MAX_ROWS tokens.
-            //
-            // A wider walk runs the pair in SUB-WAVES of the plane's width
-            // (`moe_align_at` & co. read one token range, land its partials
-            // local, fold them into that range's residual rows). It used to
-            // fall to the W4A16 GEMV instead, which re-reads every expert per
-            // token: a 4096-row prefill walk spent 395 ms a MoE layer there
-            // against 3.6 ms at 264 rows on the pair (GB10, the MX export),
-            // and a 16K-token prompt took 85 s. Every op of the pair is per
-            // token (the nvfp4 quantize, each output row's K loop, the fold),
-            // so a sub-wave's rows are bit-identical to a full-width wave's.
-            //
-            // And only where the checkpoint declares W4A4: a ModelOpt W4A4
+            // Only where the checkpoint declares W4A4: a ModelOpt W4A4
             // export ships every expert's `input_scale` (`cal`), a W4A16 one
             // (Flash-Next's MTP experts) ships none, and its activations stay
             // f32 on the GEMV at every width - 4-bit activations are a
@@ -383,17 +386,17 @@ pub(super) fn moe_pass(
             // once a round there as the pair does (on GB10, over 256 picks at
             // most: 32 rows of Qwen4's 8, 25 of Flash-Next's 10; past those,
             // and on another board, each pick by itself).
-            let wave_max = sc.d_nvf4_part.len() / ((k + 1) * h);
+            let wave_max = sc.d_nvf4_part.len() / super::moe_nvf4::part_floats(c);
             // (a batch-invariant prompt walk takes the declared W4A4 pair
             // at every width: the GEMV below is another activation class)
             let bs = cal.is_some()
                 && !(stage.row_exact && n <= VERIFY_BAND_ROWS)
-                && (n >= super::super::nvf4_bs_min_rows() || stage.inv)
+                && (n >= super::super::nvf4_bs_min_rows(e) || stage.inv)
                 && e.has_nvf4_moe_gu_swiglu_bs()
                 && e.has_nvf4_moe_bs()
                 && c.hidden.is_multiple_of(32)
                 && c.moe_ff.is_multiple_of(16)
-                && wave_max >= super::super::nvf4_bs_min_rows();
+                && wave_max >= super::super::nvf4_bs_min_rows(e);
             if bs {
                 // the checkpoint's activation calibration (its static
                 // `input_scale`s, see `Nvf4MoeCal`). Block scales alone only
@@ -403,95 +406,10 @@ pub(super) fn moe_pass(
                     e.has_nvf4_moe_gu_swiglu_bs_gs()
                         && paddock_models::dev_var_os!("PADDOCK_Q4X_NVF4_NO_CAL").is_none()
                 });
-                match cal {
-                    Some(cal) => {
-                        e.quantize_nvf4_gs(
-                            &sc.d_bi,
-                            &mut sc.d_xq4,
-                            &mut sc.d_xs4,
-                            n * h,
-                            cal.gs_in,
-                        )?;
-                    }
-                    None => e.quantize_nvf4(&sc.d_bi, &mut sc.d_xq4, &mut sc.d_xs4, n * h)?,
-                }
-                let mut t0 = 0usize;
-                while t0 < n {
-                    let m = (n - t0).min(wave_max);
-                    let nb = grp_align_blocks(m * k, c.n_expert, 32);
-                    e.moe_align_at(
-                        &sc.d_idx,
-                        t0,
-                        &mut sc.d_srow32,
-                        &mut sc.d_sslot32,
-                        &mut sc.d_bexp32,
-                        m,
-                        k,
-                        c.n_expert,
-                        nb,
-                    )?;
-                    match cal {
-                        Some(cal) => e.nvf4_moe_gu_swiglu_bs_gs(
-                            gate,
-                            up,
-                            (&cal.gate_s2, &cal.up_s2, &cal.gs_mid),
-                            &sc.d_srow32,
-                            &sc.d_bexp32,
-                            (&sc.d_xq4, &sc.d_xs4),
-                            (&mut sc.d_nfq, &mut sc.d_nfs),
-                            nb,
-                            t0,
-                        )?,
-                        None => e.nvf4_moe_gu_swiglu_bs(
-                            gate,
-                            up,
-                            &sc.d_srow32,
-                            &sc.d_bexp32,
-                            &sc.d_xq4,
-                            &sc.d_xs4,
-                            &mut sc.d_nfq,
-                            &mut sc.d_nfs,
-                            nb,
-                            t0,
-                        )?,
-                    }
-                    match cal {
-                        Some(cal) => e.nvf4_moe_down_bs_cal_at(
-                            down,
-                            &cal.down_s2,
-                            (&sc.d_srow32, &sc.d_sslot32, &sc.d_bexp32),
-                            &sc.d_topw,
-                            (&sc.d_nfq, &sc.d_nfs),
-                            &mut sc.d_nvf4_part,
-                            (k, k + 1, 0),
-                            nb,
-                            t0,
-                        )?,
-                        None => e.nvf4_moe_down_bs_at(
-                            down,
-                            &sc.d_srow32,
-                            &sc.d_sslot32,
-                            &sc.d_bexp32,
-                            Some(&sc.d_topw),
-                            &sc.d_nfq,
-                            &sc.d_nfs,
-                            &mut sc.d_nvf4_part,
-                            k,
-                            k + 1,
-                            0,
-                            nb,
-                            t0,
-                        )?,
-                    }
-                    // the INIT twin: residual = sum. The plain
-                    // `moe_slot_combine` ACCUMULATES, so using it here added
-                    // every layer's MoE on top of the previous layer's stale
-                    // d_mix - coherent-looking text that drifts from the GEMV
-                    // arm on every prompt. The GEMV path beside this one has
-                    // always used _init.
-                    e.moe_slot_combine_init_at(&sc.d_nvf4_part, &mut sc.d_mix, t0, h, k + 1, m)?;
-                    t0 += m;
-                }
+                // the gated add below folds f16 partials when it is the plain
+                // (prefill) arm, as the Q8_0 seats' tail does
+                let tail = stage.inv && !fused && !fused_router && !folded_wide;
+                part16 = super::moe_nvf4::pair(e, c, (gate, up, down), cal, sc, n, tail)?;
             } else if band_rows(e, c, BandExperts::Nvf4([gate, up, down]), sc, n, leave)? {
                 // in d_mix, or left in parts. The GEMV pair below reads an
                 // expert's down once a pick, and waits for a block's words
@@ -637,11 +555,26 @@ pub(super) fn moe_pass(
         if !shgate {
             shared_gate(e, c, w, sc, n)?;
         }
-        match wide.as_deref().filter(|_| tail16) {
-            // the routed pair left f16 partials: one pass folds them and adds
-            // the gated shared row (slot 1074)
-            Some(wd) => e.moe_slot_combine_gated_h16(
-                &wd.part,
+        // f16 partials a routed pair left behind: one pass folds them and adds
+        // the gated shared row (slot 1074)
+        if part16 {
+            // (a dealt prompt walk's peers' rows first, as `gdn_norm_out`'s)
+            let (runs, peers) = hc::sum_order(e, sc, n);
+            for (i, r) in runs.iter().enumerate() {
+                let f16s = e.plane_part(&mut sc.d_nvf4_part, r.start * k * h / 2);
+                let shd = e.plane_part(&mut sc.d_shd, r.start * h);
+                let gate = e.plane_part(&mut sc.d_shgate, r.start);
+                let mut mix = e.plane_part(&mut sc.d_mix, r.start * h);
+                e.moe_slot_combine_gated_h16(&f16s, &shd, &gate, 1, &mut mix, h, k, r.len())?;
+                if i + 1 == peers {
+                    hc::send_sums(e, sc)?;
+                }
+            }
+            return Ok(None);
+        }
+        match wide.as_deref().filter(|_| tail16).map(|wd| &wd.part) {
+            Some(part) => e.moe_slot_combine_gated_h16(
+                part,
                 &sc.d_shd,
                 &sc.d_shgate,
                 1,
@@ -656,8 +589,8 @@ pub(super) fn moe_pass(
     Ok(None)
 }
 
-/// Widest verify walk the routed experts serve on the GEMV band rather than the
-/// W4A4 pair: a depth-1 round over 16 live slots. The pair is faster there, but
+/// Widest row-exact verify walk the routed experts serve on the GEMV band rather
+/// than the W4A4 pair: a depth-1 round over 16 live slots. The pair is faster there, but
 /// its rows are not the tick's (GB10, greedy requests at 16 live, tok/s a
 /// stream: 20.1 on the pair, 17.6 here). The service keeps the rounds it
 /// lengthens on its own (copy drafts) inside it too (`spec_exact_rows`).
@@ -763,7 +696,7 @@ fn front(
 }
 
 /// A verify walk's routing front ([`GpuExecutor::q4x_route_front`], slot
-/// 1179) in place of the router's rows-exact walk and `moe_topk_batch`, and
+/// 1210) in place of the router's rows-exact walk and `moe_topk_batch`, and
 /// with `cols` the grouped gate|up's columns too. `None` where it did not run
 /// (not elected, no slot, a shape it declines): the caller runs those
 /// launches. Otherwise whether it laid the columns out - not where the

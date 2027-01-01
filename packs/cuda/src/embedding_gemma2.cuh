@@ -693,12 +693,12 @@ int pd_eg2_attn(const void* q16, const void* k16, const void* v16, const void* c
     cudaDeviceGetAttribute(&cc, cudaDevAttrComputeCapabilityMajor, dev);
     if (cc < 8) return cudaErrorInvalidValue;
     cudaStream_t st = (cudaStream_t)stream;
-    static cudaError_t a256 = cudaFuncSetAttribute(
+    PD_DEV_ONCE(cudaError_t, a256, cudaFuncSetAttribute(
         pd_eg2_attn_kernel<256u>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-        (int)PdEg2Geo<256u>::SMEM);
-    static cudaError_t a512 = cudaFuncSetAttribute(
+        (int)PdEg2Geo<256u>::SMEM));
+    PD_DEV_ONCE(cudaError_t, a512, cudaFuncSetAttribute(
         pd_eg2_attn_kernel<512u>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-        (int)PdEg2Geo<512u>::SMEM);
+        (int)PdEg2Geo<512u>::SMEM));
     const __half* q = (const __half*)q16;
     const __half* k = (const __half*)k16;
     const __half* v = (const __half*)v16;
@@ -726,9 +726,9 @@ static int pd_eg2_attn_split(const __half* q, const __half* k, const __half* v,
                              const uint32_t* c, const uint32_t* t, uint32_t n_tiles, float* out,
                              uint32_t window, cudaStream_t st) {
     using Geo = PdEg2Geo<HD, SPLIT>;
-    static cudaError_t attr = cudaFuncSetAttribute(
+    PD_DEV_ONCE(cudaError_t, attr, cudaFuncSetAttribute(
         pd_eg2_attn_kernel<HD, SPLIT>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-        (int)Geo::SMEM);
+        (int)Geo::SMEM));
     if (attr != cudaSuccess) return attr;
     pd_eg2_attn_kernel<HD, SPLIT><<<dim3(n_tiles, Geo::KH, SPLIT), 32u * Geo::WARPS, Geo::SMEM,
                                     st>>>(q, k, v, c, t, out, window);
@@ -787,16 +787,16 @@ int pd_eg2_gemm_rows(const void* data, const void* scale, const void* yq, void* 
     if (batch == 0 || out_dim == 0) return 0;
     // a weight row is a whole int4 a lane (K 512 each), at most PD_EG2_GR_MAXQ
     if (in_dim == 0 || (in_dim & 511u) || in_dim > 2048u) return cudaErrorInvalidValue;
-    static int sms = 0;
+    PD_DEV_STATIC(int, sms, 0);
     if (sms == 0) {
         int dev = 0;
         cudaGetDevice(&dev);
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
         if (sms <= 0) sms = 48;
     }
-    static cudaError_t attr = cudaFuncSetAttribute(
+    PD_DEV_ONCE(cudaError_t, attr, cudaFuncSetAttribute(
         pd_eg2_gemm_rows_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-        (int)pd_eg2_gr_smem(64u));
+        (int)pd_eg2_gr_smem(64u)));
     if (attr != cudaSuccess) return attr;
     const uint32_t groups = (out_dim + 7u) / 8u;
     dim3 grid(groups < (uint32_t)sms ? groups : (uint32_t)sms, (batch + 31u) / 32u);

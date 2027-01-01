@@ -513,7 +513,7 @@ template <uint32_t BQ, uint32_t BKV, uint32_t TERMS = 3u>
 static void pd_clef_vattn_go(const void* qkv, void* out, const void* cu, uint32_t segs, uint32_t max_len,
                              uint32_t heads, float scale, cudaStream_t s) {
     constexpr uint32_t smem = (BQ + 2u * BKV) * PD_CLEF_V_SK * 4u;
-    static bool set = false;
+    PD_DEV_STATIC(bool, set, false);
     if (!set) {
         cudaFuncSetAttribute(pd_clef_vattn_kernel<BQ, BKV, TERMS>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                              (int)smem);

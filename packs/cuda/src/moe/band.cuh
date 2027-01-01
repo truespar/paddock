@@ -1,5 +1,5 @@
 // moe/band.cuh - a decode walk's routed experts in one launch, be they
-// NVFP4 or FP8 (slots 1187, 1188, 1189).
+// NVFP4 or FP8 (slots 1218, 1219, 1220).
 // Textually-included segment of the single pack translation unit.
 // Not standalone-compilable: include order is defined by ../pack.cu.
 //
@@ -66,11 +66,11 @@ struct PdNvsF8 {
 struct PdMoeBand {
     // warps that work, two a team; those that bring the words, one a ring
     static constexpr uint32_t NW = 8u, TEAMS = NW / 2u, RINGS = 2u, NTH = (NW + RINGS) * 32u;
-    static constexpr uint32_t NE = 256u, IN = 2048u, FF = 512u, OUT = 2048u, K = 8u, MAXN = 64u;
+    static constexpr uint32_t NE = 256u, NIN = 2048u, FF = 512u, NOUT = 2048u, K = 8u, MAXN = 64u;
     // a tile's outputs, a column's picks, a down task's tiles
     static constexpr uint32_t TR = 16u, CAP = 8u, TILES = 8u;
     // a column's tasks
-    static constexpr uint32_t TA = FF / TR, TB = OUT / (TILES * TR);
+    static constexpr uint32_t TA = FF / TR, TB = NOUT / (TILES * TR);
     // columns: every expert's last one may be nearly empty
     static constexpr uint32_t MAXC = (MAXN * K + NE * (CAP - 1u)) / CAP;
     // a launch's counters, a line each: tickets, rows taken, rows there, blocks
@@ -78,7 +78,7 @@ struct PdMoeBand {
     enum { NEXT = 0u, TAKEN = 32u, READY = 64u, LEFT = 96u, GU = 128u, COUNTS = 128u + MAXC };
     // the room: the rows' image, what each is scaled back by, and the counters
     // of launches that overlap
-    static constexpr uint32_t BACK = MAXN * IN * 2u, SETS = 4u,
+    static constexpr uint32_t BACK = MAXN * NIN * 2u, SETS = 4u,
                               ROOM = BACK + MAXN * 4u + SETS * COUNTS * 4u;
 };
 struct PdMoeBandArgs {
@@ -89,10 +89,10 @@ struct PdMoeBandArgs {
     const float* s2[3];   // [expert]; null in a format without them (FP8)
     const uint32_t* idx;  // [n K]: the rows' picks,
     const float* weight;  //   and what each weighs
-    const float* x;       // [n][IN]
+    const float* x;       // [n][NIN]
     uint32_t n;
     float* act;            // [n K][FF]
-    float* part;           // [n K][OUT]
+    float* part;           // [n K][NOUT]
     unsigned char* image;  // the room
     uint32_t* count;       // this launch's counters: zero, and zero again
 };
@@ -144,21 +144,21 @@ struct PdMoePlanes : PdMoeBand {
                                                   uint32_t i) {
         if (!s.rows) {
             s.rw = W::words(FF), s.dw = 2u * TR * s.rw, s.dk = 128u;
-            s.w[0] = a.w[2] + (e * OUT + i * TILES * TR) * s.rw, s.w[1] = s.w[0] + TR * s.rw;
+            s.w[0] = a.w[2] + (e * NOUT + i * TILES * TR) * s.rw, s.w[1] = s.w[0] + TR * s.rw;
             if (FOUR) {
                 s.rz = FF / 16u, s.dz = 2u * TR * s.rz;
-                s.z[0] = a.z[2] + (e * OUT + i * TILES * TR) * s.rz, s.z[1] = s.z[0] + TR * s.rz;
+                s.z[0] = a.z[2] + (e * NOUT + i * TILES * TR) * s.rz, s.z[1] = s.z[0] + TR * s.rz;
             } else {  // (the 128 outputs are one scale's)
                 s.rz = s.dz = 0u;
-                s.z[0] = s.z[1] = a.z[2] + (e * (OUT / 128u) + i) * (FF / 128u * 4u);
+                s.z[0] = s.z[1] = a.z[2] + (e * (NOUT / 128u) + i) * (FF / 128u * 4u);
             }
         } else {
-            s.rw = W::words(IN), s.dw = KH * 128u, s.dk = 128u;
-            s.rz = FOUR ? IN / 16u : 0u, s.dz = FOUR ? KH * 16u : 16u;
+            s.rw = W::words(NIN), s.dw = KH * 128u, s.dk = 128u;
+            s.rz = FOUR ? NIN / 16u : 0u, s.dz = FOUR ? KH * 16u : 16u;
             for (uint32_t h = 0; h < 2u; ++h) {
                 s.w[h] = a.w[h] + (e * FF + i * TR) * s.rw;
                 s.z[h] = a.z[h] + (FOUR ? (e * FF + i * TR) * s.rz
-                                        : (e * (FF / 128u) + i * TR / 128u) * (IN / 128u * 4u));
+                                        : (e * (FF / 128u) + i * TR / 128u) * (NIN / 128u * 4u));
             }
         }
     }
@@ -168,7 +168,7 @@ struct PdMoePlanes : PdMoeBand {
         if (!FOUR) return;
         const uint32_t lane = threadIdx.x & 31u;
         if (s.rows) {
-            if (lane < 2u) pd_l2_prefetch_bulk(lane == 0u ? s.z[0] : s.z[1], TR * IN / 16u);
+            if (lane < 2u) pd_l2_prefetch_bulk(lane == 0u ? s.z[0] : s.z[1], TR * NIN / 16u);
         } else if (lane == 0u) {
             pd_l2_prefetch_bulk(s.z[0], 8u * TR * FF / 16u);
         }
@@ -239,7 +239,7 @@ struct PdMoeBandOf : PdMoeBand {
     static constexpr bool ONE = std::is_same<G, D>::value;
     static constexpr uint32_t BLOCKS = G::BLOCKS > D::BLOCKS ? G::BLOCKS : D::BLOCKS;
     // a step's K; a task's steps; those of two of down's tiles
-    static constexpr uint32_t SP = G::SP, STEPS = IN / SP, KH = G::KH;
+    static constexpr uint32_t SP = G::SP, STEPS = NIN / SP, KH = G::KH;
     // a row's part of a step; where the rows lie in a place
     static constexpr uint32_t RB = SP * 2u, ROWS = 2u * G::TILE;
     // a place: two tiles and the rows
@@ -409,7 +409,7 @@ struct PdMoeBandBlock {
         #pragma unroll
         for (uint32_t i = 0; i < Z::CAP; ++i) {
             if (i >= n) break;
-            pd_nvs_copy(to + i * 64u, a.image + (size_t)(pick(col, i) / Z::K) * (Z::IN * 2u) + o);
+            pd_nvs_copy(to + i * 64u, a.image + (size_t)(pick(col, i) / Z::K) * (Z::NIN * 2u) + o);
         }
     }
     __device__ __forceinline__ uint32_t ended(uint32_t at) const {
@@ -511,8 +511,8 @@ struct PdMoeBandBlock {
         for (;; took = ticket(Z::TAKEN)) {
             const uint32_t r = spread(took);
             if (r >= a.n) return;
-            const float* const x = a.x + (size_t)r * Z::IN + lane * 8u;
-            constexpr uint32_t Q = Z::IN / 256u;
+            const float* const x = a.x + (size_t)r * Z::NIN + lane * 8u;
+            constexpr uint32_t Q = Z::NIN / 256u;
             float4 v[Q][2];
             #pragma unroll
             for (uint32_t h = 0; h < Q * 2u; ++h)
@@ -525,7 +525,7 @@ struct PdMoeBandBlock {
             }
             float back;
             const float up = scale_of(m, 0xffffffffu, 16u, back);
-            unsigned char* const to = a.image + (size_t)r * (Z::IN * 2u) + G::order(lane * 8u) * 2u;
+            unsigned char* const to = a.image + (size_t)r * (Z::NIN * 2u) + G::order(lane * 8u) * 2u;
             #pragma unroll
             for (uint32_t h = 0; h < Q; ++h) {
                 uint32_t q[4];
@@ -684,7 +684,7 @@ struct PdMoeBandBlock {
             for (uint32_t q = 0; q < 2u; ++q) {
                 const uint32_t i = t * 2u + q;
                 if (i >= n) break;
-                float* const to = a.part + (size_t)pick(col, i) * Z::OUT + r0 + j * Z::TR + g;
+                float* const to = a.part + (size_t)pick(col, i) * Z::NOUT + r0 + j * Z::TR + g;
                 to[0] = acc[q] * ex[q] * by[q], to[8] = acc[2u + q] * ex[q] * by[q];
             }
         }
@@ -748,13 +748,13 @@ __global__ void __launch_bounds__(PdMoeBand::NTH, 1) pd_moe_band_kernel(const Pd
 #endif
 }
 
-// 1187: the bytes of the room slots 1188 and 1189 work in; 0 where
+// 1218: the bytes of the room slots 1219 and 1220 work in; 0 where
 // experts of such a shape are not their own. Measured on this device alone.
 PD_EXPORT unsigned long long pd_moe_band_room(uint32_t embd, uint32_t ff, uint32_t n_expert,
                                               uint32_t k) {
 #ifdef PD_BS_HOST
     using Z = PdMoeBand;
-    return pd_pdl_gb10() && embd == Z::IN && ff == Z::FF && n_expert == Z::NE && k == Z::K
+    return pd_pdl_gb10() && embd == Z::NIN && ff == Z::FF && n_expert == Z::NE && k == Z::K
                ? Z::ROOM
                : 0u;
 #else
@@ -785,13 +785,13 @@ static int pd_moe_band_go(PdMoeBandArgs& a, void* room, uint32_t turn, void* str
 }
 #endif
 
-// 1188: the routed experts of `rows` rows (1 to 64) x[rows][embd], each with
+// 1219: the routed experts of `rows` rows (1 to 64) x[rows][embd], each with
 // its k picks and what they weigh: part[rows k][embd] = weight * (silu(gate x)
 // * up x) down^T, whose sum over a row's picks is the caller's. act[rows
 // k][ff]: the SwiGLU between, in an order of its own. Row-major planes
 // [expert][output][K], codes low nibble first, an e4m3 scale a 16, a global
 // scale an expert. room: zero at first, then this stream's launches of slots
-// 1188 and 1189; turn: one more from launch to launch, whose blocks may meet.
+// 1219 and 1220; turn: one more from launch to launch, whose blocks may meet.
 // -1: declined, nothing touched.
 PD_EXPORT int pd_nvf4_moe_band(const void* gate, const void* gate_scale, const void* gate_scale2,
                                const void* up, const void* up_scale, const void* up_scale2,
@@ -835,7 +835,7 @@ PD_EXPORT int pd_nvf4_moe_band(const void* gate, const void* gate_scale, const v
 #endif
 }
 
-// 1189: slot 1188 over FP8 experts (slots 1056-1058's planes): e4m3 codes
+// 1220: slot 1219 over FP8 experts (slots 1056-1058's planes): e4m3 codes
 // [expert][output][K], an f32 scale a 128 x 128 [expert][output / 128][K /
 // 128].
 PD_EXPORT int pd_f8g_moe_band(const void* gate, const void* gate_scale, const void* up,

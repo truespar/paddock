@@ -20,6 +20,7 @@ pub mod gpu_support;
 pub mod granite;
 pub mod hadamard;
 pub mod hardening;
+pub mod hyv4flash;
 pub mod inkling2;
 pub mod kolibri;
 pub mod kumo;
@@ -36,6 +37,7 @@ pub mod nemotron_asr;
 pub mod nemotron_embed;
 pub mod nemotron_parse;
 pub mod nemotron_vl;
+pub mod numpy_rng;
 pub mod phonon;
 pub mod probe;
 pub mod qwen4exp;
@@ -48,6 +50,7 @@ pub mod split;
 #[cfg(test)]
 pub(crate) mod testutil;
 pub mod torch_zip;
+pub mod tp;
 pub mod transcribe;
 
 use std::path::{Path, PathBuf};

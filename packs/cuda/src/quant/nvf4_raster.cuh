@@ -45,7 +45,7 @@ static uint32_t pd_f4_raster_gb(uint32_t in_dim, uint32_t nct) {
     if (pd_f4_raster_override) return pd_f4_raster_override;
     static const bool off = pd_env("PADDOCK_NO_NVF4_F4_RASTER") != nullptr;
     if (off) return nct;
-    static int l2 = -1;
+    PD_DEV_STATIC(int, l2, -1);
     if (l2 < 0) {
         int dev = 0;
         cudaGetDevice(&dev);

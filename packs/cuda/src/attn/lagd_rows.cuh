@@ -333,7 +333,7 @@ int pd_attn_verify_rows_paged(const void* q, const void* pool_k, const void* poo
                               uint32_t head_dim, uint32_t kv_dim, uint32_t swa_window,
                               uint32_t n_splits, uint32_t rows, uint32_t k1, float scale,
                               uint32_t kv_dtype, void* stream) {
-    static int off = -1;
+    PD_DEV_STATIC(int, off, -1);
     if (off < 0) off = pd_env("PADDOCK_NO_VERIFY_LAGDR") ? 1 : 0;
     constexpr uint32_t R = 4u;
     const uint32_t G = n_kv_heads ? n_heads / n_kv_heads : 0u;
@@ -344,7 +344,7 @@ int pd_attn_verify_rows_paged(const void* q, const void* pool_k, const void* poo
         n_heads != n_kv_heads * G || k1 == 0u || (k1 % R) != 0u || rows < 64u ||
         (rows % k1) != 0u || n_splits == 0u)
         return -2;
-    static bool set = false;
+    PD_DEV_STATIC(bool, set, false);
     if (!set) {
         cudaFuncSetAttribute(pd_attn_verify_lagd_kernel<R>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, (int)PD_LAGDR_SMEM(R));

@@ -69,8 +69,9 @@ pub struct EstimateQuery {
     /// whether there is a separate one at all) differs per row.
     spec: Option<bool>,
     /// Which GPU to price against (NVML index, default 0). Reclaimable VRAM
-    /// counts only the runners attributed to this device.
-    gpu: Option<u32>,
+    /// counts only the runners attributed to this device. A comma list names
+    /// the cards of a model split over several; the first prices the rest.
+    gpu: Option<String>,
     /// Price the vision/audio tower. Defaults to true, which is both the old
     /// behaviour and the safe direction: a caller that says nothing gets the
     /// heavier answer. `false` mirrors the start form's vision switch, which
@@ -574,6 +575,137 @@ pub(crate) fn artifact_spec(
     })
 }
 
+/// The cards a model split over several would take here.
+struct Split {
+    need: usize,
+    have: usize,
+    /// empty when the box has too few
+    cards: Vec<u32>,
+    /// the one with the least room, which decides
+    tightest: Option<(u32, Room, Device)>,
+}
+
+impl Split {
+    /// `asked`: the cards picked in the form, taken when they are as many as
+    /// the model needs.
+    fn find(
+        need: usize,
+        asked: &[u32],
+        snap: &crate::telemetry::GpuSnapshot,
+        room: impl Fn(u32) -> Option<(Room, Device)>,
+    ) -> Self {
+        let free = |card: u32| room(card).map_or(0, |(_, d)| d.free_bytes);
+        let cards = if asked.len() == need {
+            asked.to_vec()
+        } else {
+            crate::cards::elect(snap, need, free).unwrap_or_default()
+        };
+        let tightest = cards.iter().copied().min_by_key(|&c| free(c));
+        Self {
+            need,
+            have: snap.gpus.len(),
+            tightest: tightest.and_then(|c| room(c).map(|(r, d)| (c, r, d))),
+            cards,
+        }
+    }
+
+    fn json(&self, snap: &crate::telemetry::GpuSnapshot) -> serde_json::Value {
+        let device = self.tightest.as_ref().map(|(index, room, d)| {
+            let card = snap.gpus.iter().find(|g| g.index == *index);
+            serde_json::json!({
+                "index": index,
+                "free": d.free_bytes,
+                "free_now": d.total_bytes.saturating_sub(card.and_then(|g| g.mem_used).unwrap_or(0)),
+                "total": d.total_bytes,
+                "name": card.map(|g| &g.name),
+                "held_by_loaded_model": room.reclaimable,
+                "used_by_others": room.others,
+                "held_by_pinned": room.pinned,
+                "paddock_runtime": room.runtime(),
+            })
+        });
+        serde_json::json!({
+            "need": self.need, "have": self.have, "cards": self.cards, "device": device,
+        })
+    }
+}
+
+/// What one card has to give a model, and who holds the rest.
+struct Room {
+    /// what stopping the runners that may be stopped hands back
+    reclaimable: u64,
+    /// held by pinned runners and everything that is not ours
+    others: u64,
+    /// the pinned runners' part of that
+    pinned: u64,
+}
+
+impl Room {
+    /// The running fleet's allocator self-reports (model_mem = weights +
+    /// KV/state pools), via the reconciler's join over the admin pipes. That
+    /// VRAM comes back when runners are stopped/switched, so the estimate adds
+    /// it to what a swapped-in model could have. Only runners attributed to
+    /// the card count; on a single-GPU box a runner NVML can't attribute (WDDM
+    /// blind spot) can only be here, so it counts too - on a multi-GPU box an
+    /// unattributable runner honestly counts for none.
+    ///
+    /// §10.1 policy rides on top of the fit math: PINNED runners (the resident
+    /// embedder, the prod endpoint) are never auto-stopped to make room, so
+    /// their VRAM is not reclaimable-by-swap and they never appear as eviction
+    /// candidates. Who yields is policy; the estimator only answers fit.
+    fn on(
+        card: &crate::telemetry::GpuInfo,
+        runners: &[&crate::telemetry::RunnerVram],
+        pinned_ports: &std::collections::HashSet<u16>,
+    ) -> Self {
+        let held = |pinned: bool| -> u64 {
+            let of = runners
+                .iter()
+                .filter(|rv| pinned_ports.contains(&rv.port) == pinned);
+            of.filter_map(|rv| rv.self_mem_a_card()).sum()
+        };
+        let reclaimable = held(false);
+        // `model_mem` covers weights + KV/state pools but not the CUDA context,
+        // cuBLAS workspaces and allocator slack the process also holds (~2.5 GB
+        // here). Those are exactly what the estimate's own graph margin budgets
+        // for, so leaving them in "used by others" charges them twice and
+        // under-reports what a swapped-in model could have.
+        let others = card.mem_used.unwrap_or(0).saturating_sub(reclaimable);
+        Self {
+            reclaimable,
+            others: if reclaimable > 0 {
+                others.saturating_sub(paddock_estimator::GRAPH_MARGIN)
+            } else {
+                others
+            },
+            pinned: held(true),
+        }
+    }
+
+    /// paddock's CUDA context / cuBLAS workspaces / allocator slack: real,
+    /// resident, and not inside `model_mem`. Reported as its own line so
+    /// total - others - runtime - model == free_now actually balances;
+    /// folding it into "other apps" left a ~2 GB hole in a tooltip whose
+    /// entire job is to reconcile against nvidia-smi.
+    fn runtime(&self) -> u64 {
+        if self.reclaimable > 0 {
+            paddock_estimator::GRAPH_MARGIN
+        } else {
+            0
+        }
+    }
+
+    /// The card as a model would find it. `budget` caps what is on offer; it
+    /// never invents room that is not there.
+    fn device(&self, total: u64, budget: Option<u64>) -> Device {
+        let free = total.saturating_sub(self.others);
+        Device {
+            free_bytes: budget.map_or(free, |b| free.min(b)),
+            total_bytes: total,
+        }
+    }
+}
+
 pub async fn handle(
     State(state): State<Arc<crate::routes::AppState>>,
     Query(q): Query<EstimateQuery>,
@@ -625,20 +757,19 @@ pub async fn handle(
     // the caller picks the device (`gpu` = NVML index, default 0) and both
     // the free figure and the reclaimable fleet VRAM are per-that-device.
     let snap = state.gpu.latest();
-    let sel = q.gpu.unwrap_or(0);
+    let asked: Vec<u32> = q
+        .gpu
+        .as_deref()
+        .map(|g| crate::cards::named(g, &snap))
+        .unwrap_or_default();
+    // a card the box does not have prices nothing rather than another card
+    let missing = || {
+        q.gpu
+            .as_deref()
+            .map(|g| g.trim().parse().unwrap_or(u32::MAX))
+    };
+    let sel = asked.first().copied().or_else(missing).unwrap_or(0);
     let gpu = snap.gpus.iter().find(|g| g.index == sel);
-    // The running fleet's allocator self-reports (model_mem = weights +
-    // KV/state pools), via the reconciler's join over the admin pipes. That
-    // VRAM comes back when runners are stopped/switched, so the estimate adds
-    // it to what a swapped-in model could have. Only runners attributed to
-    // the selected device count; on a single-GPU box a runner NVML can't
-    // attribute (WDDM blind spot) can only be here, so it counts too - on a
-    // multi-GPU box an unattributable runner honestly counts for none.
-    //
-    // §10.1 policy rides on top of the fit math: PINNED runners (the resident
-    // embedder, the prod endpoint) are never auto-stopped to make room, so
-    // their VRAM is not reclaimable-by-swap and they never appear as eviction
-    // candidates. Who yields is policy; the estimator only answers fit.
     let single_gpu = snap.gpus.len() <= 1;
     let fleet = state.supervisor.fleet_meta().await;
     let pinned_ports: std::collections::HashSet<u16> = fleet
@@ -647,19 +778,17 @@ pub async fn handle(
         .map(|(p, _, _)| *p)
         .collect();
     let recon = state.recon.borrow().clone();
-    let on_device: Vec<&crate::telemetry::RunnerVram> = match &*recon {
-        Some(r) => r
-            .runners
-            .iter()
-            .filter(|rv| rv.gpu == Some(sel) || (single_gpu && rv.gpu.is_none()))
-            .collect(),
-        None => Vec::new(),
+    let runners_on = |card: u32| -> Vec<&crate::telemetry::RunnerVram> {
+        let all = recon.as_ref().as_ref().map_or(&[][..], |r| &r.runners);
+        all.iter()
+            .filter(|rv| rv.sits_on(card).unwrap_or(single_gpu))
+            .collect()
     };
-    let reclaimable: u64 = on_device
-        .iter()
-        .filter(|rv| !pinned_ports.contains(&rv.port))
-        .filter_map(|rv| rv.self_mem)
-        .sum();
+    let on_device = runners_on(sel);
+    let room = gpu.map(|g| Room::on(g, &on_device, &pinned_ports));
+    let (reclaimable, in_use_by_others, pinned_vram) = room
+        .as_ref()
+        .map_or((0, 0, 0), |r| (r.reclaimable, r.others, r.pinned));
     // Eviction order (llama-swap's `evict_costs` lesson, computed instead of
     // hand-declared): unpinned device runners, cheapest-to-restore first -
     // restore cost ≈ bytes of weights to reload, so a small fast-loading model
@@ -691,25 +820,6 @@ pub async fn handle(
         })
         .collect();
     eviction.sort_by_key(|e| e["evict_cost"].as_u64().unwrap_or(u64::MAX));
-    let pinned_vram: u64 = on_device
-        .iter()
-        .filter(|rv| pinned_ports.contains(&rv.port))
-        .filter_map(|rv| rv.self_mem)
-        .sum();
-    // `model_mem` covers weights + KV/state pools but not the CUDA context,
-    // cuBLAS workspaces and allocator slack the process also holds (~2.5 GB
-    // here). Those are exactly what the estimate's own graph margin budgets
-    // for, so leaving them in "used by others" charges them twice and
-    // under-reports what a swapped-in model could have.
-    let others_raw = gpu
-        .and_then(|g| g.mem_used)
-        .unwrap_or(0)
-        .saturating_sub(reclaimable);
-    let in_use_by_others = if reclaimable > 0 {
-        others_raw.saturating_sub(paddock_estimator::GRAPH_MARGIN)
-    } else {
-        others_raw
-    };
     let budget_bytes = q.budget.map(|mib| mib << 20);
     let metal = if state.readiness.backend == "metal" {
         crate::metal_memory::available(&state, q.freeing_port).await
@@ -730,16 +840,8 @@ pub async fn handle(
             },
         })
         .or_else(|| {
-            gpu.and_then(|g| g.mem_total).map(|t| Device {
-                // The ceiling caps what is on offer; it never invents room that is not
-                // there, so it is a min() against real free VRAM rather than a
-                // replacement for it.
-                free_bytes: {
-                    let free = t.saturating_sub(in_use_by_others);
-                    budget_bytes.map_or(free, |b| free.min(b))
-                },
-                total_bytes: t,
-            })
+            let (room, total) = (room.as_ref()?, gpu?.mem_total?);
+            Some(room.device(total, budget_bytes))
         });
 
     let models_dir = state.registry.models_dir().to_path_buf();
@@ -876,6 +978,20 @@ pub async fn handle(
                 None => "file",
             };
 
+            // a model over several cards is priced on the tightest of them:
+            // each holds the same share
+            let split = (a.runtime.cards() > 1).then(|| {
+                Split::find(a.runtime.cards(), &asked, &snap, |card| {
+                    let g = snap.gpus.iter().find(|g| g.index == card)?;
+                    let room = Room::on(g, &runners_on(card), &pinned_ports);
+                    let device = room.device(g.mem_total?, budget_bytes);
+                    Some((room, device))
+                })
+            });
+            let device = match &split {
+                Some(s) => s.tightest.as_ref().map(|t| t.2),
+                None => device,
+            };
             let mut row = match (shape, device) {
                 (Some(shape), Some(dev)) => {
                     let est = backend_estimate(&state.readiness.backend, &shape, &env, &dev);
@@ -913,7 +1029,13 @@ pub async fn handle(
                     "tower": tower,
                     "weights_source": source,
                     "kv_bytes_per_token": shape.kv_bytes_per_token(env.kv_dtype),
-                    "reason": "no GPU telemetry - cannot judge fit",
+                    "reason": match &split {
+                        Some(s) if s.have > 0 && s.have < s.need => format!(
+                            "needs {} graphics cards - this machine has {}",
+                            s.need, s.have
+                        ),
+                        _ => "no GPU telemetry - cannot judge fit".into(),
+                    },
                 }),
                 // No published shape and nothing to probe. Today this is the
                 // safetensors lane only (nemotron's NVFP4 arm): probe_path is
@@ -928,6 +1050,10 @@ pub async fn handle(
                     "reason": "VRAM for this format is measured from a load, not guessed",
                 }),
             };
+            if let Some(split) = &split {
+                row["split"] = split.json(&snap);
+            }
+            row["host_bytes"] = serde_json::json!(a.runtime.host_bytes);
             row["kv_dtype"] = serde_json::json!(env.kv_dtype);
             row["backend"] = serde_json::json!(state.readiness.backend);
             art_rows.insert(a.id.clone(), row);
@@ -1059,12 +1185,7 @@ pub async fn handle(
             // cheapest-to-restore first). Policy input for serve-also/compare;
             // the estimator itself never stops anything.
             "eviction": eviction,
-            // paddock's CUDA context / cuBLAS workspaces / allocator slack:
-            // real, resident, and not inside `model_mem`. Reported as its own
-            // line so total - others - runtime - model == free_now actually
-            // balances; folding it into "other apps" left a ~2 GB hole in a
-            // tooltip whose entire job is to reconcile against nvidia-smi.
-            "paddock_runtime": if metal.is_none() && reclaimable > 0 { paddock_estimator::GRAPH_MARGIN } else { 0 },
+            "paddock_runtime": if metal.is_none() { room.as_ref().map_or(0, Room::runtime) } else { 0 },
         })),
         "models": rows,
     }))

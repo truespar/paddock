@@ -441,7 +441,7 @@ int pd_mxfp4_gemm_bs(const void* data, const void* scale, const void* xq,
     static const bool fp4tma = pd_env("PADDOCK_FP4_TMA") != nullptr;
     if (fp4tma && (in_dim & 255u) == 0u) {
         const uint32_t smem = 67600u;
-        static bool a4t = false;
+        PD_DEV_STATIC(bool, a4t, false);
         if (!a4t) {
             cudaFuncSetAttribute((const void*)pd_fp4_gemm_w8_tma_kt,
                 cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);

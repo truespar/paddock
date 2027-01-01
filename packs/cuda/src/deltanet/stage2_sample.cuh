@@ -1020,7 +1020,7 @@ static int pd_gated_delta_chunked_go(bool vb16, const void* q, const void* k,
     if (n_tokens == 0 || n_heads == 0) return 0;
     if (head_dim != PD_DNC_D) return cudaErrorInvalidValue;
     const uint32_t nc = (n_tokens + PD_DNC_C - 1u) / PD_DNC_C;
-    static bool attr_done = false;
+    PD_DEV_STATIC(bool, attr_done, false);
     if (!attr_done) {
         cudaFuncSetAttribute((const void*)pd_dnc_stage1_kernel,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, PD_DNC_S1_SMEM);
@@ -1140,7 +1140,7 @@ static int pd_gated_delta_chunked_go(bool vb16, const void* q, const void* k,
                 const uint32_t v = e ? (uint32_t)atoi(e) : 3u;
                 return v == 1u ? 1u : 3u;
             }();
-            static bool rs_attr = false;
+            PD_DEV_STATIC(bool, rs_attr, false);
             if (!rs_attr) {
 #define PD_RS_S1_ATTR(P, VTT)                                                  \
     cudaFuncSetAttribute(                                                      \
@@ -1255,7 +1255,7 @@ static int pd_gated_delta_chunked_go(bool vb16, const void* q, const void* k,
             const uint32_t v = e ? (uint32_t)atoi(e) : 3u;
             return v == 1u ? 1u : 3u;
         }();
-        static bool s1_attr = false;
+        PD_DEV_STATIC(bool, s1_attr, false);
         if (!s1_attr) {
             cudaFuncSetAttribute(
                 (const void*)pd_dnc_stage1_v2_kernel<3u, float, float>,
@@ -1272,7 +1272,7 @@ static int pd_gated_delta_chunked_go(bool vb16, const void* q, const void* k,
             s1_attr = true;
         }
         if (dwb16_active) {
-            static bool s1b_attr = false;
+            PD_DEV_STATIC(bool, s1b_attr, false);
             if (!s1b_attr) {
                 cudaFuncSetAttribute(
                     (const void*)pd_dnc_stage1_v2_kernel<3u, float, __nv_bfloat16, float>,
@@ -1465,7 +1465,7 @@ static int pd_gated_delta_chunked_go(bool vb16, const void* q, const void* k,
             const uint32_t nc3 = (n_tokens + PD_DNC_C - 1u) / PD_DNC_C;
             if (split_env && nc3 >= 2u && mma_g == 32u &&
                 !pd_env("PADDOCK_NO_DNC_MMA_V2")) {
-                static bool split_attr = false;
+                PD_DEV_STATIC(bool, split_attr, false);
                 if (!split_attr) {
 #define PD_SPLIT_ATTR(...)                                                     \
     cudaFuncSetAttribute((const void*)(__VA_ARGS__),                           \
@@ -1550,7 +1550,7 @@ static int pd_gated_delta_chunked_go(bool vb16, const void* q, const void* k,
             }();
             const uint32_t nc_ = (n_tokens + PD_DNC_C - 1u) / PD_DNC_C;
             if (fla_env && dns_cls == 0 && nc_ >= 2u && !pd_env("PADDOCK_NO_DNC_MMA_V2")) {
-                static bool fla_attr = false;
+                PD_DEV_STATIC(bool, fla_attr, false);
                 if (!fla_attr) {
 #define PD_FLA_ATTR(P, GG)                                                         cudaFuncSetAttribute(                                                              (const void*)pd_dnc_stage2_mma_v2_kernel<P, GG, float, false, true>,           cudaFuncAttributeMaxDynamicSharedMemorySize, PD_DNM2_SMEM(GG));            cudaFuncSetAttribute(                                                              (const void*)pd_dnc_stage2_mma_v2_kernel<P, GG, float, true, false>,           cudaFuncAttributeMaxDynamicSharedMemorySize, PD_DNM2_SMEM(GG))
                     PD_FLA_ATTR(1u, 16u); PD_FLA_ATTR(1u, 32u);
@@ -1581,7 +1581,7 @@ static int pd_gated_delta_chunked_go(bool vb16, const void* q, const void* k,
         {
             if (!pd_env("PADDOCK_NO_DNC_MMA_V2")) {
                 if (dwb16_active) {
-                    static bool dwb_attr = false;
+                    PD_DEV_STATIC(bool, dwb_attr, false);
                     if (!dwb_attr) {
 #define PD_DWB_ATTR(...)                                                       \
     cudaFuncSetAttribute((const void*)(__VA_ARGS__),                           \
@@ -1961,8 +1961,8 @@ struct PdSrScr {
 };
 static PdSrScr pd_sr_scr(cudaStream_t st) {
     struct Ent { cudaStream_t st; PdSrScr s; };
-    static Ent live[8] = {};
-    static int used = 0;
+    PD_DEV_STATIC_ARR(Ent, live, 8);
+    PD_DEV_STATIC(int, used, 0);
     for (int i = 0; i < used; ++i)
         if (live[i].st == st) return live[i].s;
     cudaStreamCaptureStatus cs = cudaStreamCaptureStatusNone;
@@ -2598,14 +2598,14 @@ int pd_sample_rows_t(const void* logits, const void* params,
     // measured the OPPOSITE shape for its die - PADDOCK_SR_T2_FIRST=1
     // flips t2 ahead everywhere (a tuned per-die default candidate).
     // Kills: PADDOCK_NO_SR_T2 (t2), PADDOCK_NO_TOPK_MB (the mb arm).
-    static int no_t2 = -1;
+    PD_DEV_STATIC(int, no_t2, -1);
     if (no_t2 < 0) no_t2 = pd_env("PADDOCK_NO_SR_T2") ? 1 : 0;
-    static int t2_first = -1;
+    PD_DEV_STATIC(int, t2_first, -1);
     if (t2_first < 0) t2_first = pd_env("PADDOCK_SR_T2_FIRST") ? 1 : 0;
     uint32_t* scr = pd_topk_mb_scr(rows, n, stream); // null = mb ineligible
     if (!no_t2 && n >= PD_T2_C * 2u * PD_TOPK_HEAD && rows <= PD_SR_MAXROWS
         && (t2_first || !scr)) {
-        static bool said_t2 = false;
+        PD_DEV_STATIC(bool, said_t2, false);
         if (!said_t2) {
             said_t2 = true;
             puts("[sr-t2] engaged (chunked mode-5 head build)");
@@ -3057,8 +3057,8 @@ __global__ void __launch_bounds__(1024) pd_sample_rows_p_kernel(
 
 static uint32_t* pd_topp_scr(cudaStream_t st, bool make = false) {
     struct Ent { cudaStream_t st; uint32_t* p; };
-    static Ent live[8] = {};
-    static int used = 0;
+    PD_DEV_STATIC_ARR(Ent, live, 8);
+    PD_DEV_STATIC(int, used, 0);
     for (int i = 0; i < used; ++i)
         if (live[i].st == st) return live[i].p;
     if (!make || used >= 8) return nullptr;
@@ -3473,7 +3473,7 @@ __global__ void __launch_bounds__(1024) pd_topp_mb_fin_kernel(
 // mb dispatch: any row count up to MAXR (rows=1 is the worst one-block
 // case - the c1 pipe fallback lane), real vocab widths only.
 static uint32_t* pd_topp_mb_scr(uint32_t rows, uint32_t n, void* stream) {
-    static int no_mb = -1;
+    PD_DEV_STATIC(int, no_mb, -1);
     if (no_mb < 0) no_mb = pd_env("PADDOCK_NO_TOPP_MB") ? 1 : 0;
     if (no_mb || rows > PD_TOPP_MB_MAXR || n < 4096u) return nullptr;
     uint32_t* scr = pd_topp_scr((cudaStream_t)stream);
@@ -3482,7 +3482,7 @@ static uint32_t* pd_topp_mb_scr(uint32_t rows, uint32_t n, void* stream) {
         cudaStreamIsCapturing((cudaStream_t)stream, &cs);
         if (cs == cudaStreamCaptureStatusNone) scr = pd_topp_scr((cudaStream_t)stream, true);
     }
-    static bool said = false;
+    PD_DEV_STATIC(bool, said, false);
     if (scr && !said) {
         said = true;
         puts("[topp-mb] engaged (multi-block k-less truncation chain)");

@@ -86,10 +86,13 @@
 //    unchanged, framed square around the shapes. Its deep green is lifted
 //    on dark like Qwen's blue; the coral and the lilac read on both grounds
 //    as shipped. Source: https://cohere.com/logo.svg
+//  - Tencent (Hy4.1 Flash): the full-color Hy emblem, the mark of the model
+//    line on Tencent's own site, as an <img> asset. Source:
+//    https://cdn-front.hy.tencent.com/logo.svg (hy.tencent.com's logo)
 //  - Everyone else (the cloud-model makers): official marks from
 //    simple-icons, drawn in currentColor so they read in both themes -
 //    same treatment as OpenAI/IBM. Brands simple-icons doesn't carry
-//    (xAI, Tencent, Z.ai...) fall to the letter badge below.
+//    (xAI, Z.ai...) fall to the letter badge below.
 // Keyed by the catalog's `vendor` field (the maker, not the brand title).
 import { useId } from 'vue'
 import {
@@ -111,6 +114,7 @@ import {
 import googleG from '@/assets/google-g.svg'
 import kblabLogo from '@/assets/kblab.svg'
 import lightonLogo from '@/assets/lighton.svg'
+import tencentLogo from '@/assets/tencent-hy.svg'
 import unifaceLogo from '@/assets/uniface.svg'
 import convaiLogo from '@/assets/convai.png'
 import thinkingMachinesLogo from '@/assets/thinking-machines.png'
@@ -382,6 +386,13 @@ const SI: Record<string, { path: string; title: string }> = {
     :width="size"
     :height="size"
     alt="LightOn"
+  />
+  <img
+    v-else-if="vendor === 'Tencent'"
+    :src="tencentLogo"
+    :width="size"
+    :height="size"
+    alt="Tencent"
   />
   <svg
     v-else-if="vendor === 'NB AI-Lab'"

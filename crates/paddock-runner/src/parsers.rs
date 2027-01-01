@@ -99,6 +99,11 @@ pub enum Dialect {
     /// the answer, then `[TOOL_CALLS]NAME[ARGS]{json}` calls back to back.
     /// Every marker is a single special token; see `crate::mistral5`.
     Mistral,
+    /// Hy4.1-flash: Laguna's shapes under tags of its own
+    /// (`<think:opensource>`, `<tool_call:opensource>NAME<arg_key:opensource>`
+    /// ...), each a single visible token, and the calls of a turn wrapped in
+    /// one `<tool_calls:opensource>` block. See [`GlmTags`].
+    Hunyuan,
     /// No known structure: the whole text is content.
     Plain,
     /// Transcript text is not chat framing. Preserve generated whitespace
@@ -126,6 +131,7 @@ impl Dialect {
             "kolibri1" | "ripple" => Dialect::JsonThinking,
             "inkling2" => Dialect::Inkling,
             "mistral5" => Dialect::Mistral,
+            "hy_v4_flash" => Dialect::Hunyuan,
             _ => Dialect::Plain,
         }
     }
@@ -224,7 +230,8 @@ impl Dialect {
                     || prompt.ends_with(G_THOUGHT)
                     || (prompt.ends_with("<tool_response|>") && prompt.contains("<|think|>"))
             }
-            Dialect::Laguna => prompt.ends_with("<think>"),
+            Dialect::Laguna => prompt.ends_with(THINK),
+            Dialect::Hunyuan => prompt.ends_with(HUNYUAN.think),
             Dialect::JsonThinking => prompt.trim_end().ends_with("<think>"),
             // granite 4.1's template has no thinking region to open - say so
             // rather than leaning on a `<think>\n` probe that can't match;
@@ -277,6 +284,7 @@ impl Dialect {
             // its first bytes as content before the parse can classify it
             // (`bare_lead`); it withholds at most those few bytes, and a turn
             // that merely starts with a `{` resolves on the next delta
+            Dialect::Hunyuan => HUNYUAN_MARKERS,
             Dialect::JsonToolCall => &["<tool_call>", JSON_BARE_OPEN],
             Dialect::JsonThinking => &["<tool_call>", JSON_BARE_OPEN, "<think>", "</think>"],
             // atomic special tokens can't split across deltas, but a marker
@@ -304,6 +312,7 @@ impl Dialect {
         match self {
             Dialect::QwenXml => Some(ToolSyntax::QwenXml),
             Dialect::Laguna => Some(ToolSyntax::LagunaXml),
+            Dialect::Hunyuan => Some(ToolSyntax::HunyuanXml),
             Dialect::JsonToolCall | Dialect::JsonThinking => Some(ToolSyntax::Json),
             Dialect::MuseChannel => Some(ToolSyntax::AtemXml),
             Dialect::MiniCpmXml => Some(ToolSyntax::MiniCpmXml),
@@ -350,6 +359,7 @@ impl Dialect {
             Dialect::JsonThinking => &["</think>", "<tool_call>"],
             Dialect::MiniCpmXml => &["</think>", MINICPM_FUNC],
             Dialect::Laguna => &["</think>"],
+            Dialect::Hunyuan => &[HUNYUAN.think_end],
             Dialect::GemmaChannel => &["<channel|>", crate::gemma_tools::CALL],
             // muse-glimmer closes a thought with `<|eom|>`, a single special
             // id - same reasoning as `content_markers`
@@ -500,7 +510,8 @@ pub fn parse(
         Dialect::QwenXml => qwen_parse(text, thinking_open, hints),
         Dialect::MiniCpmXml => minicpm_parse(text, thinking_open, hints),
         Dialect::GemmaChannel => gemma_parse(text, thinking_open, hints),
-        Dialect::Laguna => laguna_parse(text, thinking_open, hints),
+        Dialect::Laguna => glm_parse(&LAGUNA, text, thinking_open, hints),
+        Dialect::Hunyuan => glm_parse(&HUNYUAN, text, thinking_open, hints),
         Dialect::MuseChannel => crate::muse::parse(text, thinking_open, hints),
         Dialect::Inkling => crate::inkling::parse(text, hints),
         Dialect::Mistral => crate::mistral5::parse(text, hints),
@@ -899,8 +910,56 @@ fn parse_minicpm_call(block: &str, hints: &ToolHints) -> Option<ToolCallRaw> {
     })
 }
 
-/// Laguna assistant output (specials visible, engine already stopped before
-/// `</assistant>`). Same `<think>` choreography as qwen - the template
+/// How a family of the GLM shape spells it: the parser and the forced-call
+/// grammar (`crate::constrained`) read the same table.
+#[derive(Debug, PartialEq, Eq)]
+pub struct GlmTags {
+    pub think: &'static str,
+    pub think_end: &'static str,
+    pub call: &'static str,
+    pub call_end: &'static str,
+    pub key: &'static str,
+    pub key_end: &'static str,
+    pub value: &'static str,
+    pub value_end: &'static str,
+    /// around a turn's calls; no part of the answer
+    pub wrap: &'static [&'static str],
+}
+
+pub const LAGUNA: GlmTags = GlmTags {
+    think: THINK,
+    think_end: THINK_END,
+    call: TOOL_CALL,
+    call_end: TOOL_CALL_END,
+    key: "<arg_key>",
+    key_end: "</arg_key>",
+    value: "<arg_value>",
+    value_end: "</arg_value>",
+    wrap: &[],
+};
+
+pub const HUNYUAN: GlmTags = GlmTags {
+    think: "<think:opensource>",
+    think_end: "</think:opensource>",
+    call: "<tool_call:opensource>",
+    call_end: "</tool_call:opensource>",
+    key: "<arg_key:opensource>",
+    key_end: "</arg_key:opensource>",
+    value: "<arg_value:opensource>",
+    value_end: "</arg_value:opensource>",
+    wrap: &["<tool_calls:opensource>", "</tool_calls:opensource>"],
+};
+
+const HUNYUAN_MARKERS: &[&str] = &[
+    HUNYUAN.wrap[0],
+    HUNYUAN.wrap[1],
+    HUNYUAN.call,
+    HUNYUAN.think,
+    HUNYUAN.think_end,
+];
+
+/// The GLM shape's assistant output, in Laguna's tags (specials visible,
+/// engine already stopped before the turn's end). Same `<think>` choreography as qwen - the template
 /// pre-opens `<think>` (thinking on) or pre-closes `</think>` (off) - but
 /// GLM-shaped tool calls:
 ///
@@ -908,21 +967,21 @@ fn parse_minicpm_call(block: &str, hints: &ToolHints) -> Option<ToolCallRaw> {
 ///
 /// repeated for parallel calls. No newline padding around values (unlike the
 /// qwen template), so string values are taken verbatim.
-fn laguna_parse(text: &str, thinking_open: bool, hints: Option<&ToolHints>) -> Parsed {
+fn glm_parse(t: &GlmTags, text: &str, thinking_open: bool, hints: Option<&ToolHints>) -> Parsed {
     let mut out = Parsed::default();
 
     // 1) split off the reasoning block (identical structure to qwen_parse)
-    let rest = if let Some(i) = text.find(THINK_END) {
+    let rest = if let Some(i) = text.find(t.think_end) {
         let r = text[..i].trim();
-        let r = r.strip_prefix(THINK).unwrap_or(r).trim();
+        let r = r.strip_prefix(t.think).unwrap_or(r).trim();
         if !r.is_empty() {
             out.reasoning = Some(r.to_owned());
         }
-        &text[i + THINK_END.len()..]
-    } else if thinking_open || text.trim_start().starts_with(THINK) {
+        &text[i + t.think_end.len()..]
+    } else if thinking_open || text.trim_start().starts_with(t.think) {
         // still inside the think block (streaming, or max_tokens mid-thought)
         let r = text.trim();
-        let r = r.strip_prefix(THINK).unwrap_or(r).trim();
+        let r = r.strip_prefix(t.think).unwrap_or(r).trim();
         if !r.is_empty() {
             out.reasoning = Some(r.to_owned());
         }
@@ -942,16 +1001,16 @@ fn laguna_parse(text: &str, thinking_open: bool, hints: Option<&ToolHints>) -> P
     };
     let mut content = String::new();
     let mut cur = rest;
-    while let Some(s) = cur.find(TOOL_CALL) {
+    while let Some(s) = cur.find(t.call) {
         content.push_str(&cur[..s]);
-        let after = &cur[s + TOOL_CALL.len()..];
+        let after = &cur[s + t.call.len()..];
         // an unterminated block (max_tokens mid-call, or still generating)
         // still parses best-effort - but only closed blocks count complete
-        let (block, next, closed) = match after.find(TOOL_CALL_END) {
-            Some(e) => (&after[..e], &after[e + TOOL_CALL_END.len()..], true),
+        let (block, next, closed) = match after.find(t.call_end) {
+            Some(e) => (&after[..e], &after[e + t.call_end.len()..], true),
             None => (after, "", false),
         };
-        if let Some(tc) = parse_laguna_call(block, hints) {
+        if let Some(tc) = parse_glm_call(t, block, hints) {
             out.tool_calls.push(tc);
             if closed {
                 out.complete_calls = out.tool_calls.len();
@@ -960,6 +1019,9 @@ fn laguna_parse(text: &str, thinking_open: bool, hints: Option<&ToolHints>) -> P
         cur = next;
     }
     content.push_str(cur);
+    for tag in t.wrap {
+        content = content.replace(tag, "");
+    }
     let content = content.trim();
     if !content.is_empty() {
         out.content = Some(content.to_owned());
@@ -967,11 +1029,10 @@ fn laguna_parse(text: &str, thinking_open: bool, hints: Option<&ToolHints>) -> P
     out
 }
 
-/// One laguna tool-call block (the text between `<tool_call>` and
-/// `</tool_call>`): the function name runs bare from the opener to the first
+/// One such call (the text between its tags): the function name runs bare from the opener to the first
 /// `<arg_key>` (or the block's end for a zero-arg call).
-fn parse_laguna_call(block: &str, hints: &ToolHints) -> Option<ToolCallRaw> {
-    let name_end = block.find("<arg_key>").unwrap_or(block.len());
+fn parse_glm_call(t: &GlmTags, block: &str, hints: &ToolHints) -> Option<ToolCallRaw> {
+    let name_end = block.find(t.key).unwrap_or(block.len());
     let name = block[..name_end].trim();
     if name.is_empty() {
         return None;
@@ -980,25 +1041,25 @@ fn parse_laguna_call(block: &str, hints: &ToolHints) -> Option<ToolCallRaw> {
     let param_hints = hints.get(name);
     let mut args = serde_json::Map::new();
     let mut cur = &block[name_end..];
-    while let Some(k) = cur.find("<arg_key>") {
-        let after_k = &cur[k + "<arg_key>".len()..];
-        let Some(k_end) = after_k.find("</arg_key>") else {
+    while let Some(k) = cur.find(t.key) {
+        let after_k = &cur[k + t.key.len()..];
+        let Some(k_end) = after_k.find(t.key_end) else {
             break;
         };
         let key = after_k[..k_end].trim().to_owned();
-        let after_key = &after_k[k_end + "</arg_key>".len()..];
-        let Some(v) = after_key.find("<arg_value>") else {
+        let after_key = &after_k[k_end + t.key_end.len()..];
+        let Some(v) = after_key.find(t.value) else {
             break;
         };
-        let vstart = &after_key[v + "<arg_value>".len()..];
+        let vstart = &after_key[v + t.value.len()..];
         // an unterminated value (max_tokens mid-call) is dropped rather than
         // guessed at - a half-emitted argument is worse than a missing one
-        let Some(v_end) = vstart.find("</arg_value>") else {
+        let Some(v_end) = vstart.find(t.value_end) else {
             break;
         };
         let declared_string = param_hints.and_then(|h| h.get(&key)).copied();
         args.insert(key, coerce(&vstart[..v_end], declared_string));
-        cur = &vstart[v_end + "</arg_value>".len()..];
+        cur = &vstart[v_end + t.value_end.len()..];
     }
 
     Some(ToolCallRaw {
@@ -2001,6 +2062,35 @@ mod tests {
         let args: Value = serde_json::from_str(&p.tool_calls[0].arguments).unwrap();
         assert_eq!(args["opts"]["depth"], 2);
         assert_eq!(args["opts"]["verbose"], true);
+    }
+
+    /// Hy4.1-flash: thinking, a preamble, then two calls in one wrapper that
+    /// never shows as content - closed, or cut short mid-call.
+    #[test]
+    fn hunyuan_thinks_then_calls_in_one_wrapper() {
+        let d = Dialect::for_arch("hy_v4_flash");
+        assert!(d.thinking_open("<｜hy_middle:opensource｜><think:opensource>"));
+        assert!(!d.thinking_open("<think:opensource></think:opensource>"));
+        let call = |city: &str| {
+            format!(
+                "<tool_call:opensource>get_weather<arg_key:opensource>city</arg_key:opensource>\
+                 <arg_value:opensource>{city}</arg_value:opensource></tool_call:opensource>"
+            )
+        };
+        let (a, b) = (call("Paris"), call("Oslo"));
+        let turn = format!(
+            "two cities</think:opensource>Looking.<tool_calls:opensource>{a}{b}\
+             </tool_calls:opensource>"
+        );
+        let p = parse(d, &turn, true, hints_weather().as_ref());
+        assert_eq!(p.reasoning.as_deref(), Some("two cities"));
+        assert_eq!(p.content.as_deref(), Some("Looking."));
+        assert_eq!((p.tool_calls.len(), p.complete_calls), (2, 2));
+        assert_eq!(p.tool_calls[1].arguments, r#"{"city":"Oslo"}"#);
+        let cut = turn.rfind("</tool_call:opensource>").expect("a call");
+        let p = parse(d, &turn[..cut], true, hints_weather().as_ref());
+        assert_eq!((p.tool_calls.len(), p.complete_calls), (2, 1));
+        assert_eq!(p.content.as_deref(), Some("Looking."));
     }
 
     #[test]

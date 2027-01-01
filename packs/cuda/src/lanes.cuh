@@ -1,5 +1,5 @@
 // lanes.cuh - two walks side by side on one device, a prompt's and a decode
-// round's: what a launch of one leaves the other (slot 1180).
+// round's: what a launch of one leaves the other (slot 1211).
 // Textually-included segment of the single pack translation unit.
 // Not standalone-compilable: include order is defined by ../pack.cu.
 //
@@ -13,7 +13,7 @@
 // 48, planes of NVFP4 at eight rows, alone), and the other half multiplies for
 // the prompt meanwhile.
 //
-// The share belongs to the stream (slot 1180), so that a launch is the same call
+// The share belongs to the stream (slot 1211), so that a launch is the same call
 // wherever it runs. A stream of which nothing is said has the device to itself.
 
 #include <atomic>
@@ -38,7 +38,7 @@ static uint32_t pd_lane_blocks(const void* stream, uint32_t blocks, uint32_t lea
     const PdLane* const l = pd_lane_of(stream);
     return l == nullptr || l->sms == 0u ? blocks : max(least, min(blocks, l->sms));
 }
-// 1180: what the launches on `stream` leave to other streams' from here on:
+// 1211: what the launches on `stream` leave to other streams' from here on:
 // those the memory paces have `sms` blocks. `stay` is for those the products
 // pace, a prompt walk's long ones: the tasks after which their blocks end. It
 // is kept here and no launch asks for it yet. 0 and 0: the stream has the

@@ -527,13 +527,26 @@ impl GpuExecutor {
         dst: &mut CudaSlice<half::bf16>,
         n: usize,
     ) -> Result<(), GpuError> {
+        self.convert_f32_bf16_at(src, dst, 0, n)
+    }
+
+    /// [`Self::convert_f32_bf16`] into `dst[at..at + n]`.
+    pub fn convert_f32_bf16_at(
+        &self,
+        src: &CudaSlice<f32>,
+        dst: &mut CudaSlice<half::bf16>,
+        at: usize,
+        n: usize,
+    ) -> Result<(), GpuError> {
+        assert!(src.len() >= n && dst.len() >= at + n, "convert_f32_bf16");
         let f = self
             .kernels
             .convert_f32_bf16
             .ok_or(GpuError::MissingOp("convert_f32_bf16"))?;
         let (sp, _g1) = src.device_ptr(&self.stream);
         let (dp, _g2) = dst.device_ptr_mut(&self.stream);
-        // SAFETY: ABI contract; both buffers hold >= n elements
+        let dp = dp + 2 * at as u64;
+        // SAFETY: ABI contract; both buffers hold >= n elements from there
         check(unsafe { f(sp as *const _, dp as *mut _, n as u64, self.stream_ptr()) })
     }
 

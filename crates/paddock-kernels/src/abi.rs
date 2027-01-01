@@ -10845,10 +10845,165 @@ pub struct KernelTableV1 {
     /// once: every (slot, row) the staged pair kernel's bits. `cols` is
     /// scratch for the routing's columns, `1 + batch * k` u32 pairs. 801
     /// where that kernel does not serve or `batch * k > 256`. A null `idx`
-    /// (a pack with slot 1179) takes `cols` as the routing front laid them
+    /// (a pack with slot 1210) takes `cols` as the routing front laid them
     /// out.
     pub q4x_moe_gu_swiglu_grp: Option<Q4xMoeGuSwigluGrpFn>,
-    /// Slot 1178: `pd_bf16ks_lane` - (stream, on): give a stream that runs
+    /// Slot 1178: `pd_tp_reduce_f32` - a tensor-parallel rank group's
+    /// one-shot all-reduce: y = x_0 + x_1 + ... folded in rank order, so
+    /// every rank lands the same bits: (link, x, y, n, wire, stream). `y` may
+    /// be `x`; wire 0 sends f32 (exact), 1 sends f16. `link` is a
+    /// [`TpLinkRaw`], read during the call. Every rank issues the same calls
+    /// with the same sizes on a link.
+    pub tp_reduce_f32: Option<TpReduceF32Fn>,
+    /// Slot 1179: `pd_tp_gather_f32` - the ranks' `[rows, widths[r]]` parts
+    /// side by side on every rank: (link, part, y, rows, widths, stream).
+    /// `widths` is host memory with one entry a rank, read during the call.
+    pub tp_gather_f32: Option<TpGatherF32Fn>,
+    /// Slot 1180: `pd_tp_scatter_f32` - the all-reduce's first half: y
+    /// `[len[me]]` = the ranks' `x[at[me]..]` summed in rank order: (link, x,
+    /// y, at, len, wire, stream). `at` and `len` are host memory, one a rank,
+    /// in values, read during the call; a rank may have none. `y` is not `x`.
+    pub tp_scatter_f32: Option<TpRunsF32Fn>,
+    /// Slot 1181: `pd_tp_spread_f32` - its second half: `y[at[r]..]` = rank
+    /// r's part, on every rank: (link, part, y, at, len, wire, stream). Wire 1
+    /// rounds a rank's own part as its peers receive it.
+    pub tp_spread_f32: Option<TpRunsF32Fn>,
+    /// Slot 1182: `pd_bf16_gemm_inv16` - `x W^T` over bf16 activations into
+    /// one or two row segments, a row's bits the same in a call of any
+    /// `batch`: (w, bias, x16, ya, yb, in_dim, oq, ob, batch, stream). `yb`
+    /// null with `ob` 0; no bias with two segments. -2 = declined, by shape.
+    pub bf16_gemm_inv16: Option<Bf16GemmInv16Fn>,
+    /// Slot 1183: `pd_gated_delta_recurrent_blk` - slot 1078's runs walk in
+    /// blocks of 16 tokens, for the f16 state class: (q, k, v, gp, state, out,
+    /// run_off, run_len, run_slot, n_runs, rows, max_run, n_heads, head_dim,
+    /// cut_row, cut_blob, snap, snap_stride, snap_off, cf, cf_len, stream).
+    /// `run_off` null = one run of `max_run` rows against `state`. `q` is
+    /// consumed. A cut row is a multiple of 16 or its run's end. `cf` is
+    /// scratch of [`gdn_blk_scratch`] floats. `out` null = the chunks'
+    /// coefficients alone, into `cf`; `gp` null = the walk alone, off them.
+    /// -2 = declined, by state class or head width.
+    pub gated_delta_recurrent_blk: Option<GatedDeltaRecurrentBlkFn>,
+    /// Slot 1184: `pd_nvf4_moe_gu_swiglu_ring` - the W4A4 gate|up of slots 631
+    /// and 1084 on a ring over `moe_align_bm(bm)` blocks, `bm` 32 or 64, the
+    /// same bytes a (token, slot): (gdata, gscale, gscale2, udata, uscale,
+    /// uscale2, sorted_row, block_expert, xq, xs, fq, fs, in_dim, ff, nblocks,
+    /// bm, gs_out, stream). `gs_out` null = block scales alone. in_dim a
+    /// multiple of 256. -2 = declined, by shape or die.
+    pub nvf4_moe_gu_swiglu_ring: Option<Nvf4MoeGuRingFn>,
+    /// Slot 1185: `pd_nvf4_moe_down_ring` - its down: (data, scale, scale2,
+    /// sorted_row, sorted_slot, block_expert, topk_w, fq, fs, part, ff, embd,
+    /// kw, np, slot_off, nb, bm, half, stream). `bm` 32 with `half` 0 = slot
+    /// 408's f32 partials bit for bit; `bm` 64 with `half` 1 = the same values
+    /// rounded to f16 (fold with slot 1074). ff a multiple of 256 up to 1024.
+    /// -2 = declined.
+    pub nvf4_moe_down_ring: Option<Nvf4MoeDownRingFn>,
+    /// Slot 1186: `pd_tp_fold_f16` - f16 parts a copy engine brought, summed
+    /// in rank order with mine: (from, x, y, rank, ranks, n, stream). `x` is
+    /// f32 and rounds to f16 as the peers' did; `from[p]` is rank p's, host
+    /// memory read during the call. `n` a multiple of 8, planes 16-byte
+    /// aligned; `y` may be `x`. Slot 1180's bits on wire 1.
+    pub tp_fold_f16: Option<TpFoldF16Fn>,
+    /// Slot 1187: `pd_tp_land_f16` - the peers' rows at their places: (from,
+    /// y, y16, at, len, ranks, stream). `y[at[p]..]` = `len[p]` values of rank
+    /// p, f16 at `from[p]`; `y16` the same in bf16; either may be null. Multiples of 8;
+    /// a rank may have none. Slot 1181's bits.
+    pub tp_land_f16: Option<TpLandF16Fn>,
+    /// Slot 1188: `pd_q4x_hc_turn_h16` - from a block's output to the next
+    /// one's input over the f16 hyper-connection state, the bits of slots
+    /// 1067, 1182, `q4x_scale_silu`, 1182 and `q4x_hc_mix`: (h, block_out,
+    /// inj, norm_w, down, up, scratch, out, out16, wire, rows, hidden,
+    /// lowrank, eps, stream). `inj` holds this block's logits and then the
+    /// next mix's. `down` is `[lowrank + 4, 4 * hidden]`, `up` as
+    /// `bf16_hcmix_permute` leaves it. `out16`, or null, is `out` in bf16;
+    /// `wire`, or null, `out` in f16, and `out` is then rounded to it.
+    /// `scratch`: [`hc_turn_scratch`] bytes. -2 = declined, by shape.
+    pub q4x_hc_turn_h16: Option<Q4xHcTurnH16Fn>,
+    /// Slot 1189: `pd_gdn_commit_jobs` - slot 1087's commit alone for any
+    /// (layer, slot) list in one launch: (jobs, n_jobs, n_heads, head_dim,
+    /// stream). `jobs`: device memory, six u64 a job - the k, v, g and beta
+    /// planes at the job's first kept row, the slot's state, the rows. No two
+    /// jobs of one state. -1 = declined as slot 1087; zero jobs probe it.
+    pub gdn_commit_jobs: Option<GdnCommitJobsFn>,
+    /// Slot 1190: `pd_mla_store` - (y, stride, off, norm_w, eps, inv, pos3,
+    /// row_sp, bt, bt_stride, pool, rows, stream) - latent-attention rows into
+    /// the paged store: 656 B a token, attn/mla.cuh
+    pub mla_store: Option<MlaStoreFn>,
+    /// Slot 1191: `pd_mla_heads` - (mode, in, side, stride, off, w, heads, out,
+    /// inv, pos3, rows, stream) - every head's own projection: mode 0 a query
+    /// into the latent, 1 a latent into the gated value, 2 the same in bf16.
+    /// -2 = declined
+    pub mla_heads: Option<MlaHeadsFn>,
+    /// Slot 1192: `pd_mla_attn` - (q, heads, sink, list, row_sp, sel, sel_k,
+    /// cnt, window, bt, bt_stride, pool, lat, rows, splits, span, part, stream):
+    /// the attention over the shared rows, causal, windowed or over picked
+    /// 4-token groups; part holds rows * heads / 16 * splits * 8224 floats.
+    /// -2 = declined
+    pub mla_attn: Option<MlaAttnFn>,
+    /// Slot 1193: `pd_ipool_keys` - (y, stride, off, tok_w, value, gate, ape,
+    /// key_w, eps, inv, pos3, row_sp, run_of, run_len, bt, bt_stride, ring,
+    /// pool, rows, stream) - a pooled index's group keys and raw-key ring
+    pub ipool_keys: Option<IpoolKeysFn>,
+    /// Slot 1194: `pd_ipool_scores` - (y, ys, qoff, x, xs, woff, inv, pos3,
+    /// list, row_sp, bt, bt_stride, pool, scores, lmax, rows, stream) - its
+    /// scores, [rows][lmax]
+    pub ipool_scores: Option<IpoolScoresFn>,
+    /// Slot 1195: `pd_hy4_turn` - (h, y, post_w, fold, sb, g, hc_eps, mag, eps,
+    /// read_w, gates, x, x16, wire, part, rows, flags, stream) - the
+    /// four-stream state from a sublayer's output to the next one's input;
+    /// flags 1 write, 2 init, 4 read, 8 the input through f16 (and that to
+    /// `wire`, if given); x or x16 may be null; sb: 10 floats of host memory;
+    /// part [rows][72] f32 takes the form for a tick's few rows, null a prompt's
+    pub hy4_turn: Option<Hy4TurnFn>,
+    /// Slot 1196: `pd_hy4_engram_in` - (raw, w, eps, out, rows, stream) -
+    /// looked-up rows, each to its head's norm
+    pub hy4_engram_in: Option<Hy4EngramInFn>,
+    /// Slot 1197: `pd_hy4_engram` - (h, kv, col, eps, at, rows, stream) - the
+    /// Engram's update of the state
+    pub hy4_engram: Option<Hy4EngramFn>,
+    /// Slot 1198: `pd_nvf4_moe_gu_swiglu_lim` - slot 1184's arguments with
+    /// (lim, ring, stream) at the end - its and slot 1084's launches with a
+    /// clamped SwiGLU. -2 = declined
+    pub nvf4_moe_gu_swiglu_lim: Option<Nvf4MoeGuSwigluLimFn>,
+    /// Slot 1199: `pd_moe_route_at` - (logits, stride, off, bias, ids, wts,
+    /// rows, n_exp, k, scale, stream) - slot 1127 over columns of a wider
+    /// plane. -2 = declined
+    pub moe_route_at: Option<MoeRouteAtFn>,
+    /// Slot 1200: `pd_quantize_nvf4_gs_at` - (x, stride, off, width, q, scale,
+    /// rows, gs, stream) - slot 971 over columns of a wider plane, codes and
+    /// scales packed
+    pub quantize_nvf4_gs_at: Option<QuantizeNvf4GsAtFn>,
+    /// Slot 1201: `pd_rmsnorm_at` - (x, stride, off, w, width, eps, y, y16,
+    /// rows, stream) - w * rms(columns of a wider plane), f32 and / or bf16 out
+    pub rmsnorm_at: Option<RmsnormAtFn>,
+    /// Slot 1202: `pd_moe_fold_gated` - (part, half, k, width, gu, stride, off,
+    /// ff, y, y16, rows, stream) - a row's k partials summed, then silu(g) * u
+    /// of columns [off, off + 2 ff), f32 and / or bf16 out
+    pub moe_fold_gated: Option<MoeFoldGatedFn>,
+    /// Slot 1203: `pd_hy4d_seed` - (embed, ids, kept, seat, enorm, hnorm, eps,
+    /// x, x16, blocks, stream) - a draft block's fusion input: the next
+    /// token's embedding and the target's last hidden, each normed
+    pub hy4d_seed: Option<Hy4dSeedFn>,
+    /// Slot 1204: `pd_hy4d_open` - (embed, ids, mask, fused, gates, q, h,
+    /// blocks, stream) - a block's first state, `[blocks * q][3072]`
+    pub hy4d_open: Option<Hy4dOpenFn>,
+    /// Slot 1205: `pd_hy4d_turn` - (h, y, post, w, eps, x, x16, rows, stream) -
+    /// h += y, or post * rms(y); x = w * rms(h). y, post, x, x16 may be null
+    pub hy4d_turn: Option<Hy4dTurnFn>,
+    /// Slot 1206: `pd_hy4d_keep` - (x, x16, sel, sel_rows, layers, k, src,
+    /// seat, kept, kept_sel, seats, n, stream) - target rows a later block
+    /// starts from; bit 31 of a `src`: the row picked no groups
+    pub hy4d_keep: Option<Hy4dKeepFn>,
+    /// Slot 1207: `pd_hy4d_sel` - (kept_sel, seats, layers, k, more, q, seat,
+    /// from, out, blocks, stream) - the groups a block's rows attend
+    pub hy4d_sel: Option<Hy4dSelFn>,
+    /// Slot 1208: `pd_hy4d_step` - (embed, ids, prev, ranks, norm, eps, gu,
+    /// pre, down, scale, base, up, vocab, v0, x, ch, cb, q, step, blocks, work,
+    /// conf, top, stream) - every block's next token over a rank's part of the
+    /// vocabulary; `top`: a u64 a block that orders as (value, lower id), `prev`
+    /// every rank's of the step before, null at the first; `work`: 3200 floats
+    /// a block. -2 = declined
+    pub hy4d_step: Option<Hy4dStepFn>,
+    /// Slot 1209: `pd_bf16ks_lane` - (stream, on): give a stream that runs
     /// beside another a bf16 K-split partial plane of its own (`on != 0`;
     /// allocates, so never mid-capture; -1 where eight streams have one
     /// already), or free it (`on == 0`; the stream
@@ -10856,7 +11011,7 @@ pub struct KernelTableV1 {
     /// destroyed). Streams without one share the process plane, which two
     /// concurrent launches would interleave their partials in.
     pub bf16ks_lane: Option<Bf16ksLaneFn>,
-    /// Slot 1179: `pd_q4x_route_front` - a verify walk's MoE routing in one
+    /// Slot 1210: `pd_q4x_route_front` - a verify walk's MoE routing in one
     /// launch: slot 1176's router logits (`w` the f32 plane, or with
     /// `w_bf16 != 0` the bf16 plane it widens, so the same products), then
     /// `moe_topk_batch`'s picks and weights, then slot 1177's columns into
@@ -10865,7 +11020,7 @@ pub struct KernelTableV1 {
     /// 801 past 256 experts, k 16, batch 64, or `batch * k > 256` with
     /// columns.
     pub q4x_route_front: Option<Q4xRouteFrontFn>,
-    /// Slot 1180: `pd_lane_share` - what the launches on `stream` that ask for
+    /// Slot 1211: `pd_lane_share` - what the launches on `stream` that ask for
     /// it (lanes.cuh) leave to other streams' from here on: those the memory
     /// paces have `sms` blocks, and the blocks of those the products pace, a
     /// prompt walk's long ones, end after `stay` tasks. 0 and 0: the device to
@@ -10875,18 +11030,18 @@ pub struct KernelTableV1 {
     pub lane_share: Option<
         unsafe extern "C" fn(stream: *const core::ffi::c_void, sms: u32, stay: u32) -> KernelStatus,
     >,
-    /// Slot 1181: `pd_nvf4_hc_chain_size` - `(what, hc, hidden, lr, bits)`:
-    /// what slot 1183 wants, 0 the bytes of a mix's planes, 1 the u32 words of
+    /// Slot 1212: `pd_nvf4_hc_chain_size` - `(what, hc, hidden, lr, bits)`:
+    /// what slot 1214 wants, 0 the bytes of a mix's planes, 1 the u32 words of
     /// its scratch, 2 the rows a launch takes at most, 3 the parts of a block's
     /// output it sums. 0 where the device does not elect it or the shape is
     /// not its own.
     pub nvf4_hc_chain_size: Option<unsafe extern "C" fn(u32, u32, u32, u32, u32) -> u64>,
-    /// Slot 1182: `pd_nvf4_hc_chain_pack` - a mix's planes in the order slot
-    /// 1183 reads them, out of its images (`bits` as slot 1181's), its inject
+    /// Slot 1213: `pd_nvf4_hc_chain_pack` - a mix's planes in the order slot
+    /// 1214 reads them, out of its images (`bits` as slot 1212's), its inject
     /// rows in f16 (null: it injects nothing) and its grouped norm's weight.
     /// Once, at load.
     pub nvf4_hc_chain_pack: Option<Nvf4HcChainPackFn>,
-    /// Slot 1183: `pd_nvf4_hc_chain` - a decode walk's hyper-connection mix
+    /// Slot 1214: `pd_nvf4_hc_chain` - a decode walk's hyper-connection mix
     /// in one launch over the f32 state: the block's output (null: none)
     /// added by the logits `inj`, the grouped norm, the down with the mix's
     /// own logits into `inj_out` (null: dropped), the silu, the up and the
@@ -10894,54 +11049,54 @@ pub struct KernelTableV1 {
     /// `[rows, parts, hidden]` and `more` `[rows, hidden]` times the sigmoid
     /// of `open[row * open_stride]` on top. A row's bits do not depend on the
     /// rows beside it.
-    /// `ws` is slot 1181's words, zero between launches; `turn` counts the
-    /// launches over it, which may overlap by one. -1 where slot 1181 says 0,
+    /// `ws` is slot 1212's words, zero between launches; `turn` counts the
+    /// launches over it, which may overlap by one. -1 where slot 1212 says 0,
     /// or above its rows.
     pub nvf4_hc_chain: Option<Nvf4HcChainFn>,
-    /// Slot 1184: `pd_nvf4_gemm_stream_takes` - `(in, out)`: the rows a
-    /// launch of slot 1185 takes at most over a plane of that shape. 0 where
+    /// Slot 1215: `pd_nvf4_gemm_stream_takes` - `(in, out)`: the rows a
+    /// launch of slot 1216 takes at most over a plane of that shape. 0 where
     /// the device does not elect it or the plane is not its own: too small
     /// for a stream, K not 512, 1024, 2048 or 4096, or no whole tiles of 16
     /// outputs.
     pub nvf4_gemm_stream_takes: Option<unsafe extern "C" fn(u32, u32) -> u32>,
-    /// Slot 1185: `pd_nvf4_gemm_stream` - up to three row-major planes
+    /// Slot 1216: `pd_nvf4_gemm_stream` - up to three row-major planes
     /// `(data, scale, global scale, y, rows)`, all NVFP4 (`bits` 4) or all B8
     /// (8: a byte code a weight, an exponent a 32), over the same f32 rows
     /// `x [rows, in]`, each into its `y [rows, rows of the plane]`, which may
     /// be a prefix of the plane's rows, a multiple of 16 (0: no such plane).
-    /// A row's bits do not depend on the rows beside it. `room`: slot 1186's
+    /// A row's bits do not depend on the rows beside it. `room`: slot 1217's
     /// bytes, zero at first, then this stream's launches'; `turn`: one more
-    /// from launch to launch. -1 where slot 1184 says 0, or above its rows.
+    /// from launch to launch. -1 where slot 1215 says 0, or above its rows.
     pub nvf4_gemm_stream: Option<Nvf4GemmStreamFn>,
-    /// Slot 1186: `pd_nvf4_gemm_stream_room` - the bytes of the room that slot
-    /// 1185's launches on one stream share.
+    /// Slot 1217: `pd_nvf4_gemm_stream_room` - the bytes of the room that slot
+    /// 1216's launches on one stream share.
     pub nvf4_gemm_stream_room: Option<unsafe extern "C" fn() -> u64>,
-    /// Slot 1187: `pd_moe_band_room` - `(embd, ff, experts, k)`: the bytes of
-    /// the room slots 1188 and 1189 work in. 0 where the device does not elect
+    /// Slot 1218: `pd_moe_band_room` - `(embd, ff, experts, k)`: the bytes of
+    /// the room slots 1219 and 1220 work in. 0 where the device does not elect
     /// them or the experts' shape is not their own.
     pub moe_band_room: Option<unsafe extern "C" fn(u32, u32, u32, u32) -> u64>,
-    /// Slot 1188: `pd_nvf4_moe_band` - a decode walk's routed NVFP4 experts in
+    /// Slot 1219: `pd_nvf4_moe_band` - a decode walk's routed NVFP4 experts in
     /// one launch: `part [rows * k, embd]` = `topk_w * (silu(gate x) * up x)
     /// down^T` for 1 to 64 f32 rows `x [rows, embd]` and their picks `idx
     /// [rows, k]`, each expert read once for up to eight of them; the sum over
     /// a row's picks is the caller's (slot 485). `act [rows * k, ff]`: what
     /// lies between, in an order of its own. A pick's bits depend neither on
-    /// the rows beside it nor on their number. `room`: slot 1187's bytes, zero
-    /// at first, then this slot's and slot 1189's alone; `turn`: one more from
-    /// launch to launch. The experts' shape is the one slot 1187 was asked
+    /// the rows beside it nor on their number. `room`: slot 1218's bytes, zero
+    /// at first, then this slot's and slot 1220's alone; `turn`: one more from
+    /// launch to launch. The experts' shape is the one slot 1218 was asked
     /// with: the launch takes none. -1: declined, nothing touched.
     pub nvf4_moe_band: Option<Nvf4MoeBandFn>,
-    /// Slot 1189: `pd_f8g_moe_band` - slot 1188 over FP8 experts as slots
+    /// Slot 1220: `pd_f8g_moe_band` - slot 1219 over FP8 experts as slots
     /// 1056-1058 take them: e4m3 codes `[expert][output][K]` and an f32 scale
     /// a 128 x 128. The rows stay in f16, where those take them to e4m3.
     pub f8g_moe_band: Option<F8gMoeBandFn>,
-    /// Slot 1190: `pd_gdn_band_slot` - `(k_heads, v_heads, head_dim, taps,
-    /// run)`: the bytes a slot of slots 1191 and 1192 has of a GDN layer of
+    /// Slot 1221: `pd_gdn_band_slot` - `(k_heads, v_heads, head_dim, taps,
+    /// run)`: the bytes a slot of slots 1222 and 1223 has of a GDN layer of
     /// that shape with runs of up to `run` rows. 0 where the device does not
     /// elect the launch, the layer is not its own or the state class is
     /// neither f16 nor f32.
     pub gdn_band_slot: Option<unsafe extern "C" fn(u32, u32, u32, u32, u32) -> u64>,
-    /// Slot 1191: `pd_gdn_band` - the linear attention of a decode walk from
+    /// Slot 1222: `pd_gdn_band` - the linear attention of a decode walk from
     /// its projections to the out projection's rows `out [rows, v_heads *
     /// head_dim]` in one launch: the gates off the block input `x`, the conv,
     /// the unit norms, the recurrence and the gated norm. `runs [n_runs, 8]`:
@@ -10953,13 +11108,13 @@ pub struct KernelTableV1 {
     /// depend neither on the rows beside it nor on how its sequence came in
     /// runs. -1: declined, nothing touched.
     pub gdn_band: Option<GdnBandFn>,
-    /// Slot 1192: `pd_gdn_band_leave` - what slot 1191's slots stand for:
+    /// Slot 1223: `pd_gdn_band_leave` - what slot 1222's slots stand for:
     /// each run's state at its `pos` (in the state class) and the conv's last
     /// inputs (f32) into slot `to` of `to_state` and `to_win` (which may be
     /// `win`). No run is `fresh`: the launch has no state to take one from.
     /// The band stays as it is. -1: declined, nothing touched.
     pub gdn_band_leave: Option<GdnBandLeaveFn>,
-    /// Slot 1193: `pd_q4x_qsa_append` - what a decode walk's rows leave in an
+    /// Slot 1224: `pd_q4x_qsa_append` - what a decode walk's rows leave in an
     /// attention layer's caches and what their indexer asks with, in one
     /// launch off the projections: `k [rows, 512]` normed, turned and, as
     /// `v`, in e4m3 at its place in the pools; the index queries `idx_q
@@ -10972,27 +11127,27 @@ pub struct KernelTableV1 {
     /// of the three. Rows of one slot are neighbours at consecutive
     /// positions, at most `run` of them. -1: declined, nothing touched.
     pub q4x_qsa_append: Option<Q4xQsaAppendFn>,
-    /// Slot 1194: `pd_q4x_qsa_row_room` - the bytes the launches of slot 1195
+    /// Slot 1225: `pd_q4x_qsa_row_room` - the bytes the launches of slot 1226
     /// on one stream share, for rows of up to `k` picks. 0 where `k` is not a
     /// multiple of 4 from 4 to 512, or the device is another than GB10.
     pub q4x_qsa_row_room: Option<unsafe extern "C" fn(k: u32) -> u32>,
-    /// Slot 1195: `pd_q4x_qsa_row` - the attention of a decode walk's rows
+    /// Slot 1226: `pd_q4x_qsa_row` - the attention of a decode walk's rows
     /// over their picks `sel [rows, k]`, ascending, and the tokens of the
     /// block each stands in, from the q | gate projection's rows `qg [rows,
     /// 16, 512]` to `out [rows, 4096]`, gated: the norm and the turn of q, the
     /// 8-bit products, the softmax and the gate. The turn is `pd_imrope`'s at
     /// `freq_scale` 1, `ext_factor` 0 and `mscale` 1: the launch takes none
     /// of the three. A row's bits depend neither on the rows beside it nor on
-    /// their number. `room`: slot 1194's bytes, zero at first, one stream's.
+    /// their number. `room`: slot 1225's bytes, zero at first, one stream's.
     /// -1: declined, nothing touched.
     pub q4x_qsa_row: Option<Q4xQsaRowFn>,
-    /// Slot 1196: `pd_head_pick_room` - `(in_dim, vocab)`: the bytes of the
-    /// room slot 1197 works in over output heads of up to `vocab` rows. 0 where
+    /// Slot 1227: `pd_head_pick_room` - `(in_dim, vocab)`: the bytes of the
+    /// room slot 1228 works in over output heads of up to `vocab` rows. 0 where
     /// the device does not elect it or the head is not its own.
     pub head_pick_room: Option<unsafe extern "C" fn(u32, u32) -> u64>,
-    /// Slot 1197: `pd_head_pick` - the 64 best of the ids it reads of each of
+    /// Slot 1228: `pd_head_pick` - the 64 best of the ids it reads of each of
     /// 1 to 32 f32 rows `x [rows, in_dim]` over the first `vocab` outputs of a
-    /// head in NVFP4 (`bits` 4) or B8 (8), in slot 434's order of slot 1185's
+    /// head in NVFP4 (`bits` 4) or B8 (8), in slot 434's order of slot 1216's
     /// logits: `out [rows, 64, 2]` = (id, the logit's bits), here best first,
     /// ids up among equals. No logits are made: `image`, the head's copy in
     /// two bits a weight (gemm/head_pick.cuh), tells which ids lie within
@@ -11005,16 +11160,552 @@ pub struct KernelTableV1 {
     /// fewer than 64 ids it counts, more than 1024 to read, or a margin that
     /// reaches under the ids it counts - is 0xFFFFFFFF and -inf throughout:
     /// nothing is trimmed. A row's result depends neither on the rows beside
-    /// it nor on their number. `room`: slot 1196's bytes, zero at
+    /// it nor on their number. `room`: slot 1227's bytes, zero at
     /// first, one stream's. -1: declined, nothing touched.
     pub head_pick: Option<HeadPickFn>,
-    /// Slot 1198: `pd_f16_gemm_inv` - [`Self::f16_gemm`]'s arguments in ONE
+    /// Slot 1229: `pd_f16_gemm_inv` - [`Self::f16_gemm`]'s arguments in ONE
     /// association at every row count, as slot 1091 is the bf16 tile's: the
     /// unsplit tiles only (no K-split, no GEMV band), so a row's bits do not
     /// depend on the rows beside it (a packed prompt walk's f16 planes).
     /// -2 = declined (in_dim % 8, or the wmma path forced).
     pub f16_gemm_inv: Option<F16GemmFn>,
 }
+
+/// Bytes of scratch slot 1188 needs.
+pub const fn hc_turn_scratch(rows: usize, hidden: usize, lowrank: usize) -> usize {
+    rows * (8 * hidden + 2 * lowrank + 16)
+}
+
+/// Tokens a block of slot 1183 covers.
+pub const GDN_BLK_TOKENS: usize = 16;
+/// Floats of scratch slot 1183 needs for `rows` rows in `runs` runs.
+pub const fn gdn_blk_scratch(rows: usize, runs: usize, heads: usize) -> usize {
+    (rows / GDN_BLK_TOKENS + runs) * heads * 548
+}
+
+/// The most ranks a [`TpLinkRaw`] describes.
+pub const TP_MAX_RANKS: usize = 8;
+/// Call counters a link keeps on its device; one more word holds "failed".
+pub const TP_COUNTERS: usize = 512;
+/// f32 values a numbered 16-byte unit carries beside its call number.
+pub const TP_UNIT_F32: usize = 3;
+
+/// One rank's end of a tensor-parallel link (`PdTpLink`): slots 1178 to 1181.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct TpLinkRaw {
+    /// Every rank's receive buffer, peer-mapped: `[2 slots][source][units]`
+    /// numbered units of 16 bytes, then `[2 slots][source][full +
+    /// TP_COUNTERS]` full ones; zeroed once before the first call.
+    pub rx: [*mut CVoid; TP_MAX_RANKS],
+    /// `TP_COUNTERS + 1` u32 on this rank's device, zeroed once.
+    pub ctr: *mut CVoid,
+    /// Two u32 of device-mapped host memory: the call that failed, and the
+    /// host's request to stop waiting.
+    pub host: *mut CVoid,
+    /// Numbered units one source rank has in a slot.
+    pub units: u32,
+    pub rank: u32,
+    pub ranks: u32,
+    /// How long a call waits for a peer before it fails the link.
+    pub spin_ms: u32,
+    /// Full units, 16 bytes of payload each, one source rank has in a slot:
+    /// large calls go in these, behind one flag a block.
+    pub full: u32,
+}
+
+/// See [`KernelTableV1::mla_store`] (slot 1190).
+pub type MlaStoreFn = unsafe extern "C" fn(
+    y: *const CVoid,
+    stride: u32,
+    off: u32,
+    norm_w: *const CVoid,
+    eps: f32,
+    inv: *const CVoid,
+    pos3: *const CVoid,
+    row_sp: *const CVoid,
+    bt: *const CVoid,
+    bt_stride: u32,
+    pool: *mut CVoid,
+    rows: u32,
+    stream: *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::mla_heads`] (slot 1191).
+pub type MlaHeadsFn = unsafe extern "C" fn(
+    mode: u32,
+    input: *const CVoid,
+    side: *const CVoid,
+    stride: u32,
+    off: u32,
+    w: *const CVoid,
+    heads: u32,
+    out: *mut CVoid,
+    inv: *const CVoid,
+    pos3: *const CVoid,
+    rows: u32,
+    stream: *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::mla_attn`] (slot 1192).
+pub type MlaAttnFn = unsafe extern "C" fn(
+    q: *const CVoid,
+    heads: u32,
+    sink: *const CVoid,
+    list: *const CVoid,
+    row_sp: *const CVoid,
+    sel: *const CVoid,
+    sel_k: u32,
+    cnt: *const CVoid,
+    window: u32,
+    bt: *const CVoid,
+    bt_stride: u32,
+    pool: *const CVoid,
+    lat: *mut CVoid,
+    rows: u32,
+    splits: u32,
+    span: u32,
+    part: *mut CVoid,
+    stream: *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::ipool_keys`] (slot 1193).
+pub type IpoolKeysFn = unsafe extern "C" fn(
+    y: *const CVoid,
+    stride: u32,
+    off: u32,
+    tok_w: *const CVoid,
+    value: *const CVoid,
+    gate: *const CVoid,
+    ape: *const CVoid,
+    key_w: *const CVoid,
+    eps: f32,
+    inv: *const CVoid,
+    pos3: *const CVoid,
+    row_sp: *const CVoid,
+    run_of: *const CVoid,
+    run_len: *const CVoid,
+    bt: *const CVoid,
+    bt_stride: u32,
+    ring: *mut CVoid,
+    pool: *mut CVoid,
+    rows: u32,
+    stream: *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::ipool_scores`] (slot 1194).
+pub type IpoolScoresFn = unsafe extern "C" fn(
+    y: *const CVoid,
+    ys: u32,
+    qoff: u32,
+    x: *const CVoid,
+    xs: u32,
+    woff: u32,
+    inv: *const CVoid,
+    pos3: *const CVoid,
+    list: *const CVoid,
+    row_sp: *const CVoid,
+    bt: *const CVoid,
+    bt_stride: u32,
+    pool: *const CVoid,
+    scores: *mut CVoid,
+    lmax: u32,
+    rows: u32,
+    stream: *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::hy4_turn`] (slot 1195).
+pub type Hy4TurnFn = unsafe extern "C" fn(
+    h: *mut CVoid,
+    y: *const CVoid,
+    post_w: *const CVoid,
+    fold: *const CVoid,
+    sb: *const f32,
+    g: u32,
+    hc_eps: f32,
+    mag: f32,
+    eps: f32,
+    read_w: *const CVoid,
+    gates: *mut CVoid,
+    x: *mut CVoid,
+    x16: *mut CVoid,
+    wire: *mut CVoid,
+    part: *mut CVoid,
+    rows: u32,
+    flags: u32,
+    stream: *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::hy4_engram_in`] (slot 1196).
+pub type Hy4EngramInFn = unsafe extern "C" fn(
+    raw: *const CVoid,
+    w: *const CVoid,
+    eps: f32,
+    out: *mut CVoid,
+    rows: u32,
+    stream: *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::hy4_engram`] (slot 1197).
+pub type Hy4EngramFn = unsafe extern "C" fn(
+    h: *mut CVoid,
+    kv: *const CVoid,
+    col: *const CVoid,
+    eps: f32,
+    at: *const CVoid,
+    rows: u32,
+    stream: *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::nvf4_moe_gu_swiglu_lim`] (slot 1198).
+pub type Nvf4MoeGuSwigluLimFn = unsafe extern "C" fn(
+    gdata: *const CVoid,
+    gscale: *const CVoid,
+    gscale2: *const CVoid,
+    udata: *const CVoid,
+    uscale: *const CVoid,
+    uscale2: *const CVoid,
+    sorted_row: *const CVoid,
+    block_expert: *const CVoid,
+    xq: *const CVoid,
+    xs: *const CVoid,
+    fq: *mut CVoid,
+    fs: *mut CVoid,
+    in_dim: u32,
+    ff: u32,
+    nblocks: u32,
+    bm: u32,
+    gs_out: *const CVoid,
+    lim: f32,
+    ring: u32,
+    stream: *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::moe_route_at`] (slot 1199).
+pub type MoeRouteAtFn = unsafe extern "C" fn(
+    logits: *const CVoid,
+    stride: u32,
+    off: u32,
+    bias: *const CVoid,
+    ids: *mut CVoid,
+    wts: *mut CVoid,
+    rows: u32,
+    n_exp: u32,
+    k: u32,
+    scale: f32,
+    stream: *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::quantize_nvf4_gs_at`] (slot 1200).
+pub type QuantizeNvf4GsAtFn = unsafe extern "C" fn(
+    x: *const CVoid,
+    stride: u32,
+    off: u32,
+    width: u32,
+    q: *mut CVoid,
+    scale: *mut CVoid,
+    rows: u32,
+    gs: f32,
+    stream: *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::rmsnorm_at`] (slot 1201).
+pub type RmsnormAtFn = unsafe extern "C" fn(
+    x: *const CVoid,
+    stride: u32,
+    off: u32,
+    w: *const CVoid,
+    width: u32,
+    eps: f32,
+    y: *mut CVoid,
+    y16: *mut CVoid,
+    rows: u32,
+    stream: *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::moe_fold_gated`] (slot 1202).
+pub type MoeFoldGatedFn = unsafe extern "C" fn(
+    part: *const CVoid,
+    half: u32,
+    k: u32,
+    width: u32,
+    gu: *const CVoid,
+    stride: u32,
+    off: u32,
+    ff: u32,
+    y: *mut CVoid,
+    y16: *mut CVoid,
+    rows: u32,
+    stream: *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::hy4d_seed`] (slot 1203).
+pub type Hy4dSeedFn = unsafe extern "C" fn(
+    embed: *const CVoid,
+    ids: *const CVoid,
+    kept: *const CVoid,
+    seat: *const CVoid,
+    enorm: *const CVoid,
+    hnorm: *const CVoid,
+    eps: f32,
+    x: *mut CVoid,
+    x16: *mut CVoid,
+    blocks: u32,
+    stream: *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::hy4d_open`] (slot 1204).
+pub type Hy4dOpenFn = unsafe extern "C" fn(
+    embed: *const CVoid,
+    ids: *const CVoid,
+    mask: u32,
+    fused: *const CVoid,
+    gates: *const CVoid,
+    q: u32,
+    h: *mut CVoid,
+    blocks: u32,
+    stream: *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::hy4d_turn`] (slot 1205).
+pub type Hy4dTurnFn = unsafe extern "C" fn(
+    h: *mut CVoid,
+    y: *const CVoid,
+    post: *const CVoid,
+    w: *const CVoid,
+    eps: f32,
+    x: *mut CVoid,
+    x16: *mut CVoid,
+    rows: u32,
+    stream: *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::hy4d_keep`] (slot 1206).
+pub type Hy4dKeepFn = unsafe extern "C" fn(
+    x: *const CVoid,
+    x16: *const CVoid,
+    sel: *const CVoid,
+    sel_rows: u32,
+    layers: u32,
+    k: u32,
+    src: *const CVoid,
+    seat: *const CVoid,
+    kept: *mut CVoid,
+    kept_sel: *mut CVoid,
+    seats: u32,
+    n: u32,
+    stream: *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::hy4d_sel`] (slot 1207).
+pub type Hy4dSelFn = unsafe extern "C" fn(
+    kept_sel: *const CVoid,
+    seats: u32,
+    layers: u32,
+    k: u32,
+    more: u32,
+    q: u32,
+    seat: *const CVoid,
+    from: *const CVoid,
+    out: *mut CVoid,
+    blocks: u32,
+    stream: *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::hy4d_step`] (slot 1208).
+pub type Hy4dStepFn = unsafe extern "C" fn(
+    embed: *const CVoid,
+    ids: *const CVoid,
+    prev: *const CVoid,
+    ranks: u32,
+    norm: *const CVoid,
+    eps: f32,
+    gu: *const CVoid,
+    pre: *const CVoid,
+    down: *const CVoid,
+    scale: f32,
+    base: *const CVoid,
+    up: *const CVoid,
+    vocab: u32,
+    v0: u32,
+    x: *const CVoid,
+    ch: *const CVoid,
+    cb: f32,
+    q: u32,
+    step: u32,
+    blocks: u32,
+    work: *mut CVoid,
+    conf: *mut CVoid,
+    top: *mut CVoid,
+    stream: *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::tp_reduce_f32`] (slot 1178).
+pub type TpReduceF32Fn = unsafe extern "C" fn(
+    link: *const TpLinkRaw,
+    x: *const CVoid,
+    y: *mut CVoid,
+    n: u32,
+    wire: u32,
+    stream: *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::tp_gather_f32`] (slot 1179).
+pub type TpGatherF32Fn = unsafe extern "C" fn(
+    link: *const TpLinkRaw,
+    part: *const CVoid,
+    y: *mut CVoid,
+    rows: u32,
+    widths: *const u32,
+    stream: *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::tp_scatter_f32`] and
+/// [`KernelTableV1::tp_spread_f32`] (slots 1180, 1181).
+pub type TpRunsF32Fn = unsafe extern "C" fn(
+    link: *const TpLinkRaw,
+    x: *const CVoid,
+    y: *mut CVoid,
+    at: *const u32,
+    len: *const u32,
+    wire: u32,
+    stream: *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::tp_fold_f16`] (slot 1186).
+pub type TpFoldF16Fn = unsafe extern "C" fn(
+    from: *const *const CVoid,
+    x: *const CVoid,
+    y: *mut CVoid,
+    rank: u32,
+    ranks: u32,
+    n: u32,
+    stream: *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::tp_land_f16`] (slot 1187).
+pub type TpLandF16Fn = unsafe extern "C" fn(
+    from: *const *const CVoid,
+    y: *mut CVoid,
+    y16: *mut CVoid,
+    at: *const u32,
+    len: *const u32,
+    ranks: u32,
+    stream: *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::gdn_commit_jobs`] (slot 1189).
+pub type GdnCommitJobsFn = unsafe extern "C" fn(
+    jobs: *const CVoid,
+    n_jobs: u32,
+    n_heads: u32,
+    head_dim: u32,
+    stream: *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::q4x_hc_turn_h16`] (slot 1188).
+pub type Q4xHcTurnH16Fn = unsafe extern "C" fn(
+    h: *mut CVoid,
+    block_out: *const CVoid,
+    inj: *mut CVoid,
+    norm_w: *const CVoid,
+    down: *const CVoid,
+    up: *const CVoid,
+    scratch: *mut CVoid,
+    out: *mut CVoid,
+    out16: *mut CVoid,
+    wire: *mut CVoid,
+    rows: u32,
+    hidden: u32,
+    lowrank: u32,
+    eps: f32,
+    stream: *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::bf16_gemm_inv16`] (slot 1182).
+pub type Bf16GemmInv16Fn = unsafe extern "C" fn(
+    w: *const CVoid,
+    bias: *const CVoid,
+    x16: *const CVoid,
+    ya: *mut CVoid,
+    yb: *mut CVoid,
+    in_dim: u32,
+    oq: u32,
+    ob: u32,
+    batch: u32,
+    stream: *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::nvf4_moe_gu_swiglu_ring`] (slot 1184).
+pub type Nvf4MoeGuRingFn = unsafe extern "C" fn(
+    gdata: *const CVoid,
+    gscale: *const CVoid,
+    gscale2: *const CVoid,
+    udata: *const CVoid,
+    uscale: *const CVoid,
+    uscale2: *const CVoid,
+    sorted_row: *const CVoid,
+    block_expert: *const CVoid,
+    xq: *const CVoid,
+    xs: *const CVoid,
+    fq: *mut CVoid,
+    fs: *mut CVoid,
+    in_dim: u32,
+    ff: u32,
+    nblocks: u32,
+    bm: u32,
+    gs_out: *const CVoid,
+    stream: *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::nvf4_moe_down_ring`] (slot 1185).
+pub type Nvf4MoeDownRingFn = unsafe extern "C" fn(
+    data: *const CVoid,
+    scale: *const CVoid,
+    scale2: *const CVoid,
+    sorted_row: *const CVoid,
+    sorted_slot: *const CVoid,
+    block_expert: *const CVoid,
+    topk_w: *const CVoid,
+    fq: *const CVoid,
+    fs: *const CVoid,
+    part: *mut CVoid,
+    ff: u32,
+    embd: u32,
+    kw: u32,
+    np: u32,
+    slot_off: u32,
+    nb: u32,
+    bm: u32,
+    half: u32,
+    stream: *mut CVoid,
+) -> KernelStatus;
+
+/// See [`KernelTableV1::gated_delta_recurrent_blk`] (slot 1183).
+pub type GatedDeltaRecurrentBlkFn = unsafe extern "C" fn(
+    q: *mut CVoid,
+    k: *const CVoid,
+    v: *const CVoid,
+    gp: *const CVoid,
+    state: *mut CVoid,
+    out: *mut CVoid,
+    run_off: *const CVoid,
+    run_len: *const CVoid,
+    run_slot: *const CVoid,
+    n_runs: u32,
+    rows: u32,
+    max_run: u32,
+    n_heads: u32,
+    head_dim: u32,
+    cut_row: *const CVoid,
+    cut_blob: *const CVoid,
+    snap: *mut CVoid,
+    snap_stride: u64,
+    snap_off: u64,
+    cf: *mut CVoid,
+    cf_len: u64,
+    stream: *mut CVoid,
+) -> KernelStatus;
 
 /// See [`KernelTableV1::qkv_norm_rope_batch_q16i`] (slot 1122).
 pub type QkvNormRopeBatchQ16iFn = unsafe extern "C" fn(
@@ -16247,7 +16938,7 @@ pub type AddRmsnormQ8XnFn = unsafe extern "C" fn(
 /// the copy to the smaller of declared and expected, so an old pack against a
 /// new engine (or the reverse) reads missing entries as None rather than a
 /// shifted slot.
-pub const KERNEL_TABLE_SLOTS: usize = 1184;
+pub const KERNEL_TABLE_SLOTS: usize = 1215;
 
 const _: () = assert!(
     core::mem::size_of::<KernelTableV1>() == 8 + KERNEL_TABLE_SLOTS * 8,

@@ -1911,8 +1911,8 @@ pd_attn_prefill_pf7rp_kernel<GV, false, WHD, WTK, 2u, true, OV, QV>        \
                                                    false, true>;
             auto kf = pd_attn_prefill_pf7rp_kernel<16u, false, WHD, WTK, 2u, true, true, false,
                                                    false, true>;
-            static const bool q_fits = pd_smem_fits((const void*)kq, WSM);
-            static const bool f_fits = pd_smem_fits((const void*)kf, WSM);
+            PD_DEV_ONCE(bool, q_fits, pd_smem_fits((const void*)kq, WSM));
+            PD_DEV_ONCE(bool, f_fits, pd_smem_fits((const void*)kf, WSM));
             if (!(q16 ? q_fits : f_fits)) return false;
             auto kg = q16 ? kq : kf;
             kg<<<gr, 128, WSM, (cudaStream_t)stream>>>(
@@ -1956,8 +1956,8 @@ pd_smem_fits((const void*)pd_attn_prefill_pf7rp_kernel<GV, false, WHD,     \
                                                        false, true>;
                 auto kf = pd_attn_prefill_pf7rp_kernel<16u, false, WHD, WTK, 2u, false, true, false,
                                                        false, true>;
-                static const bool q_fits = pd_smem_fits((const void*)kq, WSM);
-                static const bool f_fits = pd_smem_fits((const void*)kf, WSM);
+                PD_DEV_ONCE(bool, q_fits, pd_smem_fits((const void*)kq, WSM));
+                PD_DEV_ONCE(bool, f_fits, pd_smem_fits((const void*)kf, WSM));
                 if (!(q16 ? q_fits : f_fits)) return false;
                 auto kg = q16 ? kq : kf;
                 kg<<<gr, 128, WSM, (cudaStream_t)stream>>>(
@@ -2067,12 +2067,11 @@ int pd_attn_prefill_f16_paged_vl(const void* q, const void* pool_k,
     static const bool no_rp_vl = pd_env("PADDOCK_NO_PF7RP") != nullptr;
     // Q and pane 64 x 264 halves, raw K/V 64 x 256 B (positions ride the pane)
     constexpr uint32_t RPSM = 2u * 64u * 264u * 2u + 2u * 64u * 256u;
-    static const bool rp_vl_fits =
-        pd_smem_fits((const void*)pd_attn_prefill_pf7rp_kernel<4u, true>, RPSM)
+    PD_DEV_ONCE(bool, rp_vl_fits, pd_smem_fits((const void*)pd_attn_prefill_pf7rp_kernel<4u, true>, RPSM)
         && pd_smem_fits((const void*)pd_attn_prefill_pf7rp_kernel<6u, true>, RPSM)
-        && pd_smem_fits((const void*)pd_attn_prefill_pf7rp_kernel<8u, true>, RPSM);
+        && pd_smem_fits((const void*)pd_attn_prefill_pf7rp_kernel<8u, true>, RPSM));
     if (!no_rp_vl && rp_vl_fits) {
-        static bool arpv = false;
+        PD_DEV_STATIC(bool, arpv, false);
         if (!arpv) {
             ::fprintf(stderr, "[pf7rp-vl] ENGAGED (repacked packed varlen)\n");
             arpv = true;
@@ -2093,12 +2092,11 @@ int pd_attn_prefill_f16_paged_vl(const void* q, const void* pool_k,
         return pd_launch_status();
     }
     constexpr uint32_t P7SM = 64u * 264u * 2u + 3u * 64u * 272u + 256u;
-    static const bool p7_vl_fits =
-        pd_smem_fits((const void*)pd_attn_prefill_pf7_kernel<256u, 4u, true>, P7SM)
+    PD_DEV_ONCE(bool, p7_vl_fits, pd_smem_fits((const void*)pd_attn_prefill_pf7_kernel<256u, 4u, true>, P7SM)
         && pd_smem_fits((const void*)pd_attn_prefill_pf7_kernel<256u, 6u, true>, P7SM)
-        && pd_smem_fits((const void*)pd_attn_prefill_pf7_kernel<256u, 8u, true>, P7SM);
+        && pd_smem_fits((const void*)pd_attn_prefill_pf7_kernel<256u, 8u, true>, P7SM));
     if (!p7_vl_fits) return cudaErrorInvalidValue;
-    static bool a7v = false;
+    PD_DEV_STATIC(bool, a7v, false);
     if (!a7v) {
         ::fprintf(stderr, "[pf7-vl] ENGAGED (packed varlen prefill)\n");
         a7v = true;

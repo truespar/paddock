@@ -1,5 +1,5 @@
-//! The linear attention (GDN) of a decode walk in one launch (pack slots 1190
-//! to 1192, deltanet/band.cuh): a slot's state in f16, written once in sixteen
+//! The linear attention (GDN) of a decode walk in one launch (pack slots 1221
+//! to 1223, deltanet/band.cuh): a slot's state in f16, written once in sixteen
 //! tokens, and beside it the rows since. A row's bits are the same however its
 //! sequence came in walks.
 
@@ -93,7 +93,7 @@ impl GpuExecutor {
         ) else {
             return None;
         };
-        // SAFETY: ABI contract (slot 1190): a function of its arguments
+        // SAFETY: ABI contract (slot 1221): a function of its arguments
         let bytes = unsafe {
             f(
                 s.k_heads as u32,
@@ -107,7 +107,7 @@ impl GpuExecutor {
     }
 
     /// Rows of a decode walk from their projections to the out projection's
-    /// input `out [rows, v_heads * head_dim]` (slot 1191): `runs [n_runs]` of
+    /// input `out [rows, v_heads * head_dim]` (slot 1222): `runs [n_runs]` of
     /// [`GdnBandRun`] over the block input `x [rows, hidden]`, `qkv [rows,
     /// channels]` and `z [rows, v_heads * head_dim]`. `band`: every slot's
     /// [`Self::gdn_band_slot`] bytes. The slots' own planes, `state` in the
@@ -159,7 +159,7 @@ impl GpuExecutor {
         let (bp, _g11) = band.device_ptr_mut(st);
         let (op, _g12) = out.device_ptr_mut(st);
         let (rp, _g13) = runs.device_ptr(st);
-        // SAFETY: ABI contract (slot 1191); planes sized as checked above
+        // SAFETY: ABI contract (slot 1222); planes sized as checked above
         check(unsafe {
             f(
                 xp as *const _,
@@ -186,7 +186,7 @@ impl GpuExecutor {
         })
     }
 
-    /// What the slots of `runs` stand for (slot 1192): each run's state at its
+    /// What the slots of `runs` stand for (slot 1223): each run's state at its
     /// `pos`, in the state class, and the conv's last inputs into slot `to` of
     /// the slots' own planes `state` and `win`, or into a record: `to` is a
     /// pool and the f32 words its state and its window begin at. The band
@@ -230,7 +230,7 @@ impl GpuExecutor {
             }
             None => (sp, wp),
         };
-        // SAFETY: ABI contract (slot 1192); planes sized as checked above
+        // SAFETY: ABI contract (slot 1223); planes sized as checked above
         check(unsafe {
             f(
                 wp as *const _,

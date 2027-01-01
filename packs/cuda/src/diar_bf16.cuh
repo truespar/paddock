@@ -206,7 +206,7 @@ template <uint32_t EPI>
 static void pd_diar_b16_elect(const __nv_bfloat16* w, const __nv_bfloat16* x, void* y, float* y2,
                               const float* bias, const float2* rope, uint32_t K, uint32_t F, uint32_t R,
                               cudaStream_t s) {
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int d = 0;
         cudaGetDevice(&d);

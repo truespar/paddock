@@ -415,7 +415,7 @@ int pd_attn_prefill_tc5_vl(const void* q, const void* pool_k, const void* pool_v
     return cudaErrorNotSupported;
 #else
     if (n_tiles == 0) return 0;
-    static int ok = -1;
+    PD_DEV_STATIC(int, ok, -1);
     if (ok < 0) {
         int dev = 0, ccM = 0, ccm = 0;
         cudaGetDevice(&dev);
@@ -430,8 +430,8 @@ int pd_attn_prefill_tc5_vl(const void* q, const void* pool_k, const void* pool_v
         || n_heads != 6u * n_kv_heads)
         return cudaErrorNotSupported;
     struct PdTmEntP { const void* p; uint32_t kd; CUtensorMap m; };
-    static PdTmEntP tpc[128];
-    static uint32_t tpn = 0;
+    PD_DEV_STATIC_ARR(PdTmEntP, tpc, 128);
+    PD_DEV_STATIC(uint32_t, tpn, 0);
     auto get_tm = [&](const void* base) -> const CUtensorMap* {
         for (uint32_t i = 0; i < tpn; ++i)
             if (tpc[i].p == base && tpc[i].kd == kv_dim) return &tpc[i].m;
@@ -443,7 +443,7 @@ int pd_attn_prefill_tc5_vl(const void* q, const void* pool_k, const void* pool_v
     const CUtensorMap* tk = get_tm(pool_k);
     const CUtensorMap* tv = tk ? get_tm(pool_v) : nullptr;
     if (!tk || !tv) return cudaErrorNotSupported;
-    static bool wit = false;
+    PD_DEV_STATIC(bool, wit, false);
     if (!wit) {
         ::fprintf(stderr, "[pf-tc5] ENGAGED (tcgen05 varlen prefill, 128-row tiles)\n");
         wit = true;

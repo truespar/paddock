@@ -95,7 +95,7 @@ fn a_lane_that_cannot_be_built_leaves_the_load_without_one() {
             let f = exec.fork_stream().expect("fork");
             assert!(
                 f.bf16ks_own_planes(true).expect("a plane of its own"),
-                "the pack has no slot 1178"
+                "the pack has no slot 1209"
             );
             f
         })

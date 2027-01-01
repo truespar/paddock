@@ -244,7 +244,7 @@ __global__ void __launch_bounds__(WGM * WGN * 32u)
 pd_kumo_gemm_kernel(const float* __restrict__ x, const float* __restrict__ w,
                     const float* __restrict__ bias, float* __restrict__ y, float* __restrict__ y2,
                     uint32_t K, uint32_t N, uint32_t M, uint32_t mode,
-                    uint64_t x_bs, uint64_t w_bs, uint64_t y_bs, PdKumoFuse f) {
+                    uint64_t x_bs, uint64_t w_bs, uint64_t y_bs, PdKumoFuse f, uint32_t mt0) {
     constexpr uint32_t BK = PD_KUMO_BK, SK = BK + 4u, THREADS = WGM * WGN * 32u;
     constexpr uint32_t WTM = BM / WGM, WTN = BN / WGN, MT = WTM / 16u, NT = WTN / 8u;
     extern __shared__ __align__(16) float kumo_gsm[];
@@ -256,7 +256,9 @@ pd_kumo_gemm_kernel(const float* __restrict__ x, const float* __restrict__ w,
     w += bz * w_bs;
     y += bz * y_bs;
     if (y2) y2 += bz * y_bs;
-    const uint32_t m0 = blockIdx.y * BM, n0 = blockIdx.x * BN;
+    // mt0: the first M tile of this launch (pd_kumo_gemm_go splits a plane
+    // past grid.y's 65535 tiles); every row index below is absolute
+    const uint32_t m0 = (mt0 + blockIdx.y) * BM, n0 = blockIdx.x * BN;
     const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
     const uint32_t gr = lane >> 2, t4 = lane & 3u;
     const uint32_t wm = warp / WGN, wn = warp % WGN;
@@ -453,15 +455,22 @@ static void pd_kumo_gemm_go(const float* x, const float* w, const float* bias, f
     constexpr size_t smem = ST * (BM + BN) * (PD_KUMO_BK + 4u) * sizeof(float);
     // the heads epilogue's staged tile reuses this memory
     static_assert(BM * (BN + 4u) * sizeof(float) <= smem, "zt must fit the staging ring");
-    static bool set = false;
+    PD_DEV_STATIC(bool, set, false);
     if (!set) {
         cudaFuncSetAttribute(pd_kumo_gemm_kernel<BM, BN, WGM, WGN, ST, F>,
                              cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem);
         set = true;
     }
-    const dim3 grid((N + BN - 1u) / BN, (M + BM - 1u) / BM, batch);
-    pd_kumo_gemm_kernel<BM, BN, WGM, WGN, ST, F><<<grid, WGM * WGN * 32u, smem, s>>>(
-        x, w, bias, y, y2, K, N, M, mode, x_bs, w_bs, y_bs, f);
+    // grid.y holds at most 65535 M tiles: a taller plane (a 4M-cell table's
+    // row blocks run rows x (columns + 4) tokens) goes in launches of that
+    // many tiles. A tile reads and writes only its own rows, so the split
+    // moves no bit, and every plane up to 65535 tiles is the one launch it was.
+    const uint32_t mtiles = (M + BM - 1u) / BM;
+    for (uint32_t mt0 = 0; mt0 < mtiles; mt0 += 65535u) {
+        const dim3 grid((N + BN - 1u) / BN, mtiles - mt0 < 65535u ? mtiles - mt0 : 65535u, batch);
+        pd_kumo_gemm_kernel<BM, BN, WGM, WGN, ST, F><<<grid, WGM * WGN * 32u, smem, s>>>(
+            x, w, bias, y, y2, K, N, M, mode, x_bs, w_bs, y_bs, f, mt0);
+    }
 }
 
 // Shape-only election (every tile walks k identically, so the choice never
@@ -483,7 +492,7 @@ static void pd_kumo_gemm_elect(const float* x, const float* w, const float* bias
                                uint32_t K, uint32_t N, uint32_t M, uint32_t mode, uint32_t batch,
                                uint64_t x_bs, uint64_t w_bs, uint64_t y_bs, const PdKumoFuse& f,
                                cudaStream_t s) {
-    static int nsm = 0;
+    PD_DEV_STATIC(int, nsm, 0);
     if (nsm == 0) {
         int d = 0;
         cudaGetDevice(&d);
@@ -509,7 +518,7 @@ int pd_kumo_gemm(const void* x, const void* w, const void* bias, void* y, void* 
     // 16 B cp.async rows: K a multiple of the k tile, operands 16 B aligned
     if (K == 0 || K % PD_KUMO_BK || mode > PD_KUMO_SPLIT || (mode == PD_KUMO_SPLIT && (!y2 || N % 2u)) ||
         ((uintptr_t)x & 15u) || ((uintptr_t)w & 15u) || (x_bs % 4u) || (w_bs % 4u) ||
-        batch > 65535u || (M + 63u) / 64u > 65535u)
+        batch > 65535u || M > 0x7fffffffu)
         return (int)cudaErrorInvalidValue;
     pd_kumo_gemm_elect<false>((const float*)x, (const float*)w, (const float*)bias, (float*)y,
                               (float*)y2, K, N, M, mode, batch, x_bs, w_bs, y_bs, PdKumoFuse{},
@@ -653,7 +662,7 @@ __global__ void __launch_bounds__(256)
 pd_kumo_attn_kernel(const float* __restrict__ q, const float* __restrict__ k,
                     const float* __restrict__ v, float* __restrict__ out, uint32_t H,
                     uint32_t qlen, uint32_t klen, uint32_t kvh, uint32_t q_brows, uint32_t qkvh,
-                    uint32_t q0, uint32_t qcount, float scale) {
+                    uint32_t q0, uint32_t qcount, float scale, uint32_t b0) {
     constexpr uint32_t BQ = 64u, BKV = 64u, SK = HD + 4u, DV = HD / 16u;
     extern __shared__ __align__(16) float kumo_sm[];
     float* Qs = kumo_sm;                          // [BQ][HD]
@@ -661,7 +670,9 @@ pd_kumo_attn_kernel(const float* __restrict__ q, const float* __restrict__ k,
     float* Vs = Ks + (BKV * SK > BKV * BQ ? BKV * SK : BKV * BQ);  // [BKV][HD]
     float* Ps = Ks;                               // [BKV][BQ], query slot tq*4 + i
     const uint32_t tid = threadIdx.x, tq = tid / 16u, tk = tid % 16u;
-    const uint32_t head = blockIdx.y, b = blockIdx.z;
+    // b0: the first batch of this launch (pd_kumo_attention splits past
+    // grid.z's 65535)
+    const uint32_t head = blockIdx.y, b = b0 + blockIdx.z;
     const uint32_t first = q0 + blockIdx.x * BQ, count = min(BQ, q0 + qcount - first);
     const uint32_t kv = qkvh ? head / (H / qkvh) : head;
     if (klen == 1u) {
@@ -798,24 +809,28 @@ int pd_kumo_attention(const void* q, const void* k, const void* v, void* out, ui
                       uint32_t hd, uint32_t batch, uint32_t qlen, uint32_t klen, uint32_t kvh,
                       uint32_t q_brows, uint32_t qkvh, uint32_t q0, uint32_t qcount, void* stream) {
     if (qcount == 0 || batch == 0) return 0;
-    if (klen == 0 || H == 0 || kvh == 0 || q0 + qcount > qlen || batch > 65535u || H > 65535u ||
+    if (klen == 0 || H == 0 || kvh == 0 || q0 + qcount > qlen || H > 65535u ||
         (qkvh && (H % qkvh || qkvh > kvh)) || (!qkvh && kvh < H) ||
         (((uintptr_t)q | (uintptr_t)k | (uintptr_t)v) & 15u))
         return (int)cudaErrorInvalidValue;
-    const dim3 grid((qcount + 63u) / 64u, H, batch);
+    if (hd != 32 && hd != 64) return (int)cudaErrorInvalidValue;
     const cudaStream_t s = (cudaStream_t)stream;
-    if (hd == 32) {
-        constexpr size_t smem = pd_kumo_attn_smem<32u>();
-        pd_kumo_attn_kernel<32u><<<grid, 256, smem, s>>>((const float*)q, (const float*)k, (const float*)v, (float*)out,
-            H, qlen, klen, kvh, q_brows, qkvh, q0, qcount, 1.0f / sqrtf(32.0f));
-    } else if (hd == 64) {
-        constexpr size_t smem = pd_kumo_attn_smem<64u>();
-        static bool set = false;
-        if (!set) { cudaFuncSetAttribute(pd_kumo_attn_kernel<64u>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem); set = true; }
-        pd_kumo_attn_kernel<64u><<<grid, 256, smem, s>>>((const float*)q, (const float*)k, (const float*)v, (float*)out,
-            H, qlen, klen, kvh, q_brows, qkvh, q0, qcount, 0.125f);
-    } else {
-        return (int)cudaErrorInvalidValue;
+    // grid.z holds at most 65535 batches: the per-row attention of a table past
+    // 65535 rows (context and query) goes in launches of that many. A batch
+    // reads and writes only its own rows, so the split moves no bit.
+    for (uint32_t b0 = 0; b0 < batch; b0 += 65535u) {
+        const dim3 grid((qcount + 63u) / 64u, H, batch - b0 < 65535u ? batch - b0 : 65535u);
+        if (hd == 32) {
+            constexpr size_t smem = pd_kumo_attn_smem<32u>();
+            pd_kumo_attn_kernel<32u><<<grid, 256, smem, s>>>((const float*)q, (const float*)k, (const float*)v,
+                (float*)out, H, qlen, klen, kvh, q_brows, qkvh, q0, qcount, 1.0f / sqrtf(32.0f), b0);
+        } else {
+            constexpr size_t smem = pd_kumo_attn_smem<64u>();
+            PD_DEV_STATIC(bool, set, false);
+            if (!set) { cudaFuncSetAttribute(pd_kumo_attn_kernel<64u>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem); set = true; }
+            pd_kumo_attn_kernel<64u><<<grid, 256, smem, s>>>((const float*)q, (const float*)k, (const float*)v,
+                (float*)out, H, qlen, klen, kvh, q_brows, qkvh, q0, qcount, 0.125f, b0);
+        }
     }
     return pd_launch_status();
 }
@@ -1093,7 +1108,7 @@ int pd_kumo_gemm_fused(const void* x, const void* w, const void* bias, void* y, 
     if (M == 0 || N == 0) return 0;
     const uint32_t hcols = mode == PD_KUMO_SPLIT ? N / 2u : N;
     if (K == 0 || K % PD_KUMO_BK || mode > PD_KUMO_SPLIT || (mode == PD_KUMO_SPLIT && (!y2 || N % 2u)) ||
-        ((uintptr_t)x & 15u) || ((uintptr_t)w & 15u) || (M + 63u) / 64u > 65535u ||
+        ((uintptr_t)x & 15u) || ((uintptr_t)w & 15u) || M > 0x7fffffffu ||
         (ainv && (!aw || ((uintptr_t)aw & 15u))) || (alen && astride < alen) || ((uintptr_t)rope & 7u) ||
         (hd && ((hd != 32u && hd != 64u) || hcols % 128u || seq == 0 ||
                 (mode != PD_KUMO_STORE && mode != PD_KUMO_SPLIT))))

@@ -1,5 +1,5 @@
-//! A decode walk's routed experts in one launch (pack slots 1187, 1188 and
-//! 1189, moe/band.cuh): an expert read once for up to eight of the walk's
+//! A decode walk's routed experts in one launch (pack slots 1218, 1219 and
+//! 1220, moe/band.cuh): an expert read once for up to eight of the walk's
 //! picks of it, a pick's bits the same whatever rows run beside it.
 
 use cudarc::driver::{CudaSlice, DevicePtr, DevicePtrMut};
@@ -26,9 +26,9 @@ pub struct MoeBandRoom {
 /// up and down.
 #[derive(Clone, Copy)]
 pub enum BandExperts<'a> {
-    /// row-major NVFP4 (slot 1188)
+    /// row-major NVFP4 (slot 1219)
     Nvf4([&'a Nvf4MoePlane; 3]),
-    /// FP8 over 128x128 blocks (slot 1189)
+    /// FP8 over 128x128 blocks (slot 1220)
     F8g([&'a F8gPlane; 3]),
 }
 
@@ -42,7 +42,7 @@ impl GpuExecutor {
         let (embd, ff, experts, k) = shape;
         let t = &self.kernels;
         let bytes = match (t.nvf4_moe_band, t.f8g_moe_band, t.moe_band_room) {
-            // SAFETY: ABI contract (slot 1187): a function of its arguments
+            // SAFETY: ABI contract (slot 1218): a function of its arguments
             (Some(_), Some(_), Some(f)) => {
                 (unsafe { f(embd as u32, ff as u32, experts as u32, k as u32) }) as usize
             }
@@ -125,7 +125,7 @@ impl GpuExecutor {
                 let (dd, _g13) = down.data.device_ptr(st);
                 let (ds, _g14) = down.scale.device_ptr(st);
                 let (d2, _g15) = down.scale2.device_ptr(st);
-                // SAFETY: ABI contract (slot 1188); planes sized as checked
+                // SAFETY: ABI contract (slot 1219); planes sized as checked
                 // above
                 check(unsafe {
                     f(
@@ -158,7 +158,7 @@ impl GpuExecutor {
                 let (us, _g10) = up.scale.device_ptr(st);
                 let (dd, _g11) = down.data.device_ptr(st);
                 let (ds, _g12) = down.scale.device_ptr(st);
-                // SAFETY: ABI contract (slot 1189); planes sized as checked
+                // SAFETY: ABI contract (slot 1220); planes sized as checked
                 // above
                 check(unsafe {
                     f(

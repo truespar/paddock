@@ -1084,6 +1084,8 @@ async fn server_info(State(state): State<Arc<AppState>>) -> Response {
                 && match s.dialect {
                     crate::parsers::Dialect::QwenXml | crate::parsers::Dialect::Laguna =>
                         s.tokenizer.token_to_id("</think>").is_some(),
+                    crate::parsers::Dialect::Hunyuan =>
+                        s.tokenizer.token_to_id(crate::parsers::HUNYUAN.think_end).is_some(),
                     crate::parsers::Dialect::GemmaChannel =>
                         s.tokenizer.token_to_id(crate::parsers::G_CLOSE).is_some(),
                     crate::parsers::Dialect::Inkling => {
@@ -1669,6 +1671,10 @@ async fn list_models(State(state): State<Arc<AppState>>) -> Response {
                 && match s.dialect {
                     crate::parsers::Dialect::QwenXml | crate::parsers::Dialect::Laguna =>
                         s.tokenizer.token_to_id("</think>").is_some(),
+                    crate::parsers::Dialect::Hunyuan => s
+                        .tokenizer
+                        .token_to_id(crate::parsers::HUNYUAN.think_end)
+                        .is_some(),
                     crate::parsers::Dialect::GemmaChannel =>
                         s.tokenizer.token_to_id(crate::parsers::G_CLOSE).is_some(),
                     crate::parsers::Dialect::Inkling => {
