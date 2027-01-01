@@ -652,7 +652,7 @@ __global__ void __launch_bounds__(PdHcc::NTH, 1) pd_f16_hc_chain_kernel(const Pd
 // Elected on cc 12.1 (GB10), where it was measured; PADDOCK_HC_CHAIN=1 takes it
 // on any device with the tile, =0 on none (the A/B arm: the passes).
 static bool pd_hcc_on() {
-    static int on = -1;
+    PD_DEV_STATIC(int, on, -1);
     if (on < 0) {
         const char* e = pd_env("PADDOCK_HC_CHAIN");
         const bool pinned = e != nullptr && *e != '\0';
@@ -682,11 +682,12 @@ PD_EXPORT uint32_t pd_f16_hc_chain_size(uint32_t what, uint32_t rows, uint32_t h
 
 template <bool OUT16>
 static int pd_hcc_launch(PdHccArgs a, cudaStream_t st) {
-    static const bool attr = cudaFuncSetAttribute(pd_f16_hc_chain_kernel<OUT16>,
-                                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                  (int)PdHcc::SMEM) == cudaSuccess;
+    PD_DEV_ONCE(bool, attr,
+        cudaFuncSetAttribute(pd_f16_hc_chain_kernel<OUT16>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             (int)PdHcc::SMEM) == cudaSuccess);
     if (!attr) return -1;
-    static uint32_t sms = 0u;
+    PD_DEV_STATIC(uint32_t, sms, 0u);
     if (sms == 0u) {
         int dev = 0, n = 0;
         cudaGetDevice(&dev);

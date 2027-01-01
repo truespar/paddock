@@ -467,7 +467,7 @@ __global__ void __launch_bounds__(PdPft::NW * 32u, 1)
 template <uint32_t LAND, uint32_t ROWB>
 static int pd_pf_tile_go(const PdPftArgs& a, const PdPftMaps& m, void* stream) {
     using Z = PdPft;
-    static const bool fits = pd_smem_fits((const void*)pd_pf_tile_kernel<LAND, ROWB>, Z::SMEM);
+    PD_DEV_ONCE(bool, fits, pd_smem_fits((const void*)pd_pf_tile_kernel<LAND, ROWB>, Z::SMEM));
     if (!fits) return -1;
     const uint32_t tiles = a.start[3] * ((a.n + Z::BN - 1u) / Z::BN);
     const uint32_t blocks =

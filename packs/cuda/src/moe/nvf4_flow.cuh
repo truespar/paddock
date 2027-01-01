@@ -67,9 +67,9 @@ __device__ __forceinline__ uint32_t pd_moe_word(uint32_t row, uint32_t q) {
 }
 struct PdMoeGu {
     // the row length it is for, 32s of K a chunk, chunks
-    static constexpr uint32_t IN = 2048u, KB = 4u, NK = IN / (KB * 32u);
+    static constexpr uint32_t NIN = 2048u, KB = 4u, NK = NIN / (KB * 32u);
     // bytes of a row's words and scales, of its words a chunk
-    static constexpr uint32_t ROWB = IN / 2u, SB = IN / 16u, LINE = KB * 16u;
+    static constexpr uint32_t ROWB = NIN / 2u, SB = NIN / 16u, LINE = KB * 16u;
     // tokens of a block, outputs of a tile, warps that compute
     static constexpr uint32_t BT = 64u, R = 128u, NW = 16u;
     // chunks in the ring; chunks a piece of a weight row's scales serves, of a
@@ -81,7 +81,7 @@ struct PdMoeGu {
     // decode lane, where a block leaves after a task. Chosen on GB10 alone:
     // another die that takes these walks (cc 12.0 under PADDOCK_HC_CHAIN=1)
     // looks as far ahead, unmeasured.
-    __host__ __device__ static constexpr uint32_t far(uint32_t rows) {
+    __host__ __device__ static constexpr uint32_t reach(uint32_t rows) {
         return rows <= 3072u ? 1u : rows <= 6144u ? 2u : PL;
     }
     // Shared memory: the ring's chunks (gate, up, the tokens), two pieces of
@@ -97,13 +97,13 @@ struct PdMoeGuTask {
     float s2g, s2u, gs;
 };
 struct PdMoeGuArgs {
-    const uint8_t *gdata, *gscale, *udata, *uscale;  // [e][ff][IN / 2], [e][ff][IN / 16]
+    const uint8_t *gdata, *gscale, *udata, *uscale;  // [e][ff][NIN / 2], [e][ff][NIN / 16]
     const float *gscale2, *uscale2, *gs_out;
     const uint32_t *row, *expert;  // the sorted blocks: [nb][BT], [nb]
     const uint8_t *xq, *xs;        // the rows
     uint8_t *fq, *fs;
     uint32_t* words;             // PdMoeRoom's
-    uint32_t ff, nb, far, stay, sms;  // `stay`: pd_lane_quota's
+    uint32_t ff, nb, reach, stay, sms;  // `stay`: pd_lane_quota's
 };
 // The down and the tail. The sorted kernels' down writes a row of partials for
 // each of a token's eight picks and the fold reads them all back: 537 MB out
@@ -132,9 +132,9 @@ struct PdMoeDn {
     static constexpr uint32_t ROWB = FF / 2u, SB = FF / 16u, LINE = KB * 16u;
     // tokens of a block, outputs of a tile, warps that compute
     static constexpr uint32_t BT = 64u, R = 128u, NW = 16u, TILES = H / R, NP = 8u;
-    // chunks in the ring, on their way at most (PdMoeGu::far; here two do at
+    // chunks in the ring, on their way at most (PdMoeGu::reach; here two do at
     // every width), tiles whose scales are there
-    static constexpr uint32_t PL = 6u, FAR = 2u, ZL = 3u;
+    static constexpr uint32_t PL = 6u, REACH = 2u, ZL = 3u;
     // of the beginning; tokens a warp takes of a landing at a time
     static constexpr uint32_t PARTS = 768u, FEW = 4u;
     static constexpr uint32_t ENDS = 48u;  // tickets for the last band's landing
@@ -386,7 +386,7 @@ struct PdMoeGuBlock {
                     f.ring.until(f.ring.used, chunk - Z::PL);
                     if (c % Z::CX == 0u) f.ring.until(f.ring.used, chunk - Z::PL + 1u);
                 }
-                if (chunk >= a.far) f.ring.until(f.ring.full, chunk - a.far);
+                if (chunk >= a.reach) f.ring.until(f.ring.full, chunk - a.reach);
                 if (c == 0u && lane == 0u) {
                     PdMoeGuTask& r = rec[n & 1u];
                     r.blk = now.t / tiles, r.row0 = row0, r.live = live;
@@ -685,7 +685,7 @@ struct PdMoeDnBlock {
                 #pragma unroll 1
                 for (uint32_t c = 0; c < Z::NK; ++c, ++chunk) {
                     if (chunk >= Z::PL) f.ring.until(f.ring.used, chunk - Z::PL);
-                    if (chunk >= Z::FAR) f.ring.until(f.ring.full, chunk - Z::FAR);
+                    if (chunk >= Z::REACH) f.ring.until(f.ring.full, chunk - Z::REACH);
                     // ahead of the tile's last chunk, behind which it is read
                     if (tile == 0u && c + 1u == Z::NK) {
                         #pragma unroll
@@ -1035,9 +1035,10 @@ __global__ void __launch_bounds__((PdMoeDn::NW + 1u) * 32u, 1)
 
 #ifdef PD_BS_HOST
 static int pd_nvf4_moe_gu_flow_go(PdMoeGuArgs a, void* stream) {
-    static const bool attr = cudaFuncSetAttribute(pd_nvf4_moe_gu_flow_kernel,
-                                                  cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                  (int)PdMoeGu::SMEM) == cudaSuccess;
+    PD_DEV_ONCE(bool, attr,
+        cudaFuncSetAttribute(pd_nvf4_moe_gu_flow_kernel,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             (int)PdMoeGu::SMEM) == cudaSuccess);
     if (!attr) return cudaErrorInvalidConfiguration;
     a.stay = pd_lane_stay(stream), a.sms = pd_nv4m_ms_sms();
     const uint32_t grid = pd_lane_grid(a.nb * (a.ff / PdMoeGu::R), a.stay, a.sms);
@@ -1046,9 +1047,10 @@ static int pd_nvf4_moe_gu_flow_go(PdMoeGuArgs a, void* stream) {
     return pd_launch_status();
 }
 static int pd_nvf4_moe_tail_go(PdMoeDnArgs a, void* stream) {
-    static const bool attr =
-        cudaFuncSetAttribute(pd_nvf4_moe_tail_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                             (int)PdMoeDn::SMEM) == cudaSuccess;
+    PD_DEV_ONCE(bool, attr,
+        cudaFuncSetAttribute(pd_nvf4_moe_tail_kernel,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             (int)PdMoeDn::SMEM) == cudaSuccess);
     if (!attr) return cudaErrorInvalidConfiguration;
     using Z = PdMoeDn;
     a.stay = pd_lane_stay(stream), a.sms = pd_nv4m_ms_sms();
@@ -1136,7 +1138,7 @@ int pd_nvf4_moe_walk(const void* gdata, const void* gscale, const void* gscale2,
         {(const uint8_t*)gdata, (const uint8_t*)gscale, (const uint8_t*)udata,
          (const uint8_t*)uscale, (const float*)gscale2, (const float*)uscale2, (const float*)gs_out,
          (const uint32_t*)sorted_row, (const uint32_t*)block_expert, (const uint8_t*)xq,
-         (const uint8_t*)xs, (uint8_t*)fq, (uint8_t*)fs, words, ff, nb, PdMoeGu::far(rows), 0u,
+         (const uint8_t*)xs, (uint8_t*)fq, (uint8_t*)fs, words, ff, nb, PdMoeGu::reach(rows), 0u,
          0u},
         stream);
     if (rc != 0) return rc;

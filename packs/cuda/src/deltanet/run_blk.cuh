@@ -734,7 +734,7 @@ __global__ __launch_bounds__(PdGdnBlk::NTH, 1) void pd_q4x_gdn_seg_blk_kernel(co
 // device on (1) or off (0) anywhere; read once.
 PD_EXPORT int pd_q4x_gdn_seg_blk_takes(uint32_t k_heads, uint32_t v_heads, uint32_t k_dim,
                                        uint32_t v_dim, uint32_t taps) {
-    static int on = -1;
+    PD_DEV_STATIC(int, on, -1);
     if (on < 0) {
         const char* e = pd_env("PADDOCK_GDN_BLK");
         on = (e != nullptr && *e != '\0') ? (atoi(e) != 0) : pd_f16_blk_gb10();
@@ -748,9 +748,10 @@ template <typename ST, bool S8>
 static int pd_gdn_blk_launch(const PdGdnArgs& a, cudaStream_t stream) {
     static_assert(PdGdnBlk::SMEM <= 101376u,
                   "a block's shared memory is the device's opt-in at most");
-    static const bool sized = cudaFuncSetAttribute(pd_q4x_gdn_seg_blk_kernel<ST, S8>,
-                                                   cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                   PdGdnBlk::SMEM) == cudaSuccess;
+    PD_DEV_ONCE(bool, sized,
+        cudaFuncSetAttribute(pd_q4x_gdn_seg_blk_kernel<ST, S8>,
+                             cudaFuncAttributeMaxDynamicSharedMemorySize,
+                             PdGdnBlk::SMEM) == cudaSuccess);
     if (!sized) return cudaErrorInvalidConfiguration;
     pd_q4x_gdn_seg_blk_kernel<ST, S8><<<a.hv, PdGdnBlk::NTH, PdGdnBlk::SMEM, stream>>>(a);
     return pd_launch_status();

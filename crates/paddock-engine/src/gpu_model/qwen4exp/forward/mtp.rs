@@ -2221,7 +2221,16 @@ fn head_input(
 
     // the block's first mix - the trunk's own pass, on the head's weights
     let reads = BiReads::WIDE;
-    hc_mix_pass(e, c, &w.layer.attn_hc, sc, stage, n, Combined::default(), reads)
+    hc_mix_pass(
+        e,
+        c,
+        &w.layer.attn_hc,
+        sc,
+        stage,
+        n,
+        Combined::default(),
+        reads,
+    )
 }
 
 /// The head's picks for `rows` rows of `x` (the head mixer's output): the

@@ -886,7 +886,7 @@ int pd_q4x_qsa_walk(const void* grp, const void* pos, const void* mpos, const vo
 #ifdef PD_BS_HOST
     if (groups == 0u) return 0;
     if (pd_q4x_qsa_walk_room(groups, nh, nkv, hd, n_rot, k, kv_dtype) == 0ull) return -1;
-    static const bool fits = pd_smem_fits((const void*)pd_q4x_qsa_group_kernel, PdQsg::SMEM);
+    PD_DEV_ONCE(bool, fits, pd_smem_fits((const void*)pd_q4x_qsa_group_kernel, PdQsg::SMEM));
     if (!fits) return -1;
     PdQsgHead* const head = (PdQsgHead*)room;
     uint32_t* const plan = (uint32_t*)(head + groups + 1u);
