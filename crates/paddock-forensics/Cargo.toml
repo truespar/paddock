@@ -7,21 +7,10 @@ license.workspace = true
 publish.workspace = true
 
 [features]
-default = []
-# HEIC/HEIF/AVIF decode via libheif (system lib). Opt-in because it pulls a C
-# system dependency (libheif); without it, HEIC input is an honest decode error,
-# never a silent skip. Pinned to the 0.18 API this port targets;
-# libheif 1.17 is the runtime it targets.
-#
-# Held BACK deliberately in a dependency sweep that moved everything else.
-# Upstream is 3.0.0 and the surface is different again, but: this feature is off
-# by default and nothing turns it on; no libheif exists on a Windows dev box, so
-# the port cannot be COMPILED there let alone tested; and
-# paddock-heif is the newer answer for this family
-# - a bundled decoder, the way pdfium is bundled, rather than a system lib.
-# Rewriting an untestable port of a superseded path is not maintenance. The
-# real decision is whether this dependency should exist at all.
-heic = ["dep:libheif-rs"]
+default = ["heic"]
+# HEIC/HEIF/AVIF decode via heifer, in Rust: no system library on any platform.
+# Without it, HEIC input is an honest decode error, never a silent skip.
+heic = ["dep:heifer"]
 # GPU acceleration. When enabled, build.rs compiles the CUDA sources under
 # cuda/ to a multi-arch fatbin (the same -gencode set paddock's own pack uses)
 # and the fatbin is loaded/launched through cudarc - never the LLM KernelTableV1.
@@ -47,8 +36,8 @@ rustdct = "0.7.1"
 # these stay CPU (gpu() delegates). Same crate family the reference uses.
 rustfft = "6.4"
 num-complex = "0.4"
-# HEIC/HEIF/AVIF decode (feature `heic`). 0.18 is the API this port targets.
-libheif-rs = { version = "0.18", optional = true }
+# HEIC/HEIF/AVIF decode (feature `heic`).
+heifer = { version = "1.12.1", default-features = false, features = ["heic", "avif"], optional = true }
 # Contiguous 2D container for the wavelet PRNU residual (matches the reference).
 ndarray = "0.17"
 # GPU only. The safe module loader `CudaContext::load_module` + `Ptx::from_binary`

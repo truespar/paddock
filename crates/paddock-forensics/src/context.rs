@@ -18,7 +18,7 @@ fn is_pdf_bytes(b: &[u8]) -> bool {
 }
 
 /// HEIC/HEIF/AVIF detection: an ISO-BMFF `ftyp` box with a HEIF-family brand.
-/// The `image` crate cannot decode these; the `heic` feature adds a libheif
+/// The `image` crate cannot decode these; the `heic` feature adds a heifer
 /// path, otherwise HEIC input is an honest decode error.
 fn is_heic_bytes(b: &[u8]) -> bool {
     b.len() >= 12
@@ -30,40 +30,20 @@ fn is_heic_bytes(b: &[u8]) -> bool {
             || b[8..12].starts_with(b"avif"))
 }
 
-/// Decode HEIC/HEIF/AVIF via libheif (feature `heic`). Ported from the
-/// reference's libheif decoder; the Python pillow-heif fallback is deliberately not
-/// ported (no Python in paddock) - a strict-libheif reject falls through as a
-/// decode error rather than a subprocess.
+/// Decode HEIC/HEIF/AVIF via heifer (feature `heic`), with the crop, rotation and
+/// mirror of the file applied. Alpha is dropped, and the colors stay as coded,
+/// not converted to sRGB.
 #[cfg(feature = "heic")]
 fn decode_heic(bytes: &[u8]) -> Result<DynamicImage, ContextError> {
-    use libheif_rs::{ColorSpace, HeifContext, RgbChroma};
-
-    let heif_err = |e: libheif_rs::HeifError| ContextError::Decode(format!("HEIC: {e}"));
-
-    let ctx = HeifContext::read_from_bytes(bytes).map_err(heif_err)?;
-    let handle = ctx.primary_image_handle().map_err(heif_err)?;
-    let w = handle.width();
-    let h = handle.height();
-
-    let decoded = handle
-        .decode(ColorSpace::Rgb(RgbChroma::Rgb), None)
-        .map_err(heif_err)?;
-    let plane = decoded
-        .planes()
-        .interleaved
-        .ok_or_else(|| ContextError::Decode("HEIC: no interleaved plane".to_string()))?;
-
-    let stride = plane.stride;
-    let mut rgb_data = Vec::with_capacity((w as usize) * (h as usize) * 3);
-    for y in 0..h as usize {
-        let row_start = y * stride;
-        let row_end = row_start + (w as usize * 3);
-        rgb_data.extend_from_slice(&plane.data[row_start..row_end]);
-    }
-
-    let rgb_img = image::RgbImage::from_raw(w, h, rgb_data)
-        .ok_or_else(|| ContextError::Decode("HEIC: invalid RGB buffer".to_string()))?;
-    Ok(DynamicImage::ImageRgb8(rgb_img))
+    // As much as the `image` crate allows the other formats by default.
+    let options = heifer::Options::default().with_max_memory_bytes(512 << 20);
+    let image = heifer::decode_rgba8(bytes, &options)
+        .map_err(|e| ContextError::Decode(format!("HEIC: {e}")))?;
+    let rgba = image::RgbaImage::from_raw(image.width, image.height, image.data)
+        .ok_or_else(|| ContextError::Decode("HEIC: invalid RGBA buffer".to_string()))?;
+    Ok(DynamicImage::ImageRgb8(
+        DynamicImage::ImageRgba8(rgba).into_rgb8(),
+    ))
 }
 
 /// Content classification (ported from the reference's weighted classifier). Many
@@ -99,7 +79,7 @@ pub struct Context {
 impl Context {
     /// Decode raster bytes (JPEG/PNG/WebP/GIF/TIFF/BMP) or accept a PDF, building
     /// the full analysis context. [`ContextError::Decode`] for raster formats this
-    /// crate cannot decode (HEIC has a dedicated lane in a later wave).
+    /// crate cannot decode.
     pub fn from_bytes(bytes: impl Into<Vec<u8>>) -> Result<Self, ContextError> {
         let raw_bytes = bytes.into();
 
@@ -122,7 +102,7 @@ impl Context {
         }
 
         // HEIC/HEIF/AVIF: the `image` crate can't decode these - take the
-        // libheif path when the `heic` feature is on, else an honest error.
+        // heifer path when the `heic` feature is on, else an honest error.
         let (image, format): (DynamicImage, Option<ImageFormat>) = if is_heic_bytes(&raw_bytes) {
             #[cfg(feature = "heic")]
             {
@@ -131,7 +111,7 @@ impl Context {
             #[cfg(not(feature = "heic"))]
             {
                 return Err(ContextError::Decode(
-                    "HEIC/HEIF input requires the `heic` cargo feature (libheif)".to_string(),
+                    "HEIC/HEIF input requires the `heic` cargo feature".to_string(),
                 ));
             }
         } else {

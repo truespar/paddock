@@ -300,9 +300,39 @@ fn level2_gpu_matches_cpu() {
     );
 }
 
-/// HEIC decode via the `heic` feature (libheif). Runs only when
+/// The fixtures are paddock-heif's, 32x32 each, reached across the crate
+/// boundary rather than copied.
+#[cfg(feature = "heic")]
+#[test]
+fn heic_and_avif_decode_without_a_system_library() {
+    for (name, bytes) in [
+        (
+            "hevc32",
+            &include_bytes!("../../paddock-heif/tests/data/hevc32.heif")[..],
+        ),
+        (
+            "avif32",
+            &include_bytes!("../../paddock-heif/tests/data/avif32.heif")[..],
+        ),
+    ] {
+        let ctx = Context::from_bytes(bytes).expect(name);
+        assert_eq!((ctx.width, ctx.height), (32, 32), "{name}");
+        assert_eq!(ctx.gray().len(), 32 * 32, "{name}");
+        assert!(
+            ctx.gray().iter().any(|&v| v != ctx.gray()[0]),
+            "{name} is blank"
+        );
+        // A cut file is a decode error, not a crash.
+        assert!(
+            Context::from_bytes(&bytes[..bytes.len() / 2]).is_err(),
+            "{name}"
+        );
+    }
+}
+
+/// HEIC decode via the `heic` feature. Runs only when
 /// `PADDOCK_FORENSICS_HEIC_SAMPLE` points at a real HEIC file - so it verifies
-/// the libheif path against a genuine iPhone-style capture without committing a
+/// the decoder against a genuine iPhone-style capture without committing a
 /// binary fixture (no-ops in CI where the env is unset).
 #[cfg(feature = "heic")]
 #[test]
@@ -312,7 +342,7 @@ fn heic_decodes_when_sample_present() {
         return;
     };
     let bytes = std::fs::read(&path).expect("read heic sample");
-    let ctx = Context::from_bytes(bytes).expect("decode heic via libheif");
+    let ctx = Context::from_bytes(bytes).expect("decode heic");
     assert!(
         ctx.width > 1 && ctx.height > 1,
         "decoded dims {}x{}",
