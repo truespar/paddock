@@ -99,7 +99,8 @@ Every model below runs on the engine today. Sizes are the checkpoint's own, and
 
 - **Qwen** - 3.5 9B, 3.6 27B, 3.6 35B-A3B, 3.8 27B, 3.8 Flash Next, and 4
   35B-A3B; Qwen 4 reads pictures, on NVIDIA GPUs (its official FP8 build on
-  Ada or newer) and on the Mac from its MLX 4-bit build
+  Ada or newer) and on the Mac from its MLX 4-bit build. NVIDIA's NVFP4 build
+  of Qwen 4 is the default on the DGX Spark, and splits over two cards
 - **Gemma 4** - 31B, 26B-A4B, and 12B; the 12B also takes speech, on NVIDIA
   GPUs for now
 - **DiffusionGemma** - 26B-A4B, which writes a whole block of text per step
@@ -220,6 +221,12 @@ prefix caching, and fair scheduling across concurrent sessions. The design
 target is the agentic workload: several coding-agent sessions against one box,
 long contexts, heavily shared prefixes.
 
+**Several cards.** One server can split a model over two graphics cards of the
+same kind that reach each other's memory (tensor parallelism): name both in its
+config, `gpu = "1,3"`, or with `--gpu 1,3`. Hy4.1 Flash and Qwen 4 35B-A3B
+split today. Any other model, or a pair of cards that cannot reach each other,
+is refused at startup.
+
 **Model formats.** GGUF and safetensors. Quantization covers the k-quant family,
 Q8_0, MXFP4, native FP8 (E4M3) and block-scale FP4/NVFP4, dispatched per tensor
 rather than per model, because real checkpoints mix types.
@@ -293,9 +300,11 @@ otherwise see or process, in-process, rather than shelling out to a sub-process.
 
 ## What is Traverse doing in the project ?
 
-Traverse is a graph database, written in Rust, similar to Neo4j, supporting openCypher and GQL. It's going
-open source under MIT/Apache 2.0 during Q4 2026 as part of our initiative that all our code will be open-source.
-Traverse is compiled to a WASM version that is embedded and can run in the Studio to create graphs or consume graphs.
+Traverse is another repo of ours, [truespar/traverse](https://github.com/truespar/traverse),
+open source under MIT/Apache 2.0. It is a graph database written in Rust, similar to Neo4j,
+supporting openCypher and GQL. Traverse is compiled to a WASM version that is embedded and
+can run in the Studio to create graphs or consume graphs; the Studio carries that build
+under `studio/vendor/traverse`.
 
 ## What is Scriptor doing in the project ?
 
@@ -309,7 +318,7 @@ revision the Rust side pins; the `VERSION` file there records it.
 ## What is Lector doing in the project ?
 
 Lector is another repo of ours, a WASM-based PDF viewer for the browser. It's going open source under
-MIT/Apache 2.0 during September 2026 as part of our initiative that all our code will be open-source.
+MIT/Apache 2.0 as part of our initiative that all our code will be open-source.
 It's used in the Studio to offer better in-app viewing of PDFs. It also offers decryption, encryption,
 signing, redaction, annotation and many other enterprise features common in advanced PDF viewers.
 The Studio carries its `core`, `vue`, `utils` and `pdfium-wasm` packages under `studio/vendor/lector`,
@@ -324,7 +333,7 @@ The remaining prerequisites:
 | Rust, current stable | the toolchain file pins the channel, not a version |
 | Node and npm | builds the Studio bundle embedded into `paddock` |
 | cmake and a C/C++ compiler | the Opus codec is compiled from source at build time, by cmake; on Windows VS2022 covers it |
-| CUDA toolkit 13.x | only for the kernel pack, not for `cargo build` |
+| CUDA toolkit 13.2 or newer | only for the kernel pack, not for `cargo build`; the Blackwell arches (sm_120, sm_121) use FP4 conversions that the 13.0 and 13.1 assemblers refuse |
 | Windows: VS2022 | build from a `vcvars64` environment; `rc.exe` is also required |
 
 Neither `siftx` nor `scriptor` is on crates.io, so cargo fetches them from GitHub at a
