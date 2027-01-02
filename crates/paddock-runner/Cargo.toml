@@ -31,9 +31,8 @@ hardened = [
 # download model). Without it, the forensics gate still works on the parity-
 # verified CPU path.
 forensics-cuda = ["paddock-forensics/cuda"]
-# HEIC/HEIF/AVIF input support in the forensics gate. Off by default: it pulls
-# the libheif system library. Enable where iPhone-style HEIC uploads are
-# expected; without it HEIC input is an honest decode error, never a silent skip.
+# HEIC/HEIF/AVIF input support in the forensics gate. paddock-forensics has it on
+# by default; the name stays for builds that already ask for it.
 forensics-heic = ["paddock-forensics/heic"]
 
 [[bin]]
